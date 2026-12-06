@@ -6,6 +6,9 @@
  * recency filter or more than ten requested results switch to the full `google`
  * engine, the one that honors `tbs` and `num`. Every request sends a
  * `json_restrictor` so SerpApi returns only the fields omp reads.
+ *
+ * The transport ({@link requestSerpApi}) is shared with the `lookup` backend,
+ * which reaches SerpApi's vertical engines (Maps, Shopping, Flights, Hotels, …).
  */
 import { type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
 import { asRecord, tryParseJson } from "@oh-my-pi/pi-utils";
@@ -49,10 +52,11 @@ const GOOGLE_JSON_RESTRICTOR = [
 ].join(",");
 
 /** Query parameters of one SerpApi request; `undefined` values are dropped. */
-type SerpApiQuery = Record<string, string | number | boolean | undefined>;
+export type SerpApiQuery = Record<string, string | number | boolean | undefined>;
 
-interface SerpApiRequest {
-	engine: "google" | "google_light";
+export interface SerpApiRequest {
+	/** SerpApi `engine` (`google`, `google_maps`, `amazon`, …). */
+	engine: string;
 	query: SerpApiQuery;
 	/** SerpApi `json_restrictor`: comma-separated fields to keep in the reply. */
 	jsonRestrictor?: string;
@@ -62,12 +66,12 @@ interface SerpApiRequest {
 }
 
 /** Whether `authStorage` or the environment holds a SerpApi key. */
-function hasSerpApiKey(authStorage: AuthStorage): boolean {
+export function hasSerpApiKey(authStorage: AuthStorage): boolean {
 	return authStorage.keys.source("serpapi") !== undefined || !!getEnvApiKey("serpapi");
 }
 
 /** Run `call` with the session's SerpApi key; fails with setup instructions when none is configured. */
-function withSerpApiKey<T>(
+export function withSerpApiKey<T>(
 	authStorage: AuthStorage,
 	options: { sessionId?: string; signal?: AbortSignal },
 	call: (apiKey: string) => Promise<T>,
@@ -110,7 +114,7 @@ function buildSerpApiUrl(apiKey: string, request: Pick<SerpApiRequest, "engine" 
  * failures named as such), an error field in a 200 reply, or invalid JSON.
  * Messages never include the request URL, which carries the key.
  */
-async function requestSerpApi(apiKey: string, request: SerpApiRequest): Promise<Record<string, unknown>> {
+export async function requestSerpApi(apiKey: string, request: SerpApiRequest): Promise<Record<string, unknown>> {
 	const response = await (request.fetch ?? fetch)(buildSerpApiUrl(apiKey, request), {
 		headers: { Accept: "application/json" },
 		signal: withHardTimeout(request.signal, request.timeoutMs),
@@ -140,7 +144,7 @@ async function requestSerpApi(apiKey: string, request: SerpApiRequest): Promise<
 }
 
 /** Records of an array-valued field, skipping non-objects. */
-function serpApiRecords(value: unknown): Record<string, unknown>[] {
+export function serpApiRecords(value: unknown): Record<string, unknown>[] {
 	if (!Array.isArray(value)) return [];
 	const records: Record<string, unknown>[] = [];
 	for (const entry of value) {
