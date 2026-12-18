@@ -2,26 +2,11 @@ import { expect, it } from "bun:test";
 import { convertMessages } from "@oh-my-pi/pi-ai/providers/google-shared";
 import type { Context, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, toolResult } from "./helpers/tai8";
-import { geminiModel, testModel, userMessage } from "./helpers/uai7";
+import { geminiModel, userMessage } from "./helpers/uai7";
 
 const direct = geminiModel("google-generative-ai", { id: "gemini-3.5-flash", input: ["text", "image"] });
 const vertex = geminiModel("google-vertex", { id: "gemini-3.5-flash", input: ["text", "image"] });
 const legacy = geminiModel("google-generative-ai", { id: "gemini-2.5-flash", input: ["text", "image"] });
-// Claude on a non-Vertex Google-compatible endpoint (Antigravity)
-const antigravityClaude = geminiModel("google-generative-ai", {
-	id: "claude-sonnet-4-5",
-	provider: "google-antigravity",
-	baseUrl: "https://daily-cloudcode-pa.googleapis.com",
-	input: ["text", "image"],
-});
-const cloudCodeAssist = (provider: "google-antigravity" | "google-gemini-cli") =>
-	testModel({
-		id: "gemini-3.5-flash",
-		api: "google-gemini-cli",
-		provider,
-		baseUrl: "https://cloudcode-pa.googleapis.com",
-		input: ["text", "image"],
-	});
 const image = (data: string) => ({ type: "image" as const, mimeType: "image/png", data });
 
 function history(calls: ToolCall[], results: ToolResultMessage[]): Context {
@@ -49,7 +34,6 @@ const lookup: ToolCall = {
 it.each([
 	["GenerateContent", direct, lookup.id],
 	["Vertex", vertex, undefined],
-	["Antigravity Claude", antigravityClaude, lookup.id],
 ] as const)(
 	"matches response names to the emitted %s function call and sends only supported IDs",
 	(_route, model, id) => {
@@ -91,8 +75,6 @@ function parallelHistory(name: string, output: (label: string) => ToolResultMess
 it.each([
 	["Gemini 2.5", legacy],
 	["Vertex", vertex],
-	["Antigravity", cloudCodeAssist("google-antigravity")],
-	["Gemini CLI", cloudCodeAssist("google-gemini-cli")],
 	["Gemini 3.5", direct],
 ] as const)("sends same-name %s results in call order", (_route, model) => {
 	const contents = convertMessages(

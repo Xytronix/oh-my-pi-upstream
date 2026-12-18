@@ -6,14 +6,7 @@ import { e2eApiKey, resolveApiKey } from "./oauth";
 import { userMessage } from "./helpers/uai7";
 
 // Resolve OAuth tokens at module level (async, runs before tests)
-const [antigravityToken, openaiCodexToken] = await Promise.all([
-	resolveApiKey("google-antigravity"),
-	resolveApiKey("openai-codex"),
-]);
-const oauthTokens: Record<string, string | undefined> = {
-	"google-antigravity": antigravityToken,
-	"openai-codex": openaiCodexToken,
-};
+const openaiCodexToken = await resolveApiKey("openai-codex");
 
 async function testAbortSignal<TApi extends Api>(llm: Model<TApi>, options: OptionsForApi<TApi> = {}) {
 	const context: Context = {
@@ -71,12 +64,10 @@ describe("provider aborts", () => {
 			{ thinkingEnabled: true, thinkingBudgetTokens: 2048 },
 		],
 		["MISTRAL_API_KEY", "mistral", "devstral-medium-latest"],
-		// Same Cloud Code Assist API as the retired Gemini CLI provider
-		[undefined, "google-antigravity", "gemini-2.5-flash", { apiKey: antigravityToken }],
 		[undefined, "openai-codex", "gpt-5.2-codex", { apiKey: openaiCodexToken }],
 	] as const;
 	for (const [env, provider, id, options, api] of cases) {
-		const available = env ? e2eApiKey(env) : oauthTokens[provider];
+		const available = env ? e2eApiKey(env) : openaiCodexToken;
 		const model = () => {
 			const bundled = getBundledModel(provider, id);
 			return api ? { ...bundled, api } : bundled;

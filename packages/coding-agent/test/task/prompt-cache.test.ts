@@ -1,8 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
-import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import type { Context, Model, ProviderSessionState, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-import { buildRequest as buildGeminiRequest } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { buildParams as buildResponsesParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -33,10 +31,7 @@ interface RecordedRequest {
 
 const FAMILY = "parent-lineage:task";
 
-/**
- * The `prompt_cache_key` the real Responses/Codex request builders would put on the wire; for Gemini
- * CLI/Antigravity, whether the built request carries one at all.
- */
+/** The `prompt_cache_key` the real Responses/Codex request builders would put on the wire. */
 async function wireKeyFor(model: Model, context: Context, options: SimpleStreamOptions | undefined) {
 	const cacheOptions = {
 		sessionId: options?.sessionId,
@@ -54,16 +49,6 @@ async function wireKeyFor(model: Model, context: Context, options: SimpleStreamO
 	if (model.api === "openai-responses") {
 		return buildResponsesParams(model as Model<"openai-responses">, context, cacheOptions, undefined).params
 			.prompt_cache_key;
-	}
-	if (model.api === "google-gemini-cli") {
-		const request = buildGeminiRequest(
-			model as Model<"google-gemini-cli">,
-			context,
-			"test-project",
-			cacheOptions,
-			true,
-		);
-		return JSON.stringify(request).includes('"prompt_cache_key"');
 	}
 	return undefined;
 }
@@ -103,10 +88,6 @@ describe("task sibling prompt-cache routing", () => {
 	async function createHarness(options: { keys: string[]; online?: [string, string]; agentModel?: string }) {
 		const directory = TempDir.createSync("omp-task-cache-");
 		vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
-		// Antigravity is paused in its auth rules; its transport stays for when it is turned back on.
-		if (options.keys.includes("google-antigravity")) {
-			vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
-		}
 		const authStorage = await AuthStorage.create(directory.join("auth.db"));
 		cleanups.push(() => directory.remove().catch(() => {}));
 		cleanups.push(() => authStorage.close());
@@ -295,7 +276,6 @@ describe("task sibling prompt-cache routing", () => {
 		["Go Luna sibling key", "opencode-go/gpt-6-luna", "explicit", "auto", "explicit:task"],
 		["Luna keeps child keys", "openai-codex/gpt-6-luna", "explicit", "auto", undefined],
 		["OpenAI keeps child keys", "openai/gpt-5.4", undefined, undefined, undefined],
-		["Gemini omits cache keys", "google-antigravity/gemini-3.8-flash", "explicit", undefined, undefined],
 		["unopted parent seeds the Go Luna family key", "opencode-go/gpt-6-luna", undefined, undefined, P, true],
 		[
 			"unopted explicit lineage reaches Go Luna",
@@ -339,9 +319,7 @@ describe("task sibling prompt-cache routing", () => {
 			expectIsolatedChildren(requests, "parent-provider-lineage");
 			if (model.api !== "openai-completions" && model.api !== "anthropic-messages") {
 				expect(requests.map(request => request.wireKey)).toEqual(
-					provider === "google-antigravity"
-						? [false, false]
-						: requests.map(request => expected ?? request.sessionId),
+					requests.map(request => expected ?? request.sessionId),
 				);
 			}
 			if (provider === "openai" || provider === "openai-codex") {

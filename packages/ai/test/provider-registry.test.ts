@@ -83,7 +83,6 @@ describe("provider registry auth surface", () => {
 				"gitlab-duo",
 				"gitlab-duo-agent",
 				"google-ai-ultra",
-				"google-antigravity",
 				"openai-codex",
 				"openrouter",
 				// Fork: Grok Build uses pasteCodeFlow in headless hosts.

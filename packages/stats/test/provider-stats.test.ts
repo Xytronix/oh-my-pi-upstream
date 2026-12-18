@@ -175,7 +175,7 @@ describe("computeUsageWindowStats", () => {
 	});
 
 	it("suffixes the window label when the limit label lacks the duration", () => {
-		// Antigravity exposes daily and weekly limits under the same limit label.
+		// A provider can expose daily and weekly limits under the same limit label.
 		const rows = [
 			snapshot(0, 0.2, { limitId: "g:daily", label: "Usage (Google)", windowLabel: "Daily" }),
 			snapshot(0, 0.1, { limitId: "g:weekly", label: "Usage (Google)", windowLabel: "Weekly" }),

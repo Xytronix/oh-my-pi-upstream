@@ -1,7 +1,6 @@
 import { expect, it } from "bun:test";
 import {
 	adaptSchemaForStrict,
-	normalizeSchemaForCCA,
 	normalizeSchemaForGoogle,
 	validateSchemaCompatibility,
 	validateStrictSchemaEnforcement,
@@ -38,18 +37,6 @@ it("accepts a Google schema after removing incompatibilities", () => {
 	expect(validateSchemaCompatibility(normalized, "google")).toMatchObject({ compatible: true, violations: [] });
 });
 
-it("accepts a Cloud Code Assist Claude schema after normalization", () => {
-	const normalized = normalizeSchemaForCCA({
-		type: "object",
-		required: ["mode"],
-		properties: { mode: { anyOf: [{ const: "fast" }, { const: "safe" }, { type: "null" }] } },
-	});
-	expect(validateSchemaCompatibility(normalized, "cloud-code-assist-claude")).toMatchObject({
-		compatible: true,
-		violations: [],
-	});
-});
-
 it.each([
 	[
 		"openai-strict",
@@ -57,15 +44,6 @@ it.each([
 		["strict-object-required"],
 	],
 	["google", { type: ["string", "null"], additionalProperties: false }, ["google-type-array", "google-forbidden-key"]],
-	[
-		"cloud-code-assist-claude",
-		{
-			type: "object",
-			properties: { value: { nullable: true, anyOf: [{ type: "string" }, { type: "null" }] } },
-			required: ["value"],
-		},
-		["cca-nullable-key", "cca-combiner", "cca-null-type"],
-	],
 ] as const)("reports unsupported %s schema features", (target, schema, rules) => {
 	const result = validateSchemaCompatibility(schema, target);
 	expect(result.compatible).toBe(false);

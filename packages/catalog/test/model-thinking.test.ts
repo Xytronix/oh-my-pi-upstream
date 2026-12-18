@@ -645,7 +645,7 @@ describe("model thinking runtime helpers", () => {
 	});
 
 	it("maps efforts to Google thinkingLevel, sending LOW for minimal when a collapsed family aliases it onto -low", () => {
-		const collapsed = mk("gemini-3.7-flash", "google-gemini-cli", "google-antigravity", {
+		const collapsed = mk("gemini-3.7-flash", "google-generative-ai", "google", {
 			thinking: th("google-level", "minimal low medium high", {
 				effortRouting: { minimal: "gemini-3.7-flash-low", low: "gemini-3.7-flash-low" },
 			}),

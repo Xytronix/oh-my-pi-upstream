@@ -1,12 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { setAntigravityFetchForTesting } from "@oh-my-pi/pi-catalog/wire/antigravity-http";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import type { ApiKey } from "../src/auth-retry";
 import { embedOpenAI } from "../src/embeddings/openai-embeddings";
 import { generateFactoryDroidImage } from "../src/images/factory-droid";
 import type { MediaGatewayContext, MediaGatewayResult } from "../src/images/gateway-request";
-import { generateAntigravityImage } from "../src/images/google-antigravity";
 import { generateGoogleImage } from "../src/images/google-generative-ai";
 import { generateHostedImage } from "../src/images/openai-hosted";
 import { generateOpenAIImage } from "../src/images/openai-images";
@@ -422,30 +420,4 @@ describe("Bifrost native media correlation", () => {
 			expect(result.gatewayRequestIds).toEqual([calls[0].get("x-request-id")!]);
 		});
 	}
-
-	test("Antigravity gateway generation does not label external discovery requests", async () => {
-		const calls: Array<{ url: string; headers: Headers }> = [];
-		// Antigravity image requests leave through the helper, never `options.fetch`; this stands in for it.
-		const previous = setAntigravityFetchForTesting(async (input, init) => {
-			const url = String(input);
-			calls.push({ url, headers: new Headers(init?.headers) });
-			return url.includes(":streamGenerateContent")
-				? new Response(
-						`data: ${JSON.stringify({ response: { candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: IMAGE } }] } }] } })}\n\n`,
-						{ headers: { "Content-Type": "text/event-stream" } },
-					)
-				: Response.json({});
-		});
-		const result = await generateAntigravityImage(
-			mediaModel("google-gemini-cli", true),
-			{ prompt: "a cat" },
-			{ ...CONTEXT, apiKey: JSON.stringify({ token: "google-token", projectId: "google-project" }) },
-		).finally(() => setAntigravityFetchForTesting(previous));
-		const generation = calls.find(call => call.url.includes(":streamGenerateContent"))!;
-		expect(generation.url).toStartWith(BASE_URL);
-		expect(generation.headers.get("authorization")).toBe("Bearer google-token");
-		expect(generation.headers.get("x-bf-session-id")).toBe("requesting-session");
-		expect(result.gatewayRequestIds).toEqual([generation.headers.get("x-request-id")!]);
-		for (const call of calls.filter(call => !call.url.startsWith(BASE_URL))) expectNoGatewayHeaders(call.headers);
-	});
 });

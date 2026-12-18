@@ -24,10 +24,9 @@ import { removeWithRetries } from "../../utils/src/temp";
 import { withEnv } from "./helpers";
 import { e2eApiKey, resolveApiKey } from "./oauth";
 
-const [anthropicOAuthToken, githubCopilotToken, antigravityToken, openaiCodexToken] = await Promise.all([
+const [anthropicOAuthToken, githubCopilotToken, openaiCodexToken] = await Promise.all([
 	resolveApiKey("anthropic"),
 	resolveApiKey("github-copilot"),
-	resolveApiKey("google-antigravity"),
 	resolveApiKey("openai-codex"),
 ]);
 
@@ -674,43 +673,6 @@ describe("Generate E2E Tests", () => {
 		{
 			thinking: { ...copilot, ...high },
 			multiTurn: { ...copilot, ...high },
-		},
-	);
-
-	const antigravity = { apiKey: antigravityToken };
-	describeE2E(
-		"Google Antigravity Provider (gemini-3-pro-high)",
-		antigravityToken,
-		() => getBundledModel("google-antigravity", "gemini-3-pro-high"),
-		{
-			basic: antigravity,
-			tools: antigravity,
-			streaming: antigravity,
-			// gemini-3-pro only supports LOW/HIGH
-			thinking: { ...antigravity, thinking: { enabled: true, level: "LOW" } },
-			multiTurn: { ...antigravity, thinking: { enabled: true, level: "HIGH" } },
-			image: antigravity,
-		},
-	);
-	describeE2E(
-		"Google Antigravity Provider (claude-sonnet-4-5)",
-		antigravityToken,
-		() => getBundledModel("google-antigravity", "claude-sonnet-4-5"),
-		{
-			basic: antigravity,
-			tools: antigravity,
-			streaming: antigravity,
-			image: antigravity,
-		},
-	);
-	// claude-sonnet-4-5 has reasoning: false, so thinking runs on claude-sonnet-4-5-thinking.
-	describeE2E(
-		"Google Antigravity Provider (claude-sonnet-4-5-thinking)",
-		antigravityToken,
-		() => getBundledModel("google-antigravity", "claude-sonnet-4-5-thinking"),
-		{
-			thinking: { ...antigravity, thinking: { enabled: true, budgetTokens: 4096 } },
-			multiTurn: { ...antigravity, thinking: { enabled: true, budgetTokens: 4096 } },
 		},
 	);
 

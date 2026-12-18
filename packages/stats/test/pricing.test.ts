@@ -413,7 +413,6 @@ describe("shared exact catalog pricing", () => {
 	});
 
 	it.each([
-		["google-antigravity", "gemini-3-pro", "google", "gemini-3-pro-preview"],
 		["xai-oauth", "grok-4.20-multi-agent-0309", "xai", "grok-4.20-multi-agent-beta-latest"],
 		["minimax-code", "MiniMax-M3.1-Flash", "minimax", "MiniMax-M3.1-Flash"],
 	] as const)(
@@ -819,7 +818,7 @@ describe("cached gateway catalog pricing", () => {
 	it("uses an exact cached card before a same-revision peer alias", () => {
 		const request = {
 			provider: "bifrost",
-			model: "google-antigravity/gemini-3-pro",
+			model: "xai-oauth/grok-4.20-multi-agent-0309",
 			timestamp,
 			usage: inputOnlyUsage(),
 		};

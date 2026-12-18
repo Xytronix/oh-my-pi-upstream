@@ -14,10 +14,6 @@ const googleModel = testModel("google-generative-ai", "google", "gemini-2.5-pro"
 	baseUrl: "https://generativelanguage.googleapis.com",
 	reasoning: false,
 });
-const googleCliModel = testModel("google-gemini-cli", "google-gemini-cli", "gemini-2.5-pro", {
-	baseUrl: "https://cloudcode-pa.googleapis.com",
-	reasoning: false,
-});
 
 const user = (content: string): Message => ({ role: "user", content, timestamp: 0 });
 const call = (id: string, name: string): ToolCall => ({ type: "toolCall", id, name, arguments: {} });
@@ -33,10 +29,7 @@ function callTurn(calls: ToolCall[]): Message[] {
 	];
 }
 
-function survivors(
-	messages: Message[],
-	target: Model<"anthropic-messages" | "google-generative-ai" | "google-gemini-cli"> = model,
-) {
+function survivors(messages: Message[], target: Model<"anthropic-messages" | "google-generative-ai"> = model) {
 	const transformed = transformMessages(messages, target);
 	return {
 		transformed,
@@ -135,16 +128,13 @@ describe("transformMessages drops malformed tool calls", () => {
 		expect(strict.results.map(r => r.toolCallId)).toEqual(["call_digit"]);
 	});
 
-	it("keeps function names only within the selected Google endpoint's length limit", () => {
+	it("keeps function names only within the Google function-name length limit", () => {
 		const messages = callTurn([
 			call("call_64", "t".repeat(64)),
 			call("call_65", "t".repeat(65)),
 			call("call_129", "t".repeat(129)),
 		]);
 		expect(survivors(messages, googleModel).callIds).toEqual(["call_64", "call_65"]);
-		const cli = survivors(messages, googleCliModel);
-		expect(cli.callIds).toEqual(["call_64"]);
-		expect(cli.results.map(r => r.toolCallId)).toEqual(["call_64"]);
 	});
 
 	// A Gemini call cut off as `malformed_tool_call` persists as its parse

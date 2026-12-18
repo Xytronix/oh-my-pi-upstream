@@ -12,12 +12,7 @@ import {
 	status,
 } from "./flags";
 import { OAuthError } from "./oauth";
-import {
-	isConcurrencyCapExclusion,
-	isUnattributedRejection,
-	isUsageLimitOutcome,
-	parseRateLimitReason,
-} from "./rate-limit";
+import { isConcurrencyCapExclusion, isUsageLimitOutcome, parseRateLimitReason } from "./rate-limit";
 
 /**
  * Whether an OAuth refresh failure is definitive (the credential must be
@@ -118,9 +113,6 @@ export function isAuthRetryableError(error: unknown): boolean {
 	// The provider switched off omp's own client: every account and every fresh
 	// token fails identically, so refresh and rotation only burn requests.
 	if (isClientAccessDisabledMessage(message)) return false;
-	// An unattributed Antigravity refusal enters the auth-retry driver only so
-	// the rotation layer can pause the provider; the driver never replays it.
-	if (isUnattributedRejection(error)) return true;
 	if (is(id, Flag.UsageLimit) || is(id, Flag.AccountPolicy)) return true;
 	if (isInvalidatedOAuthTokenError(error)) return true;
 	if (isConcurrencyCapExclusion(status, message)) return false;

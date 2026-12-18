@@ -1,9 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { setAntigravityFetchForTesting } from "@oh-my-pi/pi-catalog/wire/antigravity-http";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
-import { generateAntigravityImage } from "../src/images/google-antigravity";
 import { generateGoogleImage } from "../src/images/google-generative-ai";
 import { generateOpenAIImage } from "../src/images/openai-images";
 import type { FetchImpl } from "../src/types";
@@ -173,60 +171,5 @@ describe("OpenAI-compatible image thinking effort", () => {
 			expect(request.body).not.toHaveProperty("extra_params");
 			expect(request.headers.has("x-bf-passthrough-extra-params")).toBe(false);
 		}
-	});
-});
-
-describe("Antigravity image usage", () => {
-	function antigravityImageModel(): Model<"google-antigravity"> {
-		return buildModel({
-			id: "gemini-3.1-flash-image",
-			name: "Gemini 3.1 Flash Image",
-			api: "google-antigravity",
-			provider: "google-antigravity",
-			baseUrl: "https://antigravity.example",
-			kind: "image",
-			reasoning: true,
-			thinking: { mode: "google-level", efforts: [Effort.Minimal, Effort.High], defaultLevel: Effort.Minimal },
-			input: ["text", "image"],
-			cost: { input: 0.5, output: 30, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 65_536,
-			maxTokens: 32_768,
-		} satisfies ModelSpec<"google-antigravity">);
-	}
-
-	function sseFetch(usageMetadata: Record<string, number>): FetchImpl {
-		return async input => {
-			const url = String(input);
-			if (url.includes(":streamGenerateContent")) {
-				const chunk = {
-					response: {
-						candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: IMAGE_DATA } }] } }],
-						usageMetadata,
-					},
-				};
-				return new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
-					headers: { "Content-Type": "text/event-stream" },
-				});
-			}
-			// The model-roster probe failing falls back to the model id.
-			return new Response("not found", { status: 404 });
-		};
-	}
-
-	test("bills thinking tokens and derives a missing total over the SSE stream", async () => {
-		const parts = { promptTokenCount: 12, candidatesTokenCount: 1290, thoughtsTokenCount: 310 };
-		const credentials = JSON.stringify({ token: "tok", projectId: "proj" });
-		// Antigravity image requests leave through the helper, never `options.fetch`; `sseFetch` stands in for it.
-		const generate = (usageMetadata: Record<string, number>) => {
-			const previous = setAntigravityFetchForTesting(sseFetch(usageMetadata));
-			return generateAntigravityImage(antigravityImageModel(), { prompt: "a fox" }, { apiKey: credentials }).finally(
-				() => setAntigravityFetchForTesting(previous),
-			);
-		};
-		const withoutTotal = await generate(parts);
-		expect(withoutTotal.usage).toMatchObject({ input: 12, output: 1600, reasoningTokens: 310, totalTokens: 1612 });
-		expect(withoutTotal.usage.cost.output).toBeCloseTo((1600 * 30) / 1_000_000, 12);
-		const withTotal = await generate({ ...parts, totalTokenCount: 1650 });
-		expect(withTotal.usage.totalTokens).toBe(1650);
 	});
 });

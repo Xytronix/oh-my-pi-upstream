@@ -68,8 +68,8 @@ async function fetchLatestNpmVersion(pkg: string): Promise<string | null> {
 /**
  * Fetch a vendor document and pull the version out of it. Covers the clients
  * that publish no package: a channel pointer (Grok), an install script naming
- * the build it downloads (Cursor, Factory Droid), and update manifests
- * (Antigravity, Devin).
+ * the build it downloads (Cursor, Factory Droid), and an update manifest
+ * (Devin).
  */
 async function fetchVersionFromText(url: string, pattern: RegExp): Promise<string | null> {
 	try {
@@ -104,26 +104,6 @@ const checks: VersionCheck[] = [
 			fetchVersionFromText(
 				"https://cursor.com/install",
 				/downloads\.cursor\.com\/lab\/(\d{4}\.\d{2}\.\d{2}-[0-9a-f]{6,40})\//,
-			),
-	},
-	{
-		name: "Antigravity",
-		file: "packages/catalog/src/wire/gemini-headers.ts",
-		sourcePattern: /DEFAULT_ANTIGRAVITY_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
-		fetchLatest: () =>
-			fetchVersionFromText(
-				"https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-arm64-mac.yml",
-				/^\s*version\s*:\s*(\d+\.\d+\.\d+)\s*$/m,
-			),
-	},
-	{
-		name: "Antigravity CLI",
-		file: "packages/catalog/src/wire/gemini-headers.ts",
-		sourcePattern: /DEFAULT_ANTIGRAVITY_CLI_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
-		fetchLatest: () =>
-			fetchVersionFromText(
-				"https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json",
-				/"version"\s*:\s*"(\d+\.\d+\.\d+)"/,
 			),
 	},
 	{

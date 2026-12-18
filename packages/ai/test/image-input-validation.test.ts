@@ -1,9 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { setAntigravityFetchForTesting } from "@oh-my-pi/pi-catalog/wire/antigravity-http";
 import { ValidationError } from "@oh-my-pi/pi-ai/error";
 import type { Api, FetchImpl } from "@oh-my-pi/pi-catalog/types";
-import { getAntigravityUserAgent } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
-import { generateAntigravityImage } from "../src/images/google-antigravity";
 import { generateGoogleImage } from "../src/images/google-generative-ai";
 import { generateOpenAIImage } from "../src/images/openai-images";
 import { generateHostedImage } from "../src/images/openai-hosted";
@@ -16,7 +13,6 @@ const PADDED_IMAGE_DATA = IMAGE_BYTES.toString("base64");
 const UNPADDED_IMAGE_DATA = PADDED_IMAGE_DATA.replace(/=+$/, "");
 const DATA_URL_PREFIX = "data:image/png;base64,";
 const API_KEY = "image-input-validation-test-key";
-const ANTIGRAVITY_KEY = JSON.stringify({ token: "image-token", projectId: "test-project" });
 
 function imageModel<TApi extends Api>(provider: string, id: string, api: TApi, baseUrl: string) {
 	return testModel({
@@ -48,12 +44,6 @@ const geminiModel = imageModel(
 	"gemini-3.1-flash-lite-image",
 	"google-generative-ai",
 	"https://google.test/v1beta",
-);
-const antigravityModel = imageModel(
-	"google-antigravity",
-	"gemini-3-pro-image",
-	"google-gemini-cli",
-	"https://antigravity.test",
 );
 
 interface FetchCall {
@@ -130,35 +120,12 @@ const clients: Array<{
 			expect(body.contents?.[0]?.parts?.[0]?.inlineData).toEqual(input);
 		},
 	},
-	{
-		name: "Antigravity inlineData",
-		route: ":streamGenerateContent",
-		// Antigravity image requests leave through the helper, never `options.fetch`; it stands in for the helper.
-		generate: (request, options) => {
-			const previous = setAntigravityFetchForTesting(options.fetch);
-			return generateAntigravityImage(antigravityModel, request, { ...options, apiKey: ANTIGRAVITY_KEY }).finally(
-				() => setAntigravityFetchForTesting(previous),
-			);
-		},
-		assertPayload: (call, input) => {
-			const body = jsonBody(call) as {
-				request?: { contents?: Array<{ parts?: Array<{ inlineData?: ImageInput }> }> };
-			};
-			expect(body.request?.contents?.[0]?.parts?.[0]?.inlineData).toEqual(input);
-		},
-	},
 ];
 
 function createFetch(calls: FetchCall[]): FetchImpl {
 	return async (input, init) => {
 		const url = String(input);
 		calls.push({ url, init });
-		if (url.includes("fetchAvailableModels")) return new Response("{}", { status: 404 });
-		if (url.includes(":streamGenerateContent")) {
-			return new Response('data: {"response":{"candidates":[]}}\n\n', {
-				headers: { "content-type": "text/event-stream" },
-			});
-		}
 		if (url.endsWith("/responses")) {
 			return Response.json({ output: [] });
 		}
@@ -228,54 +195,4 @@ it("delivers legal MIME punctuation and image bytes intact through hosted provid
 	const consumed = await fetch(new URL(url));
 	expect(consumed.headers.get("content-type")).toBe(input.mimeType);
 	expect(Buffer.from(await consumed.arrayBuffer())).toEqual(IMAGE_BYTES);
-});
-
-it("does not tag Antigravity image requests with the requestType that draws false 429 quota errors", async () => {
-	const calls: FetchCall[] = [];
-	const previous = setAntigravityFetchForTesting(createFetch(calls));
-	await generateAntigravityImage(antigravityModel, { prompt: "draw a cat" }, { apiKey: ANTIGRAVITY_KEY }).finally(() =>
-		setAntigravityFetchForTesting(previous),
-	);
-	const call = calls.find(item => item.url.includes(":streamGenerateContent"));
-	if (!call) throw new Error("Expected the Antigravity image request");
-	const body = jsonBody(call);
-	expect(body !== null && typeof body === "object" && "requestType" in body).toBe(false);
-});
-
-it("sends the Antigravity image transport the same client identity as the stream transport", async () => {
-	const saved = process.env.PI_AI_ANTIGRAVITY_SUBCLIENT;
-	const generate = async () => {
-		const calls: FetchCall[] = [];
-		// Antigravity image requests leave through the helper, never `options.fetch`; this stands in for it.
-		const previous = setAntigravityFetchForTesting(createFetch(calls));
-		await generateAntigravityImage(antigravityModel, { prompt: "draw a cat" }, { apiKey: ANTIGRAVITY_KEY }).finally(
-			() => setAntigravityFetchForTesting(previous),
-		);
-		const call = calls.find(item => item.url.includes(":streamGenerateContent"));
-		if (!call) throw new Error("Expected the Antigravity image request");
-		return {
-			body: jsonBody(call) as { requestId?: string; userAgent?: string },
-			headers: new Headers(call.init?.headers),
-		};
-	};
-	try {
-		// The default agy CLI: exactly the captured header set (the helper adds Accept-Encoding), bare envelope userAgent.
-		delete process.env.PI_AI_ANTIGRAVITY_SUBCLIENT;
-		const cli = await generate();
-		expect(cli.body.userAgent).toBe("antigravity");
-		expect(cli.headers.get("user-agent")).toBe(getAntigravityUserAgent());
-		expect([...cli.headers.keys()].sort()).toEqual(["authorization", "content-type", "user-agent"]);
-
-		// The hub names the same client in the body and on the wire, plus per-request
-		// identity headers; `Headers` lowercases the names.
-		process.env.PI_AI_ANTIGRAVITY_SUBCLIENT = "hub";
-		const hub = await generate();
-		expect(hub.body.userAgent).toBe(getAntigravityUserAgent());
-		expect(hub.headers.get("user-agent")).toBe(getAntigravityUserAgent());
-		expect(hub.headers.get("x-cloudaicompanion-trace-id")).toMatch(/^[0-9a-f]{32}$/);
-		expect(hub.headers.get("x-aicode-request-id")).toBe(String(hub.body.requestId));
-	} finally {
-		if (saved === undefined) delete process.env.PI_AI_ANTIGRAVITY_SUBCLIENT;
-		else process.env.PI_AI_ANTIGRAVITY_SUBCLIENT = saved;
-	}
 });

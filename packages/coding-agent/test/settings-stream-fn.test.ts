@@ -129,7 +129,6 @@ describe("createSettingsAwareStreamFn", () => {
 	it("adds session transport defaults and merges caller overrides", () => {
 		const send = captureOptions({
 			"providers.openrouterVariant": "floor",
-			"providers.antigravityEndpoint": "sandbox",
 			"providers.maxInFlightRequests": { openrouter: 4 },
 			"model.loopGuard.enabled": true,
 			"model.loopGuard.checkAssistantContent": true,
@@ -143,7 +142,6 @@ describe("createSettingsAwareStreamFn", () => {
 		expect(send({ apiKey: "k" })).toMatchObject({
 			apiKey: "k",
 			openrouterVariant: "floor",
-			antigravityEndpointMode: "sandbox",
 			maxInFlightRequests: { openrouter: 4 },
 			loopGuard: { enabled: true, checkAssistantContent: true },
 			streamFirstEventTimeoutMs: 600_000,
@@ -155,7 +153,6 @@ describe("createSettingsAwareStreamFn", () => {
 		});
 		const overrides: SimpleStreamOptions = {
 			openrouterVariant: "nitro",
-			antigravityEndpointMode: "production",
 			maxInFlightRequests: { openrouter: 1 },
 			loopGuard: { enabled: false },
 			streamFirstEventTimeoutMs: 15_000,

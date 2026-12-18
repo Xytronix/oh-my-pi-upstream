@@ -2380,24 +2380,6 @@ describe("ModelRegistry", () => {
 			},
 		);
 
-		test("does not offer bundled Antigravity chat ids absent from a fresh account roster after restart", () => {
-			const served = getBundledModels("google-antigravity").find(model => model.id === "claude-sonnet-4-6");
-			if (!served) throw new Error("Missing bundled Antigravity control model");
-			writeModelCache(
-				"google-antigravity",
-				Date.now(),
-				[served],
-				true,
-				fingerprintStaticModels(getBundledModels("google-antigravity"), { authoritative: true }),
-				cacheDb,
-			);
-			const restarted = create();
-
-			expect(restarted.find("google-antigravity", "claude-sonnet-4-6")).toBeDefined();
-			expect(restarted.find("google-antigravity", "claude-sonnet-5-5")).toBeUndefined();
-			expect(restarted.find("google-antigravity", "gemini-3-pro-image")).toBeDefined();
-		});
-
 		test.each([
 			["synthetic", "https://api.synthetic.new/openai/v1/models", "hf:zai-org/GLM-5.1", "hf:moonshotai/Kimi-K2.5"],
 			["zhipu-coding-plan", "https://open.bigmodel.cn/api/coding/paas/v4/models", "glm-5.1", "glm-5.2"],
@@ -2480,11 +2462,17 @@ describe("ModelRegistry", () => {
 	describe("effort-tier variant collapsing", () => {
 		test("modelOverrides keyed by retired variant ids re-key onto the collapsed model", () => {
 			const registry = create({
-				"google-antigravity": { modelOverrides: { "gemini-3-pro-high": { contextWindow: 222_222 } } },
+				devin: {
+					baseUrl: "https://example.com/v1",
+					api: "openai-completions",
+					auth: "none",
+					models: [{ id: "gemini-3-5-flash", contextWindow: 128_000 }],
+					modelOverrides: { "gemini-3-5-flash-high": { contextWindow: 222_222 } },
+				},
 			});
-			expect(registry.find("google-antigravity", "gemini-3-pro")?.contextWindow).toBe(222_222);
+			expect(registry.find("devin", "gemini-3-5-flash")?.contextWindow).toBe(222_222);
 			// The retired selector resolves to the same collapsed model.
-			expect(registry.find("google-antigravity", "gemini-3-pro-high")?.id).toBe("gemini-3-pro");
+			expect(registry.find("devin", "gemini-3-5-flash-high")?.id).toBe("gemini-3-5-flash");
 		});
 
 		test("retired variant maximum override wins over a larger custom maximum", async () => {
@@ -2492,35 +2480,35 @@ describe("ModelRegistry", () => {
 			cfgExtendedContext.set(testSettings, true);
 			const registry = create(
 				{
-					"google-antigravity": {
+					devin: {
 						baseUrl: "https://example.com/v1",
-						api: "google-gemini-cli",
+						api: "openai-completions",
 						auth: "none",
-						models: [{ id: "gemini-3-pro", contextWindow: 128_000, maxContextWindow: 800_000 }],
-						modelOverrides: { "gemini-3-pro-high": { maxContextWindow: 512_000 } },
+						models: [{ id: "gemini-3-5-flash", contextWindow: 128_000, maxContextWindow: 800_000 }],
+						modelOverrides: { "gemini-3-5-flash-high": { maxContextWindow: 512_000 } },
 					},
 				},
 				{ settings: testSettings },
 			);
 			expect(registry.getError()).toBeUndefined();
-			expect(registry.find("google-antigravity", "gemini-3-pro-high")).toMatchObject({
-				id: "gemini-3-pro",
+			expect(registry.find("devin", "gemini-3-5-flash-high")).toMatchObject({
+				id: "gemini-3-5-flash",
 				contextWindow: 512_000,
 			});
-			await expectWindows(registry, testSettings, "google-antigravity", "gemini-3-pro", [512_000, 128_000, 512_000]);
+			await expectWindows(registry, testSettings, "devin", "gemini-3-5-flash", [512_000, 128_000, 512_000]);
 
 			await registry.refresh("offline");
 			expect(registry.getError()).toBeUndefined();
-			expect(registry.find("google-antigravity", "gemini-3-pro")?.contextWindow).toBe(512_000);
-			expect(registry.find("google-antigravity", "gemini-3-pro-high")?.contextWindow).toBe(512_000);
+			expect(registry.find("devin", "gemini-3-5-flash")?.contextWindow).toBe(512_000);
+			expect(registry.find("devin", "gemini-3-5-flash-high")?.contextWindow).toBe(512_000);
 		});
 
 		test("suppressed selectors keyed by retired variant ids bind to the collapsed id", () => {
 			const registry = create({});
-			registry.suppressSelector("google-antigravity/gemini-3-pro-high", Date.now() + 60_000);
-			expect(registry.isSelectorSuppressed("google-antigravity/gemini-3-pro")).toBe(true);
-			expect(registry.isSelectorSuppressed("google-antigravity/gemini-3-pro-low")).toBe(true);
-			expect(registry.isSelectorSuppressed("google-antigravity/gemini-2.5-pro")).toBe(false);
+			registry.suppressSelector("devin/gemini-3-5-flash-high", Date.now() + 60_000);
+			expect(registry.isSelectorSuppressed("devin/gemini-3-5-flash")).toBe(true);
+			expect(registry.isSelectorSuppressed("devin/gemini-3-5-flash-low")).toBe(true);
+			expect(registry.isSelectorSuppressed("devin/gemini-3-1-pro")).toBe(false);
 		});
 	});
 

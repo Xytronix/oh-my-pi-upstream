@@ -32,21 +32,17 @@ function gemini(provider: string, api: Api, baseUrl: string, spec: Partial<Model
 	});
 }
 
-const antigravity = gemini("google-antigravity", "google-gemini-cli", "https://daily-cloudcode-pa.googleapis.com", {
-	videoInput: true,
-});
+const vertex = gemini("google-vertex", "google-vertex", "https://aiplatform.googleapis.com");
 const aiStudio = gemini("google", "google-generative-ai", "https://generativelanguage.googleapis.com/v1beta");
-const claudeOnCca: Model<Api> = {
-	...antigravity,
+const claude = gemini("anthropic", "anthropic-messages", "https://api.anthropic.com", {
 	id: "claude-opus-5-5",
 	name: "Claude Opus 5.5",
-	videoInput: false,
-};
+});
 
 function session(models: Model<Api>[], roles: Record<string, string> = {}): ToolSession {
 	const settings = Settings.isolated({});
 	for (const [role, selector] of Object.entries(roles)) settings.setModelRole(role, selector);
-	const active = claudeOnCca;
+	const active = claude;
 	return {
 		cwd: os.tmpdir(),
 		hasUI: false,
@@ -97,12 +93,7 @@ function completion(payload: () => unknown, text = "A cat walks across at 00:03.
 	return { calls, fn };
 }
 
-const ccaPayload = () => ({
-	project: "p",
-	model: "m",
-	request: { contents: [{ role: "user", parts: [{ text: "q" }] as unknown[] }] },
-});
-const aiStudioPayload = () => ({ contents: [{ role: "user", parts: [{ text: "q" }] as unknown[] }] });
+const geminiPayload = () => ({ contents: [{ role: "user", parts: [{ text: "q" }] as unknown[] }] });
 
 describe("splitYouTubeQuestionTarget", () => {
 	it("peels q from watch, youtu.be and shorts URLs and keeps the video id canonical", () => {
@@ -142,24 +133,22 @@ describe("splitYouTubeQuestionTarget", () => {
 });
 
 describe("resolveVideoQuestionModel", () => {
-	it("skips role models a video part cannot reach and prefers the free Antigravity plan", () => {
+	it("skips role models a video part cannot reach and falls back to a video-capable candidate", () => {
 		const resolved = resolveVideoQuestionModel(
-			session([claudeOnCca, aiStudio, antigravity], { vision: "google-antigravity/claude-opus-5-5" }),
+			session([claude, vertex, aiStudio], { vision: "anthropic/claude-opus-5-5" }),
 		);
-		expect(`${resolved.model.provider}/${resolved.model.id}`).toBe("google-antigravity/gemini-3.8-flash");
+		expect(`${resolved.model.provider}/${resolved.model.id}`).toBe("google-vertex/gemini-3.8-flash");
 	});
 
 	it("honors an explicit video role", () => {
-		const resolved = resolveVideoQuestionModel(
-			session([antigravity, aiStudio], { video: "google/gemini-3.8-flash" }),
-		);
+		const resolved = resolveVideoQuestionModel(session([vertex, aiStudio], { video: "google/gemini-3.8-flash" }));
 		expect(resolved.model.provider).toBe("google");
 		expect(resolved.selectedPattern).toBe("@video");
 	});
 
-	it("refuses when no Gemini model is reachable, and when discovery reports no video support", () => {
-		expect(() => resolveVideoQuestionModel(session([claudeOnCca]))).toThrow("No video-capable model is available");
-		expect(() => resolveVideoQuestionModel(session([{ ...antigravity, videoInput: false }]))).toThrow(
+	it("refuses when no Gemini model is reachable, and when the Gemini row takes no images", () => {
+		expect(() => resolveVideoQuestionModel(session([claude]))).toThrow("No video-capable model is available");
+		expect(() => resolveVideoQuestionModel(session([{ ...vertex, input: ["text"] }]))).toThrow(
 			"No video-capable model is available",
 		);
 	});
@@ -183,21 +172,21 @@ describe("askVideoQuestion", () => {
 		...(range && { range: { kind: "range", ...range, raw: "" } }),
 	});
 
-	it("puts a YouTube clip ahead of the question in the Cloud Code Assist turn, with a real thinking level", async () => {
-		const stub = completion(ccaPayload);
+	it("puts a YouTube clip ahead of the question in the Vertex turn, with a real thinking level", async () => {
+		const stub = completion(geminiPayload);
 		const result = await askVideoQuestion(
-			session([antigravity]),
-			{ model: antigravity, selectedPattern: undefined },
+			session([vertex]),
+			{ model: vertex, selectedPattern: undefined },
 			youtube({ start: 1260, end: 1380 }),
 			"What is on the slide?",
 			undefined,
 			{ completeImpl: stub.fn },
 		);
 		expect(result).toMatchObject({ text: "A cat walks across at 00:03.", mode: "static" });
-		const parts = (stub.calls[0]!.payload as ReturnType<typeof ccaPayload>).request.contents[0]!.parts;
+		const parts = (stub.calls[0]!.payload as ReturnType<typeof geminiPayload>).contents[0]!.parts;
 		expect(parts).toEqual([
 			{
-				fileData: { fileUri: "https://www.youtube.com/watch?v=jNQXAC9IVRw" },
+				fileData: { fileUri: "https://www.youtube.com/watch?v=jNQXAC9IVRw", mimeType: "video/mp4" },
 				videoMetadata: { startOffset: "1260s", endOffset: "1380s" },
 			},
 			{ text: "q" },
@@ -209,7 +198,7 @@ describe("askVideoQuestion", () => {
 	it("sends a small local clip inline on AI Studio", async () => {
 		const clip = path.join(testDir, "clip.mp4");
 		await Bun.write(clip, new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112]));
-		const stub = completion(aiStudioPayload);
+		const stub = completion(geminiPayload);
 		await askVideoQuestion(
 			session([aiStudio]),
 			{ model: aiStudio, selectedPattern: undefined },
@@ -218,37 +207,23 @@ describe("askVideoQuestion", () => {
 			undefined,
 			{ completeImpl: stub.fn },
 		);
-		const parts = (stub.calls[0]!.payload as ReturnType<typeof aiStudioPayload>).contents[0]!.parts;
+		const parts = (stub.calls[0]!.payload as ReturnType<typeof geminiPayload>).contents[0]!.parts;
 		expect(parts[0]).toEqual({ inlineData: { mimeType: "video/mp4", data: "AAAAGGZ0eXA=" } });
 	});
 
 	it("fails instead of answering when the video never reaches the request", async () => {
-		const ignored = completion(ccaPayload, "A golden retriever in a blue collar.", false);
+		const ignored = completion(geminiPayload, "A golden retriever in a blue collar.", false);
 		await expect(
-			askVideoQuestion(
-				session([antigravity]),
-				{ model: antigravity, selectedPattern: undefined },
-				youtube(),
-				"?",
-				undefined,
-				{
-					completeImpl: ignored.fn,
-				},
-			),
+			askVideoQuestion(session([vertex]), { model: vertex, selectedPattern: undefined }, youtube(), "?", undefined, {
+				completeImpl: ignored.fn,
+			}),
 		).rejects.toThrow("The video was not attached");
 
 		const reshaped = completion(() => ({ request: { contents: "unexpected" } }));
 		await expect(
-			askVideoQuestion(
-				session([antigravity]),
-				{ model: antigravity, selectedPattern: undefined },
-				youtube(),
-				"?",
-				undefined,
-				{
-					completeImpl: reshaped.fn,
-				},
-			),
+			askVideoQuestion(session([vertex]), { model: vertex, selectedPattern: undefined }, youtube(), "?", undefined, {
+				completeImpl: reshaped.fn,
+			}),
 		).rejects.toThrow("the video could not be attached");
 	});
 
@@ -296,10 +271,10 @@ describe("askVideoQuestion", () => {
 			if (!response) throw new Error(`unexpected request ${url}`);
 			return response;
 		};
-		const never = completion(ccaPayload);
+		const never = completion(geminiPayload);
 		const result = await askVideoQuestion(
-			session([antigravity, aiStudio]),
-			{ model: antigravity, selectedPattern: undefined },
+			session([vertex, aiStudio]),
+			{ model: vertex, selectedPattern: undefined },
 			{ kind: "file", absolutePath: clip, sizeBytes: 4, durationSec: 3600 },
 			"What is the second kind of label?",
 			undefined,
@@ -329,21 +304,21 @@ describe("askVideoQuestion", () => {
 		]);
 	});
 
-	it("keeps short or clipped videos static on the free plan even when an AI Studio key exists", async () => {
-		const stub = completion(ccaPayload);
+	it("keeps short or clipped videos static on Vertex even when an AI Studio key exists", async () => {
+		const stub = completion(geminiPayload);
 		const fetchImpl: FetchImpl = async () => {
 			throw new Error("a clipped question must not upload");
 		};
 		const result = await askVideoQuestion(
-			session([antigravity, aiStudio]),
-			{ model: antigravity, selectedPattern: undefined },
+			session([vertex, aiStudio]),
+			{ model: vertex, selectedPattern: undefined },
 			youtube({ start: 0, end: 60 }),
 			"?",
 			undefined,
 			{ completeImpl: stub.fn, fetchImpl },
 		);
 		expect(result.mode).toBe("static");
-		expect(result.model).toBe("google-antigravity/gemini-3.8-flash");
+		expect(result.model).toBe("google-vertex/gemini-3.8-flash");
 	});
 
 	it("sends an unclipped YouTube video agentic when an AI Studio model resolves, static otherwise", async () => {
@@ -361,24 +336,17 @@ describe("askVideoQuestion", () => {
 			throw new Error(`unexpected request ${url}`);
 		};
 		const ask = (models: Model<Api>[]) =>
-			askVideoQuestion(
-				session(models),
-				{ model: antigravity, selectedPattern: undefined },
-				youtube(),
-				"?",
-				undefined,
-				{
-					completeImpl: completion(ccaPayload).fn,
-					fetchImpl,
-				},
-			);
+			askVideoQuestion(session(models), { model: vertex, selectedPattern: undefined }, youtube(), "?", undefined, {
+				completeImpl: completion(geminiPayload).fn,
+				fetchImpl,
+			});
 
-		expect(await ask([antigravity, aiStudio])).toMatchObject({
+		expect(await ask([vertex, aiStudio])).toMatchObject({
 			mode: "agentic",
 			model: "google/gemini-3.8-flash",
 			text: "Elephants.",
 		});
-		expect(await ask([antigravity])).toMatchObject({ mode: "static", model: "google-antigravity/gemini-3.8-flash" });
+		expect(await ask([vertex])).toMatchObject({ mode: "static", model: "google-vertex/gemini-3.8-flash" });
 	});
 
 	it("runs agentic on the cheapest AI Studio model when the static SKU has no AI Studio twin", async () => {
@@ -402,32 +370,32 @@ describe("askVideoQuestion", () => {
 			if (init.method === "DELETE") return new Response(null, { status: 200 });
 			throw new Error(`unexpected request ${url}`);
 		};
-		// No roles and a video-blind active model: the candidate scan picks Antigravity, so no pattern pins the provider.
+		// No roles and a video-blind active model: the candidate scan picks Vertex, so no pattern pins the provider.
 		const toolSession = session([
-			antigravity,
+			vertex,
 			studio("gemini-4-neon", 3, 15),
 			studio("gemini-3.7-flash", 0.75, 3.75),
 			studio("gemini-3.5-flash-lite", 0.3, 2.5),
 		]);
 		const resolved = resolveVideoQuestionModel(toolSession);
-		expect(resolved).toMatchObject({ model: antigravity, selectedPattern: undefined });
+		expect(resolved).toMatchObject({ model: vertex, selectedPattern: undefined });
 		const result = await askVideoQuestion(toolSession, resolved, youtube(), "?", undefined, {
-			completeImpl: completion(ccaPayload).fn,
+			completeImpl: completion(geminiPayload).fn,
 			fetchImpl,
 		});
 		expect(result).toMatchObject({ mode: "agentic", model: "google/gemini-3.5-flash-lite" });
 		expect(created).toMatchObject([{ model: "gemini-3.5-flash-lite" }]);
 	});
 
-	it("keeps a long local video on a pinned Antigravity video role instead of moving it to AI Studio", async () => {
+	it("keeps a long local video on a pinned Vertex video role instead of moving it to AI Studio", async () => {
 		const clip = path.join(testDir, "pinned.mp4");
 		await Bun.write(clip, new Uint8Array([1, 2, 3, 4]));
-		const toolSession = session([antigravity, aiStudio], { video: "google-antigravity/gemini-3.8-flash" });
+		const toolSession = session([vertex, aiStudio], { video: "google-vertex/gemini-3.8-flash" });
 		const resolved = resolveVideoQuestionModel(toolSession);
 		const fetchImpl: FetchImpl = async input => {
-			throw new Error(`a pinned Antigravity role must not upload to ${String(input)}`);
+			throw new Error(`a pinned Vertex role must not upload to ${String(input)}`);
 		};
-		const stub = completion(ccaPayload);
+		const stub = completion(geminiPayload);
 		const result = await askVideoQuestion(
 			toolSession,
 			resolved,
@@ -436,7 +404,7 @@ describe("askVideoQuestion", () => {
 			undefined,
 			{ completeImpl: stub.fn, fetchImpl },
 		);
-		expect(result).toMatchObject({ mode: "static", model: "google-antigravity/gemini-3.8-flash" });
+		expect(result).toMatchObject({ mode: "static", model: "google-vertex/gemini-3.8-flash" });
 	});
 
 	it("records the billed usage and cancels promptly when a question is aborted mid-poll", async () => {
@@ -472,7 +440,7 @@ describe("askVideoQuestion", () => {
 				youtube(),
 				"?",
 				controller.signal,
-				{ completeImpl: completion(aiStudioPayload).fn, fetchImpl, interactionPollMs: 3_000 },
+				{ completeImpl: completion(geminiPayload).fn, fetchImpl, interactionPollMs: 3_000 },
 			),
 		).rejects.toThrow();
 		expect(performance.now() - startedAt).toBeLessThan(1_000);

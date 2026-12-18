@@ -9,10 +9,9 @@ import { userMessage } from "./helpers/uai7";
 const oauthTokens = await Promise.all([
 	resolveApiKey("anthropic"),
 	resolveApiKey("github-copilot"),
-	resolveApiKey("google-antigravity"),
 	resolveApiKey("openai-codex"),
 ]);
-const [anthropicOAuthToken, githubCopilotToken, antigravityToken, openaiCodexToken] = oauthTokens;
+const [anthropicOAuthToken, githubCopilotToken, openaiCodexToken] = oauthTokens;
 
 async function testTokensOnAbort<TApi extends Api>(llm: Model<TApi>, options: OptionsForApi<TApi> = {}) {
 	const context: Context = {
@@ -38,26 +37,21 @@ async function testTokensOnAbort<TApi extends Api>(llm: Model<TApi>, options: Op
 
 	expect(msg.stopReason).toBe("aborted");
 
-	// OpenAI providers, OpenAI Codex, Gemini CLI, zai, and the GPT-OSS model on Antigravity only send usage in the final chunk,
+	// OpenAI providers, OpenAI Codex, and zai only send usage in the final chunk,
 	// so when aborted they have no token stats Anthropic and Google send usage information early in the stream
 	if (
 		llm.api === "openai-completions" ||
 		llm.api === "openai-responses" ||
 		llm.api === "openai-codex-responses" ||
-		llm.provider === "zai" ||
-		(llm.provider === "google-antigravity" && llm.id.includes("gpt-oss"))
+		llm.provider === "zai"
 	) {
 		expect(msg.usage.input).toBe(0);
 		expect(msg.usage.output).toBe(0);
 	} else {
 		expect(msg.usage.input).toBeGreaterThan(0);
 		expect(msg.usage.output).toBeGreaterThan(0);
-
-		// Antigravity Gemini and Claude models report token usage, but no cost
-		if (llm.provider !== "google-antigravity") {
-			expect(msg.usage.cost.input).toBeGreaterThan(0);
-			expect(msg.usage.cost.total).toBeGreaterThan(0);
-		}
+		expect(msg.usage.cost.input).toBeGreaterThan(0);
+		expect(msg.usage.cost.total).toBeGreaterThan(0);
 	}
 }
 
@@ -75,9 +69,6 @@ describe("Token Statistics on Abort", () => {
 		["anthropic", "claude-haiku-4-5-20251001", anthropicOAuthToken, { apiKey: anthropicOAuthToken }],
 		["github-copilot", "gpt-4o", githubCopilotToken, { apiKey: githubCopilotToken }],
 		["github-copilot", "claude-sonnet-4", githubCopilotToken, { apiKey: githubCopilotToken }],
-		["google-antigravity", "gemini-3.8-flash", antigravityToken, { apiKey: antigravityToken }],
-		["google-antigravity", "claude-sonnet-4-5", antigravityToken, { apiKey: antigravityToken }],
-		["google-antigravity", "gpt-oss-120b-medium", antigravityToken, { apiKey: antigravityToken }],
 		["openai-codex", "gpt-5.2-codex", openaiCodexToken, { apiKey: openaiCodexToken }],
 	] as const;
 	for (const [provider, id, available, options, api] of cases) {

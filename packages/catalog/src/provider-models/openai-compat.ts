@@ -2647,10 +2647,7 @@ function resolveClinePassUpstreamReference(id: string): ModelSpec<Api> | undefin
 	return reference && reference.provider !== "cline-pass" ? reference : undefined;
 }
 
-/**
- * Subscription rows carry the upstream list price (#5598: an all-$0 roster reads as "free"),
- * the same policy as the codex/antigravity generator fixups.
- */
+/** Subscription rows carry the upstream list price (#5598: an all-$0 roster reads as "free"). */
 function buildClinePassSubscriptionModel(
 	id: string,
 	references: ReadonlyMap<string, ModelSpec<"openai-completions">>,

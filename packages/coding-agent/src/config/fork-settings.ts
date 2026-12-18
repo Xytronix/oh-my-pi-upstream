@@ -90,7 +90,7 @@ export const cfgProvidersClientVersionChannel = register({
 		group: "Retry & Fallback",
 		label: "Vendor Client Version",
 		description:
-			"Which published vendor CLI version omp reports to the backends that gate model availability on it — Codex, Anthropic, Gemini CLI, Antigravity, and Cursor. `newest` follows the highest version the vendor has published, pre-release trains included, where new models land first; `stable` follows the vendor's stable channel; `pinned` uses the versions compiled into this build and makes no lookup at all.",
+			"Which published vendor CLI version omp reports to the backends that gate model availability on it: Codex, Anthropic, and Cursor. `newest` follows the highest version the vendor has published, pre-release trains included, where new models land first; `stable` follows the vendor's stable channel; `pinned` uses the versions compiled into this build and makes no lookup at all.",
 		options: [
 			{ value: "newest", label: "Newest published (incl. pre-release)" },
 			{ value: "stable", label: "Latest stable" },

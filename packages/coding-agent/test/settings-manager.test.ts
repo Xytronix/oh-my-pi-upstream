@@ -298,10 +298,10 @@ const migrationCases: MigrationCase[] = [
 	[{ power: { sleepPrevention: "off", preventIdleSleep: true } }, { "power.sleepPrevention": "off" }],
 	// Independently configured Codex web selectors are not the old generated pair, so they are not repaired.
 	[{ retry: { fallbackChains: { web: codexWeb } } }, { "retry.fallbackChains": { web: codexWeb } }],
-	// A legacy Gemini wire tier stays ahead of non-Gemini fallbacks: Antigravity first, then Google.
+	// A legacy Gemini wire tier stays ahead of non-Gemini fallbacks.
 	[
 		{ providers: { webSearch: "gemini", webSearchGeminiModel: "gemini-3.8-flash-high" } },
-		{ modelRoles: { web: "google-antigravity/gemini-3.8-flash-high" } },
+		{ modelRoles: { web: "google/gemini-3.8-flash-high" } },
 	],
 	// Nested legacy values win over flat forms.
 	[
@@ -1459,7 +1459,6 @@ describe("Settings", () => {
 				["gemini", "anthropic", "codex", "xai", "exa", "tavily"],
 				"web",
 				prioritized("web", [
-					"google-antigravity/gemini-2.5-flash",
 					"google/gemini-2.5-flash",
 					"anthropic/claude-haiku-4-5",
 					"openai-codex/gpt-6-luna",
@@ -1477,12 +1476,11 @@ describe("Settings", () => {
 			["providers.webSearchGeminiModel", "gemini-custom", {}, {}],
 			chainCase(
 				"providers.imageOrder",
-				["openai", "openai-codex", "antigravity", "xai", "openrouter", "gemini", "deepinfra"],
+				["openai", "openai-codex", "xai", "openrouter", "gemini", "deepinfra"],
 				"image",
 				prioritized("image", [
 					"openai/gpt-image-2",
 					"openai-codex/gpt-image-2",
-					"google-antigravity/gemini-3-pro-image",
 					"xai/grok-imagine-image",
 					"openrouter/google/gemini-nano-banana-3",
 					"google/gemini-nano-banana-3",

@@ -8,7 +8,6 @@ import * as AIError from "../../error";
 import { claudeCodeAxiosVersion } from "../../providers/claude-code-fingerprint";
 import type { OAuthRefreshReason } from "../../auth/types";
 import { wrapFetchForProxy } from "../../utils/proxy";
-import { antigravityOAuthFetch } from "../oauth/google-oauth-shared";
 import type { OAuthCredentials } from "../oauth/types";
 import {
 	applyAfterExchange,
@@ -82,9 +81,7 @@ function createRequestRefresh(rule: RequestRefresh, policy: CompiledAuthProvider
 		const fetchImpl =
 			provider === "xai" || provider === "xai-oauth" || provider === "xai-grok-build"
 				? wrapFetchForProxy(fetch, "xai")
-				: provider === "google-antigravity"
-					? antigravityOAuthFetch
-					: fetch;
+				: fetch;
 		const context = { provider, fetch: fetchImpl, signal, headers: hookHeaders, deadGrant: rule.deadGrant };
 		const vars: TemplateVars = {
 			refresh_token: credentials.refresh,

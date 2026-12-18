@@ -3,7 +3,7 @@ modelRoles:
   default: factory-droid/claude-haiku-5-5:xhigh
   smol: factory-droid/claude-haiku-5-5:xhigh
   slow: anthropic/claude-fable-5-2:high
-  vision: google-antigravity/gemini-3.8-flash:high
+  vision: google/gemini-3.8-flash:high
   plan: anthropic/claude-fable-5-2:high
   commit: factory-droid/claude-haiku-5-5:xhigh
   tiny: bifrost/gemini/gemini-3.5-flash-lite:high
@@ -60,9 +60,9 @@ modelPolicy:
     factory-droid/deepseek-v4.1-flash-1017: [low, high, max]
     factory-droid/gpt-6-luna: [low, medium, high, xhigh, max]
     factory-droid/gpt-6-luna-fast: [low, medium, high, xhigh, max]
-    google-antigravity/gemini-3-flash-transcribe: []
-    google-antigravity/gemini-3.1-flash-image: []
-    google-antigravity/gemini-3.8-flash: [minimal, low, medium, high]
+    google/gemini-3-flash-transcribe: []
+    google/gemini-3.1-flash-image: []
+    google/gemini-3.8-flash: [minimal, low, medium, high]
     opencode-zen/jev-1.13-free: []
     web/brave: []
     web/duckduckgo: []
@@ -115,9 +115,9 @@ modelPolicy:
     factory-droid/deepseek-v4.1-flash-1017: chat
     factory-droid/gpt-6-luna: chat
     factory-droid/gpt-6-luna-fast: chat
-    google-antigravity/gemini-3-flash-transcribe: stt
-    google-antigravity/gemini-3.1-flash-image: image
-    google-antigravity/gemini-3.8-flash: chat
+    google/gemini-3-flash-transcribe: stt
+    google/gemini-3.1-flash-image: image
+    google/gemini-3.8-flash: chat
     opencode-zen/jev-1.13-free: judge
     web/brave: search
     web/duckduckgo: search

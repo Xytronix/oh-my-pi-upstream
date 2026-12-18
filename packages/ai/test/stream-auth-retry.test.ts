@@ -48,29 +48,6 @@ const usageLimitError = () =>
 	httpError("You have hit your ChatGPT usage limit (pro plan). Try again in ~158 min.", 429);
 const tokenRefresh = (message: string) => new OAuthError(message, { kind: "token-refresh", provider: "openai-codex" });
 
-const GOOGLE_CAPACITY_EXHAUSTED_MESSAGE = `Cloud Code Assist API error (429): ${JSON.stringify({
-	error: {
-		code: 429,
-		message: "You have exhausted your capacity on this model. Resets in 0s.",
-		status: "RESOURCE_EXHAUSTED",
-		details: [
-			{
-				"@type": "type.googleapis.com/google.rpc.ErrorInfo",
-				reason: "RATE_LIMIT_EXCEEDED",
-				domain: "cloudcode-pa.googleapis.com",
-				metadata: {
-					model: "gemini-3.7-flash-medium",
-					quotaResetDelay: "835.150299ms",
-				},
-			},
-			{
-				"@type": "type.googleapis.com/google.rpc.RetryInfo",
-				retryDelay: "0.835150299s",
-			},
-		],
-	},
-})}`;
-
 /**
  * One provider attempt: `"ok"` streams a success, an Error fails the stream,
  * an AssistantMessage is emitted as `start` + `error`, a function drives it.
@@ -434,7 +411,7 @@ describe("streamSimple resolver auth retry", () => {
 
 	// The provider's own retry/backoff layer owns these; the auth loop must not refresh or burn a sibling.
 	// "Service overloaded 529" is not here: the fork rotates on model-capacity refusals (below).
-	it.each(["Cloud Code Assist API error (429): Too many requests", "Please retry in 5s"])(
+	it.each(["Google API error (429): Too many requests", "Please retry in 5s"])(
 		"does not rotate or refresh on the informative transient 429 body %p",
 		async body => {
 			const attempts = provider(() => errorMessage(body, 429));
@@ -455,8 +432,6 @@ describe("streamSimple resolver auth retry", () => {
 		["Connect error resource_exhausted: Error", undefined],
 		["resource exhausted", undefined],
 		["Service overloaded 529", undefined],
-		// Short Google account capacity exhaustion.
-		[GOOGLE_CAPACITY_EXHAUSTED_MESSAGE, 429],
 	] as const)("rotates directly before emitting content for the capacity refusal %p", async (body, status) => {
 		const attempts = provider(key => (key === "credential-B" ? "ok" : errorMessage(body, status)));
 		const { result, eventTypes, contexts } = await run(resolver("credential-A", "credential-A", "credential-B"));

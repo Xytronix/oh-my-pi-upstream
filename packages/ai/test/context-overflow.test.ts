@@ -10,9 +10,8 @@ import { $which } from "@oh-my-pi/pi-utils";
 
 import { e2eApiKey, resolveApiKey } from "./oauth";
 
-const [githubCopilotToken, antigravityToken, openaiCodexToken] = await Promise.all([
+const [githubCopilotToken, openaiCodexToken] = await Promise.all([
 	resolveApiKey("github-copilot"),
-	resolveApiKey("google-antigravity"),
 	resolveApiKey("openai-codex"),
 ]);
 
@@ -168,9 +167,6 @@ describe("Context overflow error handling", () => {
 		["openai", "gpt-4o-mini", e2eApiKey("OPENAI_API_KEY"), /maximum context length/i],
 		["openai", "gpt-4o", e2eApiKey("OPENAI_API_KEY"), /exceeds the context window/i],
 		["google", "gemini-2.0-flash", e2eApiKey("GEMINI_API_KEY"), /input token count.*exceeds the maximum/i],
-		// Antigravity routes both Gemini and Anthropic models; each keeps its upstream's error text.
-		["google-antigravity", "gemini-3.8-flash", antigravityToken, /input token count.*exceeds the maximum/i],
-		["google-antigravity", "claude-sonnet-4-5", antigravityToken, /prompt is too long/i],
 		["openai-codex", "gpt-5.2-codex", openaiCodexToken],
 		["xai", "grok-3-fast", e2eApiKey("XAI_API_KEY"), /maximum prompt length is \d+/i],
 		["groq", "llama-3.3-70b-versatile", e2eApiKey("GROQ_API_KEY"), /reduce the length of the messages/i],

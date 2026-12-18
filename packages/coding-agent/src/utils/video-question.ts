@@ -15,7 +15,6 @@ import { type Api, type AssistantMessage, completeSimple, type Model, type Usage
 import { resolvedApiKeyBearer, seedApiKeyResolver } from "@oh-my-pi/pi-ai/auth-retry";
 import { mapGoogleUsage } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
-import { cloudCodeAssistContents } from "@oh-my-pi/pi-ai/transcription/google-gemini-cli-transcribe";
 import { calculateCost, getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
@@ -197,9 +196,9 @@ export function splitVideoUrlQuestionTarget(
 /**
  * Resolve the model behind `read <video>?q=`: the `video` role, then `vision`,
  * `default` and the active model, keeping only chat models a video part reaches
- * (Gemini SKUs on Google wires). Otherwise the free Antigravity plan is
- * preferred, then the active provider, then any video-capable model. Offline
- * mode (`models.offline`) keeps every candidate on the active model's provider.
+ * (Gemini SKUs on Google wires). Otherwise the active provider is preferred,
+ * then any video-capable model. Offline mode (`models.offline`) keeps every
+ * candidate on the active model's provider.
  */
 export function resolveVideoQuestionModel(session: ToolSession): ResolvedVideoQuestionModel {
 	const modelRegistry = session.modelRegistry;
@@ -225,10 +224,7 @@ export function resolveVideoQuestionModel(session: ToolSession): ResolvedVideoQu
 	}
 	const candidates = availableModels.filter(isVideoChatModel);
 	const activeProvider = session.getActiveModel?.()?.provider;
-	const model =
-		candidates.find(candidate => candidate.provider === "google-antigravity") ??
-		candidates.find(candidate => candidate.provider === activeProvider) ??
-		candidates[0];
+	const model = candidates.find(candidate => candidate.provider === activeProvider) ?? candidates[0];
 	if (model) return { model, selectedPattern: undefined };
 	if (offline) {
 		throw new ToolError(
@@ -236,7 +232,7 @@ export function resolveVideoQuestionModel(session: ToolSession): ResolvedVideoQu
 		);
 	}
 	throw new ToolError(
-		"No video-capable model is available. Video questions need a Gemini model on google-antigravity, google-gemini-cli, google (AI Studio key) or google-vertex; log in to one and set modelRoles.video.",
+		"No video-capable model is available. Video questions need a Gemini model on google (AI Studio key) or google-vertex; log in to one and set modelRoles.video.",
 	);
 }
 
@@ -366,10 +362,10 @@ function withClipOffsetNote(source: AttachableSource, question: string): string 
 	});
 }
 
-/** The single user turn of a built Gemini payload: top-level `contents` (AI Studio, Vertex) or the Cloud Code Assist envelope. */
+/** The single user turn of a built Gemini payload: its top-level `contents` (AI Studio, Vertex). */
 function userTurnParts(payload: unknown): unknown[] | undefined {
 	const contents: unknown[] | undefined =
-		isRecord(payload) && Array.isArray(payload.contents) ? payload.contents : cloudCodeAssistContents(payload);
+		isRecord(payload) && Array.isArray(payload.contents) ? payload.contents : undefined;
 	if (contents?.length !== 1) return undefined;
 	const [turn] = contents;
 	return isRecord(turn) && Array.isArray(turn.parts) ? turn.parts : undefined;

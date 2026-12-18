@@ -32,9 +32,8 @@ function revisionsEqual(left: string | undefined, right: string): boolean {
 /**
  * Price zero-cost `pricing-peer` rows at the rule's alias `peer-id` first, then
  * the row's own id, across the peer providers in their declared order
- * (Antigravity Claude ids at Vertex before Anthropic; MiniMax Token Plan ids at
- * their pay-as-you-go peers). Subscription seats (Antigravity, SuperGrok,
- * Copilot, Cursor) and Token Plan rows are covered. A row that already carries
+ * (MiniMax Token Plan ids at their pay-as-you-go peers). Subscription seats
+ * (SuperGrok, Copilot, Cursor) and Token Plan rows are covered. A row that already carries
  * a positive price keeps it. A row with no priced peer (gpt-oss, internal tab
  * models, Cursor Auto, an unpublished Token Plan id) is marked unknown instead
  * of reading as free, and an earlier unknown placeholder is re-priced once its

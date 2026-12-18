@@ -6,10 +6,9 @@ import {
 	type InbandScanEvent,
 	ThinkingInbandScanner,
 } from "@oh-my-pi/pi-ai/dialect";
-import { streamGoogleGeminiCli } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { type OpenAICompletionsOptions, streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { stream } from "@oh-my-pi/pi-ai/stream";
-import type { AssistantMessage, Context, FetchImpl, Model, TextContent, Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, Context, FetchImpl, Model, Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { stripDsmlToolMarkup } from "@oh-my-pi/pi-ai/utils/dsml-leak";
 import {
 	getStreamMarkupHealingPattern,
@@ -215,72 +214,6 @@ describe("openai-completions leaked thinking healing", () => {
 			fetch: sseFetch(contentDeltas(leaked)),
 		}).result();
 		expect(result.content).toEqual([expect.objectContaining({ type: "text", text: leaked })]);
-	});
-});
-
-describe("google-gemini-cli leaked thinking healing", () => {
-	it("lifts a leaked Gemini thinking fence before a native tool call", async () => {
-		const geminiCli = buildModel({
-			id: "gemini-3.5-flash",
-			name: "Gemini 3.5 Flash",
-			api: "google-gemini-cli",
-			provider: "google-antigravity",
-			baseUrl: "https://antigravity.test",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 1_000_000,
-			maxTokens: 8_192,
-		});
-		const response = {
-			response: {
-				candidates: [
-					{
-						content: {
-							role: "model",
-							parts: [
-								{
-									text: "```thinking\nCheck the provider path.\n```\nI will inspect the file.",
-									thoughtSignature: "visible-text-signature",
-								},
-								{
-									functionCall: {
-										name: "read",
-										args: { path: "packages/ai/src/providers/google-gemini-cli.ts" },
-										id: "call_read_1",
-									},
-									thoughtSignature: "function-call-signature",
-								},
-							],
-						},
-						finishReason: "STOP",
-					},
-				],
-				usageMetadata: {
-					promptTokenCount: 10,
-					candidatesTokenCount: 5,
-					thoughtsTokenCount: 3,
-					totalTokenCount: 18,
-				},
-			},
-		};
-
-		const result = await streamGoogleGeminiCli(geminiCli, userContext([readTool]), {
-			apiKey: JSON.stringify({ token: "test-token", projectId: "test-project" }),
-			fetch: async () => sseResponse([response]),
-		}).result();
-
-		expect(result.content.map(block => block.type)).toEqual(["thinking", "text", "toolCall"]);
-		const { text, thinking, calls } = summarize(result);
-		const textBlocks = result.content.filter((block): block is TextContent => block.type === "text");
-		expect(thinking).toBe("Check the provider path.\n");
-		expect(text).toBe("\nI will inspect the file.");
-		expect(text).not.toContain("```thinking");
-		expect(calls).toHaveLength(1);
-		expect(textBlocks[0]?.textSignature).toBe("visible-text-signature");
-		expect(calls[0]?.id).toBe("call_read_1");
-		expect(calls[0]?.thoughtSignature).toBe("function-call-signature");
-		expect(result.stopReason).toBe("toolUse");
 	});
 });
 

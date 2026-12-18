@@ -9,7 +9,6 @@ test.each([
 	["auto", "gemini-3.1-flash", true],
 	// Namespaced/aggregator ids fold onto the gemini lineage too.
 	["auto", "openrouter/google/gemini-3-pro", true],
-	["auto", "google-antigravity/gemini-3-pro", true],
 	["auto", "claude-opus-4-8", false],
 	["auto", "gpt-5.4", false],
 	["auto", undefined, false],

@@ -37,7 +37,6 @@ import {
 } from "@oh-my-pi/pi-ai/auth-broker/discover";
 import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
-import { setProviderCooldownMs } from "@oh-my-pi/pi-ai/auth/provider-cooldown";
 import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import { providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getAgentDbPath, getAgentDir, isInteractiveHost, logger } from "@oh-my-pi/pi-utils";
@@ -49,7 +48,6 @@ import type { AuthStorage } from "./auth-storage";
 
 import {
 	cfgAuthAccountPolicies,
-	cfgOperatorUnattributedRefusalCooldownMinutes,
 	cfgOperatorUnpausedProviders,
 	cfgUsageRefreshInterval,
 	usageRefreshIntervalMs,
@@ -192,23 +190,20 @@ const cfgAuthStorageSettings = combine({
 	usageReservePct: cfgRetryUsageReservePct,
 	paidOverage: cfgAuthPaidOverage,
 	unpausedProviders: cfgOperatorUnpausedProviders,
-	refusalCooldownMinutes: cfgOperatorUnattributedRefusalCooldownMinutes,
 	usageRefreshInterval: cfgUsageRefreshInterval,
 });
 
 /**
- * Applies the operator's `auth.unpausedProviders` and `auth.unattributedRefusalCooldownMinutes`
- * (never a project layer's) to this process. Both are process-wide: while a settings instance
- * drives effects (`bindEffects`), its effects own them and other instances leave them alone.
- * Commands that build auth storage from read-only or resolved settings, with nothing bound, call
- * this themselves, or the providers stay paused and the refusal pause keeps its default there.
+ * Applies the operator's `auth.unpausedProviders` (never a project layer's) to this process.
+ * It is process-wide: while a settings instance drives effects (`bindEffects`), its effects own
+ * it and other instances leave it alone. Commands that build auth storage from read-only or
+ * resolved settings, with nothing bound, call this themselves, or the providers stay paused there.
  * Loaded credential pools refilter on their next read, so order does not matter.
  */
 export function applyOperatorAuthSettings(settings: Settings): void {
 	const owner = effectsSettings();
 	if (owner !== undefined && owner !== settings) return;
 	setUnpausedProviders(cfgOperatorUnpausedProviders.get(settings));
-	setProviderCooldownMs(cfgOperatorUnattributedRefusalCooldownMinutes.get(settings) * 60_000);
 }
 
 /** Live link between settings and a long-lived `AuthStorage`; see {@link createAuthStorageSettingsSync}. */
@@ -225,8 +220,6 @@ export interface AuthStorageSettingsSync {
  * - `auth.unpausedProviders` (operator layers only) re-applies which paused providers are back
  *   on — loaded credential pools refilter on their next read — and refreshes `modelRegistry`'s
  *   catalog for each newly unpaused provider, as a login does.
- * - `auth.unattributedRefusalCooldownMinutes` (operator layers only) sets the pause later
- *   unattributed refusals start.
  * - On main-config `auth.broker.url` / `auth.broker.token` edits, flush staged
  *   writes and resolve the connection from the adopted global layer. Project,
  *   `--config` and runtime layers never redirect credentials.
@@ -331,7 +324,6 @@ export function createAuthStorageSettingsSync(
 			next.paidOverage !== previous.paidOverage ||
 			!Bun.deepEquals(next.accountPolicies, previous.accountPolicies);
 		const unpausedChanged = !Bun.deepEquals(next.unpausedProviders, previous.unpausedProviders);
-		const cooldownChanged = next.refusalCooldownMinutes !== previous.refusalCooldownMinutes;
 		const unpausedAdded = next.unpausedProviders.filter(provider => !previous.unpausedProviders.includes(provider));
 		if (next.usageRefreshInterval !== previous.usageRefreshInterval) {
 			authStorage.usage.setRefreshInterval(usageRefreshIntervalMs(settings));
@@ -339,7 +331,6 @@ export function createAuthStorageSettingsSync(
 		pending = pending.then(async () => {
 			if (policiesChanged) await applyPolicies();
 			if (unpausedChanged) await applyUnpaused(unpausedAdded);
-			else if (cooldownChanged) applyOperatorAuthSettings(settings);
 		});
 		return pending;
 	});

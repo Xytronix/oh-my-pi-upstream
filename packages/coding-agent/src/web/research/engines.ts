@@ -763,8 +763,7 @@ export function geminiAgentId(depth: ResearchDepth): string {
 
 /**
  * The Interactions API authenticates with an API key in `x-goog-api-key`.
- * Gemini OAuth (google-gemini-cli, google-antigravity) targets cloudcode-pa
- * and is not accepted here, so only a real API key counts.
+ * Only a real API key counts.
  *
  * The developer-API key lives under the `google` provider — the same id
  * `web/search/providers/gemini.ts` calls `DEVELOPER_API_PROVIDER` — not under

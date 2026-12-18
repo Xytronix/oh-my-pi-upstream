@@ -9,7 +9,6 @@ import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import * as bundledReferences from "@oh-my-pi/pi-catalog/identity/bundled";
@@ -723,234 +722,6 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(providerIds(registry, "openai-codex").length).toBeGreaterThan(0);
 	});
 
-	test("Antigravity discovery unions every account's roster and routes each model to an account serving it", async () => {
-		// Antigravity is paused in its auth rules; its discovery stays for when it is turned back on.
-		vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
-		// Account A's plan omits Claude 5.5; account B's serves it. Discovery is
-		// authoritative, so reading only one account's roster would prune Claude
-		// 5.5 for both whenever A is the account discovery happens to pick.
-		await authStorage.credentials.set("google-antigravity", [
-			{
-				type: "oauth",
-				access: "token-a",
-				refresh: "refresh-a",
-				expires: Date.now() + 3_600_000,
-				email: "a@example.com",
-				projectId: "project-a",
-			},
-			{
-				type: "oauth",
-				access: "token-b",
-				refresh: "refresh-b",
-				expires: Date.now() + 3_600_000,
-				email: "b@example.com",
-				projectId: "project-b",
-			},
-		]);
-		const gemini = { "gemini-3.1-pro-low": { displayName: "Gemini 3.1 Pro (Low)", supportsThinking: true } };
-		const claude = Object.fromEntries(
-			["low", "medium", "high"].map(tier => [`claude-opus-5-5-${tier}`, { supportsThinking: true }]),
-		);
-		const rosters: Record<string, object> = {
-			"Bearer token-a": { models: gemini },
-			"Bearer token-b": { models: { ...gemini, ...claude } },
-		};
-		const fetchMock: FetchImpl = async (input, init) => {
-			const url = String(input);
-			if (url.includes(":fetchAvailableModels")) {
-				const roster = rosters[new Headers(init?.headers).get("authorization") ?? ""];
-				return roster ? Response.json(roster) : new Response("Unauthorized", { status: 401 });
-			}
-			return new Response("version: 2.19.1\n");
-		};
-		// Antigravity discovery leaves through the helper, which the test preload hands to the global fetch.
-		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as typeof fetch);
-		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-
-		await registry.refreshProvider("google-antigravity", "online");
-
-		const opus = registry.find("google-antigravity", "claude-opus-5-5");
-		expect(opus?.accountAccess).toEqual({ "b@example.com": {} });
-		expect(registry.find("google-antigravity", "gemini-3.1-pro")?.accountAccess).toEqual({
-			"a@example.com": {},
-			"b@example.com": {},
-		});
-		// Bundled rows that no account serves stay pruned.
-		expect(registry.find("google-antigravity", "claude-sonnet-5-5")).toBeUndefined();
-
-		// A session pinned to account A moves to B for a model only B serves.
-		const sessionId = "antigravity-claude-session";
-		const accountA = authStorage.oauth.accounts("google-antigravity")[0];
-		if (!accountA || !opus) throw new Error("expected account A and Claude Opus 5.5");
-		expect(authStorage.sessions.pin("google-antigravity", sessionId, accountA.credentialId)).toBe(true);
-		expect(await registry.getApiKey(opus, sessionId)).toContain('"token":"token-b"');
-	});
-
-	test("Antigravity routing still works for an account whose login stored no email", async () => {
-		vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
-		// Google's userinfo lookup is optional at login; such a credential keeps
-		// only its project id, which must still tag and select the account.
-		await authStorage.credentials.set("google-antigravity", [
-			{
-				type: "oauth",
-				access: "token-a",
-				refresh: "refresh-a",
-				expires: Date.now() + 3_600_000,
-				email: "a@example.com",
-				projectId: "project-a",
-			},
-			{
-				type: "oauth",
-				access: "token-b",
-				refresh: "refresh-b",
-				expires: Date.now() + 3_600_000,
-				projectId: "project-b",
-			},
-		]);
-		const gemini = { "gemini-3.1-pro-low": { displayName: "Gemini 3.1 Pro (Low)", supportsThinking: true } };
-		const claude = Object.fromEntries(
-			["low", "medium", "high"].map(tier => [`claude-opus-5-5-${tier}`, { supportsThinking: true }]),
-		);
-		const rosters: Record<string, object> = {
-			"Bearer token-a": { models: gemini },
-			"Bearer token-b": { models: { ...gemini, ...claude } },
-		};
-		const fetchMock: FetchImpl = async (input, init) => {
-			if (String(input).includes(":fetchAvailableModels")) {
-				const roster = rosters[new Headers(init?.headers).get("authorization") ?? ""];
-				return roster ? Response.json(roster) : new Response("Unauthorized", { status: 401 });
-			}
-			return new Response("version: 2.19.1\n");
-		};
-		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as typeof fetch);
-		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-
-		await registry.refreshProvider("google-antigravity", "online");
-
-		const opus = registry.find("google-antigravity", "claude-opus-5-5");
-		expect(opus?.accountAccess).toEqual({ "project-b": {} });
-		const sessionId = "antigravity-emailless-session";
-		const accountA = authStorage.oauth.accounts("google-antigravity")[0];
-		if (!accountA || !opus) throw new Error("expected account A and Claude Opus 5.5");
-		expect(authStorage.sessions.pin("google-antigravity", sessionId, accountA.credentialId)).toBe(true);
-		expect(await registry.getApiKey(opus, sessionId)).toContain('"token":"token-b"');
-	});
-
-	test("Antigravity discovery refreshes no expired account and caches the valid accounts' union as non-authoritative", async () => {
-		vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
-		const { refreshCalls } = await useAuthStorageWithRefreshTracker();
-		// `refresh { on-use-only #true }`: refreshing every pooled account from one host
-		// with no request behind it links the accounts, so discovery must not do it.
-		await authStorage.credentials.set(
-			"google-antigravity",
-			["a", "b", "c"].map((name, index) => ({
-				type: "oauth" as const,
-				access: `token-${name}`,
-				refresh: `refresh-${name}`,
-				expires: index === 0 ? Date.now() + 3_600_000 : Date.now() - 60_000,
-				email: `${name}@example.com`,
-				projectId: `project-${name}`,
-			})),
-		);
-		const rosterCalls: string[] = [];
-		const fetchMock: FetchImpl = async (input, init) => {
-			if (String(input).includes(":fetchAvailableModels")) {
-				const authorization = new Headers(init?.headers).get("authorization") ?? "";
-				rosterCalls.push(authorization);
-				return Response.json({
-					models: { "gemini-3.1-pro-low": { displayName: "Gemini 3.1 Pro (Low)", supportsThinking: true } },
-				});
-			}
-			return new Response("version: 2.19.1\n");
-		};
-		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as typeof fetch);
-		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-
-		await registry.refreshProvider("google-antigravity", "online");
-
-		expect(refreshCalls).toEqual([]);
-		expect(rosterCalls).toEqual(["Bearer token-a"]);
-		expect(registry.find("google-antigravity", "gemini-3.1-pro")?.accountAccess).toEqual({ "a@example.com": {} });
-		// The expired accounts' rosters were not read, so the union must not stand for the whole catalog.
-		const cache = readModelCache<Api>("google-antigravity", 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
-		expect(cache?.models.some(model => model.id === "gemini-3.1-pro")).toBe(true);
-		expect(cache?.authoritative).toBe(false);
-		// …nor prune bundled rows that an unread account may serve.
-		expect(registry.find("google-antigravity", "claude-sonnet-5-5")).toBeDefined();
-	});
-
-	test("Antigravity discovery mints no token when every account's token has expired", async () => {
-		vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
-		const { refreshCalls } = await useAuthStorageWithRefreshTracker();
-		// The model-catalog rebuild runs with no request behind it, so its preflight must not mint either.
-		await authStorage.credentials.set(
-			"google-antigravity",
-			["a", "b"].map(name => ({
-				type: "oauth" as const,
-				access: `token-${name}`,
-				refresh: `refresh-${name}`,
-				expires: Date.now() - 60_000,
-				email: `${name}@example.com`,
-				projectId: `project-${name}`,
-			})),
-		);
-		const rosterCalls: string[] = [];
-		const fetchMock: FetchImpl = async (input, init) => {
-			if (String(input).includes(":fetchAvailableModels")) {
-				rosterCalls.push(new Headers(init?.headers).get("authorization") ?? "");
-				return Response.json({ models: {} });
-			}
-			return new Response("version: 2.19.1\n");
-		};
-		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as typeof fetch);
-		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-		const preflight = vi.spyOn(registry, "getApiKeyForProvider");
-
-		await registry.refreshProvider("google-antigravity", "online");
-
-		expect(preflight).not.toHaveBeenCalled();
-		expect(refreshCalls).toEqual([]);
-		expect(rosterCalls).toEqual([]);
-		// Without a usable token discovery keeps the bundled catalog.
-		expect(registry.find("google-antigravity", "claude-sonnet-5-5")).toBeDefined();
-	});
-
-	test("Antigravity discovery refreshes an expired token once PI_AI_ANTIGRAVITY_REFRESH=always", async () => {
-		vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
-		const { refreshCalls } = await useAuthStorageWithRefreshTracker();
-		await authStorage.credentials.set("google-antigravity", [
-			{
-				type: "oauth" as const,
-				access: "token-a",
-				refresh: "refresh-a",
-				expires: Date.now() - 60_000,
-				email: "a@example.com",
-				projectId: "project-a",
-			},
-		]);
-		const rosterCalls: string[] = [];
-		// Discovery goes out through the google-antigravity helper, which the test preload hands to the global fetch.
-		vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
-			if (String(input).includes(":fetchAvailableModels")) {
-				rosterCalls.push(new Headers(init?.headers).get("authorization")?.split(" ")[1] ?? "");
-				return Response.json({ models: {} });
-			}
-			return new Response("unexpected", { status: 500 });
-		}) as typeof fetch);
-		const saved = process.env.PI_AI_ANTIGRAVITY_REFRESH;
-		process.env.PI_AI_ANTIGRAVITY_REFRESH = "always";
-		try {
-			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			await registry.refreshProvider("google-antigravity", "online");
-		} finally {
-			if (saved === undefined) delete process.env.PI_AI_ANTIGRAVITY_REFRESH;
-			else process.env.PI_AI_ANTIGRAVITY_REFRESH = saved;
-		}
-
-		expect(refreshCalls).toEqual(["google-antigravity"]);
-		expect(rosterCalls).toEqual(["fresh-google-antigravity"]);
-	});
-
 	test("Codex discovery still refreshes every expired account (no on-use-only rule)", async () => {
 		const { refreshCalls } = await useAuthStorageWithRefreshTracker();
 		await authStorage.credentials.set("openai-codex", [
@@ -1048,48 +819,6 @@ describe("ModelRegistry runtime discovery", () => {
 			baseUrl: "http://127.0.0.1:4893",
 			contextWindow: 65_536,
 		});
-	});
-
-	test("configured discovery suppresses built-in Antigravity OAuth discovery", async () => {
-		await authStorage.credentials.set("google-antigravity", {
-			type: "oauth",
-			access: "fresh-google-antigravity",
-			refresh: "refresh-google-antigravity",
-			expires: Date.now() + 3_600_000,
-		});
-		writeRawModelsJson({
-			"google-antigravity": {
-				baseUrl: "http://127.0.0.1:4893",
-				api: "openai-completions",
-				auth: "none",
-				discovery: { type: "openai-models-list" },
-			},
-		});
-		const unexpectedUrls: string[] = [];
-		const fetchMock: FetchImpl = async input => {
-			const url = String(input);
-			if (url === "http://127.0.0.1:4893/v1/models") {
-				return Response.json({
-					data: [{ id: "configured-antigravity-model", context_length: 65_536 }],
-				});
-			}
-			// The endpoint advertises no effort tiers, so discovery consults the
-			// vendor catalog for them. That is metadata, not provider discovery —
-			// what this test guards is that no google OAuth endpoint is touched.
-			if (url === "https://models.dev/api.json") {
-				return Response.json({});
-			}
-			unexpectedUrls.push(url);
-			throw new Error(`Unexpected URL: ${url}`);
-		};
-		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-
-		await registry.refreshProvider("google-antigravity", "online");
-
-		expect(unexpectedUrls).toEqual([]);
-		const configuredModel = registry.find("google-antigravity", "configured-antigravity-model");
-		expect(configuredModel?.baseUrl).toBe("http://127.0.0.1:4893");
-		expect(configuredModel?.contextWindow).toBe(65_536);
 	});
 
 	test("takes effort tiers from the vendor catalog when the gateway advertises none", async () => {
@@ -3906,7 +3635,7 @@ describe("ModelRegistry runtime discovery", () => {
 				// An unconfigured envelope is opaque; a native google-level ladder
 				// cannot certify an OpenAI gateway's reasoning_effort whitelist.
 				return Response.json({
-					data: [{ id: "team-gateway/google-antigravity/gemini-3.8-flash", owned_by: "google-antigravity" }],
+					data: [{ id: "team-gateway/google/gemini-3.8-flash", owned_by: "google" }],
 				});
 			}
 			if (url === "https://models.dev/api.json") {
@@ -3916,8 +3645,8 @@ describe("ModelRegistry runtime discovery", () => {
 		};
 		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
 		await registry.refreshProvider("bifrost", "online");
-		const model = registry.find("bifrost", "team-gateway/google-antigravity/gemini-3.8-flash");
-		expect(model?.id).toBe("team-gateway/google-antigravity/gemini-3.8-flash");
+		const model = registry.find("bifrost", "team-gateway/google/gemini-3.8-flash");
+		expect(model?.id).toBe("team-gateway/google/gemini-3.8-flash");
 		expect(model?.reasoning).toBe(false);
 		expect(model?.thinking).toBeUndefined();
 		expect(model?.reasoningEffortSupport).toBe("unknown");

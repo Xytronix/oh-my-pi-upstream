@@ -88,7 +88,6 @@ import { getCodexClientVersion, refreshCodexClientVersion } from "@oh-my-pi/pi-c
 import { ensureCursorClientVersion, getCursorClientVersion } from "@oh-my-pi/pi-catalog/wire/cursor";
 import type { ClientVersionChannel } from "@oh-my-pi/pi-catalog/wire/client-version";
 import { setClientVersionChannel } from "@oh-my-pi/pi-catalog/wire/client-version-lookup";
-import { getAntigravityVersion, refreshAntigravityVersion } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
 import { refreshClaudeCodeVersion } from "@oh-my-pi/pi-ai/providers/claude-code-fingerprint";
 import {
 	createModelManager,
@@ -107,7 +106,6 @@ import {
 	getBundledProviders,
 } from "@oh-my-pi/pi-catalog/models";
 import {
-	googleAntigravityModelManagerOptions,
 	isCredentialScopedModelCacheProvider,
 	kiroModelManagerOptions,
 	MODELS_DEV_CATALOG_PROVIDER_IDS,
@@ -191,7 +189,6 @@ import {
 import {
 	DISCOVERY_CACHE_TTL_MS,
 	type BuiltInDiscoveryResult,
-	extractGoogleOAuthToken,
 	getOAuthCredentialsForProvider,
 	isAuthenticated,
 	isDiscoveryBearerApiKey,
@@ -3898,11 +3895,6 @@ export class ModelRegistry {
 		const tracked = [
 			{ providers: ["openai-codex"], read: getCodexClientVersion, ensure: () => refreshCodexClientVersion() },
 			{ providers: ["cursor-agent"], read: getCursorClientVersion, ensure: ensureCursorClientVersion },
-			{
-				providers: ["google-antigravity"],
-				read: getAntigravityVersion,
-				ensure: () => refreshAntigravityVersion(),
-			},
 		];
 		const before = tracked.map(entry => entry.read());
 		this.#spoofedVersionRefresh = (async () => {
@@ -4928,49 +4920,6 @@ export class ModelRegistry {
 			resolveKey: (value: string | undefined) => string | undefined;
 			createOptions: (key: string, raw: string | undefined) => ModelManagerOptions<Api>;
 		}> = [
-			{
-				providerId: "google-antigravity",
-				resolveKey: extractGoogleOAuthToken,
-				createOptions: oauthToken =>
-					googleAntigravityModelManagerOptions({
-						resolveAccounts: async () => {
-							const resolved = await resolveOAuthDiscoveryAccounts(
-								this.authStorage,
-								"google-antigravity",
-								oauthToken,
-							);
-							if (!resolved) return null;
-							// The tier rides on the stored row only (resolved access carries
-							// none), so match each account back to its row: by row id, then
-							// access token, then account id.
-							const rows = this.authStorage.credentials
-								.list("google-antigravity")
-								.flatMap(row =>
-									row.credential.type === "oauth" ? [{ id: row.id, credential: row.credential }] : [],
-								);
-							const userTierOf = (account: (typeof resolved.accounts)[number]): string | undefined =>
-								(
-									(account.credentialId !== undefined
-										? rows.find(row => row.id === account.credentialId)
-										: undefined) ??
-									rows.find(row => row.credential.access === account.accessToken) ??
-									(account.accountId !== undefined
-										? rows.find(row => row.credential.accountId === account.accountId)
-										: undefined)
-								)?.credential.userTier;
-							return {
-								accounts: resolved.accounts.map(account => ({
-									accessToken: account.accessToken,
-									accountKey: oauthAccountKey(account),
-									projectId: account.projectId,
-									userTier: userTierOf(account),
-								})),
-								partial: resolved.partial,
-							};
-						},
-						endpoint: this.#descriptorBaseUrl("google-antigravity"),
-					}),
-			},
 			{
 				providerId: "kiro",
 				resolveKey: value => value,

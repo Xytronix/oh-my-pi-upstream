@@ -15,7 +15,6 @@ import { AUTHENTICATED_SENTINEL, type ProviderDefinition } from "../registry/typ
 import type { SessionAffinity, SessionCredential } from "./affinity";
 import { type CredentialBlocks, providerTypeKey, serviceTierBlockScope } from "./blocks";
 import type { CredentialPool } from "./pool";
-import type { ProviderCooldowns } from "./provider-cooldown";
 import type { ApiKeySelection } from "./rank";
 import type { CredentialSelector, OAuthResolutionResult } from "./select";
 import type {
@@ -162,8 +161,6 @@ export interface KeyCascadeDeps {
 	pool: CredentialPool;
 	overrides: KeyOverrides;
 	selector: CredentialSelector;
-	/** Provider-wide pauses checked before a request credential is handed out. */
-	cooldowns: ProviderCooldowns;
 	blocks: CredentialBlocks;
 	affinity: SessionAffinity;
 	/** LimitsApi.rotate, injected to avoid a cascade↔rotation import cycle. */
@@ -389,7 +386,6 @@ export class KeyCascade implements KeysApi {
 		options?: AuthApiKeyOptions,
 	): Promise<ResolvedApiKey | undefined> {
 		assertProviderEnabled(provider);
-		this.#deps.cooldowns.assertReady(provider);
 		return this.#resolveForRequest(provider, sessionId, options);
 	}
 

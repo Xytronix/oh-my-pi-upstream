@@ -10,7 +10,6 @@ import { CODEX_BASE_URL } from "@oh-my-pi/pi-catalog/wire/codex";
 import { spec } from "./helpers/ucatalog2";
 
 const ANTHROPIC_API = "https://api.anthropic.com";
-const ANTIGRAVITY_URL = "https://daily-cloudcode-pa.googleapis.com";
 const XAI_URL = "https://api.x.ai/v1";
 const CURSOR_URL = "https://api2.cursor.sh";
 
@@ -75,13 +74,10 @@ describe("image-count-budget", () => {
 			90,
 		],
 		["openrouter", "openrouter", "https://openrouter.ai/api/v1", "anthropic/claude-opus-5.5", 90],
-		["google-antigravity", "google-gemini-cli", ANTIGRAVITY_URL, "gemini-3.7-flash", 60],
 		["xai-oauth", "openai-responses", XAI_URL, "grok-4.7", 60],
 		["xai", "openai-responses", XAI_URL, "grok-4.6", 60],
 		["cursor", "cursor-agent", CURSOR_URL, "gpt-5.5", 60],
-		// Claude on Antigravity and Cursor, and Cursor's default route, carry Claude's 20-image many-image limit.
-		["google-antigravity", "google-gemini-cli", ANTIGRAVITY_URL, "claude-sonnet-4-6", 20],
-		["google-antigravity", "google-gemini-cli", ANTIGRAVITY_URL, "claude-opus-5-5", 20],
+		// Claude on Cursor, and Cursor's default route, carry Claude's 20-image many-image limit.
 		["cursor", "cursor-agent", CURSOR_URL, "claude-opus-5-high", 20],
 		["cursor", "cursor-agent", CURSOR_URL, "claude-4.5-sonnet", 20],
 		["cursor", "cursor-agent", CURSOR_URL, "default", 20],

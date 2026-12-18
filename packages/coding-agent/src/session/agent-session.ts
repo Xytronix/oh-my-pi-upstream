@@ -1,4 +1,3 @@
-import { AntigravitySessionRefresh } from "./antigravity-session-refresh";
 import { StartupUsageUnavailableError } from "./turn-recovery";
 import { classifyQueuedCommand } from "../slash-commands/queue-class";
 import type { SlashCommandQueueClass } from "../slash-commands/types";
@@ -791,7 +790,6 @@ import {
 	cfgPrewalkInto,
 	cfgProvidersCacheWarming,
 	cfgProvidersCacheRetention,
-	cfgProvidersAntigravityEndpoint,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
 	cfgSampling,
@@ -1797,8 +1795,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	// Model registry for API key resolution
 	#modelRegistry: ModelRegistry;
-	/** Keeps this session's google-antigravity account fresh as agy does while it runs (`PI_AI_ANTIGRAVITY_REFRESH=session`). */
-	#antigravityRefresh: AntigravitySessionRefresh | undefined;
 	/** Main thread only: spots streaming spawning tool calls so a subagent worker boots ahead of dispatch. */
 	readonly #spawnSignal = isMainThread() ? new SubagentSpawnSignal() : undefined;
 	/** Creation-time permission for switchSession to keep the current model when a target's saved model is unrestorable. */
@@ -4409,11 +4405,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#watchWorkspaceAndPowerSettings();
 		this.#watchSessionSettings();
 		this.#watchModelAvailabilitySettings();
-		this.#antigravityRefresh = new AntigravitySessionRefresh({
-			registry: this.#modelRegistry,
-			sessionId: () => this.sessionId,
-		});
-		this.#antigravityRefresh.selected(this.model?.provider);
 		// Last: makes the session addressable by its instance key (and, on a worker, published to main).
 		registerLocalSession(this);
 	}
@@ -5906,7 +5897,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Emit an event to all listeners */
 	#emit(event: AgentSessionEvent): void {
-		if (event.type === "model_changed") this.#antigravityRefresh?.selected(this.model?.provider);
 		// Listener array is copy-on-write (see `subscribe`), so iterating the
 		// current array is safe against (un)subscribes made by a listener.
 		for (const l of this.#eventListeners) {
@@ -7162,7 +7152,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg);
 				// Broker deployments: report this request's burn so the broker can
 				// attribute token usage per install. No-op with a local auth store.
-				if (assistantMsg.provider === "google-antigravity") this.#antigravityRefresh?.used();
 				this.#modelRegistry.authStorage.usage.observe({
 					provider: assistantMsg.provider,
 					model: assistantMsg.model,
@@ -9506,7 +9495,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	beginDispose(): void {
 		this.#independentMoveWriter.assertWritable();
 		this.#isDisposed = true;
-		this.#antigravityRefresh?.stop();
 		if (this.#ownsSupervisorJobs) this.#supervisorJobs?.dispose();
 		this.#workerRetries?.dispose();
 		this.#unsubscribeSupervisorSettings?.();
@@ -21176,17 +21164,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const authStorage = this.#modelRegistry.authStorage;
 		if (!authStorage.usage.reports) return null;
 		const reports = await authStorage.usage.reports({
-			baseUrlResolver: provider => {
-				if (provider === "google-antigravity") {
-					const mode = cfgProvidersAntigravityEndpoint.get(this.settings);
-					if (mode === "sandbox") {
-						return "https://daily-cloudcode-pa.sandbox.googleapis.com";
-					} else if (mode === "production") {
-						return "https://daily-cloudcode-pa.googleapis.com";
-					}
-				}
-				return this.#modelRegistry.getProviderBaseUrl?.(provider);
-			},
+			baseUrlResolver: provider => this.#modelRegistry.getProviderBaseUrl?.(provider),
 			background,
 			signal,
 		});

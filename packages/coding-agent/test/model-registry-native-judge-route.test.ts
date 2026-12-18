@@ -761,9 +761,9 @@ describe("ModelRegistry native Judge route persistence", () => {
 
 	test("migrates the selected retired-variant override without editing unrelated models", async () => {
 		const modelsPath = path.join(tempDir, "models.json");
-		const provider = "google-antigravity";
-		const modelId = "gemini-3-pro";
-		const retiredId = "gemini-3-pro-high";
+		const provider = "devin";
+		const modelId = "gemini-3-5-flash";
+		const retiredId = "gemini-3-5-flash-high";
 		const overrideMetadata = { name: "Retained variant name", headers: { "X-Variant-Fixture": "variant-value" } };
 		const providerConfig = {
 			api: "openai-completions",

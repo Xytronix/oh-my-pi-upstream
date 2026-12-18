@@ -739,56 +739,6 @@ describe("applyPricingPeerFallback", () => {
 		]);
 	});
 
-	it("prices Gemini ids at Google API peers and Claude ids at Vertex, falling back to Anthropic", () => {
-		const googleCost = { input: 1.5, output: 9, cacheRead: 0.15, cacheWrite: 0 };
-		const previewCost = { input: 2, output: 12, cacheRead: 0.2, cacheWrite: 0 };
-		const vertexCost = { input: 6, output: 30, cacheRead: 0.6, cacheWrite: 7.5 };
-		const anthropicCost = { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 };
-		const models: ModelSpec<Api>[] = [
-			spec("gemini-3.5-flash", "google-generative-ai", "google", { cost: googleCost }),
-			spec("gemini-3.1-pro-preview", "google-generative-ai", "google", { cost: previewCost }),
-			spec("claude-opus-4-6@default", "anthropic-messages", "google-vertex", { cost: vertexCost }),
-			spec("claude-opus-4-6", "anthropic-messages", "anthropic", { cost: anthropicCost }),
-			spec("claude-sonnet-4-6", "anthropic-messages", "anthropic", { cost: anthropicCost }),
-			spec("gemini-3.5-flash", "google-gemini-cli", "google-antigravity"),
-			spec("gemini-3.1-pro", "google-gemini-cli", "google-antigravity"),
-			spec("claude-opus-4-6", "google-gemini-cli", "google-antigravity"),
-			spec("claude-sonnet-4-6", "google-gemini-cli", "google-antigravity"),
-		];
-
-		const result = applyPricingPeerFallback(models);
-
-		expect(result[5]?.cost).toEqual(googleCost);
-		expect(result[6]?.cost).toEqual(previewCost);
-		// Vertex list price wins over Anthropic for aliased Claude ids.
-		expect(result[7]?.cost).toEqual(vertexCost);
-		// Dangling Vertex alias (no google-vertex row) falls back to Anthropic.
-		expect(result[8]?.cost).toEqual(anthropicCost);
-	});
-
-	it("leaves seat ids without a priced peer unpriced and never overwrites billable antigravity cost", () => {
-		const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-		const pricedCost = { input: 0.5, output: 3, cacheRead: 0.05, cacheWrite: 0 };
-		const models: ModelSpec<Api>[] = [
-			spec("gemini-3-flash-preview", "google-generative-ai", "google", { cost: zeroCost }),
-			spec("tab_flash_lite_preview", "google-gemini-cli", "google-antigravity"),
-			spec("gemini-3-flash", "google-gemini-cli", "google-antigravity"),
-			spec("gemini-3.6-flash", "google-gemini-cli", "google-antigravity", { cost: pricedCost }),
-			spec("gemini-3.6-flash", "google-generative-ai", "google", {
-				cost: { input: 9, output: 9, cacheRead: 9, cacheWrite: 9 },
-			}),
-		];
-
-		const result = applyPricingPeerFallback(models);
-
-		// No billable google peer (zero-cost peer is not a pricing source): the
-		// seat row is unpriced, never free.
-		expect(result[1]?.cost).toEqual({ ...zeroCost, unknown: true });
-		expect(result[2]?.cost).toEqual({ ...zeroCost, unknown: true });
-		// Already-billable antigravity rows keep their own pricing.
-		expect(result[3]?.cost).toEqual(pricedCost);
-	});
-
 	it("prices Antigravity CLI rows at the list price of the API serving each model", () => {
 		const neonCost = card(3, 15, 0.15);
 		const opusCost = card(4, 20, 0.2, 5);

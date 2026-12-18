@@ -1997,10 +1997,9 @@ describe("filterAvailableModelsByEnabledPatterns", () => {
 });
 
 describe("effort-tier variant aliases", () => {
-	// Fork: the retired-tier alias table is the google-antigravity variant family.
-	const google = { api: "google-gemini-cli" } as const;
+	const google = { api: "google-generative-ai" } as const;
 	const variantModels = [
-		mk("google-antigravity", "gemini-3.5-flash", {
+		mk("google", "gemini-3.5-flash", {
 			...google,
 			requestModelId: "gemini-3.5-flash-extra-low",
 			...think("google-level", MIN_HIGH, {
@@ -2015,16 +2014,16 @@ describe("effort-tier variant aliases", () => {
 			}),
 		}),
 		// Live legacy model whose id is also a recycled alias of the family: exact matches keep winning.
-		mk("google-antigravity", "gemini-3-flash", { ...google, ...think("google-level", MIN_HIGH) }),
+		mk("google", "gemini-3-flash", { ...google, ...think("google-level", MIN_HIGH) }),
 		// Auto-derived pair target on a provider without a hand table.
 		mk("venice", "kimi-k2", { api: "openai-completions", ...think("budget", MIN_HIGH) }),
 	];
 
 	test.each<[string, Level]>([
 		// Retired tier ids keep their routed effort; the default wire id shared by several levels sets none.
-		["google-antigravity/gemini-3.5-flash-low", Effort.High],
-		["google-antigravity/gemini-3.5-flash-extra-low", undefined],
-		["google-antigravity/gemini-3.5-flash-low:high", Effort.High],
+		["google/gemini-3.5-flash-low", Effort.High],
+		["google/gemini-3.5-flash-extra-low", undefined],
+		["google/gemini-3.5-flash-low:high", Effort.High],
 	])("%s resolves to the collapsed family", (pattern, thinkingLevel) => {
 		expect(parseModelPattern(pattern, variantModels)).toMatchObject({
 			model: { id: "gemini-3.5-flash" },
@@ -2033,14 +2032,8 @@ describe("effort-tier variant aliases", () => {
 		});
 	});
 
-	test("bare retired tier ids resolve through the alias table", () => {
-		const result = parseModelPattern("gemini-3.5-flash-extra-low", variantModels);
-		expect(result.model?.id).toBe("gemini-3.5-flash");
-		expect(result.model?.provider).toBe("google-antigravity");
-	});
-
 	test("live models beat recycled aliases and consumed X-thinking twins resolve via the grammar fallback", () => {
-		expect(parseModelPattern("google-antigravity/gemini-3-flash", variantModels).model?.id).toBe("gemini-3-flash");
+		expect(parseModelPattern("google/gemini-3-flash", variantModels).model?.id).toBe("gemini-3-flash");
 		expect(parseModelPattern("venice/kimi-k2-thinking", variantModels).model?.id).toBe("kimi-k2");
 		expect(parseModelPattern("kimi-k2-thinking", variantModels).model?.id).toBe("kimi-k2");
 	});

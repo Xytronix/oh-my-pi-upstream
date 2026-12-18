@@ -97,11 +97,7 @@ describe("resolveImageTokenization", () => {
 		expect(ruleFor("openai", "gpt-5.4").verified).toBeUndefined();
 	});
 
-	it("distinguishes the measured Antigravity, Devin Gemini and xAI Grok rates from the default rules", () => {
-		// Cloud Code Assist bills every Gemini image 1,089 tokens; Google's own API keeps the documented 1,120.
-		for (const id of ["gemini-2.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash"]) {
-			expect(ruleFor("google-antigravity", id)).toEqual({ regime: "fixed", verified: true, tokens: 1089 });
-		}
+	it("distinguishes the measured Devin Gemini and xAI Grok rates from the default rules", () => {
 		expect(ruleFor("google", "gemini-3.8-flash")).toEqual({ regime: "fixed", tokens: 1120 });
 		for (const id of [
 			"gemini-3-5-flash",
@@ -113,9 +109,6 @@ describe("resolveImageTokenization", () => {
 			expect(ruleFor("devin", id)).toEqual({ regime: "fixed", verified: true, tokens: 1089 });
 		}
 		expect(ruleFor("devin", "gemini-3-6-flash")).toEqual({ regime: "fixed", tokens: 1120 });
-		// Sonnet's standard tier is verified on Antigravity too; Opus 4.6 is not measured.
-		expect(ruleFor("google-antigravity", "claude-sonnet-4-6")).toEqual({ ...STANDARD, verified: true });
-		expect(ruleFor("google-antigravity", "claude-opus-4-6").verified).toBeUndefined();
 		for (const [provider, id] of [
 			["xai-oauth", "grok-4.6"],
 			["xai", "grok-4.20-0309-reasoning"],
@@ -166,7 +159,7 @@ describe("resolveImageTokenization", () => {
 				GPT_PATCH,
 			);
 		}
-		for (const api of ["google-generative-ai", "google-gemini-cli", "google-vertex"]) {
+		for (const api of ["google-generative-ai", "google-vertex"]) {
 			expect(resolveImageTokenization({ api, id: "gemini-2.5-pro" })).toEqual({ regime: "fixed", tokens: 1120 });
 		}
 		for (const api of ["anthropic-messages", "bedrock-converse-stream", "openrouter", "ollama-chat"]) {

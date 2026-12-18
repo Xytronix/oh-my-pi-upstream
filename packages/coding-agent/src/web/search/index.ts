@@ -19,7 +19,6 @@ import { type RoleChainCandidate, resolveModelRoleValue, resolveRoleChain } from
 import { roleCandidatePool } from "../../config/model-roles";
 import { settings, type Settings } from "../../config/settings";
 import {
-	cfgProvidersAntigravityEndpoint,
 	cfgProvidersGatewaySearch,
 	cfgProvidersSearchRerankEnabled,
 	cfgProvidersWebKeyless,
@@ -476,12 +475,6 @@ async function searchChain(
 	});
 
 	// Invariant across candidates; resolve once before walking the role chain.
-	let antigravityEndpointMode: "auto" | "production" | "sandbox" | undefined;
-	try {
-		antigravityEndpointMode = cfgProvidersAntigravityEndpoint.get(activeSettings);
-	} catch {
-		antigravityEndpointMode = undefined;
-	}
 	const timeoutMs = searchTimeoutMs(activeSettings);
 
 	// Only a per-request selector reaches a keyless service once the user turned them off.
@@ -578,7 +571,6 @@ async function searchChain(
 				modelRegistry,
 				explicit: candidate.explicit,
 				sessionId,
-				antigravityEndpointMode,
 			};
 			// An extension may own the request for its provider's models; availability stays the backend's.
 			const extensionSearch = modelRegistry.getProviderWebSearch(model.provider);

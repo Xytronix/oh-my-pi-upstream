@@ -13,8 +13,6 @@ import {
 	isAccountScopedCapText,
 	isDashScopeTokenLimitText,
 	isOpaqueStatusBody,
-	isUnattributedRejection,
-	isUnattributedRejectionText,
 	isUsageLimitStatus,
 	matchesUsageLimitText,
 	parseJsonBody,
@@ -1008,10 +1006,6 @@ export function classify(error: unknown, api?: Api): number {
 		link = typeof link === "object" && "cause" in link ? (link as { cause: unknown }).cause : undefined;
 	}
 
-	// An unattributed Antigravity refusal is neither a usage limit (no sibling
-	// may be exposed to it) nor transient (replaying it re-sends the refused
-	// request on the same account): it surfaces as a plain 429 failure.
-	if (isUnattributedRejection(error)) kinds &= ~(Flag.Transient | Flag.UsageLimit);
 	// An explicit prompt-policy refusal on any link outranks the transport status
 	// and account markers the other links carry.
 	if (promptPolicy) kinds = (kinds | Flag.ContentBlocked) & ~PROMPT_POLICY_OVERRIDDEN_KINDS;
@@ -1343,7 +1337,6 @@ export function classifyMessage(message: {
 		// auto-retry would loop. Strip Transient so the recovery message surfaces immediately.
 		kinds &= ~Flag.Transient;
 	}
-	if (isUnattributedRejectionText(classificationMessage)) kinds &= ~(Flag.Transient | Flag.UsageLimit);
 	if (isPromptPolicyRefusal(classificationMessage)) {
 		kinds = (kinds | Flag.ContentBlocked) & ~PROMPT_POLICY_OVERRIDDEN_KINDS;
 	}

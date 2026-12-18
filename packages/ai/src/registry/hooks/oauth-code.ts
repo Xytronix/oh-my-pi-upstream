@@ -11,7 +11,6 @@ export const OAUTH_CODE_AFTER_EXCHANGE_HOOKS: Record<string, Lazy<AfterExchangeH
 	"gitlab-duo-clear-cache": () => import("../oauth/gitlab-duo").then(m => m.gitLabDuoClearCacheHook),
 	"openai-codex-profile": () => import("../oauth/openai-codex").then(m => m.openAICodexProfileHook),
 	"zai-project-token": () => import("../oauth/zai").then(m => m.zaiProjectTokenHook),
-	"google-antigravity-project": () => import("../oauth/google-antigravity").then(m => m.googleAntigravityProjectHook),
 };
 export const OAUTH_CODE_VALUE_HOOKS: Record<string, Lazy<ValueHook>> = {};
 export const OAUTH_CODE_HEADERS_HOOKS: Record<string, Lazy<HeadersHook>> = {

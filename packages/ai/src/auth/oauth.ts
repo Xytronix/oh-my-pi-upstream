@@ -11,7 +11,6 @@ import type { KeyOverrides } from "./cascade";
 import type { AccountPolicies } from "./policy";
 import type { CredentialPool } from "./pool";
 import type { OAuthRefresher } from "./refresh";
-import type { ProviderCooldowns } from "./provider-cooldown";
 import type { CredentialSelector } from "./select";
 import type {
 	AuthAccountPolicy,
@@ -45,8 +44,6 @@ export interface OAuthAccountsDeps {
 	overrides: KeyOverrides;
 	policies: AccountPolicies;
 	selector: CredentialSelector;
-	/** Provider-wide pauses checked before a request credential is handed out. */
-	cooldowns: ProviderCooldowns;
 	affinity: SessionAffinity;
 	refresher: OAuthRefresher;
 }
@@ -199,7 +196,6 @@ export class OAuthAccounts implements OAuthApi {
 		) {
 			return undefined;
 		}
-		this.#deps.cooldowns.assertReady(provider);
 		const resolved = await this.#deps.selector.resolveOAuth(provider, sessionId, options);
 		if (!resolved) return undefined;
 		const { credential, credentialId } = resolved;
@@ -209,7 +205,6 @@ export class OAuthAccounts implements OAuthApi {
 			accountId: credential.accountId,
 			email: credential.email,
 			projectId: credential.projectId,
-			userTier: credential.userTier,
 			enterpriseUrl: credential.enterpriseUrl,
 			apiEndpoint: credential.apiEndpoint,
 			orgId: credential.orgId,
@@ -275,7 +270,6 @@ export class OAuthAccounts implements OAuthApi {
 					accountId: selection.credential.accountId,
 					email: selection.credential.email,
 					projectId: selection.credential.projectId,
-					userTier: selection.credential.userTier,
 					enterpriseUrl: selection.credential.enterpriseUrl,
 					orgId: selection.credential.orgId,
 					orgName: selection.credential.orgName,
@@ -291,7 +285,6 @@ export class OAuthAccounts implements OAuthApi {
 				accountId: credential.accountId,
 				email: credential.email,
 				projectId: credential.projectId,
-				userTier: credential.userTier,
 				enterpriseUrl: credential.enterpriseUrl,
 				orgId: credential.orgId,
 				orgName: credential.orgName,
@@ -305,7 +298,6 @@ export class OAuthAccounts implements OAuthApi {
 				accountId: selection.credential.accountId,
 				email: selection.credential.email,
 				projectId: selection.credential.projectId,
-				userTier: selection.credential.userTier,
 				enterpriseUrl: selection.credential.enterpriseUrl,
 				orgId: selection.credential.orgId,
 				orgName: selection.credential.orgName,
@@ -341,7 +333,6 @@ export class OAuthAccounts implements OAuthApi {
 				accountId: selection.credential.accountId,
 				email: selection.credential.email,
 				projectId: selection.credential.projectId,
-				userTier: selection.credential.userTier,
 				enterpriseUrl: selection.credential.enterpriseUrl,
 				orgId: selection.credential.orgId,
 				orgName: selection.credential.orgName,
@@ -392,7 +383,6 @@ export class OAuthAccounts implements OAuthApi {
 		if (!isOAuthOnlyProvider(provider) && this.#deps.overrides.has(provider)) {
 			return undefined;
 		}
-		if (options?.respectCooldown) this.#deps.cooldowns.assertReady(provider);
 		const selection = this.#getStoredOAuthSelections(provider).find(
 			candidate => candidate.credentialId === credentialId,
 		);

@@ -260,7 +260,7 @@ describe("stats scheduled response costs", () => {
 		const dated = {
 			...codexModel,
 			id: "dated-card-model",
-			provider: "google-antigravity",
+			provider: "google",
 			cost: {
 				input: 2,
 				output: 10,
@@ -280,7 +280,7 @@ describe("stats scheduled response costs", () => {
 		const lookup = spyOn(catalogModels, "getBundledModel").mockReturnValue(dated);
 		try {
 			const database = await initDb();
-			const fields = { provider: dated.provider, model: dated.id, api: "google-gemini-cli" };
+			const fields = { provider: dated.provider, model: dated.id, api: "google-generative-ai" };
 			insertMessageStats([
 				row("intro", { ...fields, timestamp: switchAt - 1 }, MILLION_INPUT),
 				row("list", { ...fields, timestamp: switchAt }, MILLION_INPUT),

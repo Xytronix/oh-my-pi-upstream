@@ -20,7 +20,6 @@ import {
 	serviceTierBlockScope,
 } from "./blocks";
 import type { CredentialBlocks } from "./blocks";
-import type { ProviderCooldowns } from "./provider-cooldown";
 import type { KeyOverrides } from "./cascade";
 import type { SessionAffinity } from "./affinity";
 import type { CredentialPool } from "./pool";
@@ -48,8 +47,8 @@ import {
 
 /**
  * Longest sibling block {@link RateLimits.rotate} sleeps out instead of giving
- * up. Covers Cloud Code Assist capacity 429s ("Resets in 0s", sub-second
- * `retryDelay`) that briefly block every healthy account; longer blocks stay
+ * up. Covers capacity 429s ("Resets in 0s", sub-second `retryDelay`) that
+ * briefly block every healthy account; longer blocks stay
  * with the caller's own backoff layer.
  */
 const SIBLING_UNBLOCK_WAIT_MAX_MS = 5_000;
@@ -76,7 +75,6 @@ export interface RateLimitsDeps {
 	affinity: SessionAffinity;
 	usage: UsageService;
 	strategies: RankingStrategyResolver;
-	cooldowns: ProviderCooldowns;
 }
 
 /** Usage-limit marking, credential rotation after failures, and bearer-matched invalidation. */
@@ -603,13 +601,6 @@ export class RateLimits implements LimitsApi {
 		if (AIError.isPromptPolicyRefusalError(error)) return { switched: false };
 		// A provider-controlled model id must match the provider and request before any mutation.
 		if (AIError.isMismatchedModelEntitlementDenial(error, provider, options?.modelId)) return { switched: false };
-		// An unattributed Antigravity refusal is not a quota on this account; blocking
-		// it or rotating to a sibling would only expose the next account to the
-		// refusal. Pause the whole provider instead, so no account sends more.
-		if (AIError.isUnattributedRejection(error)) {
-			this.#deps.cooldowns.trip(provider, message ?? AIError.UNATTRIBUTED_REJECTION_PREFIX);
-			return { switched: false };
-		}
 		const modelPolicy = AIError.isModelEntitlementDenial(error, provider, options?.modelId);
 		const accountPolicy = modelPolicy || AIError.isAccountPolicyError(error);
 		if (!accountPolicy && (AIError.isUsageLimit(error) || isUsageLimitOutcome(status, message))) {

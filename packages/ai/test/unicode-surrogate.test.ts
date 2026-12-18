@@ -5,10 +5,9 @@ import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { e2eApiKey, resolveApiKey } from "./oauth";
 
-const [anthropicOAuth, copilotOAuth, antigravityOAuth, codexOAuth] = await Promise.all([
+const [anthropicOAuth, copilotOAuth, codexOAuth] = await Promise.all([
 	resolveApiKey("anthropic"),
 	resolveApiKey("github-copilot"),
-	resolveApiKey("google-antigravity"),
 	resolveApiKey("openai-codex"),
 ]);
 
@@ -67,9 +66,6 @@ const providers = [
 	["cerebras", "gpt-oss-120b", e2eApiKey("CEREBRAS_API_KEY")],
 	["zai", "glm-4.5-air", e2eApiKey("ZAI_API_KEY")],
 	["mistral", "devstral-medium-latest", e2eApiKey("MISTRAL_API_KEY")],
-	["google-antigravity", "gemini-3.8-flash", antigravityOAuth, " (OAuth)"],
-	["google-antigravity", "claude-sonnet-4-5", antigravityOAuth, " (OAuth)"],
-	["google-antigravity", "gpt-oss-120b-medium", antigravityOAuth, " (OAuth)"],
 	["openai-codex", "gpt-5.2-codex", codexOAuth, " (OAuth)"],
 ] as const;
 

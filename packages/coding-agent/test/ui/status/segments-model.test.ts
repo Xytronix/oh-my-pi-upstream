@@ -107,10 +107,10 @@ describe("status line model segment", () => {
 	});
 });
 
-const antigravityGateway: StatusFacts = {
+const googleGateway: StatusFacts = {
 	...corpusStatusFacts(),
 	model: {
-		id: "team-gateway/google-antigravity/gemini-3.7-flash",
+		id: "team-gateway/google/gemini-3.7-flash",
 		name: "Gemini 3.7 Flash",
 		provider: "bifrost",
 		thinking: false,
@@ -131,14 +131,14 @@ const opusHigh: StatusFacts = {
 
 describe("status line model segment gateway display", () => {
 	it("shows the raw model id under display id", () => {
-		expect(segmentText(antigravityGateway, { model: { display: "id", showProvider: true } })).toBe(
-			"bifrost/team-gateway/google-antigravity/gemini-3.7-flash",
+		expect(segmentText(googleGateway, { model: { display: "id", showProvider: true } })).toBe(
+			"bifrost/team-gateway/google/gemini-3.7-flash",
 		);
 	});
 
 	it("shows the id and the name under display full", () => {
-		expect(segmentText(antigravityGateway, { model: { display: "full", showProvider: true } })).toBe(
-			"bifrost/team-gateway/google-antigravity/gemini-3.7-flash (Gemini 3.7 Flash)",
+		expect(segmentText(googleGateway, { model: { display: "full", showProvider: true } })).toBe(
+			"bifrost/team-gateway/google/gemini-3.7-flash (Gemini 3.7 Flash)",
 		);
 	});
 });

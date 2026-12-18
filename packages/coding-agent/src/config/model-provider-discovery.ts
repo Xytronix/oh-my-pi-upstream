@@ -9,7 +9,7 @@ import type { AuthStorage, OAuthCredential } from "../session/auth-storage";
  * Built-in providers whose discovery requires provider-specific credentials
  * or account expansion and therefore cannot use the standard descriptor path.
  */
-export const SPECIAL_MODEL_MANAGER_PROVIDER_IDS: readonly string[] = ["google-antigravity", "kiro", "openai-codex"];
+export const SPECIAL_MODEL_MANAGER_PROVIDER_IDS: readonly string[] = ["kiro", "openai-codex"];
 
 const STARTUP_MODEL_CACHE_PROVIDER_IDS_RECORD: Record<string, true> = Object.create(null);
 for (const providerId of [
@@ -99,22 +99,6 @@ export interface ProviderDiscoveryState {
 	models: string[];
 	error?: string;
 }
-export function extractGoogleOAuthToken(value: string | undefined): string | undefined {
-	if (!isAuthenticated(value)) return undefined;
-	try {
-		const parsed = JSON.parse(value) as { token?: unknown };
-		if (Object.hasOwn(parsed, "token")) {
-			if (typeof parsed.token !== "string") {
-				return undefined;
-			}
-			const token = parsed.token.trim();
-			return token.length > 0 ? token : undefined;
-		}
-	} catch {
-		// OAuth values for Google providers are expected to be JSON, but custom setups may already provide raw token.
-	}
-	return value;
-}
 
 export function getOAuthCredentialsForProvider(authStorage: AuthStorage, provider: string): OAuthCredential[] {
 	const providerEntry = authStorage.credentials.all()[provider];
@@ -136,7 +120,7 @@ export interface OAuthDiscoveryAccounts {
 
 /**
  * Resolve every stored OAuth account of an account-scoped discovery provider
- * (Codex `/models`, Antigravity `fetchAvailableModels`, Kiro
+ * (Codex `/models`, Kiro
  * `ListAvailableModels`), refreshing each credential exactly once. Discovery
  * must fetch per account and union the results; resolving a single access
  * token hid models available only through a sibling account (#6265, #14924).
@@ -146,11 +130,9 @@ export interface OAuthDiscoveryAccounts {
  * env credential).
  * A provider whose auth rule says `refresh { on-use-only #true }` refreshes
  * nothing here, nor in the discovery preflight: stored accounts whose token
- * needs a refresh are left out (google-antigravity under
- * `PI_AI_ANTIGRAVITY_REFRESH=always` has no such rule). The result is then
+ * needs a refresh are left out. The result is then
  * `partial`, so the union adds models without pruning and is cached
  * non-authoritative (short retry) instead of standing for the whole catalog.
- * retry) instead of standing for the whole catalog.
  *
  * Returns `null` when any stored account fails to resolve (e.g. a transient
  * refresh failure): these managers are authoritative, so unioning only the
