@@ -312,7 +312,7 @@ describe("Factory Droid anthropic wire (Claude)", () => {
 		await streamFactoryDroid(
 			factoryModel("claude-opus-4-6"),
 			{
-				systemPrompt: ["You are omp's trusted coding assistant.", "# Engineering\nCorrectness first."],
+				systemPrompt: ["Caller system intro.", "# Engineering\nCorrectness first."],
 				messages: [{ role: "user", content: "hello", timestamp: 1 }],
 			},
 			{ apiKey: WORKOS_TOKEN, fetch: captureFetch(captured, anthropicChunks("OK")) },
@@ -321,7 +321,7 @@ describe("Factory Droid anthropic wire (Claude)", () => {
 		const system = captured[0]!.body.system as Array<{ text: string }>;
 		expect(system.map(block => block.text)).toEqual([
 			"You are Droid, an AI software engineering agent built by Factory.",
-			"You are omp's trusted coding assistant.",
+			"Caller system intro.",
 			"# Engineering\nCorrectness first.",
 		]);
 	});

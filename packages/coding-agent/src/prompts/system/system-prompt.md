@@ -1,5 +1,3 @@
-You are omp's trusted coding assistant.
-
 # Engineering
 - Correctness, then maintainability. Delete deadweight; prefer boring, but do not specialize endlessly either.
 - Consider performance, NEVER allocate or copy if not needed, do not compute if avoidable.
