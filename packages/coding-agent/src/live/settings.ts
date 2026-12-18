@@ -32,7 +32,37 @@ export const cfgLiveModel = register({
 		group: "Services",
 		label: "Live Model",
 		description:
-			"Realtime voice model for /live when the live role in /models is unassigned (the role takes precedence): openai-codex/live (Codex sign-in), xai-grok-build/grok-voice-latest, openai/gpt-realtime, opera-neon/opera-live (Opera voice through the local opera-shim), or a gateway provider/model such as bifrost/xai/grok-voice-latest",
+			"Realtime voice model for /live when the live role in /models is unassigned (the role takes precedence): openai-codex/live (GPT-Live on Codex or Stencil Cloud, per live.provider), xai-grok-build/grok-voice-latest, openai/gpt-realtime, opera-neon/opera-live (Opera voice through the local opera-shim), or a gateway provider/model such as bifrost/xai/grok-voice-latest",
+	},
+});
+
+/** Values of `live.provider`: which service runs live calls when `live.endpoint` is unset. */
+export const LIVE_PROVIDER_CHOICES = ["auto", "codex", "stencil"] as const;
+export type LiveProviderChoice = (typeof LIVE_PROVIDER_CHOICES)[number];
+
+export const cfgLiveProvider = register({
+	id: "live.provider",
+	type: "enum",
+	values: LIVE_PROVIDER_CHOICES,
+	default: "auto",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Provider",
+		description: "Service that runs live voice calls; live.endpoint overrides it",
+		options: [
+			{
+				value: "auto",
+				label: "Auto",
+				description: "Codex with an OpenAI Codex login, else Stencil Cloud with a Stencil account",
+			},
+			{ value: "codex", label: "Codex", description: "GPT-Live through your OpenAI Codex (ChatGPT) login" },
+			{
+				value: "stencil",
+				label: "Stencil Cloud",
+				description: "GPT-Live through Stencil Cloud, billed to your omp pass",
+			},
+		],
 	},
 });
 
@@ -45,7 +75,7 @@ export const cfgLiveVoice = register({
 		group: "Services",
 		label: "Live Voice",
 		description:
-			"Voice of realtime voice sessions, by id or name; empty uses the voice selected in your ChatGPT account. A custom live endpoint may take other names (set in config)",
+			"Voice of realtime voice sessions, by id or name; empty uses the voice selected in your ChatGPT account (Stencil Cloud: marin). Stencil Cloud and a custom live endpoint take other names (set in config)",
 		options: LIVE_VOICE_OPTIONS,
 	},
 });
@@ -163,7 +193,7 @@ export const cfgLiveEndpoint = register({
 		group: "Services",
 		label: "Live Endpoint",
 		description:
-			"Base URL of an OpenAI Realtime WebRTC-compatible server (e.g. http://127.0.0.1:8080/v1) used for live voice instead of Codex; empty uses Codex",
+			"Base URL of an OpenAI Realtime WebRTC-compatible server (e.g. http://127.0.0.1:8080/v1) used for live voice instead of Codex or Stencil Cloud; empty uses live.provider",
 	},
 });
 

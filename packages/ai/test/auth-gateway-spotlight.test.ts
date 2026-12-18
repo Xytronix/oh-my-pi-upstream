@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { type AuthGatewayClient, hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
 import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
 import { stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
-import { type Gateway, GW_HEADERS, startGateway } from "./helpers/tai7";
+import { type Gateway, type GatewayOptions, GW_HEADERS, startGateway } from "./helpers/tai7";
 
 const REQUEST = {
 	model: "whiskers-latest",
@@ -21,7 +21,7 @@ const client = (models?: string[]): AuthGatewayClient => ({
 	...(models && { models }),
 });
 
-describe("auth-gateway POST /v1/spotlight", () => {
+describe("auth-gateway /v1/spotlight", () => {
 	let gw: Gateway | undefined;
 	let previousCloudKey: string | undefined;
 	beforeEach(() => {
@@ -34,7 +34,7 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		if (previousCloudKey === undefined) delete Bun.env.STENCIL_CLOUD_API_KEY;
 		else Bun.env.STENCIL_CLOUD_API_KEY = previousCloudKey;
 	});
-	const boot = async (options: Parameters<typeof startGateway>[0] = {}) => {
+	const boot = async (options: GatewayOptions = {}) => {
 		gw = await startGateway({
 			keys: { stencil: "private-gateway-key" },
 			upstream: () =>
@@ -61,6 +61,31 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		expect(harness.calls).toHaveLength(1);
 		expect(harness.calls[0]).toMatchObject({ url: stencilCloudUrl("/v1/spotlight"), method: "POST", json: REQUEST });
 		expect(harness.calls[0]?.auth).toBe("Bearer cloud-key");
+	});
+
+	it("checks access under the Spotlight Cloud credential without forwarding a ranking body", async () => {
+		const harness = await boot({ upstream: () => new Response(null, { status: 204 }) });
+		const response = await harness.get("/v1/spotlight");
+
+		expect(response.status).toBe(204);
+		expect(await response.text()).toBe("");
+		expect(response.headers.get("cache-control")).toBe("no-store");
+		expect(harness.calls).toHaveLength(1);
+		const [call] = harness.calls;
+		expect(call).toMatchObject({
+			url: stencilCloudUrl("/v1/spotlight"),
+			method: "GET",
+			auth: "Bearer cloud-key",
+		});
+		expect(call.init?.body).toBeUndefined();
+	});
+
+	it("does not check Cloud access for a client scoped away from the stencil provider", async () => {
+		const harness = await boot({ clients: [client(["mock/granted"])] });
+		const response = await harness.get("/v1/spotlight", { Authorization: `Bearer ${CLIENT_TOKEN}` });
+		expect(response.status).toBe(403);
+		expect(await response.json()).toMatchObject({ error: "forbidden" });
+		expect(harness.calls).toHaveLength(0);
 	});
 
 	it("names the client and session behind the gateway to Cloud, else the gateway itself", async () => {

@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { formatMCPProgress, MCP_TOOL_NAME_PREFIX, type MCPToolDetails } from "../tools/details/mcp";
 import type { MCPProgress } from "../tools/mcp-progress";
+import { nameParts, sanitizeMCPToolNamePart } from "./tool-names";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
 import { normalizeSchemaForMCP } from "@oh-my-pi/pi-ai/utils/schema";
@@ -620,29 +621,6 @@ async function reconnectWithAbort(
 const MAX_MCP_TOOL_NAME_LENGTH = 64;
 
 /**
- * Create a unique tool name for an MCP tool.
- *
- * Format: `mcp__{server}__{tool}` — the double-underscore Codex convention
- * (fork: Codex-style names for OMP; matches the bifrost gateway's
- * Codex/OMP dedup branch). Case is preserved; hyphens become `_` because
- * distribution models emit underscored names and the gateway normalizes the
- * same way — hyphenated names caused toolNotFound-class misses. Only
- * `[A-Za-z0-9]` survives; everything else becomes `_`. If the tool
- * name already starts with the server name (e.g., server "puppeteer" with tool
- * "puppeteer_screenshot"), strips the redundant prefix to produce
- * "mcp__puppeteer__screenshot" instead of "mcp__puppeteer__puppeteer_screenshot".
- * Flattening can collide distinct origins (foo-bar vs foo_bar);
- * `deduplicateMCPToolsByName` picks a deterministic winner and warns.
- */
-function sanitizeMCPToolNamePart(value: string, fallback: string, legacy: boolean): string {
-	const sanitized = (legacy ? value.toLowerCase() : value)
-		.replace(legacy ? /[^a-z_]+/g : /[^A-Za-z0-9]+/g, "_")
-		.replace(/_+/g, "_")
-		.replace(/^_+|_+$/g, "");
-	return sanitized.length > 0 ? sanitized : fallback;
-}
-
-/**
  * Shared mint pipeline. `legacy` selects the historical variant: the current
  * mint is the fork's Codex-style `mcp__<server>__<tool>` (case-preserving,
  * digit-keeping), while the legacy variant reproduces the name minted before
@@ -655,23 +633,6 @@ function mintMCPToolName(serverName: string, toolName: string, legacy: boolean):
 	const parts = nameParts(serverName, toolName, legacy);
 	const separator = legacy ? "_" : "__";
 	return capMCPToolName(`${MCP_TOOL_NAME_PREFIX}${parts.server}${separator}${parts.tool}`);
-}
-
-function nameParts(serverName: string, toolName: string, legacy: boolean): { server: string; tool: string } {
-	const server = sanitizeMCPToolNamePart(serverName, "server", legacy);
-	const tool = sanitizeMCPToolNamePart(toolName, "tool", legacy);
-	// Strip redundant server name prefix from tool name if present
-	const prefix = `${server}_`;
-	return { server, tool: tool.startsWith(prefix) ? tool.slice(prefix.length) : tool };
-}
-
-/**
- * Sanitized server and tool halves of {@link createMCPToolName}, before the
- * length cap: `mcp__<server>__<tool>`. Eval namespaces (`mcp/eval-namespaces.ts`)
- * present them as `<server>.<tool>(…)`.
- */
-export function mcpToolNameParts(serverName: string, toolName: string): { server: string; tool: string } {
-	return nameParts(serverName, toolName, false);
 }
 
 /**
@@ -694,6 +655,21 @@ function capMCPToolName(name: string): string {
 	return `${name.slice(0, MAX_MCP_TOOL_NAME_LENGTH - hash.length - 1)}-${hash}`;
 }
 
+/**
+ * Create a unique tool name for an MCP tool.
+ *
+ * Format: `mcp__{server}__{tool}` — the double-underscore Codex convention
+ * (fork: Codex-style names for OMP; matches the bifrost gateway's
+ * Codex/OMP dedup branch). Case is preserved; hyphens become `_` because
+ * distribution models emit underscored names and the gateway normalizes the
+ * same way — hyphenated names caused toolNotFound-class misses. Only
+ * `[A-Za-z0-9]` survives; everything else becomes `_`. If the tool
+ * name already starts with the server name (e.g., server "puppeteer" with tool
+ * "puppeteer_screenshot"), strips the redundant prefix to produce
+ * "mcp__puppeteer__screenshot" instead of "mcp__puppeteer__puppeteer_screenshot".
+ * Flattening can collide distinct origins (foo-bar vs foo_bar);
+ * `deduplicateMCPToolsByName` picks a deterministic winner and warns.
+ */
 export function createMCPToolName(serverName: string, toolName: string): string {
 	return mintMCPToolName(serverName, toolName, false);
 }

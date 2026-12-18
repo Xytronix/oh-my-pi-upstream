@@ -93,8 +93,8 @@ export function noCredentialNotice(ranker: SpotlightRanker): string {
 }
 
 /**
- * The warning a session shows when Stencil Cloud refuses the account Spotlight access (`waitlisted`/`forbidden`):
- * under `auto` the judge role ranks in Spotlight's place, under `spotlight` the unranked fallback rules cut.
+ * The warning a session shows when Stencil Cloud refuses the account Spotlight (403 `waitlisted`/`forbidden`, or a
+ * 402): under `auto` the judge role ranks in Spotlight's place, under `spotlight` the unranked fallback rules cut.
  */
 export function accessDeniedNotice(reason: string, ranker: SpotlightRanker): string {
 	const instead =
@@ -246,8 +246,7 @@ export class SpotlightExperiment implements SpotlightSession {
 }
 
 /**
- * Starts the experiment for a session when `spotlight.experiment.enabled`: journals the `spotlight:session` entry
- * and wakes Spotlight, which ranks both shaping and `find`.
+ * Starts the experiment for a session when `spotlight.experiment.enabled` and journals the `spotlight:session` entry.
  */
 export function startSpotlightExperiment(
 	settings: Settings,
@@ -271,8 +270,6 @@ export function startSpotlightExperiment(
 		ranker,
 	});
 	experiment.log(SPOTLIGHT_ENTRY.session, { ...experiment.sessionEntry() });
-	// A judge-based session asks nothing of the network until its first ranking, and needs no warm-up.
-	client?.warm();
 	return experiment;
 }
 

@@ -103,6 +103,7 @@ import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
 import { withResolvedHeaders } from "./utils/model-headers";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
+import { withDefusedToolMarkup } from "./utils/tool-markup-defuse";
 import { withGatewayRequestJournal, withTransportFetch } from "./utils/transport-fetch";
 
 function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
@@ -117,10 +118,16 @@ function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 /**
  * Apply live leaked-thinking healing unless the request reaches the model's official endpoint
  * ({@link reachesOfficialEndpoint}): official Anthropic / OpenAI / Codex endpoints return structured
- * thinking blocks and never leak reasoning idioms into the visible text channel.
+ * thinking blocks and never leak reasoning idioms into the visible text channel. `context` is the
+ * request the provider is sent, its reasoning tags defused by {@link withDefusedToolMarkup} on the same
+ * condition; one the model still writes next to a line of that request is a quote, and stays text.
  */
-function healLeakedThinking(model: Model<Api>, inner: AssistantMessageEventStream): AssistantMessageEventStream {
-	return reachesOfficialEndpoint(model) ? inner : wrapLeakedThinkingStream(inner);
+function healLeakedThinking(
+	model: Model<Api>,
+	context: Context,
+	inner: AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	return reachesOfficialEndpoint(model) ? inner : wrapLeakedThinkingStream(inner, { context });
 }
 
 /**
@@ -355,6 +362,7 @@ function withProviderInFlightLimit<
 	},
 >(
 	model: Model<Api>,
+	context: Context,
 	options: TOptions | undefined,
 	dispatch: (limited: boolean) => AssistantMessageEventStream,
 	planCapExempt = false,
@@ -373,7 +381,7 @@ function withProviderInFlightLimit<
 	const limit = resolveProviderInFlightLimit(model.provider, policy?.maxInFlight, options);
 	if (limit === undefined) {
 		options?.beforeDispatch?.();
-		return healLeakedThinking(model, dispatch(false));
+		return healLeakedThinking(model, context, dispatch(false));
 	}
 	const sharedScope =
 		policy?.maxInFlight !== undefined
@@ -393,7 +401,7 @@ function withProviderInFlightLimit<
 				throw options.signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch");
 			}
 			options?.beforeDispatch?.();
-			const inner = healLeakedThinking(model, dispatch(true));
+			const inner = healLeakedThinking(model, context, dispatch(true));
 			let terminalEvent: AssistantMessageEvent | undefined;
 			for await (const event of inner) {
 				if (event.type === "done" || event.type === "error") {
@@ -557,15 +565,29 @@ function streamUnguarded<TApi extends Api>(
 			streamUnguarded(resolvedModel, context, options),
 		);
 	}
+	// Cursor's tool calls and results travel through exec handlers, outside the request: there
+	// is no wire copy to defuse or reply to restore.
+	if (model.api === "cursor-agent") return streamWire(model, context, options);
+	return withDefusedToolMarkup(model, context, wire => streamWire(model, wire, options));
+}
+
+/** {@link streamUnguarded} once the request is in its wire form: markup defused, headers resolved. */
+function streamWire<TApi extends Api>(
+	model: Model<TApi>,
+	context: Context,
+	options: OptionsForApi<TApi> | undefined,
+): AssistantMessageEventStream {
 	if (!model.requiresGlyphTokenization) {
-		return withProviderInFlightLimit(model, options, limited => streamDispatch(model, context, options, limited));
+		return withProviderInFlightLimit(model, context, options, limited =>
+			streamDispatch(model, context, options, limited),
+		);
 	}
 	const codec = applyGlyphCodec(context);
 	const execHandlers = options?.execHandlers;
 	const wireOptions: OptionsForApi<TApi> | undefined =
 		execHandlers === undefined ? options : { ...options, execHandlers: codec.wrapCursorExecHandlers(execHandlers) };
 	return codec.wrap(
-		withProviderInFlightLimit(model, wireOptions, limited =>
+		withProviderInFlightLimit(model, codec.context, wireOptions, limited =>
 			streamDispatch(model, codec.context, wireOptions, limited),
 		),
 	);
@@ -1184,6 +1206,17 @@ function streamSimpleDispatch<TApi extends Api>(
 	context: Context,
 	requestOptions: SimpleStreamOptions,
 ): AssistantMessageEventStream {
+	// Cursor's tool calls and results travel outside the request (see `streamUnguarded`).
+	if (model.api === "cursor-agent") return streamSimpleRoute(model, context, requestOptions);
+	// Some routes below heal reasoning without passing through `streamUnguarded`.
+	return withDefusedToolMarkup(model, context, wire => streamSimpleRoute(model, wire, requestOptions));
+}
+
+function streamSimpleRoute<TApi extends Api>(
+	model: Model<TApi>,
+	context: Context,
+	requestOptions: SimpleStreamOptions,
+): AssistantMessageEventStream {
 	// Pi-native transport short-circuits the per-provider dispatch entirely:
 	// the gateway resolves provider + credential server-side, so we don't
 	// need an `apiKey` from `getEnvApiKey` here — `options.apiKey` carries
@@ -1193,6 +1226,7 @@ function streamSimpleDispatch<TApi extends Api>(
 	if (model.transport === "pi-native") {
 		return withProviderInFlightLimit(
 			model,
+			context,
 			requestOptions,
 			() => {
 				const nativeOptions =
@@ -1230,7 +1264,7 @@ function streamSimpleDispatch<TApi extends Api>(
 	// Check custom API registry (extension-provided APIs)
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
-		return withProviderInFlightLimit(model, requestOptions, limited =>
+		return withProviderInFlightLimit(model, context, requestOptions, limited =>
 			customApiProvider.streamSimple(model, context, { ...requestOptions, waitForTerminalDrain: limited }),
 		);
 	}
@@ -1262,7 +1296,7 @@ function streamSimpleDispatch<TApi extends Api>(
 
 	// GitLab Duo - wraps Anthropic/OpenAI behind GitLab AI Gateway direct access tokens
 	if (model.provider === "gitlab-duo") {
-		return withProviderInFlightLimit(model, requestOptions, limited =>
+		return withProviderInFlightLimit(model, context, requestOptions, limited =>
 			streamGitLabDuo(model, context, {
 				...requestOptions,
 				apiKey,
@@ -1277,6 +1311,7 @@ function streamSimpleDispatch<TApi extends Api>(
 		requestOptions.beforeDispatch?.();
 		return healLeakedThinking(
 			model,
+			context,
 			streamGitLabDuoWorkflow(model as Model<"gitlab-duo-agent">, context, {
 				...requestOptions,
 				apiKey,
@@ -1293,7 +1328,7 @@ function streamSimpleDispatch<TApi extends Api>(
 		// thinking, so clamp disabled requests to the lowest supported effort
 		// (mirrors the mapOptionsForApi path every other provider takes).
 		const kimiOptions = normalizeMandatoryReasoningOptions(model, requestOptions);
-		return withProviderInFlightLimit(model, kimiOptions, limited =>
+		return withProviderInFlightLimit(model, context, kimiOptions, limited =>
 			streamKimi(model as Model<"openai-completions">, context, {
 				...kimiOptions,
 				apiKey,
@@ -1306,7 +1341,7 @@ function streamSimpleDispatch<TApi extends Api>(
 	// Synthetic - route to dedicated handler that wraps OpenAI or Anthropic API
 	if (model.provider === "synthetic") {
 		// Pass raw SimpleStreamOptions - streamSynthetic handles mapping internally.
-		return withProviderInFlightLimit(model, requestOptions, limited =>
+		return withProviderInFlightLimit(model, context, requestOptions, limited =>
 			streamSynthetic(model as Model<"openai-completions">, context, {
 				...requestOptions,
 				apiKey,
@@ -1652,6 +1687,7 @@ function mapOptionsForApi<TApi extends Api>(
 		anthropicPrefixMismatchBehavior: options?.anthropicPrefixMismatchBehavior,
 		omitDemotedReasoning: options?.omitDemotedReasoning,
 		dumpRefusals: options?.dumpRefusals,
+		textToolCalls: options?.textToolCalls,
 		anthropicCompaction: options?.anthropicCompaction,
 		anthropicSlowMode: options?.anthropicSlowMode,
 		anthropicCacheKeepalive: options?.anthropicCacheKeepalive,
