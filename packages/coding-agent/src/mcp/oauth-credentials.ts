@@ -273,7 +273,7 @@ export async function refreshStoredManagedMcpOAuthCredential(
 				authorizationUrl: material && "authorizationUrl" in material ? material.authorizationUrl : undefined,
 			};
 		},
-		isDefinitiveFailure: error => isDefinitiveOAuthFailure(error instanceof Error ? error.message : String(error)),
+		isDefinitiveFailure: error => isDefinitiveOAuthFailure(error),
 		disabledCause: error =>
 			`${MCP_OAUTH_REFRESH_REJECTED_CAUSE}${error instanceof Error ? error.message : String(error)}`,
 		keepCredentialOnRefreshFailure: opts.keepCredentialOnRefreshFailure ?? true,

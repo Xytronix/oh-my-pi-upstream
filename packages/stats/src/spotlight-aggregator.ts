@@ -9,7 +9,10 @@
  * - a compaction is a request whose prompt (input + cache read + cache write) is under 60% of the previous one's;
  * - a rerun is a bash command equal to, extending (pipe, redirect, `&&`), or ≥ 60% token-similar to a recent one;
  *   for any other tool but `read`, a call of the same tool whose argument tokens (`argumentTokens`) are ≥ 60%
- *   similar.
+ *   similar;
+ * - an extra turn costs what it added to the bill: the cache writes the next request reads back are priced at the
+ *   turn's own cache-read rate, since that request would have written them had the turn not run; writes nothing reads
+ *   back keep their full price, and a turn that read no cache keeps its whole cost (see {@link Request.turnUsd}).
  */
 
 import type { Database, Statement } from "bun:sqlite";
@@ -138,6 +141,7 @@ interface ResultRow {
 	sp_failure_causes: string | null;
 	sp_ms: number | null;
 	sp_cost: number | null;
+	sp_reranked: number;
 	shape_ms: number | null;
 	plain_chars: number | null;
 	plain_tokens: number | null;
@@ -197,7 +201,9 @@ export interface Result {
 	 * shown.
 	 */
 	widerThanPlain: boolean;
-	/** Some Spotlight call failed: the no-score fallback rules shaped it. */
+	/**
+	 * No ranker answered: a Spotlight call failed and no fallback reranked the call, so the no-score rules shaped it.
+	 */
 	failed: boolean;
 	/** Per-line heat (`0`–`9`, else unscored) and kept runs (1-based positions) of the original; see the trace. */
 	heat: string;
@@ -270,7 +276,15 @@ export interface Request {
 	/** Model time of the request (ms). */
 	durationMs: number;
 	context: number;
+	/** Provider cost of the request. */
 	costTotal: number;
+	cacheReadTokens: number;
+	cacheWriteTokens: number;
+	/**
+	 * What the request added to the bill, as an extra turn: its cost with the cache writes the next request reads back
+	 * priced at its own cache-read rate (see {@link extraTurnUsd}).
+	 */
+	turnUsd: number;
 	compacted: boolean;
 	readRate: number;
 	writeRate: number;
@@ -281,8 +295,8 @@ export interface SessionAnalysis {
 	cwd: string | null;
 	calls: Call[];
 	requests: Request[];
-	/** Request cost by assistant entry id (main-loop requests). */
-	costByEntry: Map<string, number>;
+	/** {@link Request.turnUsd} by assistant entry id (main-loop requests). */
+	turnUsdByEntry: Map<string, number>;
 	agentType: AgentType;
 	edits: EditLog;
 }
@@ -423,7 +437,7 @@ function toResult(row: ResultRow): Result {
 		scoreFree: row.score_free !== 0,
 		gated,
 		widerThanPlain: capped || (shortened && row.out_tokens > plainTokens),
-		failed: (row.sp_failures ?? 0) > 0,
+		failed: (row.sp_failures ?? 0) > 0 && row.sp_reranked === 0,
 		heat: row.heat ?? "",
 		kept: parseRanges(row.kept),
 		needs:
@@ -454,16 +468,35 @@ function seenTokens(result: Result | null, resultChars: number | null): number {
 
 function toRequest(row: RequestRow): Request {
 	const inputRate = row.input_tokens > 0 ? row.cost_input / row.input_tokens : 0;
+	const readRate = row.cache_read_tokens > 0 ? row.cost_cache_read / row.cache_read_tokens : inputRate;
+	const writeRate = row.cache_write_tokens > 0 ? row.cost_cache_write / row.cache_write_tokens : inputRate;
 	return {
 		entryId: row.entry_id,
 		timestamp: row.timestamp,
 		durationMs: row.duration,
 		context: row.input_tokens + row.cache_read_tokens + row.cache_write_tokens,
 		costTotal: row.cost_total,
+		cacheReadTokens: row.cache_read_tokens,
+		cacheWriteTokens: row.cache_write_tokens,
+		turnUsd: row.cost_total,
 		compacted: false,
-		readRate: row.cache_read_tokens > 0 ? row.cost_cache_read / row.cache_read_tokens : inputRate,
-		writeRate: row.cache_write_tokens > 0 ? row.cost_cache_write / row.cache_write_tokens : inputRate,
+		readRate,
+		writeRate,
 	};
+}
+
+/**
+ * What `request` added to the bill as an extra turn. Had it not run, `next` would have written the context it reads
+ * back from the turn's cache writes (the previous request's output and tool results, or a rewrite after a cache miss);
+ * with it, `next` reads that context instead, so those writes are priced at the turn's cache-read rate. Writes nothing
+ * reads back (the session's last request, or a next request that misses the cache or compacts) keep their full price.
+ * A request that read no cache bills no read rate to price them at, so it keeps its whole cost.
+ */
+function extraTurnUsd(request: Request, next: Request | undefined): number {
+	if (request.cacheReadTokens <= 0 || next === undefined) return request.costTotal;
+	// The turn wrote the prompt span right after its cached prefix; `next` reuses the part of it its own read covers.
+	const reused = Math.min(request.cacheWriteTokens, Math.max(0, next.cacheReadTokens - request.cacheReadTokens));
+	return request.costTotal - reused * Math.max(0, request.writeRate - request.readRate);
 }
 
 /** Loads and analyzes experiment sessions with one set of prepared statements. */
@@ -481,7 +514,7 @@ class SessionLoader {
 		this.#results = database.query<ResultRow, [string]>(
 			`SELECT r.tool_call_id, r.timestamp, r.tool, r.in_chars, r.out_chars, r.in_tokens, r.out_tokens,
 			 r.steps, r.holdout, r.path, r.start_line, r.lines, r.hidden, r.hidden_lines, r.artifacts, r.sp_calls,
-			 r.sp_failures, r.sp_failure_causes, r.sp_ms, r.sp_cost, r.shape_ms, r.plain_chars, r.plain_tokens, r.capped_tokens, r.score_free,
+			 r.sp_failures, r.sp_failure_causes, r.sp_ms, r.sp_cost, r.sp_reranked, r.shape_ms, r.plain_chars, r.plain_tokens, r.capped_tokens, r.score_free,
 			 r.gated, r.heat, r.kept, r.windows,
 			 n.reread AS need_reread, n.edit AS need_edit
 			 FROM spotlight_results r
@@ -568,13 +601,14 @@ class SessionLoader {
 			request.compacted = previous !== undefined && request.context < previous.context * COMPACTION_RATIO;
 			requests.push(request);
 		}
-		const costByEntry = new Map(requests.map(request => [request.entryId, request.costTotal]));
+		for (let i = 0; i < requests.length; i++) requests[i].turnUsd = extraTurnUsd(requests[i], requests[i + 1]);
+		const turnUsdByEntry = new Map(requests.map(request => [request.entryId, request.turnUsd]));
 		const analysis: SessionAnalysis = {
 			session,
 			cwd: session.cwd,
 			calls,
 			requests,
-			costByEntry,
+			turnUsdByEntry,
 			agentType: classifyAgentType(session.session_file),
 			edits: new EditLog(calls),
 		};
@@ -1148,7 +1182,7 @@ function summarize(analysis: SessionAnalysis): SpotlightSessionSummary {
 			if (call.recovery.turn) turnEntries.add(call.entryId);
 		}
 	}
-	for (const entry of turnEntries) recoveryUsd += analysis.costByEntry.get(entry) ?? 0;
+	for (const entry of turnEntries) recoveryUsd += analysis.turnUsdByEntry.get(entry) ?? 0;
 	return {
 		sessionFile: analysis.session.session_file,
 		title: analysis.session.title,
@@ -1379,7 +1413,7 @@ export function buildSpotlightDashboard(
 			point.netUsd -= call.recoveryCarryUsd;
 			if (recovery.turn && !turnsCounted.has(call.entryId)) {
 				turnsCounted.add(call.entryId);
-				const turnUsd = analysis.costByEntry.get(call.entryId) ?? 0;
+				const turnUsd = analysis.turnUsdByEntry.get(call.entryId) ?? 0;
 				for (const totals of [clawback, kind]) {
 					totals.turns++;
 					totals.turnsUsd += turnUsd;
@@ -1495,7 +1529,10 @@ function standardizedEstimate(
 	};
 }
 
-/** A result's fetch-back group; null for a cut the no-score fallback made because Spotlight's calls failed. */
+/**
+ * A result's fetch-back group; null for a cut the no-score fallback made because no ranker answered (a Spotlight call
+ * failed and no `auto` judge reranked the call).
+ */
 function cutGroup(result: Result): SpotlightCutGroup | null {
 	if (result.holdout) return "holdout";
 	if (result.gated) return "gated";
@@ -1505,11 +1542,11 @@ function cutGroup(result: Result): SpotlightCutGroup | null {
 }
 
 /**
- * Fetch-back rates per tool (in `tools` order): applied (Spotlight-scored) cuts, score-free cuts, held-out results,
- * unchanged results standardized to the applied cuts' original-size mix (bins without unchanged results drop from
- * both; with no applied cuts, the reference keeps its own mix), and reads pi's former edit gate kept whole (only
- * where there are any). Results without a recorded call (issued before the session's marker) and cuts whose
- * Spotlight calls failed are not measured.
+ * Fetch-back rates per tool (in `tools` order): applied (ranked: Spotlight-scored, or reranked by the `auto` ranker's
+ * judge after a Spotlight call failed) cuts, score-free cuts, held-out results, unchanged results standardized to the
+ * applied cuts' original-size mix (bins without unchanged results drop from both; with no applied cuts, the reference
+ * keeps its own mix), and reads pi's former edit gate kept whole (only where there are any). Results without a
+ * recorded call (issued before the session's marker) and cuts no ranker answered for are not measured.
  */
 function computeFetchBack(evaluated: readonly Evaluated[], tools: readonly SpotlightTool[]): SpotlightFetchBackCell[] {
 	const cells: SpotlightFetchBackCell[] = [];
@@ -1593,7 +1630,7 @@ function computeFetchBack(evaluated: readonly Evaluated[], tools: readonly Spotl
 function extraTurnShares(analysis: SessionAnalysis): Map<Call, { turns: number; usd: number }> {
 	const shares = new Map<Call, { turns: number; usd: number }>();
 	for (const [entryId, calls] of cutRecoveryTurns(analysis)) {
-		const usd = analysis.costByEntry.get(entryId) ?? 0;
+		const usd = analysis.turnUsdByEntry.get(entryId) ?? 0;
 		for (const call of calls) {
 			const source = call.recovery?.source;
 			if (!source) continue;

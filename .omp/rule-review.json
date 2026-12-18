@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "reuse-existing-utilities",
+      "evidence": "repository",
+      "source": {
+        "path": "AGENTS.md",
+        "startLine": 68,
+        "endLine": 68,
+        "quote": "- Search first: `grep` for the operation before implementing it. Two implementations of the same thing is a bug even when both work."
+      },
+      "scope": [
+        "packages/coding-agent/src/**/*.ts"
+      ]
+    },
+    {
+      "id": "sanitize-tool-rendering",
+      "evidence": "whole-file",
+      "source": {
+        "path": "AGENTS.md",
+        "startLine": 231,
+        "endLine": 231,
+        "quote": "All text displayed in tool renderers must be sanitized. Raw content (file contents, error messages, tool output) breaks terminal rendering: tabs \u2192 visual holes, long lines \u2192 overflow, paths \u2192 leak home directory."
+      },
+      "scope": [
+        "packages/tui/src/tools/**/*.ts"
+      ]
+    }
+  ]
+}

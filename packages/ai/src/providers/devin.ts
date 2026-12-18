@@ -18,8 +18,6 @@ import {
 	ConversationalPlannerMode,
 	GetChatMessageRequestSchema,
 	GetChatMessageResponseSchema,
-	GetUserJwtRequestSchema,
-	GetUserJwtResponseSchema,
 	type ImageData,
 	ImageDataSchema,
 	MetadataSchema,
@@ -29,7 +27,12 @@ import {
 } from "@oh-my-pi/pi-catalog/discovery/devin-proto";
 import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { calculateUsageCost } from "@oh-my-pi/pi-catalog/models";
-import { DEVIN_DEFAULT_BASE_URL, devinCliMetadata } from "@oh-my-pi/pi-catalog/wire/devin";
+import {
+	DEVIN_USER_AGENT_HEADER,
+	devinCliMetadata,
+	parseDevinCredential,
+	resolveDevinBaseUrl,
+} from "@oh-my-pi/pi-catalog/wire/devin";
 import { decodeDevinUnaryMessage } from "@oh-my-pi/pi-catalog/wire/devin-proto";
 import { isRecord, logger, parseStreamingJsonThrottled, sanitizeText } from "@oh-my-pi/pi-utils";
 import { asUnsharedBytes } from "@oh-my-pi/pi-utils/bytes";
@@ -73,9 +76,6 @@ import {
 } from "./transform-messages";
 import { failStream, finishStream } from "./assistant-stream";
 
-/** Base host for Codeium/Windsurf's Cascade chat API (Connect protocol over HTTP/1.1). */
-export const DEVIN_API_URL = DEVIN_DEFAULT_BASE_URL;
-
 export interface DevinOptions extends StreamOptions {
 	/** Cascade conversation id; reused as `cascade_id` so the server threads turns. */
 	conversationId?: string;
@@ -89,7 +89,6 @@ export interface DevinOptions extends StreamOptions {
 
 const CHAT_MESSAGE_PATH = "/exa.api_server_pb.ApiServerService/GetChatMessage";
 const DEVIN_ASSIGN_MODEL_PATH = "/exa.api_server_pb.ApiServerService/AssignModel";
-const DEVIN_AUTH_PATH = "/exa.auth_pb.AuthService/GetUserJwt";
 
 /** Off the event loop: a synchronous gzip stalls the TUI on a multi-MB transcript. */
 const gzipAsync = promisify(gzip);
@@ -252,12 +251,9 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 
 		try {
 			const fetchImpl = options?.fetch ?? fetch;
-			const baseUrl = (model.baseUrl || DEVIN_API_URL).replace(/\/+$/, "");
-			const auth = await fetchDevinAuthMetadata(options?.apiKey, baseUrl, fetchImpl, options?.signal);
-			const chatBaseUrl = auth.baseUrl ?? baseUrl;
+			const baseUrl = resolveDevinBaseUrl(model.baseUrl, parseDevinCredential(options?.apiKey).apiServerUrl);
 			const turn: DevinTurn = {
 				apiKey: options?.apiKey,
-				userJwt: auth.userJwt,
 				cascadeId: options?.conversationId ?? options?.sessionId ?? crypto.randomUUID(),
 				// Foreign ids (cross-model calls and their results alike): Responses
 				// composites (`call_id|item_id`) keep their wire `call_id`; opaque ids
@@ -278,7 +274,7 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 			// assignment JWT on the chat request that shares the cascade id.
 			let assignment: ModelAssignment | undefined;
 			if (model.compat.modelRouter) {
-				assignment = await assignDevinModel(model, turn, chatBaseUrl, fetchImpl, options?.signal);
+				assignment = await assignDevinModel(model, turn, baseUrl, fetchImpl, options?.signal);
 				output.upstreamModel = assignment.modelUid;
 			}
 			// `/fast`: the effort's wire uid swaps for its fast-lane twin, billed at the lane's card.
@@ -311,15 +307,14 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 			});
 			const frame = frameConnectMessage(chatBody, compress ? CONNECT_COMPRESSED_FLAG : 0);
 
-			const response = await fetchImpl(chatBaseUrl + CHAT_MESSAGE_PATH, {
+			const response = await fetchImpl(baseUrl + CHAT_MESSAGE_PATH, {
 				method: "POST",
 				headers: {
 					"content-type": "application/connect+proto",
 					"connect-protocol-version": "1",
 					...(compress ? { "connect-content-encoding": "gzip" } : {}),
 					"accept-encoding": "identity",
-					"user-agent": "connect-go/1.18.1 (go1.26.3)",
-					"connect-accept-encoding": "gzip",
+					...DEVIN_USER_AGENT_HEADER,
 					...options?.headers,
 				},
 				body: frame,
@@ -582,6 +577,8 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 			finishStream(stream, output, doneReason, startTime, firstTokenTime);
 		} catch (error) {
 			logger.error("devin: stream failed", { error: String(error) });
+			// Tokens reported before the failure were consumed; price them like the success path.
+			calculateUsageCost(cost, output.usage, output.timestamp);
 			// Devin states a per-model cap only in prose ("rate limit for this model").
 			if (error instanceof Error && AIError.isModelScopedLimitText(error.message))
 				AIError.markModelScopedLimit(error);
@@ -596,41 +593,10 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 /** Per-turn wire state shared by `AssignModel` and `GetChatMessage`. */
 interface DevinTurn {
 	apiKey: string | undefined;
-	userJwt: string;
 	/** Cascade thread id; assignment and chat must agree on it or the JWT is rejected. */
 	cascadeId: string;
 	/** History already run through {@link transformMessages}, shared by both calls. */
 	messages: Message[];
-}
-
-async function fetchDevinAuthMetadata(
-	apiKey: string | undefined,
-	baseUrl: string,
-	fetchImpl: NonNullable<StreamOptions["fetch"]>,
-	signal: AbortSignal | undefined,
-): Promise<{ userJwt: string; baseUrl?: string }> {
-	const request = create(GetUserJwtRequestSchema, { metadata: create(MetadataSchema, devinCliMetadata(apiKey)) });
-	const response = await fetchImpl(`${baseUrl}${DEVIN_AUTH_PATH}`, {
-		method: "POST",
-		headers: {
-			"content-type": "application/proto",
-			"connect-protocol-version": "1",
-			accept: "*/*",
-		},
-		body: toBinary(GetUserJwtRequestSchema, request),
-		signal,
-	});
-	const payload = new Uint8Array(await response.arrayBuffer());
-	if (!response.ok) throw createDevinHttpError("auth", response, payload);
-	const decoded = decodeDevinUnaryMessage(GetUserJwtResponseSchema, payload);
-	if (!decoded?.userJwt) {
-		throw new AIError.ProviderResponseError("Devin auth error: GetUserJwt returned an empty user JWT", {
-			provider: "devin",
-			kind: "runtime",
-		});
-	}
-	const customBaseUrl = decoded.customApiServerUrl.trim();
-	return { userJwt: decoded.userJwt, ...(customBaseUrl ? { baseUrl: customBaseUrl.replace(/\/+$/, "") } : undefined) };
 }
 
 /**
@@ -658,6 +624,7 @@ async function assignDevinModel(
 			"content-type": "application/proto",
 			"connect-protocol-version": "1",
 			accept: "*/*",
+			...DEVIN_USER_AGENT_HEADER,
 		},
 		body: toBinary(AssignModelRequestSchema, request),
 		signal,
@@ -737,7 +704,7 @@ function buildDevinChatRequest(
 		});
 	});
 	return create(GetChatMessageRequestSchema, {
-		metadata: create(MetadataSchema, devinCliMetadata(turn.apiKey, turn.userJwt)),
+		metadata: create(MetadataSchema, devinCliMetadata(turn.apiKey)),
 		prompt: normalizeSystemPrompts(context.systemPrompt).join("\n\n"),
 		chatMessagePrompts: buildChatMessagePrompts(turn.messages, turn.cascadeId, model),
 		chatModelUid,

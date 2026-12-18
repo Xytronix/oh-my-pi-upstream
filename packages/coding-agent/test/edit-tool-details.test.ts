@@ -29,6 +29,31 @@ afterEach(async () => {
 });
 
 describe("EditTool details", () => {
+	test("sloppy marks partial writes as errors and identifies only the file with a rejected operation", async () => {
+		const a = path.join(tempDir, "a.txt");
+		const b = path.join(tempDir, "b.txt");
+		await Bun.write(a, "old\n");
+		await Bun.write(b, "keep\n");
+		const result = await new EditTool(makeSession(tempDir), "sloppy").execute("partial", {
+			input: [
+				"@@:open a.txt\n@@:find\nold\n@@:rep\nnew",
+				"@@:find\nabsent\n@@:rep\nwrong",
+				"@@:open b.txt\n@@:find\nkeep\n@@:rep\nkept",
+			].join("\n"),
+		});
+		expect(result.isError).toBe(true);
+		expect(await Bun.file(a).text()).toBe("new\n");
+		expect(await Bun.file(b).text()).toBe("kept\n");
+		const details = result.details as EditToolDetails;
+		expect(details.rejected).toContain("a.txt");
+		expect(details.rejected).not.toContain("b.txt");
+		expect(details.perFileResults?.find(file => file.path === a)).toMatchObject({
+			diff: expect.stringContaining("+1|new"),
+			rejected: expect.stringContaining("absent"),
+		});
+		expect(details.perFileResults?.find(file => file.path === b)?.rejected).toBeUndefined();
+	});
+
 	test.each([
 		["states.txt", "69 named states\n", "-69 named states\n+79 named states", "79 named states\n"],
 		["imports.py", "from x import (\n    A,\n    B,\n)\n", "-    A,", "from x import (\n    B,\n)\n"],

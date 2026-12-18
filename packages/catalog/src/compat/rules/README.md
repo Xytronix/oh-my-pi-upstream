@@ -32,6 +32,7 @@ At a taxonomy document root, the only permitted nodes are `class`, `collapse`, a
 ```kdl
 class "anthropic" {
     namespace "anthropic" bounded=#true
+    logo "anthropic"
     bounded "claude"
 
     family "sonnet" glob="*sonnet*"
@@ -60,6 +61,8 @@ Classification trims and lowercases the full model identifier. The **bare name**
 | `glob "pattern"`                  |    0 | An anchored `*` wildcard match over the bare name. `*` spans any substring; all non-wildcard text remains anchored in order.      |
 
 A class match is ranked by `(matcher-kind rank, token byte length)`. The greatest tuple wins. Equal tuples from different classes are an ambiguity error; source order is not a tiebreak. If nothing matches, classification returns class `unknown` with no family or revision.
+
+`logo "<provider id>"` names the provider whose brand logo the class's models show: the lab that makes them. Gateway providers with `model-logos "maker"` (see [Auth grammar](#auth-grammar)) put it on each model row.
 
 ### Product families
 
@@ -121,6 +124,7 @@ collapse {
     effort-family "cursor" "gpt-5.6-luna"
     routing-variant-suffix "-wm" "openai-codex" "openai-codex-device"
     variant-family "devin" "claude-opus-5" name="Claude Opus 5" { /* reviewed routing */ }
+    variant-family "google-antigravity" "gemini-{rev}-flash" name="Gemini {rev} Flash" revision=">=3.6" { /* per-revision template */ }
     provider-alias "devin" "opus" "claude-opus-5"
 }
 ```
@@ -139,7 +143,7 @@ discovery {
     trailing-marker "nitro" "fp8"
     reference-only-trailing-marker "search" "tee"
     frontier-fold-trailing-marker "tee"
-    pro-reasoning-alias "openai" "gpt-5.6-luna" "gpt-5.6-sol" "gpt-5.6-terra"
+    pro-reasoning-alias "openai" "gpt-5.6-luna" "gpt-5.6-sol" "gpt-5.6-terra" "gpt-6-luna" "gpt-6-sol" "gpt-6-astra"
     pro-reasoning-sweep "openai" "openai-codex"
     canonical-family-token "claude" "gemini" "gpt"
     wrapper-prefix "duo-chat-"
@@ -230,7 +234,7 @@ One object axis carries a computed form: `long-context-cost` accepts either the 
 
 `thinking-effort-map` maps served efforts to wire values. An entry for an effort the ladder does not serve whose value is a served effort is an alias instead: clamping a request for that effort follows it rather than stepping down to the next lower tier (Refuseless sends `medium` to `high` on its `low|high|max` ladder). `reasoning-effort-map` entries never alias.
 
-`max-tokens-fallback` seeds `maxTokens` only when the row reports none, and `max-tokens-ceiling` lowers a larger reported `maxTokens` to the host's output cap (an unknown budget stays unknown unless a fallback seeded it). Both apply in `buildModel` after `limits-patch`, so discovery mappers pass upstream output budgets through verbatim. See the Kimi rules in [`providers/fireworks.kdl`](providers/fireworks.kdl).
+`max-tokens-fallback` seeds `maxTokens` only when the row reports none, and `max-tokens-ceiling` lowers a larger reported `maxTokens` to the host's output cap (an unknown budget stays unknown unless a fallback seeded it); the ceiling also lowers discovered Antigravity per-SKU `maxOutputTokens` (`antigravityWireProfiles`, row and per-account), which the transport sends verbatim. Both apply in `buildModel` after `limits-patch`, so discovery mappers pass upstream output budgets through verbatim. See the Kimi rules in [`providers/fireworks.kdl`](providers/fireworks.kdl).
 
 `inline-image-byte-budget` caps retained base64 image characters for a deployment's request body. It leaves room for tool schemas and text beneath the provider's body-size limit; the coding agent reads it through `resolveInlineImageByteBudget` before sending live history, and snapcompact gives its archive frames half of it (`frameDataBytesBudget`). The budget applies only while the request reaches the host the rules describe (the Anthropic API, first-party OpenAI, the Codex backend at its default URL, DeepSeek's API, or Factory Droid's own global or EU API host), which callers decide with pi-ai's `reachesBudgetedHost`: `compat.officialEndpoint` for the configured `baseUrl`, for first-party Anthropic models also the `ANTHROPIC_BASE_URL` or Foundry `FOUNDRY_BASE_URL` reroute applied at request time, and for Factory Droid models the `baseUrl` origin. A custom or rerouted endpoint imposes its own body limit.
 
@@ -245,6 +249,8 @@ One object axis carries a computed form: `long-context-cost` accepts either the 
 `request-encodings` lists the `Content-Encoding`s (`zstd`, `gzip`) a provider's own endpoint decodes on request bodies, most preferred first; pi-ai's `wrapFetchForRequestCompression` reads them through `resolveRequestCompression` and compresses bodies of 1 KiB or more. A proxy, relay, or `ANTHROPIC_BASE_URL` reroute never receives bytes it cannot read. `request-encoding-rejection` is a regular expression for the JSON 400/415 error body the host returns when it cannot decode the body; unassigned, every JSON 400/415 is re-checked with an uncompressed resend. A 400/403/415 whose body is not JSON (empty included) is presumed to come from a proxy in front of the host, such as a TLS-inspecting gateway that refuses compressed uploads, and is re-checked either way, until the uncompressed resend draws the same status from that host. A rejected encoding is dropped for that host only after the uncompressed resend succeeds. Assign them only from a live probe of every endpoint host: a compressed body, the same plain JSON mislabeled as compressed (a decoding host must reject it), and a real request.
 
 `judgment-questions-max` is the most questions one System One judgment request may carry (razorback16/openjev: 256; Cloudflare Clef on Workers AI and through OpenRouter Decisions: 64; unidentified `*openjev*` deployments: 16). The coding agent reads it through `resolveJudgmentQuestionsMax` and `NativeJudge` splits larger requests into parallel chunks; unassigned means the endpoint takes any batch size. [`providers/judgment-questions.kdl`](providers/judgment-questions.kdl) lists the servers verified uncapped or not isolatable.
+
+`judgment-state-tokens` is the most state tokens one judgment request may carry (hosted jev: 65,536; Perplexity's decider: 262,144), and `judgment-batch-sharp` the items per request at which the judge's answers stay sharp rather than flattening toward its prior (hosted jev: 32; Perplexity's decider: 128). The coding agent reads them through `resolveJudgmentStateTokens` and `resolveJudgmentBatchSharp` to size candidate pools; unassigned judges are treated as 65,536 tokens and 32 items.
 
 `judgment-base-path` is the path a deployment serves a native judgment API under, between the request base URL and the wire's own route (GitHub Copilot's OpenAI Decisions route: `/v1`, since the wire posts `/decisions` and Copilot's rows keep the path-less host discovery used). `NativeJudge` appends it per attempt, after provider overrides and the credential's own host apply, through `resolveJudgmentBasePath`, so a provider `baseUrl` override names the deployment's root, not its `/v1` base; unassigned means the wire's route sits directly under the base URL.
 
@@ -364,8 +370,8 @@ behavior {
     exclude-models provider="nanogpt" substring="embed" substring="tts"
     plan-requirement provider="openai-codex" { tier "pro" substring="-spark" }
     retry-reset-timezone provider="zhipu-coding-plan" base-url="https://open.bigmodel.cn/api/coding/paas/v4" offset="+08:00"
-    pricing-peer provider="xai-oauth" peers="xai" {
-        alias "grok-4.20-multi-agent-0309" peer-id="grok-4.20-multi-agent-beta-latest"
+    pricing-peer provider="google-antigravity" peers="google" "google-vertex" {
+        alias "gemini-3-pro" peer-id="gemini-3-pro-preview"
     }
     role-defaults "smol" {
         model "claude-haiku-5-5"
@@ -421,6 +427,7 @@ auth "anthropic" {
         dead-grant "invalid_grant" except-description="account_on_hold"   // only 400/401 refusals with these codes disable the login
         credential { … }                        // defaults to the login map
         after-refresh hook="…"
+        on-use-only #true                       // refresh an account only when a request is about to use it
     }
     store-as "openai-codex"                      // persist under another provider id
     callback-port 54545                          // defaults to the oauth-code callback port
@@ -440,6 +447,7 @@ auth "anthropic" {
     disabled "Why it is paused, shown to users" from="2026-12-18T00:00:00Z" // turns the provider off: no login, no credential reaches it; from= optional
     login-warning "Account risk to accept"       // a new login asks the user to type "yes" first
     logo "acme"                                  // show another provider's brand logo (regional or alternate deployment)
+    model-logos "maker"                          // gateway: each model row shows its maker's logo, not the provider's
     connected-name "Acme Pro plan"               // display label override; unlinked sign-in prompts still use `name`
     active-notice "Using your Acme Pro plan"     // transcript line when a session starts using one of the provider's models
     login-notice "Requests follow Acme's terms"  // shown once after each successful sign-in
@@ -458,11 +466,15 @@ auth "anthropic" {
 
 `login-warning "<text>"` keeps a provider usable but makes every new login accept a risk first: the login list marks it "(at your own risk)", and `login` shows the text and starts the flow only after the user types `yes`; any other answer or a cancel stores nothing. Stored logins, token refresh and requests are not asked again. An extension that registers its own OAuth login under the id owns that prompt instead.
 
+`refresh { on-use-only #true }` refreshes an OAuth account only when a request is about to use it (`AuthStorage.oauth.access` / `accessById`). The auth broker's background sweep skips the provider, and online model discovery refreshes no stored account: it reads the accounts whose access token is still valid plus the one the discovery preflight resolved, and leaves expired ones alone. Discovery that left an account out is partial: it adds models without pruning and is cached non-authoritative, so it retries after the short backoff instead of replacing the catalog for the cache TTL. Absent or `#false` keeps the background sweep and refreshes every account at discovery. The directive is independent of `disabled`.
+
 `listed-from "<instant>"` (ISO UTC, `YYYY-MM-DDTHH:mm:ssZ` or with three fractional-second digits) holds a launch: until that instant the provider is left out of every login picker — `/login`, setup, `omp login`, `omp auth-broker login`/`list` and RPC `get_login_providers`. A machine that already holds a login for it lists it as before. Nothing else waits: `/login <id>` still reaches it, and stored logins, token refresh, requests and `/logout` work as usual. An extension that registers its own OAuth login under the id is listed at once. A login group left with one listed member shows that member in its place.
 
 `login-group "<id>" "<id>" … title="<menu title>" label="<row label>"` in `auth/_order.kdl` puts one vendor's sign-in methods, regions and plans under one row of the interactive picker, placed where the first member sits in `login-order`; opening it lists the members in the order given under `title`. The row shows the first member's logo and the first configured member's credential state. Members must have a listed login and belong to one group; a group needs two. A linked member uses its provider display label; before sign-in it uses `name`. A group left with one listed member shows that member in its place.
 
 `logo "<provider id>"` makes the provider show another provider's brand logo wherever provider marks appear (pickers, the composer chip, notices), for a regional or alternate deployment whose own id has no logo (`kimi-code-global` → `kimi-code`, `siliconflow-cn` → `siliconflow`). Absent, the provider's own id names its logo.
+
+`model-logos "maker"|"model-id"` is for a gateway that serves other providers' models: each of its model rows shows another provider's logo instead of its own, while provider-level marks (sidebars, scopes) keep the provider's. `maker` takes the model's class `logo` (see [Taxonomy grammar](#taxonomy-grammar)), else the provider the id's leading `/` segment routes through (`openrouter/…`, `NVIDIA/…`); `model-id` takes the provider the model id names (a web search engine such as `exa`). A candidate counts when the terminal ships its logo or `models.yml` sets an icon for it; otherwise the row shows the gateway's mark.
 
 Provider displays — login success lines, model picker provider scopes, logout and account rows, usage and status output — use `connected-name "<text>"` when set, then the auth `name`, then the provider id verbatim if no auth entry exists. Set `connected-name` only when `name` includes sign-in details that do not belong in the display label. Sign-in prompts for unlinked accounts still use `name`.
 
@@ -494,6 +506,7 @@ provider "sakana" {
     allow-unauthenticated #true                   // runtime manager without a key
     skip-cross-provider-reference-fills #true     // generator never backfills from same-id rows elsewhere
     keep-bundled-names #true                      // discovery never renames a bundled row
+    native-transport-only "kiro-api"              // only the built-in transport and login may serve this provider
     use-model-names-in-picker #true              // model rows show display names, not model IDs
     discovery label="Sakana AI" oauth-provider="sakana" allow-unauthenticated=#true {
         env "SAKANA_GEN_KEY"                      // generation-time keys; defaults to the provider env
@@ -542,6 +555,8 @@ Only `discovery` enrolls a provider in `generate-models.ts`; providers without i
 
 `automatic-default #false` keeps a provider available for explicit selection but excludes it from startup fallback and automatic model presets. The default is `#true`; `apple` opts out because its on-device context cannot accommodate the standard coding-agent prompt in many projects.
 
+`native-transport-only "<api>"` names the built-in API that alone serves the provider (Kiro). An extension registering the provider may still override `baseUrl`/headers and add models of its own, but a registration that brings its own `api`, `streamSimple`, `oauth`, or a provider-level `transport` without models of its own is ignored with a configuration warning; neither the provider id nor the API can be registered as a custom OAuth provider or custom API; and a provider `transport` override never reroutes rows on that API. Absent, extensions may shadow the provider as before.
+
 `kind-apis { <kind> "<api>" }` maps each non-chat kind (`image`, `tts`, `stt`, `embedding`, `rerank`, `video`) to the API discovery assigns rows of that kind. A runner API must sit under the kind it serves (`RUNNER_API_KINDS` in `src/types.ts`); chat APIs, which serve hosted image generation, and multi-kind `local-inference` may back any kind.
 
 ### Seed rows
@@ -549,6 +564,8 @@ Only `discovery` enrolls a provider in `generate-models.ts`; providers without i
 A `seed` _defines_ bundled rows for providers whose catalog cannot be discovered at generation time — credential-scoped rosters, unauthenticated regens, or models ahead of upstream catalogs. Every other stratum patches rows; this one authors them. Runtime model managers hand the rows to `staticModels` through `seedModels(provider)`; the generator bundles them per the seed's `bundle` policy. Values are literal — a seed never derives from another provider's row, and pricing is never borrowed.
 
 `seed` properties: `api` and `base-url` are per-row defaults (a `model` may override either with the same property names); `bundle` defaults to `always`; `precedence="seed"` is optional. `model` takes the row id positionally, requires `name=`, and its body MUST declare `reasoning`, `input` (`"text"` and/or `"image"`), `cost` (all four per-million rates), and `limits` (`context=` / `max-tokens=`, an omitted limit is `null`); `supports-tools #true` is optional, and `request-model-id "<wire id>"` sets the row's `requestModelId` when the upstream id differs from the row id (an OpenAI Decisions judge row beside the same-id chat model). Any other directive is an axis from the cascade vocabulary: thinking axes become the row's explicit `thinking` (then `thinking-mode` and `thinking-efforts` are both required), wire axes become its explicit `compat` and must apply to the row's API, and catalog axes are rejected because they stay rule-owned in the cascade block. Explicit `thinking`/`compat` on a seed row win over the cascade exactly as they do for any authored spec.
+
+Every seed `cost` leg must be declared as a nonnegative number or `#null`. Zero is a known free rate; `#null` is an unpublished rate, stored in `ModelCost.unknownLegs` and omitted from public wire pricing. Input-only decision models therefore use `output=0` without inventing cache tariffs (`cache-read=#null cache-write=#null`). Embedding and reranking prices are per input/processed token; they have no billable generated-text output.
 
 `bundle` decides when the generator includes the rows:
 
@@ -560,6 +577,8 @@ A `seed` _defines_ bundled rows for providers whose catalog cannot be discovered
 | `never`    | Never; the provider's runtime model manager is the only consumer.         |
 
 `precedence="seed"` prepends the rows after the previous-snapshot merge and cross-provider reference fills, so the authored row wins dedup and same-id rows on other hosts never overwrite its name or capabilities (QwenCloud Token Plan, Meta). The default `upstream` precedence appends before the snapshot merge, so the current seed — not a stale snapshot copy — is the fallback row.
+
+Bundle policies contribute candidate rows; `exclude-models` still removes retired or unsupported inference IDs. An excluded authored seed can retain a documented historical price in `seedModels(provider)` without re-enabling that model in the callable `models.json` bundle. Pricing-only consumers may materialize that exact seed with `buildModel`; they must not treat it as proof of current inference availability.
 
 ## Vendoring provenance
 

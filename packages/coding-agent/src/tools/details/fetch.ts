@@ -11,6 +11,8 @@ export interface ReadUrlToolDetails {
 	raw?: boolean;
 	truncated: boolean;
 	notes: string[];
+	/** HTTP status of the URL's own response; unset for transport failures and special handlers. */
+	status?: number;
 	meta?: OutputMeta;
 }
 

@@ -2,7 +2,14 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getToolDashboardStats, syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
-import { closeDb, getFrustrationByModel, getRecentRequests, initDb, setFileOffset } from "@oh-my-pi/omp-stats/db";
+import {
+	closeDb,
+	getFileOffset,
+	getFrustrationByModel,
+	getRecentRequests,
+	initDb,
+	setFileOffset,
+} from "@oh-my-pi/omp-stats/db";
 import { parseSessionFile } from "@oh-my-pi/omp-stats/parser";
 import { getToolStats, getToolStatsByModel } from "@oh-my-pi/omp-stats/rollup";
 import type { ToolUsageStats } from "@oh-my-pi/omp-stats/types";
@@ -165,6 +172,104 @@ async function bumpMtime(file: string): Promise<void> {
 }
 
 describe("tool usage stats pipeline", () => {
+	it("counts actual failures but not provider placeholders or intentional interrupt wakes", async () => {
+		const outcomes = [
+			{
+				tool: "wait",
+				details: { __synthetic: true, source: "interrupt_skipped", executed: false },
+				error: false,
+			},
+			{
+				tool: "wait",
+				details: { __interrupted: true, source: "interrupt_skipped", execution: "started" },
+				error: false,
+			},
+			{
+				tool: "bash",
+				details: { __synthetic: true, source: "assistant_stop_error", executed: false },
+				error: false,
+			},
+			{ tool: "bash", details: { exitCode: 1 }, error: true },
+			{ tool: "wait", details: {}, error: true },
+			{ tool: "read", details: { __synthetic: true, executed: true }, error: true },
+		];
+		const file = await writeSessionFile("outcomes.jsonl", "outcomes", [
+			turn(
+				"outcome-calls",
+				TS1,
+				outcomes.map((outcome, i): [string, string, Record<string, unknown>] => [`outcome-${i}`, outcome.tool, {}]),
+				[100, 10, 0.01],
+			),
+			...outcomes.map((outcome, i) =>
+				result(
+					`result-${i}`,
+					i === 0 ? "outcome-calls" : `result-${i - 1}`,
+					TS1,
+					`outcome-${i}`,
+					outcome.tool,
+					"Tool outcome",
+					true,
+					outcome.details,
+				),
+			),
+		]);
+		expect((await parseSessionFile(file)).toolResults.map(row => row.isError)).toEqual(
+			outcomes.map(outcome => outcome.error),
+		);
+		await syncAllSessions({ workers: 1 });
+		const stats = getToolStats();
+		expect(toolRow(stats, "wait")).toMatchObject({ calls: 3, errors: 1 });
+		expect(toolRow(stats, "bash")).toMatchObject({ calls: 2, errors: 1 });
+		expect(toolRow(stats, "read")).toMatchObject({ calls: 1, errors: 1 });
+	});
+
+	it.each(["tool_execution_outcomes_v1", "tool_calls_v3"])(
+		"repairs historical outcome flags through %s without deleting cursors or ledger history",
+		async repairKey => {
+			const entries = [
+				...STANDARD.slice(0, -1),
+				result("tr-3", "asst-2", TS2, "call-3", "grep", GREP_RESULT_2, true, {
+					__synthetic: true,
+					source: "interrupt_skipped",
+					executed: false,
+				}),
+			];
+			const file = await writeSessionFile("historical-outcomes.jsonl", "historical-outcomes", entries);
+			await syncAllSessions({ workers: 1 });
+			const database = await initDb();
+			database.run("UPDATE tool_calls SET is_error = 1 WHERE tool_call_id = 'call-3'");
+			database.run(
+				`INSERT INTO tool_calls (session_file, entry_id, tool_call_id, folder, tool_name, model, provider,
+					timestamp, result_chars, is_error) VALUES ('ledger:farm:retained', 'retained', 'retained',
+					'/tmp', 'bash', 'gpt-5.4', 'openai', ?, 10, 1)`,
+				[Date.parse(TS1)],
+			);
+			const before = database.query("SELECT id, session_file, tool_call_id FROM tool_calls ORDER BY id").all();
+			const requests = getRecentRequests().map(row => ({ id: row.id, entryId: row.entryId }));
+			const cursor = getFileOffset(file);
+			database.run("INSERT OR REPLACE INTO meta VALUES ('tool_calls_v2', 'complete')");
+			database.query("DELETE FROM meta WHERE key = ?").run(repairKey);
+			closeDb();
+			const reopened = await initDb();
+			expect(reopened.query("SELECT id, session_file, tool_call_id FROM tool_calls ORDER BY id").all()).toEqual(
+				before,
+			);
+			expect(getFileOffset(file)).toEqual(cursor);
+			await syncAllSessions({ workers: 1 });
+			expect(reopened.query("SELECT id, session_file, tool_call_id FROM tool_calls ORDER BY id").all()).toEqual(
+				before,
+			);
+			expect(reopened.query("SELECT is_error FROM tool_calls WHERE tool_call_id = 'call-3'").get()).toEqual({
+				is_error: 0,
+			});
+			expect(getRecentRequests().map(row => ({ id: row.id, entryId: row.entryId }))).toEqual(requests);
+			expect(reopened.query("SELECT value FROM meta WHERE key = ?").get(repairKey)).toEqual({
+				value: "complete",
+			});
+			expect(toolRow(getToolStats(), "read").errors).toBe(1);
+		},
+	);
+
 	it("ingests tool calls and results end-to-end and splits turn usage across calls", async () => {
 		await writeSessionFile("session.jsonl", "sess0001", STANDARD);
 		await syncAllSessions({ workers: 1 });
@@ -195,9 +300,9 @@ describe("tool usage stats pipeline", () => {
 		{ name: "a synthetic result marked executed", details: { __synthetic: true, executed: true }, expected: true },
 		{ name: "executed: false without the synthetic marker", details: { executed: false }, expected: true },
 		{
-			name: "an interrupted call that had started",
+			name: "an intentional interrupt wake after execution started",
 			details: { __interrupted: true, source: "interrupt_skipped", execution: "started" },
-			expected: true,
+			expected: false,
 		},
 	])("counts $name as error=$expected", async ({ details, expected }) => {
 		const sessionFile = await writeSessionFile("session.jsonl", "synthetic", [

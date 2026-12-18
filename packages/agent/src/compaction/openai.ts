@@ -28,8 +28,10 @@ import {
 	applyInferenceHeaders,
 	applySessionHeader,
 	resolveOpenCodeGoCacheAffinity,
+	withGatewayRequestHeaders,
 } from "@oh-my-pi/pi-ai/providers/inference-headers";
 import {
+	calculateOpenAIUsageAccounting,
 	convertResponsesInputAudio,
 	convertResponsesInputVideoReference,
 	encodeResponsesToolResultOutput,
@@ -44,10 +46,12 @@ import type {
 	AssistantMessage,
 	CodexCompactionContext,
 	FetchImpl,
+	InferenceSessionContext,
 	Message,
 	Model,
 	ProviderSessionState,
 	SimpleStreamOptions,
+	Usage,
 } from "@oh-my-pi/pi-ai/types";
 import {
 	dropMalformedOpenAIResponsesToolCalls,
@@ -61,6 +65,7 @@ import {
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
+import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import {
 	applyCodexResidencyHeader,
 	CODEX_BASE_URL,
@@ -347,6 +352,13 @@ export function trimRemoteCompactionInputToContextWindow<T>(
 	};
 }
 
+/** Token limit a remote compaction request must fit: the window, capped by any published input limit. */
+export function remoteCompactionInputLimit(model: Model): number | null | undefined {
+	const inputLimit = model.maxInputTokens && model.maxInputTokens > 0 ? model.maxInputTokens : undefined;
+	if (!model.contextWindow || model.contextWindow <= 0) return inputLimit ?? model.contextWindow;
+	return inputLimit === undefined ? model.contextWindow : Math.min(model.contextWindow, inputLimit);
+}
+
 /**
  * Refuse a native compaction request whose prepared input cannot fit the model
  * window, before any network I/O. Re-expanded history behind an unreadable
@@ -360,7 +372,7 @@ export function assertRemoteCompactionInputFits(trimmed: TrimRemoteCompactionInp
 	throw attach(
 		new Error(
 			`Remote compaction input exceeds the context window of ${model.provider}/${model.id}: ` +
-				`estimated ${trimmed.estimatedTokensAfter} tokens > ${model.contextWindow}`,
+				`estimated ${trimmed.estimatedTokensAfter} tokens > ${remoteCompactionInputLimit(model)}`,
 		),
 		create(Flag.ContextOverflow),
 	);
@@ -397,8 +409,10 @@ export interface OpenAiRemoteCompactionRequest {
 }
 
 /** A `/responses/compact` result: the history to preserve, plus the usage the body reported. */
-export interface OpenAiRemoteCompactionResponse extends OpenAiRemoteCompactionPreserveData {
+export interface OpenAiRemoteCompactionResponse
+	extends OpenAiRemoteCompactionPreserveData, Pick<AssistantMessage, "gatewayRequestId" | "gatewayRequestIds"> {
 	usage?: ResponsesCompactionUsage;
+	model?: string;
 }
 
 export interface RemoteCompactionRequest {
@@ -407,9 +421,11 @@ export interface RemoteCompactionRequest {
 	maxTokens?: number;
 }
 
-export interface RemoteCompactionResponse {
+export interface RemoteCompactionResponse extends Pick<AssistantMessage, "gatewayRequestId" | "gatewayRequestIds"> {
 	summary: string;
 	shortSummary?: string;
+	usage?: Usage & Pick<AssistantMessage, "gatewayRequestId" | "gatewayRequestIds">;
+	model?: string;
 }
 
 // ============================================================================
@@ -1104,6 +1120,8 @@ export async function requestOpenAiRemoteCompaction(
 		fetch?: FetchImpl;
 		timeoutMs?: number;
 		sessionId?: string;
+		inferenceSession?: InferenceSessionContext;
+		requestPurpose?: string;
 		/**
 		 * Explicit prompt-cache identity. Feeds the Go family affinity header
 		 * (`x-opencode-session`) and the Responses body `prompt_cache_key`
@@ -1127,7 +1145,7 @@ export async function requestOpenAiRemoteCompaction(
 	const trimmed = trimRemoteCompactionInputToContextWindow(
 		compactInput,
 		new Tokenizer(model),
-		model.contextWindow,
+		remoteCompactionInputLimit(model),
 		instructions,
 		undefined,
 		{ rewriteOutputs: opts?.rewriteOutputs },
@@ -1139,7 +1157,7 @@ export async function requestOpenAiRemoteCompaction(
 			rewrittenOutputs: trimmed.rewrittenOutputs,
 			estimatedTokensBefore: trimmed.estimatedTokensBefore,
 			estimatedTokensAfter: trimmed.estimatedTokensAfter,
-			contextWindow: model.contextWindow,
+			contextWindow: remoteCompactionInputLimit(model),
 		});
 	}
 	assertRemoteCompactionInputFits(trimmed, model);
@@ -1236,12 +1254,21 @@ export async function requestOpenAiRemoteCompaction(
 		}
 	}
 
-	const response = await fetchImpl(endpoint, {
+	const baseRequest: RequestInit = {
 		method: "POST",
 		headers,
 		body: stringifyJson(isCodexResponses ? withCodexRoutingFieldsFirst(request) : request),
 		signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
+	};
+	const requestInit = withGatewayRequestHeaders(endpoint, baseRequest, {
+		...model,
+		sessionId: opts?.sessionId,
+		inferenceSession: opts?.inferenceSession,
+		requestPurpose: opts?.requestPurpose ?? "compaction",
 	});
+	const gatewayRequestId =
+		requestInit !== baseRequest ? (new Headers(requestInit?.headers).get("x-request-id") ?? undefined) : undefined;
+	const response = await fetchImpl(endpoint, requestInit);
 
 	if (!response.ok) {
 		const cause = await captureOpenAIHttpError(response);
@@ -1261,7 +1288,7 @@ export async function requestOpenAiRemoteCompaction(
 		);
 	}
 
-	const data = (await response.json()) as { output?: unknown[]; usage?: unknown } | undefined;
+	const data = (await response.json()) as { output?: unknown[]; usage?: unknown; model?: string } | undefined;
 	const rawOutput = data?.output ?? [];
 	const replacementHistory = rawOutput.filter(
 		(item): item is Record<string, unknown> =>
@@ -1286,8 +1313,52 @@ export async function requestOpenAiRemoteCompaction(
 		});
 		throw new Error("Remote compaction response missing compaction item");
 	}
+	const correlation = gatewayRequestId ? { gatewayRequestId, gatewayRequestIds: [gatewayRequestId] } : {};
 	const usage = parseResponsesCompactionUsage(data?.usage);
-	return { provider: model.provider, replacementHistory, compactionItem, ...(usage ? { usage } : {}) };
+	return {
+		provider: model.provider,
+		replacementHistory,
+		compactionItem,
+		...(usage ? { usage: { ...usage, ...correlation } } : {}),
+		...(typeof data?.model === "string" ? { model: data.model } : {}),
+		...correlation,
+	};
+}
+
+/** Decode only reported usage; endpoints without usage do not create accounting entries. */
+function parseRemoteCompactionUsage(model: Model | undefined, raw: unknown, chat = false): Usage | undefined {
+	if (!model || !isRecord(raw)) return undefined;
+	const input = chat ? raw.prompt_tokens : raw.input_tokens;
+	const output = chat ? raw.completion_tokens : raw.output_tokens;
+	if (typeof input !== "number" || typeof output !== "number") return undefined;
+	const inputDetails = chat ? raw.prompt_tokens_details : raw.input_tokens_details;
+	const outputDetails = chat ? raw.completion_tokens_details : raw.output_tokens_details;
+	const cached =
+		isRecord(inputDetails) && typeof inputDetails.cached_tokens === "number" ? inputDetails.cached_tokens : 0;
+	const reasoning =
+		isRecord(outputDetails) && typeof outputDetails.reasoning_tokens === "number"
+			? outputDetails.reasoning_tokens
+			: 0;
+	const usage: Usage = {
+		...calculateOpenAIUsageAccounting({
+			promptTokens: input,
+			outputTokens: output,
+			cachedTokens: cached,
+			reasoningTokens: reasoning,
+			cacheWriteOpenRouter:
+				isRecord(inputDetails) && typeof inputDetails.cache_write_tokens === "number"
+					? inputDetails.cache_write_tokens
+					: undefined,
+			cacheWriteDeepSeek:
+				typeof raw.prompt_cache_miss_tokens === "number" ? raw.prompt_cache_miss_tokens : undefined,
+			hasDeepSeekCacheHitAndMiss:
+				typeof raw.prompt_cache_hit_tokens === "number" && typeof raw.prompt_cache_miss_tokens === "number",
+		}),
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+	if (typeof raw.total_tokens === "number") usage.totalTokens = raw.total_tokens;
+	calculateCost(model, usage);
+	return usage;
 }
 
 /**
@@ -1316,6 +1387,9 @@ export async function requestRemoteCompaction(
 		timeoutMs?: number;
 		model?: Model;
 		apiKey?: string;
+		sessionId?: string;
+		inferenceSession?: InferenceSessionContext;
+		requestPurpose?: string;
 		onPayload?: SimpleStreamOptions["onPayload"];
 	},
 ): Promise<RemoteCompactionResponse> {
@@ -1351,12 +1425,24 @@ export async function requestRemoteCompaction(
 	const replacement = await opts?.onPayload?.(body, opts.model, signal);
 	if (replacement !== undefined) body = replacement;
 
-	const response = await (opts?.fetch ?? fetch)(endpoint, {
+	const baseRequest: RequestInit = {
 		method: "POST",
 		headers,
 		body: stringifyJson(body),
 		signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
-	});
+	};
+	const requestInit = opts?.model
+		? withGatewayRequestHeaders(endpoint, baseRequest, {
+				...opts.model,
+				sessionId: opts.sessionId,
+				inferenceSession: opts.inferenceSession,
+				requestPurpose: opts.requestPurpose ?? "compaction",
+			})
+		: baseRequest;
+	const gatewayRequestId =
+		requestInit !== baseRequest ? (new Headers(requestInit?.headers).get("x-request-id") ?? undefined) : undefined;
+	const correlation = gatewayRequestId ? { gatewayRequestId, gatewayRequestIds: [gatewayRequestId] } : {};
+	const response = await (opts?.fetch ?? fetch)(endpoint, requestInit);
 
 	if (!response.ok) {
 		const errorText = await response.text().catch(() => "");
@@ -1377,6 +1463,8 @@ export async function requestRemoteCompaction(
 
 	if (isChatCompletions) {
 		type ChatCompletionsResponse = {
+			model?: string;
+			usage?: unknown;
 			choices?: Array<{
 				message?: {
 					content?: string | Array<{ type?: string; text?: string }> | null;
@@ -1397,13 +1485,28 @@ export async function requestRemoteCompaction(
 		if (typeof summary !== "string" || summary.length === 0) {
 			throw new Error("Remote compaction response missing choices[0].message.content");
 		}
-		return { summary };
+		const usage = parseRemoteCompactionUsage(opts?.model, data?.usage, true);
+		return {
+			summary,
+			...(usage ? { usage: { ...usage, ...correlation } } : {}),
+			...(typeof data?.model === "string" ? { model: data.model } : {}),
+			...correlation,
+		};
 	}
 
-	const data = (await response.json()) as RemoteCompactionResponse | undefined;
+	const data = (await response.json()) as
+		| { summary?: unknown; shortSummary?: unknown; usage?: unknown; model?: unknown }
+		| undefined;
 	if (!data || typeof data.summary !== "string") {
 		throw new Error("Remote compaction response missing summary");
 	}
 
-	return data;
+	const usage = parseRemoteCompactionUsage(opts?.model, data.usage);
+	return {
+		summary: data.summary,
+		...(typeof data.shortSummary === "string" ? { shortSummary: data.shortSummary } : {}),
+		...(usage ? { usage: { ...usage, ...correlation } } : {}),
+		...(typeof data.model === "string" ? { model: data.model } : {}),
+		...correlation,
+	};
 }

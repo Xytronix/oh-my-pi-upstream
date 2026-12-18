@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, spyOn, test, vi } from "bun:test";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import * as speech from "@oh-my-pi/pi-ai/speech";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -127,6 +128,65 @@ describe("tts speech chain execution", () => {
 		expect(urls).toEqual([`${deepInfra.baseUrl}/audio/speech`]);
 		expect(bodies).toEqual([{ model: deepInfra.id, input: "Hello cloud", response_format: "mp3", voice: "sky" }]);
 		expect(result.details).toMatchObject({ backend: "openai-speech", codec: "mp3" });
+	});
+
+	test("forwards requester context and retains gateway attempts in cloud tool details", async () => {
+		await authStorage.credentials.set("deepinfra", [{ type: "api_key", key: "deepinfra-test-key" }]);
+		const settings = Settings.isolated({
+			modelRoles: { speech: `${deepInfra.provider}/${deepInfra.id}` },
+			"retry.fallbackChains": { speech: [] },
+		});
+		const registry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings });
+		const synthesis = spyOn(speech, "synthesizeSpeech").mockResolvedValue({
+			audio: new Uint8Array([1, 2, 3]),
+			mimeType: "audio/mpeg",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			gatewayRequestId: "speech-attempt-2",
+			gatewayRequestIds: ["speech-attempt-1", "speech-attempt-2"],
+		});
+		const ctx = {
+			sessionManager: SessionManager.create(tempDir, tempDir),
+			modelRegistry: registry,
+			model: undefined,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort() {},
+			settings,
+			fetch: (async () => {
+				throw new Error("The synthesis boundary is replaced in this test");
+			}) as FetchImpl,
+		};
+		const inferenceSession = {
+			id: ctx.sessionManager.getSessionId(),
+			parentId: "speech-parent",
+			projectId: "speech-project",
+			agent: "SpeechWorker",
+		};
+		ctx.sessionManager.getInferenceSessionContext = async () => inferenceSession;
+
+		const result = await ttsTool.execute(
+			"tts-correlated",
+			{ text: "Hello cloud", language: "en", output_path: "voice.mp3" },
+			undefined,
+			ctx,
+		);
+
+		expect(synthesis).toHaveBeenCalledWith(
+			deepInfra,
+			expect.objectContaining({ text: "Hello cloud", format: "mp3" }),
+			expect.objectContaining({ sessionId: inferenceSession.id, inferenceSession, requestPurpose: "main" }),
+		);
+		expect(result.details).toMatchObject({
+			gatewayRequestId: "speech-attempt-2",
+			gatewayRequestIds: ["speech-attempt-1", "speech-attempt-2"],
+		});
 	});
 
 	test("sends the requested language to xAI, which rejects payloads without one", async () => {

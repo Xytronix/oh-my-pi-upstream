@@ -14,7 +14,13 @@ import { type GcCommandFlags, type GcResult, runGcCommand } from "@oh-my-pi/pi-c
 import * as gcCompress from "@oh-my-pi/pi-coding-agent/cli/gc-compress";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import { BlobStore, blobStagingPath } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import {
+	BlobStore,
+	blobPackPath,
+	blobStagingPath,
+	parseBlobPackRef,
+} from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { listSessionsReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import * as sessionContext from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, sessionStagingPath } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -25,11 +31,14 @@ import {
 	getSessionsDir,
 	getTerminalSessionsDir,
 	hashPath,
+	isGzipContent,
 	setAgentDir,
 	setProjectDir,
+	acquireFileLockSync,
 } from "@oh-my-pi/pi-utils";
 import { runCli } from "../src/cli";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
+import { makeAssistantMessage } from "./session-manager/helpers";
 
 let root: string;
 let writes: string[] = [];
@@ -275,6 +284,70 @@ describe("runGcCommand blob sweep", () => {
 		for (const kept of [referenced.file, fresh.file]) expect(await exists(kept)).toBe(true);
 	});
 
+	test("--apply keeps a blob pack a gzip-compressed transcript references and deletes an unreferenced one", async () => {
+		const kept = new BlobStore(getBlobsDir(root)).putPackedSync(Buffer.from("checkpoint lines\n"))!;
+		const orphan = new BlobStore(getBlobsDir(root)).putPackedSync(Buffer.from("never referenced\n"))!;
+		const keptPack = blobPackPath(getBlobsDir(root), parseBlobPackRef(kept)!.pack);
+		const orphanPack = blobPackPath(getBlobsDir(root), parseBlobPackRef(orphan)!.pack);
+		expect(keptPack).not.toBe(orphanPack);
+		const session = path.join(sessionsDir(), "packed.jsonl");
+		await fs.mkdir(path.dirname(session), { recursive: true });
+		await Bun.write(
+			session,
+			gzipSync(
+				jsonl([
+					header("packed"),
+					{ type: "custom", customType: "supervisor-job", data: { checkpoint: { linesRef: { ref: kept } } } },
+				]),
+			),
+		);
+		for (const file of [keptPack, orphanPack]) await agePath(file);
+
+		const applied = await blobGc();
+		expect(applied.blobs).toMatchObject({ deleted: 1 });
+		expect(await exists(keptPack)).toBe(true);
+		expect(await exists(orphanPack)).toBe(false);
+		expect(new BlobStore(getBlobsDir(root)).getPackedSync(kept)?.toString()).toBe("checkpoint lines\n");
+	});
+
+	test("--apply leaves an orphan pack, and its lock file, while another process holds its lock", async () => {
+		const ref = new BlobStore(getBlobsDir(root)).putPackedSync(Buffer.from("restoring"))!;
+		const packFile = blobPackPath(getBlobsDir(root), parseBlobPackRef(ref)!.pack);
+		await agePath(packFile);
+		const lock = acquireFileLockSync(packFile);
+		try {
+			await blobGc();
+			expect(await exists(packFile)).toBe(true);
+			expect(await exists(`${packFile}.lock`)).toBe(true);
+		} finally {
+			lock.release();
+		}
+		await blobGc();
+		expect(await exists(packFile)).toBe(false);
+	});
+
+	test.each([
+		{ when: "right before the sweep moves it", intercept: "rename" },
+		{ when: "right before the sweep deletes it", intercept: "unlink" },
+	])("--apply never leaves a ref into an orphan pack a writer reused $when", async ({ intercept }) => {
+		const store = new BlobStore(getBlobsDir(root));
+		const data = Buffer.from(`reused-${intercept}`);
+		const pack = parseBlobPackRef(store.putPackedSync(data))!.pack;
+		await agePath(blobPackPath(getBlobsDir(root), pack));
+		// A writer reuses the record for a line it is about to write, after gc listed the pack as an old orphan.
+		let reusedRef: string | undefined;
+		const reuse = (target: string) => {
+			if (reusedRef === undefined && path.basename(target).includes(pack)) reusedRef = store.putPackedSync(data);
+		};
+		if (intercept === "rename") beforeRename(reuse);
+		else beforeUnlink(reuse);
+
+		await blobGc();
+
+		expect(reusedRef).toBeDefined();
+		expect(store.getPackedSync(reusedRef!)?.toString()).toBe(data.toString());
+	});
+
 	test.each([
 		{
 			when: "after the sweep scanned it as an old orphan",
@@ -347,6 +420,37 @@ describe("runGcCommand blob sweep", () => {
 		await expectSweepScans(transcript);
 	});
 
+	test.skipIf(process.platform === "win32")("--apply scans a session file recorded by a linked marker", async () => {
+		const transcript = path.join(root, "external-sessions", "linked");
+		const target = path.join(root, "marker-targets", "session-1");
+		await Bun.write(target, transcript);
+		await fs.mkdir(getCustomSessionFilesDir(root), { recursive: true });
+		await fs.symlink(target, path.join(getCustomSessionFilesDir(root), "session-1"));
+		await expectSweepScans(transcript);
+	});
+
+	test("--apply keeps a pack only a custom session's subagent transcript references", async () => {
+		const ref = new BlobStore(getBlobsDir(root)).putPackedSync(Buffer.from('{"script":"make"}'))!;
+		const packFile = blobPackPath(getBlobsDir(root), parseBlobPackRef(ref)!.pack);
+		await agePath(packFile);
+		// A --session-dir transcript outside the managed roots; its task subagent writes beside it.
+		const transcript = path.join(root, "external-sessions", "work.jsonl");
+		await Bun.write(path.join(getCustomSessionFilesDir(root), "session-1"), transcript);
+		await writeJsonl(transcript, [header("work")]);
+		await writeJsonl(path.join(root, "external-sessions", "work", "0-Explore.jsonl"), [
+			header("sub"),
+			{
+				type: "message",
+				id: "r1",
+				message: { role: "toolResult", toolName: "bash", content: [], details: { trace: ref } },
+			},
+		]);
+
+		await blobGc();
+
+		expect(await exists(packFile)).toBe(true);
+	});
+
 	test("--apply keeps a blob referenced only by a session under another agent dir's managed root", async () => {
 		const cwd = path.join(root, "project");
 		await fs.mkdir(cwd, { recursive: true });
@@ -391,25 +495,30 @@ describe("runGcCommand blob sweep", () => {
 		expect(await exists(orphan.file)).toBe(false);
 	});
 
-	test("aborts blob deletion when a gzip archive fails after yielding valid references", async () => {
+	test("deletes no blob when a gzip archive fails after yielding valid references", async () => {
 		const referenced = await writeBlob("partial-archive-reference");
 		const orphan = await writeBlob("partial-archive-orphan");
+		const archive = path.join(archiveDir(), "broken.jsonl.gz");
 		const bytes = gzipSync(`${blobRef(referenced.hash)}\n${"{}\n".repeat(12 * 1024)}`);
-		await Bun.write(path.join(archiveDir(), "broken.jsonl.gz"), bytes.subarray(0, -4));
+		await Bun.write(archive, bytes.subarray(0, -4));
 
-		await expect(blobGc()).rejects.toThrow();
+		// One unreadable entry is reported instead of aborting the scan, and no blob is deleted.
+		const result = await blobGc();
+		expect(result.blobs).toMatchObject({ wouldDelete: 0, deleted: 0 });
+		expect(result.blobs?.errors).toEqual([expect.stringContaining(archive)]);
 
 		for (const kept of [referenced.file, orphan.file]) expect(await exists(kept)).toBe(true);
 		expect(await exists(gcLock())).toBe(false);
 	});
 
-	test("aborts blob deletion when a journal read fails after a complete record", async () => {
+	test("deletes no blob when a journal read fails after a complete record", async () => {
 		const orphan = await writeBlob("read-error-orphan");
 		const session = await writeSession("read-error");
 		const error = Object.assign(new Error("journal read failed"), { code: "EIO" });
 		spyFileStreams(new Map([[session, [new TextEncoder().encode("{}\n")]]]), error);
 
-		await expect(blobGc()).rejects.toThrow("journal read failed");
+		const result = await blobGc();
+		expect(result.blobs?.errors).toEqual([expect.stringContaining("journal read failed")]);
 
 		expect(await exists(orphan.file)).toBe(true);
 		expect(await exists(gcLock())).toBe(false);
@@ -1147,7 +1256,7 @@ describe("runGcCommand cold-session archive", () => {
 		expect(history("SELECT session_id FROM history")).toEqual([{ session_id: "headerless-session" }]);
 	});
 
-	test("validates the entire archived gzip before pruning history and retries after repair", async () => {
+	test("prunes history past an archived gzip that fails late, keeping its rows until repaired", async () => {
 		const archive = path.join(archiveDir(), "late-corrupt.jsonl.gz");
 		const journal = [
 			JSON.stringify({ type: "title", v: 1, title: "Archived title" }),
@@ -1156,12 +1265,14 @@ describe("runGcCommand cold-session archive", () => {
 		].join("\r\n");
 		const compressed = gzipSync(journal);
 		await Bun.write(archive, compressed.subarray(0, -4));
-		await seedHistory("late-corrupt");
+		// Scanned after the corrupt archive.
+		await Bun.write(path.join(archiveDir(), "valid.jsonl.gz"), gzipSync(jsonl([header("valid")])));
+		await seedHistory("late-corrupt", "valid");
 
 		const first = await gc({ archive: true, apply: true });
 
-		expect(first.archive?.historyRowsDeleted).toBe(0);
-		expect(hasErrorStartingWith(first, "history cleanup scan: ")).toBe(true);
+		expect(first.archive?.historyRowsDeleted).toBe(1);
+		expect(hasErrorStartingWith(first, `history cleanup scan ${archive}: `)).toBe(true);
 		expect(history("SELECT session_id FROM history")).toEqual([{ session_id: "late-corrupt" }]);
 
 		await Bun.write(archive, compressed);
@@ -1400,6 +1511,22 @@ describe("runGcCommand stale state", () => {
 		for (const kept of [resumed, held]) expect(await exists(kept)).toBe(true);
 	});
 
+	test.skipIf(process.platform === "win32")("--apply keeps a collab replica a linked breadcrumb resumes", async () => {
+		const agentDir = path.join(root, "agent");
+		const collabDir = path.join(root, "collab");
+		const resumed = await writeAged(collabDir, "room-resumed.jsonl", "{}\n", 60);
+		const idle = await writeAged(collabDir, "room-idle.jsonl", "{}\n", 60);
+		const crumb = await writeAged(path.join(root, "crumb-targets"), "tty-guest", `${root}\n${resumed}\n`);
+		await fs.mkdir(getTerminalSessionsDir(agentDir), { recursive: true });
+		await fs.symlink(crumb, path.join(getTerminalSessionsDir(agentDir), "tty-guest"));
+
+		const result = await gc({ agentDir, stale: true, staleRetainNewest: 0, staleRetainDays: 30, apply: true });
+
+		expect(result.stale).toMatchObject({ expiredReplicas: 1, deleted: 1, errors: [] });
+		expect(await exists(idle)).toBe(false);
+		expect(await exists(resumed)).toBe(true);
+	});
+
 	test("an unqualified run leaves stale state alone unless gc.stale is enabled", async () => {
 		await writeConfig(root, DISABLED_CONFIG);
 		expect((await gc()).stale).toBeUndefined();
@@ -1415,7 +1542,11 @@ describe("runGcCommand stale state", () => {
 const method = await gcCompress.compressMethod(os.tmpdir());
 const supported = method !== undefined;
 const compresses = method !== undefined && (await gcCompress.compressionWorks(os.tmpdir(), method));
+/** The filesystem compresses (APFS, NTFS): bytes on disk are unchanged and every session file qualifies. */
+const filesystemCompresses = compresses && method !== "gzcontent";
 const apfsCompresses = compresses && method === "apfs";
+/** Linux: transcripts are stored as gzip content. */
+const gzipContentCompresses = compresses && method === "gzcontent";
 
 /**
  * Replace the filesystem backend so gc's selection, lease, and accounting
@@ -1480,32 +1611,37 @@ describe("runGcCommand session compression", () => {
 		expect(await snapshot(file)).toEqual(before);
 	});
 
-	test.skipIf(!compresses)("--apply stores an idle session compressed with identical bytes and mtimes", async () => {
-		const { file, artifact } = await writeIdleSession();
-		const before = await Promise.all([snapshot(file), snapshot(artifact)]);
+	test.skipIf(!filesystemCompresses)(
+		"--apply stores an idle session compressed with identical bytes and mtimes",
+		async () => {
+			const { file, artifact } = await writeIdleSession();
+			const before = await Promise.all([snapshot(file), snapshot(artifact)]);
 
-		const result = await compressGc({ apply: true });
+			const result = await compressGc({ apply: true });
 
-		expect(result.compress).toMatchObject({
-			supported: true,
-			method,
-			sessions: 1,
-			wouldCompress: 2,
-			compressed: 2,
-			errors: [],
-		});
-		expect(result.compress?.allocatedAfter).toBeLessThan(result.compress?.allocatedBefore ?? 0);
-		for (const [index, target] of [file, artifact].entries()) {
-			const after = await snapshot(target);
-			expect(after.bytes).toBe(before[index].bytes);
-			expect(after.mtimeNs).toBe(before[index].mtimeNs);
-			expect(after.allocated).toBeLessThan(after.size);
-		}
-		expect((await fs.readdir(path.dirname(file))).filter(name => name.startsWith(".omp-gc-compress-"))).toEqual([]);
+			expect(result.compress).toMatchObject({
+				supported: true,
+				method,
+				sessions: 1,
+				wouldCompress: 2,
+				compressed: 2,
+				errors: [],
+			});
+			expect(result.compress?.allocatedAfter).toBeLessThan(result.compress?.allocatedBefore ?? 0);
+			for (const [index, target] of [file, artifact].entries()) {
+				const after = await snapshot(target);
+				expect(after.bytes).toBe(before[index].bytes);
+				expect(after.mtimeNs).toBe(before[index].mtimeNs);
+				expect(after.allocated).toBeLessThan(after.size);
+			}
+			expect((await fs.readdir(path.dirname(file))).filter(name => name.startsWith(".omp-gc-compress-"))).toEqual(
+				[],
+			);
 
-		const rerun = await compressGc({ apply: true });
-		expect(rerun.compress).toMatchObject({ wouldCompress: 0, compressed: 0 });
-	});
+			const rerun = await compressGc({ apply: true });
+			expect(rerun.compress).toMatchObject({ wouldCompress: 0, compressed: 0 });
+		},
+	);
 
 	test("a session whose artifact tree cannot be read does not stop the run", async () => {
 		fakeCompressionBackend();
@@ -1642,14 +1778,18 @@ describe("runGcCommand session compression", () => {
 		async () => {
 			const { file, artifact } = await writeIdleSession();
 			const logPath = path.join(root, GC_AUTO_COMPRESS_LOG);
+			// Gzip content leaves tool output as written; the filesystem compresses every file.
+			const compressed = gzipContentCompresses ? [file] : [file, artifact];
+			const before = await Promise.all(compressed.map(snapshot));
 
 			const child = await scheduleGcAutoCompress(root);
 			expect(await child?.exited).toBe(0);
-			for (const target of [file, artifact]) {
-				const after = await snapshot(target);
-				expect(after.allocated).toBeLessThan(after.size);
+			for (const [index, target] of compressed.entries()) {
+				expect((await snapshot(target)).allocated).toBeLessThan(before[index].allocated);
 			}
-			expect(await Bun.file(logPath).text()).toContain("compress: 2/2 files in 1 sessions");
+			expect(await Bun.file(logPath).text()).toContain(
+				`compress: ${compressed.length}/${compressed.length} files in 1 sessions`,
+			);
 
 			expect(await scheduleGcAutoCompress(root)).toBeUndefined();
 
@@ -1666,6 +1806,7 @@ describe("runGcCommand session compression", () => {
 		"simultaneous launches start one background run and keep its summary",
 		async () => {
 			await writeIdleSession();
+			const files = gzipContentCompresses ? 1 : 2;
 			const logPath = path.join(root, GC_AUTO_COMPRESS_LOG);
 			const lastRun = (Date.now() - GC_AUTO_COMPRESS_INTERVAL_MS - 60_000) / 1000;
 			await Bun.write(logPath, "previous run\n");
@@ -1678,7 +1819,7 @@ describe("runGcCommand session compression", () => {
 			expect(launched).toHaveLength(1);
 			expect(await launched[0].exited).toBe(0);
 			const log = await Bun.file(logPath).text();
-			expect(log).toContain("compress: 2/2 files in 1 sessions");
+			expect(log).toContain(`compress: ${files}/${files} files in 1 sessions`);
 			expect(log).not.toContain("GC already running");
 		},
 		60_000,
@@ -1727,6 +1868,263 @@ describe("runGcCommand session compression", () => {
 		expect(await Bun.file(path.join(root, GC_AUTO_COMPRESS_LOG)).text()).toContain("compress skipped: unsupported");
 		expect(await snapshot(file)).toEqual(before);
 	});
+});
+
+describe("runGcCommand gzip-content compression", () => {
+	const filler =
+		`${JSON.stringify({ type: "message", message: { role: "toolResult", content: "line ".repeat(40) } })}\n`.repeat(
+			400,
+		);
+
+	/** Gzip content runs on every host: it needs no filesystem support. */
+	function useGzipContent(): void {
+		spyOn(gcCompress, "compressMethod").mockResolvedValue("gzcontent");
+	}
+
+	/** An idle session: a transcript with filler before its final turn, a subagent transcript, and tool output. */
+	async function writeIdleSession(id: string) {
+		const file = await writeSession(id);
+		const lines = (await Bun.file(file).text()).split("\n");
+		lines.splice(1, 0, filler.trimEnd());
+		await Bun.write(file, lines.join("\n"));
+		const artifacts = file.slice(0, -".jsonl".length);
+		const subagent = path.join(artifacts, "0-Explore.jsonl");
+		const subagentHeader = JSON.stringify({
+			type: "session",
+			version: 3,
+			id: Bun.randomUUIDv7(),
+			timestamp: "2026-01-01T00:00:00.000Z",
+			cwd: "/tmp",
+		});
+		const output = path.join(artifacts, "1.bash.log");
+		await fs.mkdir(artifacts, { recursive: true });
+		await Bun.write(subagent, `${subagentHeader}\n${filler}`);
+		await Bun.write(output, filler);
+		for (const target of [file, subagent, output]) await agePath(target, 30);
+		return { file, subagent, output };
+	}
+
+	test("--apply stores idle transcripts as gzip that session readers read unchanged", async () => {
+		useGzipContent();
+		const { file, subagent, output } = await writeIdleSession(Bun.randomUUIDv7());
+		const storage = new FileSessionStorage();
+		const listedBefore = await listSessionsReadOnly(path.dirname(file), storage);
+		const bytesBefore = await Promise.all([file, subagent, output].map(target => Bun.file(target).bytes()));
+		const statsBefore = await Promise.all([file, subagent].map(target => fs.stat(target, { bigint: true })));
+
+		const result = await gc({ compress: true, apply: true });
+
+		expect(result.compress).toMatchObject({ method: "gzcontent", sessions: 1, compressed: 2, errors: [] });
+		expect(result.compress?.allocatedAfter).toBeLessThan(result.compress?.allocatedBefore ?? 0);
+		for (const [index, target] of [file, subagent].entries()) {
+			const stored = await Bun.file(target).bytes();
+			expect(isGzipContent(stored)).toBe(true);
+			expect(gunzipSync(stored).equals(bytesBefore[index])).toBe(true);
+			const stat = await fs.stat(target, { bigint: true });
+			// fs.utimes takes float seconds, so the mtime holds to the millisecond, which session order uses.
+			expect(Number(stat.mtimeNs / 1_000_000n)).toBeCloseTo(Number(statsBefore[index].mtimeNs / 1_000_000n), -1);
+			expect(stat.mode).toBe(statsBefore[index].mode);
+		}
+		// Tool output is read by path outside omp, so it stays as written.
+		expect(Buffer.from(await Bun.file(output).bytes()).equals(bytesBefore[2])).toBe(true);
+		// The session lists and resumes as before; its listed size is the smaller file on disk.
+		const listedAfter = await listSessionsReadOnly(path.dirname(file), storage);
+		expect(listedAfter.map(({ size: _, ...info }) => info)).toEqual(listedBefore.map(({ size: _, ...info }) => info));
+		expect(listedAfter[0].size).toBeLessThan(listedBefore[0].size);
+		expect(await storage.readText(file)).toBe(Buffer.from(bytesBefore[0]).toString());
+
+		const rerun = await gc({ compress: true, apply: true });
+		expect(rerun.compress).toMatchObject({ wouldCompress: 0, compressed: 0, errors: [] });
+	});
+
+	test("other phases read gzip-content transcripts through their content", async () => {
+		useGzipContent();
+		const referenced = await writeBlob("gzip-content-reference");
+		const file = await writeSession("archive-me", "complete", { blobRef: blobRef(referenced.hash) });
+		// Filler before the final turn, so the session still reads as complete.
+		const lines = (await Bun.file(file).text()).split("\n");
+		lines.splice(1, 0, filler.trimEnd());
+		await Bun.write(file, lines.join("\n"));
+		const content = await Bun.file(file).text();
+		await agePath(file, 30);
+		await gc({ compress: true, apply: true });
+		expect(isGzipContent(await Bun.file(file).bytes())).toBe(true);
+
+		const result = await gc({ ...ARCHIVE_NOW, blobs: true, coldArchiveAfterDays: 1 });
+
+		// The blob sweep found the reference inside the gzip content.
+		expect(result.blobs).toMatchObject({ referenced: 1, deleted: 0, errors: [] });
+		expect(await exists(referenced.file)).toBe(true);
+		// The archive gzips the original content once, not the stored gzip.
+		expect(result.archive).toMatchObject({ archived: 1, errors: [] });
+		const archive = path.join(archiveDir(), "archive-me.jsonl.gz");
+		expect(gunzipSync(await Bun.file(archive).bytes()).toString()).toBe(content);
+	});
+
+	test("a write after compression stores the transcript uncompressed, and the next run recompresses it", async () => {
+		useGzipContent();
+		const sessionDir = path.join(getSessionsDir(root), "project");
+		const writer = SessionManager.create(sessionDir, sessionDir);
+		writer.appendMessage({ role: "user", content: "line ".repeat(2000), timestamp: Date.now() });
+		writer.appendMessage(makeAssistantMessage());
+		await writer.flush();
+		const file = writer.getSessionFile();
+		await writer.close();
+		if (!file) throw new Error("Expected a session file");
+		await agePath(file, 30);
+		await gc({ compress: true, apply: true });
+		expect(isGzipContent(await Bun.file(file).bytes())).toBe(true);
+		const content = await new FileSessionStorage().readText(file);
+
+		const manager = await SessionManager.open(file);
+		manager.appendMessage({ role: "user", content: "resumed", timestamp: Date.now() });
+		await manager.flush();
+		await manager.close();
+
+		const stored = await Bun.file(file).bytes();
+		expect(isGzipContent(stored)).toBe(false);
+		const text = Buffer.from(stored).toString();
+		expect(text.startsWith(content)).toBe(true);
+		expect(text.slice(content.length)).toContain('"resumed"');
+
+		await agePath(file, 30);
+		const rerun = await gc({ compress: true, apply: true });
+		expect(rerun.compress).toMatchObject({ compressed: 1, errors: [] });
+		expect(await new FileSessionStorage().readText(file)).toBe(text);
+	});
+});
+
+describe("runGcCommand unreadable entries", () => {
+	// Root reads any directory, and Windows ignores POSIX modes.
+	const canDenyReads = process.platform !== "win32" && process.getuid?.() !== 0;
+
+	test.skipIf(!canDenyReads)("an unreadable session directory is reported, and every phase still runs", async () => {
+		const batches = fakeCompressionBackend();
+		const blocked = path.join(getSessionsDir(root), "-archive");
+		await fs.mkdir(blocked, { recursive: true });
+		const archivable = await writeSession("archive-me", "complete", { ageDays: 30 });
+		// Kept by the newest-global retention, so it is still in place to compress.
+		const compressible = await writeSession("compress-me", "complete", { project: "other" });
+		await fs.appendFile(compressible, `${JSON.stringify({ type: "custom", data: "line ".repeat(4000) })}\n`);
+		await agePath(compressible, 25);
+		await writeSession("newest", "complete", { ageDays: 20 });
+		const orphan = await writeBlob("unreadable-dir-orphan");
+		await fs.chmod(blocked, 0o000);
+		let result: GcResult;
+		try {
+			result = await gc({
+				stale: true,
+				strip: true,
+				blobs: true,
+				archive: true,
+				compress: true,
+				wal: true,
+				apply: true,
+				coldArchiveAfterDays: 1,
+				compressAfterDays: 1,
+				retainNewestGlobal: 2,
+				retainNewestPerCwd: 0,
+			});
+		} finally {
+			await fs.chmod(blocked, 0o755);
+		}
+
+		const skipped = [expect.stringMatching(/-archive: EACCES/)];
+		expect(result.strip?.errors).toEqual(skipped);
+		expect(result.blobs?.errors).toEqual(skipped);
+		expect(result.archive?.errors).toEqual(skipped);
+		expect(result.compress?.errors).toEqual(skipped);
+		// Sessions in readable directories are still archived and compressed.
+		expect(result.archive?.archived).toBe(1);
+		expect(await Bun.file(archivable).exists()).toBe(false);
+		expect(batches.flat()).toContain(compressible);
+		// A directory gc could not read may reference any blob, so none is deleted.
+		expect(result.blobs).toMatchObject({ wouldDelete: 0, deleted: 0 });
+		expect(await exists(orphan.file)).toBe(true);
+		expect(result.wal).toBeDefined();
+	});
+
+	for (const denied of ["project directory", "child journal"] as const) {
+		test.skipIf(!canDenyReads)(`an unreadable ${denied} leaves archived sessions' stats in place`, async () => {
+			const parent = path.join(sessionsDir("-proj-a"), "20260626_parent.jsonl");
+			const blocked = sessionsDir("-proj-b");
+			const timestamp = "2026-06-26T12:00:00.000Z";
+			const shared = msgEntry("shared-assistant", null, { role: "assistant", content: [] }, timestamp);
+			await writeJsonl(parent, [header("parent", { timestamp }), shared], 90);
+			// A retained child sharing the parent's rows, which gc cannot read.
+			const child = path.join(blocked, "20260726_child.jsonl");
+			await writeJsonl(child, [header("child", { timestamp, parentSession: parent }), shared]);
+			seedStats({
+				messages: [[parent, "shared-assistant", Date.parse(timestamp)]],
+				file_offsets: [[parent, 10, 1]],
+			});
+			const target = denied === "child journal" ? child : blocked;
+			const { mode } = await fs.stat(target);
+			await fs.chmod(target, 0o000);
+			let result: GcResult;
+			try {
+				result = await archiveGc();
+			} finally {
+				await fs.chmod(target, mode);
+			}
+
+			expect(result.archive).toMatchObject({ archived: 1, statsRowsDeleted: 0 });
+			expect(hasErrorStartingWith(result, `stats cleanup scan: ${target}: EACCES`)).toBe(true);
+			expect(stats("SELECT session_file, entry_id FROM messages")).toEqual([
+				{ session_file: parent, entry_id: "shared-assistant" },
+			]);
+		});
+	}
+
+	test.skipIf(!canDenyReads)(
+		"an unreadable breadcrumb keeps every collab replica, and other stale state is still pruned",
+		async () => {
+			const agentDir = path.join(root, "agent");
+			const replica = path.join(root, "collab", "room-resumed.jsonl");
+			await writeJsonl(replica, [{}], 60);
+			const report = path.join(root, "reports", "omp-report-old.tar.gz");
+			await Bun.write(report, "r");
+			await agePath(report, 60);
+			const crumb = path.join(getTerminalSessionsDir(agentDir), "tty-guest");
+			await Bun.write(crumb, `${root}\n${replica}\n`);
+			await fs.chmod(crumb, 0o000);
+			let result: GcResult;
+			try {
+				result = await gc({ agentDir, stale: true, staleRetainNewest: 0, staleRetainDays: 30, apply: true });
+			} finally {
+				await fs.chmod(crumb, 0o644);
+			}
+
+			expect(result.stale?.errors).toHaveLength(1);
+			expect(result.stale?.errors[0]).toStartWith(`${crumb}: EACCES`);
+			expect(result.stale).toMatchObject({ expiredReports: 1, expiredReplicas: 0, deleted: 1 });
+			expect(await exists(replica)).toBe(true);
+			expect(await exists(report)).toBe(false);
+		},
+	);
+
+	test.skipIf(!canDenyReads)(
+		"a session whose artifact tree cannot be listed stays in place while its sibling is archived",
+		async () => {
+			const blockedSession = await writeSession("blocked", "complete", { ageDays: 90 });
+			const sibling = await writeSession("sibling", "complete", { ageDays: 90 });
+			const blocked = path.join(blockedSession.slice(0, -".jsonl".length), "subagents");
+			await fs.mkdir(blocked, { recursive: true });
+			await fs.chmod(blocked, 0o000);
+			let result: GcResult;
+			try {
+				result = await archiveGc();
+			} finally {
+				await fs.chmod(blocked, 0o755);
+			}
+
+			expect(result.archive).toMatchObject({ archived: 1, skippedActive: 1 });
+			expect(hasErrorStartingWith(result, `${blockedSession}: `)).toBe(true);
+			expect(await exists(blockedSession)).toBe(true);
+			expect(await exists(sibling)).toBe(false);
+			expect(await exists(path.join(archiveDir(), "sibling.jsonl.gz"))).toBe(true);
+		},
+	);
 });
 
 describe("runGcCommand replay data stripping", () => {
@@ -2060,5 +2458,25 @@ describe("runGcCommand replay data stripping", () => {
 			.split("\n")
 			.slice(0, -1);
 		expectStripped(lines, replayLines(id));
+	});
+
+	test("a gzip-content transcript is stripped through its content and stored as gzip content again", async () => {
+		spyOn(gcCompress, "compressMethod").mockResolvedValue("gzcontent");
+		const id = Bun.randomUUIDv7();
+		const file = await writeReplaySession(id);
+		// Enough content for gzip content to take it.
+		await Bun.write(file, `${replayLines(id).join("\n")}\n${"\n".repeat(8192)}`);
+		await agePath(file, 40);
+		await gc({ compress: true, apply: true });
+		expect(isGzipContent(await Bun.file(file).bytes())).toBe(true);
+		const { mtimeMs } = await fs.stat(file);
+
+		const result = await gc({ strip: true, apply: true });
+
+		expect(result.strip).toMatchObject({ wouldStrip: 1, stripped: 1, errors: [] });
+		const stored = await Bun.file(file).bytes();
+		expect(isGzipContent(stored)).toBe(true);
+		expectStripped(gunzipSync(stored).toString().split("\n").slice(0, replayLines(id).length), replayLines(id));
+		expect((await fs.stat(file)).mtimeMs).toBeCloseTo(mtimeMs, 0);
 	});
 });

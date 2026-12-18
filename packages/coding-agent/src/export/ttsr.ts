@@ -7,11 +7,13 @@
  *
  * Judged rules (`question`) never match mid-stream: the session asks the judge
  * model about each completed output ({@link TtsrManager.judgedCandidates}) and
- * delivers a yes as a non-interrupting warning.
+ * delivers a yes as a non-interrupting warning. Gate rules (`gate: before`) are
+ * judged, or probed by their `command`, on each tool call before it runs
+ * ({@link TtsrManager.gateCandidates}); a yes refuses the call.
  */
 import * as path from "node:path";
 import type { Judge, JudgeOptions, NoulQuestion } from "@oh-my-pi/pi-ai";
-import { AstMatchStrictness, astMatch, truncateToTokens } from "@oh-my-pi/pi-natives";
+import { AstMatchStrictness, astMatch, countTokens, Encoding, truncateToTokens } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { countCapturingGroups, type LinearRegExp, type RegexStream } from "@oh-my-pi/pi-utils/regex";
 import { compileRuleCondition, type Rule } from "../capability/rule";
@@ -68,7 +70,20 @@ export interface TtsrOutput {
 export interface JudgedCandidate {
 	rule: Rule;
 	question: string;
+	/** `judgeContext: session`: the judge also reads the session excerpt ({@link JudgedSession}). */
+	judgeSession?: boolean;
 }
+
+/** The session a `judgeContext: session` gate's judge reads beside the call. */
+export interface JudgedSession {
+	/** Recent session entries, oldest first. */
+	excerpt: string;
+	/** Context window of the model the judge routes to first; undefined when unknown. */
+	contextWindow?: number;
+}
+
+/** A gate rule eligible for one tool call: asked its `question`, or probed by its `command`. */
+export type GateCandidate = JudgedCandidate | { rule: Rule; command: string };
 
 /** Yes-probability at or above which a judged rule counts as violated. */
 export const JUDGED_RULE_THRESHOLD = 0.7;
@@ -78,6 +93,32 @@ export const JUDGED_RULE_THRESHOLD = 0.7;
  * request template, the state keys, the subject and one question.
  */
 export const JUDGED_CONTENT_MAX_TOKENS = 32_000;
+/**
+ * Context window assumed for a judge whose model reports none: Jev's documented window, the
+ * window {@link JUDGED_CONTENT_MAX_TOKENS} was measured against.
+ */
+const DEFAULT_JUDGE_CONTEXT_WINDOW = 64_000;
+/** Tokens a session-reading judgment keeps free for the request template and state keys. */
+const JUDGE_REQUEST_HEADROOM_TOKENS = 2_000;
+/** Fewest tokens a session-reading judgment gets for call and session, however small the window. */
+const JUDGE_MIN_INPUT_TOKENS = 1_000;
+
+/**
+ * Jev tokens of call content plus session excerpt one session-reading judgment may carry, for a
+ * judge whose first model has `contextWindow` tokens. A native judge sends the shared state once
+ * per question branch, and Jev rejects a branch past about half its documented window (~33k of
+ * 64k), so the budget is half the window, less the headroom, the subject and the longest question.
+ */
+export function judgedInputBudget(contextWindow: number | undefined, overheadTokens: number): number {
+	const window =
+		contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0
+			? contextWindow
+			: DEFAULT_JUDGE_CONTEXT_WINDOW;
+	return Math.max(
+		JUDGE_MIN_INPUT_TOKENS,
+		Math.floor(window / 2) - JUDGE_REQUEST_HEADROOM_TOKENS - Math.max(0, overheadTokens),
+	);
+}
 
 /** Longest prefix of `text` within `maxTokens` Jev tokens, never ending on half a surrogate pair. */
 export function jevPrefix(text: string, maxTokens: number): string {
@@ -86,26 +127,99 @@ export function jevPrefix(text: string, maxTokens: number): string {
 }
 
 /**
- * Ask every candidate's question about `output` in one request — Jev bills the
- * shared state once — and return the rules judged violated. Judge failures
- * propagate to the caller.
+ * Longest suffix of `text` within `maxTokens` Jev tokens, starting on a line when it is cut, so a
+ * session excerpt keeps its newest entries whole.
  */
+function jevSuffix(text: string, maxTokens: number): string {
+	if (countTokens(text, Encoding.Jev) <= maxTokens) return text;
+	// `hi` always fits (the empty suffix), `lo` never does.
+	let lo = 0;
+	let hi = text.length;
+	while (hi - lo > 1) {
+		const mid = (lo + hi) >>> 1;
+		if (countTokens(text.slice(mid), Encoding.Jev) <= maxTokens) hi = mid;
+		else lo = mid;
+	}
+	const line = text.indexOf("\n", hi);
+	if (line >= 0) return text.slice(line + 1);
+	const first = text.charCodeAt(hi);
+	return text.slice(first >= 0xdc00 && first <= 0xdfff ? hi + 1 : hi);
+}
+
+/**
+ * The call and the session cut to `budget` Jev tokens together. The call is what is judged: it
+ * keeps at least half the budget and whatever the session does not need; the session keeps its
+ * newest entries in the rest.
+ */
+function fitCallAndSession(content: string, excerpt: string, budget: number): { content: string; excerpt: string } {
+	const contentTokens = countTokens(content, Encoding.Jev);
+	const sessionTokens = countTokens(excerpt, Encoding.Jev);
+	if (contentTokens + sessionTokens <= budget) return { content, excerpt };
+	const contentCap = Math.max(Math.floor(budget / 2), budget - sessionTokens);
+	const fitted = contentTokens <= contentCap ? content : jevPrefix(content, contentCap);
+	const used = fitted === content ? contentTokens : countTokens(fitted, Encoding.Jev);
+	return { content: fitted, excerpt: jevSuffix(excerpt, Math.max(0, budget - used)) };
+}
+
+/** Each candidate's yes-probability from one judge request, and whether the judge read all of the content. */
+export interface RuleProbabilities {
+	/** Index for index with the candidates. */
+	probabilities: number[];
+	/** The judge read only a prefix of the content: past {@link JUDGED_CONTENT_MAX_TOKENS}, or past a session-reading judge's budget. */
+	truncated: boolean;
+}
+
+/**
+ * Ask every candidate's question about `output` in one request (Jev bills the
+ * shared state once) and return each candidate's yes-probability. With
+ * `session`, the excerpt rides in its own `session` state key, never in
+ * `content`, and call plus excerpt are cut to the judge model's budget
+ * ({@link judgedInputBudget}). Judge failures propagate to the caller.
+ */
+export async function judgeRuleProbabilities(
+	judge: Judge,
+	output: TtsrOutput,
+	candidates: readonly JudgedCandidate[],
+	options?: JudgeOptions,
+	session?: JudgedSession,
+): Promise<RuleProbabilities> {
+	const questions: Record<string, NoulQuestion> = {};
+	for (const [index, candidate] of candidates.entries()) {
+		questions[`q${index}`] = { type: "noul", instructions: candidate.question };
+	}
+	let content: string;
+	let state: { output: string; session?: string; content: string };
+	if (session === undefined) {
+		content = jevPrefix(output.content, JUDGED_CONTENT_MAX_TOKENS);
+		state = { output: output.subject, content };
+	} else {
+		let overhead = countTokens(output.subject, Encoding.Jev);
+		overhead += Math.max(0, ...candidates.map(candidate => countTokens(candidate.question, Encoding.Jev)));
+		const fitted = fitCallAndSession(
+			output.content,
+			session.excerpt,
+			judgedInputBudget(session.contextWindow, overhead),
+		);
+		content = fitted.content;
+		state = { output: output.subject, session: fitted.excerpt || "(empty)", content };
+	}
+	const { answers } = await judge.judge({ state, questions }, options);
+	return {
+		probabilities: candidates.map((_, index) => answers[`q${index}`].noul),
+		truncated: content.length < output.content.length,
+	};
+}
+
+/** The candidates {@link judgeRuleProbabilities} judges violated. */
 export async function judgeRules(
 	judge: Judge,
 	output: TtsrOutput,
 	candidates: readonly JudgedCandidate[],
 	options?: JudgeOptions,
 ): Promise<Rule[]> {
-	const questions: Record<string, NoulQuestion> = {};
-	for (const [index, candidate] of candidates.entries()) {
-		questions[`q${index}`] = { type: "noul", instructions: candidate.question };
-	}
-	const { answers } = await judge.judge(
-		{ state: { output: output.subject, content: jevPrefix(output.content, JUDGED_CONTENT_MAX_TOKENS) }, questions },
-		options,
-	);
+	const { probabilities } = await judgeRuleProbabilities(judge, output, candidates, options);
 	return candidates
-		.filter((_, index) => answers[`q${index}`].noul >= JUDGED_RULE_THRESHOLD)
+		.filter((_, index) => probabilities[index] >= JUDGED_RULE_THRESHOLD)
 		.map(candidate => candidate.rule);
 }
 
@@ -125,6 +239,12 @@ interface TtsrEntry {
 	astConditions: string[];
 	/** Judge question; set → conditions only prefilter completed output, never stream matches. */
 	question?: string;
+	/** `gate: before`: `question` is judged on each in-scope tool call before it runs, never after output. */
+	gate: boolean;
+	/** `judgeContext: session` on a gate: its judge also reads the session excerpt. */
+	judgeSession: boolean;
+	/** `gate: before` probe run instead of judging `question`; set only on gates with a condition. */
+	command?: string;
 	scope: TtsrScope;
 	globalPathGlobs?: Bun.Glob[];
 }
@@ -578,6 +698,9 @@ export class TtsrManager {
 	#canMatchText = false;
 	#canMatchThinking = false;
 	#hasJudgedRules = false;
+	#hasGateRules = false;
+	#hasJudgedGateRules = false;
+	#suspended: ((rule: Rule) => boolean) | undefined;
 
 	constructor(settings?: TtsrSettingsSource) {
 		if (typeof settings === "function") {
@@ -717,7 +840,8 @@ export class TtsrManager {
 		return false;
 	}
 
-	#matchesScope(entry: TtsrEntry, context: TtsrMatchContext): boolean {
+	/** `toolAliases` (lowercase) are further names a tool scope matches besides `context.toolName`. */
+	#matchesScope(entry: TtsrEntry, context: TtsrMatchContext, toolAliases?: readonly string[]): boolean {
 		if (context.source === "text") {
 			return entry.scope.allowText;
 		}
@@ -732,7 +856,7 @@ export class TtsrManager {
 
 		const toolName = context.toolName?.trim().toLowerCase();
 		for (const toolScope of entry.scope.toolScopes) {
-			if (toolScope.toolName && toolScope.toolName !== toolName) {
+			if (toolScope.toolName && toolScope.toolName !== toolName && !toolAliases?.includes(toolScope.toolName)) {
 				continue;
 			}
 			if (toolScope.pathGlob && !matchesRulePathGlob(toolScope.pathGlob, context.filePaths)) {
@@ -755,12 +879,61 @@ export class TtsrManager {
 
 		const conditions = this.#compileConditions(rule);
 		const astConditions = (rule.astCondition ?? []).map(pattern => pattern.trim()).filter(p => p.length > 0);
-		const question = rule.question?.trim() || undefined;
+		let question = rule.question?.trim() || undefined;
+		const command = rule.command?.trim() || undefined;
+		const gate = rule.gate === "before";
+		if (command) {
+			if (!gate) {
+				logger.warn("TTSR command rule is not a gate: before rule, skipping rule", { ruleName: rule.name });
+				return false;
+			}
+			// A project-level rule ships with the checkout: running its command would execute
+			// repository-supplied code with the user's privileges, unprompted.
+			if (rule._source?.level === "project") {
+				logger.warn(
+					`TTSR rule ${rule.name} has command: but its source is not trusted (level project); the probe will not run`,
+					{ ruleName: rule.name, path: rule.path },
+				);
+				return false;
+			}
+			if (conditions.length === 0 && astConditions.length === 0) {
+				logger.warn("TTSR command rule has no condition, skipping rule", { ruleName: rule.name });
+				return false;
+			}
+			if (question) {
+				logger.warn("TTSR gate rule sets both command and question; the command decides", {
+					ruleName: rule.name,
+				});
+				question = undefined;
+			}
+		} else if (gate && !question) {
+			logger.warn("TTSR gate rule has no question or command, skipping rule", { ruleName: rule.name });
+			return false;
+		}
 		if (conditions.length === 0 && astConditions.length === 0 && !question) {
 			return false;
 		}
 
 		const scope = this.#buildScope(rule);
+		if (gate) {
+			// Gates judge tool calls only; with no `scope` that is every tool call.
+			if (rule.scope?.length && (scope.allowText || scope.allowThinking)) {
+				logger.warn("TTSR gate rule judges tool calls only, ignoring text and thinking scope", {
+					ruleName: rule.name,
+				});
+			}
+			scope.allowText = false;
+			scope.allowThinking = false;
+			if (rule.repeatMode || rule.interruptMode) {
+				logger.warn("TTSR gate rule judges every call, ignoring repeatMode and interruptMode", {
+					ruleName: rule.name,
+				});
+			}
+		}
+		const judgeSession = gate && rule.judgeContext === "session";
+		if (rule.judgeContext && !gate) {
+			logger.warn("TTSR judgeContext applies to gate rules only, ignoring it", { ruleName: rule.name });
+		}
 		if (!this.#hasReachableScope(scope)) {
 			logger.warn("TTSR scope excludes all streams, skipping rule", {
 				ruleName: rule.name,
@@ -775,10 +948,16 @@ export class TtsrManager {
 			conditionTraits: conditions.map(analyzeCondition),
 			astConditions,
 			question,
+			gate,
+			judgeSession,
+			command,
 			scope,
 			globalPathGlobs,
 		});
-		if (question) {
+		if (gate) {
+			this.#hasGateRules = true;
+			if (question) this.#hasJudgedGateRules = true;
+		} else if (question) {
 			this.#hasJudgedRules = true;
 		} else {
 			if (scope.allowText) this.#canMatchText = true;
@@ -830,9 +1009,13 @@ export class TtsrManager {
 
 	/**
 	 * Whether `rule` interrupts output from `source`: its own `interruptMode` wins over the global
-	 * setting. A rule that does not only reports the match after the output ends.
+	 * setting, and a suspended rule ({@link setSuspension}) never does. A rule that does not only
+	 * reports the match after the output ends. A `gate: before` rule never interrupts anything:
+	 * its conditions only select the calls its probe or judge sees, on arguments that no longer
+	 * exist mid-stream, so a partial match can never be a reason to abort the output.
 	 */
 	interrupts(rule: Rule, source: TtsrMatchSource): boolean {
+		if (rule.gate === "before" || this.#suspended?.(rule)) return false;
 		switch (rule.interruptMode ?? this.#settings.interruptMode) {
 			case "always":
 				return true;
@@ -843,6 +1026,14 @@ export class TtsrManager {
 			default:
 				return false;
 		}
+	}
+
+	/**
+	 * Rules `suspended` holds for stop interrupting: their matches surface only once the output ends,
+	 * for the caller to set aside (`/ttsr`). Undefined lifts the suspension.
+	 */
+	setSuspension(suspended: ((rule: Rule) => boolean) | undefined): void {
+		this.#suspended = suspended;
 	}
 
 	/**
@@ -858,6 +1049,7 @@ export class TtsrManager {
 		for (const entry of this.#rules.values()) {
 			if (
 				entry.question ||
+				entry.gate ||
 				entry.conditions.length === 0 ||
 				!this.#canTrigger(entry.rule) ||
 				!this.interrupts(entry.rule, "tool")
@@ -916,7 +1108,7 @@ export class TtsrManager {
 
 		const candidates: TtsrEntry[] = [];
 		for (const entry of this.#rules.values()) {
-			if (entry.astConditions.length === 0 || entry.question) {
+			if (entry.astConditions.length === 0 || entry.question || entry.gate) {
 				continue;
 			}
 			if (
@@ -981,16 +1173,26 @@ export class TtsrManager {
 			return false;
 		}
 		for (const entry of this.#rules.values()) {
-			if (entry.astConditions.length > 0 && !entry.question) {
+			if (entry.astConditions.length > 0 && !entry.question && !entry.gate) {
 				return true;
 			}
 		}
 		return false;
 	}
 
-	/** True when any registered rule is judged (`question`). */
+	/** True when any registered rule is judged after output (`question` without `gate`). */
 	hasJudgedRules(): boolean {
 		return this.#settings.enabled && this.#hasJudgedRules;
+	}
+
+	/** True when any registered rule gates tool calls before they run (`gate: before`). */
+	hasGateRules(): boolean {
+		return this.#settings.enabled && this.#hasGateRules;
+	}
+
+	/** True when any registered gate rule asks the judge (`question`) rather than running a `command`. */
+	hasJudgedGateRules(): boolean {
+		return this.#settings.enabled && this.#hasJudgedGateRules;
 	}
 
 	/**
@@ -1006,6 +1208,7 @@ export class TtsrManager {
 		for (const entry of this.#rules.values()) {
 			if (
 				!entry.question ||
+				entry.gate ||
 				!this.#canTrigger(entry.rule) ||
 				!this.#matchesScope(entry, context) ||
 				!this.#matchesGlobalPaths(entry, context) ||
@@ -1014,6 +1217,38 @@ export class TtsrManager {
 				continue;
 			}
 			candidates.push({ rule: entry.rule, question: entry.question });
+		}
+		return candidates;
+	}
+
+	/**
+	 * Gate rules to ask about, or probe, one tool call before it runs: in scope,
+	 * inside the rule's path globs, and past the `condition`/`astCondition`
+	 * prefilter. No repeat gate: a refused call retried unchanged is gated again.
+	 * Tool scopes match `context.toolName` or any of `toolAliases` (lowercase).
+	 */
+	async gateCandidates(
+		content: string,
+		context: TtsrMatchContext,
+		toolAliases?: readonly string[],
+	): Promise<GateCandidate[]> {
+		if (!this.hasGateRules()) {
+			return [];
+		}
+		const candidates: GateCandidate[] = [];
+		for (const entry of this.#rules.values()) {
+			if (
+				!entry.gate ||
+				(!entry.question && !entry.command) ||
+				!this.#matchesScope(entry, context, toolAliases) ||
+				!this.#matchesGlobalPaths(entry, context) ||
+				!(await this.#passesPrefilter(entry, content, context))
+			) {
+				continue;
+			}
+			if (entry.command) candidates.push({ rule: entry.rule, command: entry.command });
+			else if (entry.question)
+				candidates.push({ rule: entry.rule, question: entry.question, judgeSession: entry.judgeSession });
 		}
 		return candidates;
 	}
@@ -1054,7 +1289,7 @@ export class TtsrManager {
 		const matches: Rule[] = [];
 		const deferred: TtsrEntry[] = [];
 		for (const entry of this.#rules.values()) {
-			if (entry.question || !this.#canTrigger(entry.rule)) {
+			if (entry.question || entry.gate || !this.#canTrigger(entry.rule)) {
 				continue;
 			}
 			const interrupts = this.interrupts(entry.rule, context.source);
@@ -1209,6 +1444,8 @@ export class TtsrManager {
 		this.#canMatchText = replacement.#canMatchText;
 		this.#canMatchThinking = replacement.#canMatchThinking;
 		this.#hasJudgedRules = replacement.#hasJudgedRules;
+		this.#hasGateRules = replacement.#hasGateRules;
+		this.#hasJudgedGateRules = replacement.#hasJudgedGateRules;
 		this.resetBuffer();
 
 		if (!this.#settings.enabled) return registered;

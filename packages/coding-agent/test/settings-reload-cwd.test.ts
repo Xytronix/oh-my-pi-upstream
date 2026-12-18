@@ -428,5 +428,161 @@ describe("Settings.reloadForCwd", () => {
 			expect(settings.getModelRole("smol")).toBe("anthropic/global-2");
 			expect(settings.getGlobalModelRole("smol")).toBe("anthropic/global-2");
 		});
+
+		it("preserveRuntime global edit keeps the captured runtime override across reloadForCwd", async () => {
+			const settings = await Settings.init({ cwd: startDir, agentDir });
+			settings.overrideModelRoles({ smol: "anthropic/runtime" });
+			settings.setProjectModelRole("smol", "anthropic/project");
+			expect(settings.getModelRole("smol")).toBe("anthropic/project");
+
+			settings.setModelRole("smol", "anthropic/global", { preserveRuntime: true });
+			expect(settings.getModelRole("smol")).toBe("anthropic/project");
+			expect(settings.getGlobalModelRole("smol")).toBe("anthropic/global");
+
+			await settings.reloadForCwd(bareProject);
+			expect(settings.getModelRole("smol")).toBe("anthropic/runtime");
+			expect(settings.getGlobalModelRole("smol")).toBe("anthropic/global");
+		});
+
+		it("preserveRuntime project edit does not capture the runtime override", async () => {
+			const settings = await Settings.init({ cwd: startDir, agentDir });
+			cfgModelRoleStorage.override(settings, "project");
+			settings.overrideModelRoles({ smol: "anthropic/runtime" });
+			settings.setProjectModelRole("smol", "anthropic/project", { preserveRuntime: true });
+			expect(settings.getModelRole("smol")).toBe("anthropic/runtime");
+			expect(settings.getProjectModelRole("smol")).toBe("anthropic/project");
+
+			// No capture was taken, so a global edit still rewrites the runtime slot.
+			settings.setModelRole("smol", "anthropic/global");
+			expect(settings.getModelRole("smol")).toBe("anthropic/global");
+			expect(settings.getGlobalModelRole("smol")).toBe("anthropic/global");
+
+			await settings.reloadForCwd(bareProject);
+			expect(settings.getModelRole("smol")).toBe("anthropic/global");
+		});
+
+		it("preserveRuntime project clear leaves the runtime slot and its capture", async () => {
+			const settings = await Settings.init({ cwd: startDir, agentDir });
+			settings.overrideModelRoles({ smol: "anthropic/runtime" });
+			settings.setProjectModelRole("smol", "anthropic/project");
+			expect(settings.getModelRole("smol")).toBe("anthropic/project");
+
+			settings.clearProjectModelRole("smol", { preserveRuntime: true });
+			expect(settings.getProjectModelRole("smol")).toBeUndefined();
+			expect(settings.getModelRole("smol")).toBe("anthropic/project");
+
+			await settings.reloadForCwd(bareProject);
+			expect(settings.getModelRole("smol")).toBe("anthropic/runtime");
+		});
+
+		it("preserveRuntime global edit leaves a null tombstone in place across reloadForCwd", async () => {
+			const settings = await Settings.init({ cwd: startDir, agentDir });
+			settings.setModelRole("default", "anthropic/old");
+			settings.overrideModelRoles({ default: null });
+			expect(settings.getModelRole("default")).toBeUndefined();
+
+			settings.setModelRole("default", "anthropic/new", { preserveRuntime: true });
+			expect(settings.getModelRole("default")).toBeUndefined();
+			expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+			expect(settings.getGlobalModelRole("default")).toBe("anthropic/new");
+
+			await settings.reloadForCwd(bareProject);
+			expect(settings.getModelRole("default")).toBeUndefined();
+			expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+			expect(settings.getGlobalModelRole("default")).toBe("anthropic/new");
+		});
+
+		it("keeps a null runtime tombstone across a sibling project edit and cwd change", async () => {
+			const settings = await Settings.init({ cwd: startDir, agentDir });
+			settings.setModelRole("default", "anthropic/global");
+			settings.overrideModelRoles({ default: null, smol: "anthropic/runtime" });
+			expect(settings.getModelRole("default")).toBeUndefined();
+			expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+
+			settings.setProjectModelRole("smol", "anthropic/project");
+			expect(settings.getModelRole("smol")).toBe("anthropic/project");
+			expect(settings.getModelRole("default")).toBeUndefined();
+			expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+
+			const cloned = await settings.cloneForCwd(bareProject);
+			expect(cloned.getModelRole("default")).toBeUndefined();
+			expect(cloned.getModelRoleProvenance("default")).toBe("runtime");
+			expect(cloned.getGlobalModelRole("default")).toBe("anthropic/global");
+			expect(cloned.getModelRole("smol")).toBe("anthropic/runtime");
+			// Source keeps the project-scoped smol override and the tombstone.
+			expect(settings.getModelRole("smol")).toBe("anthropic/project");
+			expect(settings.getModelRole("default")).toBeUndefined();
+
+			await settings.reloadForCwd(bareProject);
+			expect(settings.getModelRole("default")).toBeUndefined();
+			expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+			expect(settings.getGlobalModelRole("default")).toBe("anthropic/global");
+			expect(settings.getModelRole("smol")).toBe("anthropic/runtime");
+		});
+
+		it("restores a captured null tombstone on reloadForCwd and cloneForCwd", async () => {
+			const settings = await Settings.init({ cwd: startDir, agentDir });
+			settings.setModelRole("default", "anthropic/global");
+			settings.overrideModelRoles({ default: null });
+			settings.setProjectModelRole("default", "anthropic/project");
+			expect(settings.getModelRole("default")).toBe("anthropic/project");
+			expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+
+			const cloned = await settings.cloneForCwd(bareProject);
+			expect(cloned.getModelRole("default")).toBeUndefined();
+			expect(cloned.getModelRoleProvenance("default")).toBe("runtime");
+			expect(cloned.getGlobalModelRole("default")).toBe("anthropic/global");
+			expect(settings.getModelRole("default")).toBe("anthropic/project");
+
+			await settings.reloadForCwd(bareProject);
+			expect(settings.getModelRole("default")).toBeUndefined();
+			expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+			expect(settings.getGlobalModelRole("default")).toBe("anthropic/global");
+		});
+
+		it("keeps a late null tombstone instead of restoring the captured runtime override", async () => {
+			const settings = await Settings.init({ cwd: startDir, agentDir });
+			settings.setModelRole("default", "anthropic/global");
+			settings.overrideModelRoles({ default: "anthropic/runtime" });
+			settings.setProjectModelRole("default", "anthropic/project");
+			expect(settings.getModelRole("default")).toBe("anthropic/project");
+
+			settings.overrideModelRoles({ default: null });
+			expect(settings.getModelRole("default")).toBeUndefined();
+			expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+
+			const cloned = await settings.cloneForCwd(bareProject);
+			expect(cloned.getModelRole("default")).toBeUndefined();
+			expect(cloned.getModelRoleProvenance("default")).toBe("runtime");
+			expect(cloned.getGlobalModelRole("default")).toBe("anthropic/global");
+
+			await settings.reloadForCwd(bareProject);
+			expect(settings.getModelRole("default")).toBeUndefined();
+			expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+			expect(settings.getGlobalModelRole("default")).toBe("anthropic/global");
+		});
+
+		it("scoped getModelRoles follows persisted layers across cwd changes", async () => {
+			const settings = await Settings.init({ cwd: startDir, agentDir });
+			settings.setModelRole("reviewer", "anthropic/global-reviewer");
+			settings.setProjectModelRole("notes", "anthropic/start-notes");
+			settings.overrideModelRoles({ reviewer: null });
+
+			expect(settings.getModelRoles("global")).toEqual({ reviewer: "anthropic/global-reviewer" });
+			expect(settings.getModelRoles("project")).toEqual({ notes: "anthropic/start-notes" });
+			expect(Object.hasOwn(settings.getModelRoles(), "reviewer")).toBe(false);
+
+			const cloned = await settings.cloneForCwd(bareProject);
+			expect(cloned.getModelRoles("global")).toEqual({ reviewer: "anthropic/global-reviewer" });
+			expect(cloned.getModelRoles("project")).toEqual({});
+			expect(Object.hasOwn(cloned.getModelRoles(), "reviewer")).toBe(false);
+			expect(settings.getModelRoles("project")).toEqual({ notes: "anthropic/start-notes" });
+
+			await settings.reloadForCwd(bareProject);
+			expect(settings.getModelRoles("global")).toEqual({ reviewer: "anthropic/global-reviewer" });
+			expect(settings.getModelRoles("project")).toEqual({});
+			expect(settings.getModelRole("reviewer")).toBeUndefined();
+			expect(settings.getModelRoleProvenance("reviewer")).toBe("runtime");
+		});
 	});
 });

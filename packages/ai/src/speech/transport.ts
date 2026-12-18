@@ -3,6 +3,7 @@ import type { Api, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { createMediaGatewayRequest } from "../images/gateway-request";
 import { SPEECH_FORMAT_MIME_TYPES, type SpeechFormat, type SpeechOptions, type SpeechResult } from "./types";
 
 const SPEECH_TIMEOUT_MS = 60_000;
@@ -49,20 +50,20 @@ export async function postSpeechRequest(
 ): Promise<SpeechResult> {
 	const timeoutSignal = AbortSignal.timeout(SPEECH_TIMEOUT_MS);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
-	const fetchImpl = options.fetch ?? fetch;
+	const gateway = createMediaGatewayRequest(model, options, "speech");
+	const fetchImpl = gateway.fetch;
 	const label = `${model.provider}/${model.id}`;
 	const decoded = await withAuth(
 		options.apiKey,
 		async key => {
 			const configuredHeaders = model.resolveHeaders ? await model.resolveHeaders(signal) : model.headers;
+			const headers = new Headers(configuredHeaders);
+			headers.set("Authorization", `Bearer ${key}`);
+			headers.set("Content-Type", "application/json");
+			headers.set("User-Agent", USER_AGENT);
 			const response = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}${path}`, {
 				method: "POST",
-				headers: {
-					...configuredHeaders,
-					Authorization: `Bearer ${key}`,
-					"Content-Type": "application/json",
-					"User-Agent": USER_AGENT,
-				},
+				headers,
 				body: JSON.stringify(payload),
 				signal,
 			});
@@ -95,5 +96,5 @@ export async function postSpeechRequest(
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
 	calculateCost(model, usage);
-	return { audio: decoded.audio, mimeType: SPEECH_FORMAT_MIME_TYPES[format], usage };
+	return gateway.result({ audio: decoded.audio, mimeType: SPEECH_FORMAT_MIME_TYPES[format], usage });
 }

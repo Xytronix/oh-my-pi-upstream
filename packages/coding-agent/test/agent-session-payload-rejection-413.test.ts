@@ -460,6 +460,7 @@ describe("AgentSession payload-rejection 413 handling", () => {
 			name: "a transient failure in goal mode",
 			reply: { throw: "503 Service Unavailable: upstream connect error" },
 			goal: true,
+			settings: { "retry.transientFallbackAfter": 0 },
 		},
 		...[false, true].map(goal => ({
 			// oMLX memory-guard rejection: overflow wording, but the prompt is tiny.

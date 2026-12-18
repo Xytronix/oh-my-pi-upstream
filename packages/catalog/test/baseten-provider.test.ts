@@ -36,7 +36,8 @@ describe("Baseten provider discovery", () => {
 				pricing: { prompt: "0.00000015", completion: "0.0000005", input_cache_read: "0.00000003" },
 			}),
 		);
-		expect(calls).toEqual([[`${baseUrl}/models`, `Bearer ${apiKey}`]]);
+		// Discovery also gap-fills from models.dev, so the authenticated list call is one of several.
+		expect(calls).toContainEqual([`${baseUrl}/models`, `Bearer ${apiKey}`]);
 		expect(models?.[0]).toMatchObject({
 			provider: "baseten",
 			api: "openai-completions",

@@ -15,6 +15,7 @@ import type { AgentLifecycleApi, PersistedSubagentReviverFactory } from "../../r
 import type { AgentRegistryApi, RegistryEvent, RegistryListener } from "../../registry/agent-registry";
 import type { IrcBusApi } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import type { AgentSession } from "../../session/agent-session";
 import { type RemoteObject, remoteClass } from "../rpc";
 import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol } from "./agents-protocol";
 
@@ -86,6 +87,8 @@ export class RemoteAgentRegistry
 		setHistory: "callSync",
 		adoptProjectPaths: "callSync",
 		setStatus: "callSync",
+		setSessionTitle: "callSync",
+		markRunStarted: "callSync",
 		markResultAccepted: "callSync",
 		staleAcceptedRuns: "callSync",
 		setActivity: "notify",
@@ -115,6 +118,13 @@ export class RemoteAgentRegistry
 		return session.subscribeRunState(status => {
 			this.#remote.notify("setStatus", id, status, session);
 		});
+	}
+
+	/** Observes the title on the session's own thread and reports each change to main in order. */
+	syncSessionTitle(id: string, session: AgentSession): () => void {
+		const sync = () => this.#remote.notify("setSessionTitle", id, session.sessionManager.getSessionName(), session);
+		sync();
+		return session.sessionManager.onSessionNameChanged(sync);
 	}
 
 	onChange(listener: RegistryListener): () => void {

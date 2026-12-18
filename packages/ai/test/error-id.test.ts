@@ -211,7 +211,7 @@ describe("error-id classification", () => {
 		expect(AIError.retriable(id)).toBe(false);
 	});
 
-	it("classifies Codex cyber approval denials as account-scoped policy blocks", () => {
+	it("classifies a Codex cyber content flag as a terminal prompt-policy refusal despite its account code", () => {
 		const assistant = message({
 			api: "openai-codex-responses",
 			provider: "openai-codex",
@@ -220,8 +220,38 @@ describe("error-id classification", () => {
 				"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
 		});
 		const id = AIError.classifyMessage(assistant);
+		expect(AIError.is(id, AIError.Flag.ContentBlocked)).toBe(true);
+		expect(AIError.is(id, AIError.Flag.AccountPolicy)).toBe(false);
+		expect(AIError.retriable(id)).toBe(false);
+	});
+
+	it("classifies a Codex cyber access denial without a content flag as account-scoped", () => {
+		const assistant = message({
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			model: "gpt-5.6-sol",
+			errorMessage:
+				"Codex error event: This account requires Trusted Access for Cyber to use this model. (code=cyber_policy)",
+		});
+		const id = AIError.classifyMessage(assistant);
 		expect(AIError.is(id, AIError.Flag.AccountPolicy)).toBe(true);
 		expect(AIError.is(id, AIError.Flag.ContentBlocked)).toBe(true);
+		expect(AIError.retriable(id)).toBe(false);
+	});
+
+	it("classifies Z.AI 1113 no-resource-package as a non-retryable account policy", () => {
+		const assistant = message({
+			api: "anthropic-messages",
+			provider: "zai",
+			model: "glm-5.3",
+			errorStatus: 429,
+			errorMessage:
+				'429 {"type":"error","error":{"type":"rate_limit_error","code":"1113","message":"[1113][Insufficient balance or no resource package. Please recharge.]"}}',
+		});
+		const id = AIError.classifyMessage(assistant);
+		expect(AIError.is(id, AIError.Flag.AccountPolicy)).toBe(true);
+		expect(AIError.is(id, AIError.Flag.UsageLimit)).toBe(false);
+		expect(AIError.is(id, AIError.Flag.Transient)).toBe(false);
 		expect(AIError.retriable(id)).toBe(false);
 	});
 
@@ -307,7 +337,7 @@ describe("error-id classification", () => {
 			message({ provider: "openrouter", model: "cursor-grok-4.6", errorMessage: relayedMessage }),
 		);
 		expect(AIError.is(relayedId, AIError.Flag.AccountPolicy)).toBe(false);
-		expect(AIError.is(relayedId, AIError.Flag.ContentBlocked)).toBe(false);
+		expect(AIError.is(relayedId, AIError.Flag.ContentBlocked)).toBe(true);
 
 		for (const errorMessage of [
 			"Connect error resource_exhausted: Error",

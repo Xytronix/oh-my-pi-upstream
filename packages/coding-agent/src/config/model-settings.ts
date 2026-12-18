@@ -4,6 +4,7 @@
  */
 import { register, effect, operatorValue, type ScopeLike, type SettingValueOf } from "./registry";
 import type { AuthAccountPolicies } from "@oh-my-pi/pi-ai/auth-storage";
+import { setProviderCooldownMs } from "@oh-my-pi/pi-ai/auth/provider-cooldown";
 import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import { authProviders, providerDisabledReason } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { cfgDefaultThinkingLevel } from "../session/settings";
@@ -20,34 +21,39 @@ export interface ModelTagDef {
 export type ModelTagsSettings = Record<string, ModelTagDef>;
 
 /**
- * One saved model preset (`modelPresets.<name>`): the role assignments and default thinking level
- * captured by `/modelpreset save` or the model hub. A session on it takes these over `modelRoles`;
- * a `null` role is unset even where config assigns it, and roles the preset leaves out come from config.
+ * One saved model preset (`modelPresets.<name>`): the role assignments, per-role fast mode and default
+ * thinking level captured by `/modelpreset save` or the model hub. A session on it takes these over
+ * `modelRoles`; a `null` role is unset even where config assigns it, and roles the preset leaves out
+ * come from config. Its `modelRoleFast` replaces the configured `modelRoleFast` whole.
  */
 export interface ModelPreset {
 	modelRoles: Record<string, string | null>;
 	/** `defaultThinkingLevel` at save time; absent in hand-written presets that leave it alone. */
 	defaultThinkingLevel?: SettingValueOf<typeof cfgDefaultThinkingLevel>;
+	/** `modelRoleFast` at save time; absent when no role had a preference (a session on it has none). */
+	modelRoleFast?: Record<string, boolean>;
 }
 
 /**
  * The model preset a session is on, recorded in its session file: `modelPresets.<preset>` as it is
  * now, under the session's own edits not yet saved back with `/modelpreset save`: `roles` (`null`
- * unsets a role) and `defaultThinkingLevel`.
+ * unsets a role), `defaultThinkingLevel` and `modelRoleFast` (`null` drops a role's preference).
  */
 export interface SessionModelPreset {
 	preset: string;
 	roles?: Record<string, string | null>;
 	defaultThinkingLevel?: SettingValueOf<typeof cfgDefaultThinkingLevel>;
+	modelRoleFast?: Record<string, boolean | null>;
 }
 
 /** Whether the session holds edits of its own over its preset (see {@link SessionModelPreset}). */
 export function hasSessionModelPresetEdits(preset: SessionModelPreset): boolean {
-	return preset.roles !== undefined || preset.defaultThinkingLevel !== undefined;
+	return preset.roles !== undefined || preset.defaultThinkingLevel !== undefined || preset.modelRoleFast !== undefined;
 }
 
 const EMPTY_STRING_ARRAY: string[] = [];
 const EMPTY_STRING_RECORD: Record<string, string> = {};
+const EMPTY_BOOLEAN_RECORD: Record<string, boolean> = {};
 const DEFAULT_CYCLE_ORDER: string[] = ["smol", "default", "slow"];
 const EMPTY_MODEL_TAGS_RECORD: ModelTagsSettings = {};
 const EMPTY_MODEL_PRESETS_RECORD: Record<string, ModelPreset> = {};
@@ -123,6 +129,44 @@ export const cfgAuthUnpausedProviders = register({
 export const cfgOperatorUnpausedProviders = operatorValue(cfgAuthUnpausedProviders);
 effect(cfgOperatorUnpausedProviders, setUnpausedProviders);
 
+/**
+ * Minutes every account of a provider is held back after a refusal that names no quota (a bare
+ * Google Antigravity 429); `0` turns the pause off. Either way the refusal is never retried on
+ * another account. Read through {@link cfgOperatorUnattributedRefusalCooldownMinutes}.
+ */
+export const cfgAuthUnattributedRefusalCooldownMinutes = register({
+	id: "auth.unattributedRefusalCooldownMinutes",
+	type: "number",
+	default: 30,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+			throw new Error("auth.unattributedRefusalCooldownMinutes must be a non-negative number of minutes");
+		}
+	},
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Unattributed Refusal Pause",
+		description:
+			"Minutes to pause every account of a provider after it refuses a request without naming a quota (a bare Google Antigravity 429). The refusal never moves to another account either way. Project settings cannot set this",
+		options: [
+			{ value: "0", label: "Off", description: "Do not pause the provider; the refusal still ends the request" },
+			{ value: "5", label: "5 minutes" },
+			{ value: "15", label: "15 minutes" },
+			{ value: "30", label: "30 minutes", description: "Default" },
+			{ value: "60", label: "1 hour" },
+			{ value: "120", label: "2 hours" },
+		],
+		// The editor writes the global layer; hide it while a project layer supplies a (disregarded) value.
+		condition: "unattributedRefusalCooldownNotProject",
+	},
+});
+
+/** `auth.unattributedRefusalCooldownMinutes` from operator layers only; the value the process applies. */
+export const cfgOperatorUnattributedRefusalCooldownMinutes = operatorValue(cfgAuthUnattributedRefusalCooldownMinutes);
+effect(cfgOperatorUnattributedRefusalCooldownMinutes, minutes => setProviderCooldownMs(minutes * 60_000));
+
 export const cfgUsageRefreshInterval = register({
 	id: "usage.refreshInterval",
 	type: "enum",
@@ -173,36 +217,28 @@ export const cfgModelRoleStorage = register({
 		tab: "model",
 		group: "Prompt",
 		label: "Model Role Storage",
-		description: "Where model selector role assignments are saved",
+		description: "Saved-switch location and optional Project scope in /model",
 		options: [
 			{
 				value: "global",
 				label: "Global",
-				description: "Save role models in the active profile config (current behavior)",
+				description: "Save persistent model switches in the active profile; /model opens in Global scope",
 			},
 			{
 				value: "project",
 				label: "Per-project",
-				description: "Save project role models in .omp/config.yml; missing project roles use global defaults",
+				description: "Enable Project in /model and save persistent switches to .omp/config.yml",
 			},
 		],
 	},
 });
 
 export const cfgModelRoles = register({ id: "modelRoles", type: "record", default: EMPTY_STRING_RECORD });
-
-/** Total provider budget for one native judge candidate, including setup and retries. */
-export const cfgJudgmentAttemptTimeoutMs = register({
-	id: "judgment.attemptTimeoutMs",
-	type: "number",
-	default: 3_000,
-	validate: raw => {
-		if (raw === undefined || raw === null) return;
-		if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw <= 0) {
-			throw new Error("judgment.attemptTimeoutMs must be a positive safe integer");
-		}
-	},
-});
+/**
+ * Per-role fast mode: a role-driven switch to a role set `true` selects its model family's `priority`
+ * tier, `false` clears a fast tier (based on upstream PR #15033 by tuandinh0801).
+ */
+export const cfgModelRoleFast = register({ id: "modelRoleFast", type: "record", default: EMPTY_BOOLEAN_RECORD });
 
 /** Named model presets; no settings-panel UI — managed by `/modelpreset` and the model hub. */
 export const cfgModelPresets = register({

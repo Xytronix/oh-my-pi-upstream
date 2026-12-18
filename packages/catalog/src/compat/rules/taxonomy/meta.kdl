@@ -1,4 +1,5 @@
 class "meta" {
+	logo "meta"
 	bounded "muse-spark"
 	bounded "muse-wonder"
 	bounded "muse-ember"

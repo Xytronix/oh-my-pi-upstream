@@ -9,7 +9,7 @@ import {
 	wireModelKey,
 	wireToolsHash,
 } from "@oh-my-pi/pi-agent-core";
-import { type Model, toolWireSchema } from "@oh-my-pi/pi-ai";
+import { type InferenceSessionContext, type Model, toolWireSchema } from "@oh-my-pi/pi-ai";
 import {
 	isRecord,
 	logger,
@@ -23,8 +23,11 @@ import { reset as resetCapabilities } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelString } from "../config/model-resolver";
-import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
+import { cfgJudgmentAttemptTimeoutMs } from "../judgment/settings";
 import type { Settings } from "../config/settings";
+import type { ToolPreflightSource } from "../decision/tool-preflight";
+import { resolveMode } from "../decision/resolve";
+import { resolveSessionSkillProjection, type SkillPromptProjection } from "../decision/skill-projection";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
 import { clearPluginRootsAndCaches } from "../discovery/helpers";
 import { CustomToolAdapter } from "../extensibility/custom-tools/wrapper";
@@ -101,13 +104,13 @@ import {
 import type { ClientBridge } from "./client-bridge";
 import { requestPermissionWithSteering } from "./acp-permission-steering";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "./tool-approval-records";
-import { resolveToolWireName } from "../utils/tool-wire-name";
 import type { CustomMessage } from "./messages";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionManager } from "./session-manager";
 import { carriesToolChanges } from "@oh-my-pi/pi-ai/utils/tool-carry";
 import { cfgApplyToolChangesImmediately } from "./context-settings";
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
+import { cfgDecisionSkillsVariant } from "../decision/settings";
 import {
 	cfgExternalThinking,
 	cfgIncludeModelInPrompt,
@@ -146,6 +149,7 @@ export function standbyTools(registry: ReadonlyMap<string, AgentTool>, active: r
 export interface SessionToolsHost {
 	agent: Agent;
 	sessionManager: SessionManager;
+	getInferenceSessionContext?(): Promise<InferenceSessionContext>;
 	settings: Settings;
 	/** Session-local extension roots (explicit + mode + configured) for post-startup reloads. */
 	effectiveExtensionRoots(): EffectiveExtensionRoots;
@@ -203,6 +207,13 @@ export interface SettingsGatedToolDelta {
 	readonly toolCommands: ToolCommandState | undefined;
 }
 
+/** Forked eval presentation and discovery grants, independent of top-level/tool command partitioning. */
+export interface EvalBridgeSnapshot {
+	readonly toolNames: readonly string[];
+	readonly discoveryAllowed: boolean;
+	readonly excludedToolNames: readonly string[];
+}
+
 /**
  * Renders the base prompt for an active tool set. `toolCommands` is the tool command state
  * to render: the live state, or the committed head's roster when a fold
@@ -214,6 +225,7 @@ export type SystemPromptRebuilder = (
 	tools: Map<string, AgentTool>,
 	toolCommands: ToolCommandState | undefined,
 	hiddenSkillNames: ReadonlySet<string> | undefined,
+	options?: { skillProjection?: SkillPromptProjection },
 ) => Promise<BuildSystemPromptResult>;
 
 /** Session-local skill visibility retained across a warm park/revive. */
@@ -245,6 +257,7 @@ interface SessionToolsOptions {
 	 */
 	hasNativeTool?: (name: string) => boolean;
 	presentationPinnedToolNames?: ReadonlySet<string>;
+	evalBridgeSnapshot?: EvalBridgeSnapshot;
 	/** MCP tool names whose current registry entries came from the manager snapshot. */
 	mcpManagerToolNames?: Iterable<string>;
 	/** Registers the hidden `goal` tool when goal mode is enabled at runtime. */
@@ -361,6 +374,9 @@ const EVAL_PRELUDE_NOTICE_MESSAGE_TYPE = "eval-prelude-notice";
 const MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE = "mcp-instructions-notice";
 const EVAL_PRELUDE_GUIDE_MESSAGE_TYPE = "eval-prelude-guide";
 const SKILL_NOTICE_MESSAGE_TYPE = "skill-notice";
+
+/** Keep MCP-heavy sessions from expanding the eval tool's cached description. */
+const MAX_EVAL_MCP_TOOL_NAMES = 16;
 
 /**
  * Least time between two rediscoveries started by `skill://` names no loaded skill owns, so a typo
@@ -709,6 +725,11 @@ export class SessionTools {
 	#announcedMountsSeeded = false;
 	#presentationPinnedToolNames: ReadonlySet<string> | undefined;
 	#runtimeSelectedToolNames: ReadonlySet<string> | undefined;
+	readonly #evalBridgeDiscoveryAllowed: boolean;
+	/** Explicitly removed grants, separate from presentation pins and newly discovered tools. */
+	#evalBridgeExcludedToolNames = new Set<string>();
+	/** A snapshot, not a live allowlist: discovery must not rewrite it; an explicit tool selection re-derives it. */
+	#evalBridgeToolNames: readonly string[] | undefined;
 	#baseSystemPrompt: string[];
 	#systemPromptSources: SystemPromptSources | undefined;
 	/**
@@ -765,6 +786,8 @@ export class SessionTools {
 	 */
 	readonly #getCustomToolContext = (): CustomToolContext => ({
 		sessionManager: this.#host.sessionManager,
+		getInferenceSessionContext: () =>
+			this.#host.getInferenceSessionContext?.() ?? this.#host.sessionManager.getInferenceSessionContext(),
 		modelRegistry: this.#host.modelRegistry,
 		model: this.#host.model(),
 		isIdle: () => !this.#host.isStreaming(),
@@ -826,6 +849,13 @@ export class SessionTools {
 			}
 		}
 		this.#presentationPinnedToolNames = options.presentationPinnedToolNames;
+		const evalBridgeSnapshot = options.evalBridgeSnapshot;
+		this.#evalBridgeDiscoveryAllowed =
+			evalBridgeSnapshot?.discoveryAllowed ?? options.presentationPinnedToolNames === undefined;
+		if (evalBridgeSnapshot) {
+			this.#evalBridgeToolNames = [...evalBridgeSnapshot.toolNames];
+			this.#evalBridgeExcludedToolNames = new Set(evalBridgeSnapshot.excludedToolNames);
+		}
 		this.#ensureGoalRegistered = options.ensureGoalRegistered;
 		this.#reconcileSettingsGatedTools = options.reconcileSettingsGatedTools;
 		this.#rebuildSystemPrompt = options.rebuildSystemPrompt;
@@ -906,6 +936,15 @@ export class SessionTools {
 		return this.#toolRegistry;
 	}
 
+	get toolPreflightSource(): ToolPreflightSource {
+		return {
+			toolCommands: this.#toolCommands,
+			enabledNames: this.getEnabledToolNames(),
+			getTool: name => this.getToolForEvalBridge(name),
+			identityFor: name => this.#toolRegistry.get(name),
+		};
+	}
+
 	/** Current stable base system prompt. */
 	get baseSystemPrompt(): string[] {
 		return this.#baseSystemPrompt;
@@ -960,9 +999,37 @@ export class SessionTools {
 		this.#turnSystemPromptOverride = undefined;
 	}
 
-	/** The live skill registry: what `skill://` and `/skill:` resolve. */
+	/**
+	 * The live skill registry: what `skill://` and `/skill:` resolve.
+	 * Complete loaded skills, including summaries omitted by progressive presentation.
+	 */
 	get skills(): Skill[] {
 		return this.#skills;
+	}
+
+	/** Skill projection of the committed head: the skills its base prompt renders. */
+	get skillProjection(): SkillPromptProjection {
+		return this.#resolveSkillProjection(this.getEnabledToolNames(), this.#promptSkills);
+	}
+
+	get skillProjectionDigest(): string {
+		return this.skillProjection.skillProjectionDigest;
+	}
+
+	/** Projects `skills` (by default the live ones a render lists) for a head declaring `toolNames`. */
+	#resolveSkillProjection(
+		toolNames: readonly string[],
+		skills: readonly Skill[] = this.#skills,
+	): SkillPromptProjection {
+		const hasSkillReader = [...toolNames, ...(this.#toolCommands?.mountedNames ?? [])].some(name =>
+			toolReadsSkillUris(this.#toolRegistry.get(name)),
+		);
+		return resolveSessionSkillProjection(this.#host.sessionManager, skills, {
+			variant: cfgDecisionSkillsVariant.get(this.#host.settings),
+			mode: resolveMode(this.#host.settings, "skills"),
+			hasSkillReader,
+			listRoster: cfgSkillful.get(this.#host.settings),
+		});
 	}
 
 	/** Skill names extensions hid from the `<skills>` listing and skill notices; still loadable. */
@@ -1258,52 +1325,104 @@ export class SessionTools {
 	/**
 	 * Looks up a registered tool by its canonical name.
 	 *
-	 * An unmatched `mcp__` name is retried under its canonical registry keys: the
-	 * identity prompt primes the Claude Code spelling `mcp__<server>__<tool>`
-	 * while `createMCPToolName` mints a single separator, so the doubled form is
-	 * a dead end for a tool the session does expose. That retry goes through the
-	 * shared {@link resolveMCPToolAlias}, so an alias two registered tools both
+	 * An unmatched `mcp__` name is retried under its canonical registry keys,
+	 * including normalized server/tool components and separator variants.
+	 * The retry goes through the shared {@link resolveMCPToolAlias}, so an alias two registered tools both
 	 * answer resolves to nothing here exactly as it does at dispatch — this
 	 * method is public and also picks transcript renderers, so a first-match
 	 * shortcut could render or return the wrong tool.
 	 */
 	getToolByName(name: string): AgentTool | undefined {
-		const direct = this.#toolRegistry.get(name);
-		if (direct) return direct;
-		return resolveMCPToolAlias(name, candidate => this.#toolRegistry.get(candidate));
+		return this.#resolveToolWireName(name);
 	}
 
 	/**
-	 * Looks up an enabled tool through the same ACP permission gate as direct calls.
+	 * Resolves an available tool through the same ACP permission gate as direct calls.
 	 *
-	 * Accepts the spellings direct dispatch accepts: the canonical name and the
-	 * Claude Code `mcp__<server>__<tool>` alias. The alias resolves in one
-	 * {@link resolveMCPToolAlias} pass over every enabled tool (top-level plus
-	 * tool commands), so an alias two enabled tools answer resolves to nothing.
+	 * Accepts canonical and custom wire names and Claude Code
+	 * `mcp__<server>__<tool>` aliases. MCP alias ambiguity is checked over all
+	 * eval-eligible tools: enabled tools, tool commands, and every other
+	 * registered tool the session's grants leave callable.
 	 */
 	getToolForEvalBridge(name: string): AgentTool | undefined {
 		const enabled = new Set(this.getEnabledToolNames());
-		const named = resolveToolWireName(this.#toolRegistry, name);
-		// A registered name never falls through to an alias guess, even when disabled.
-		if (named) return enabled.has(named.name) ? this.#wrapToolForAcpPermission(named) : undefined;
-		const alias = resolveMCPToolAlias(name, candidate =>
-			enabled.has(candidate) ? this.#toolRegistry.get(candidate) : undefined,
+		const tool = this.#resolveToolWireName(name, true, candidate =>
+			this.#isEvalBridgeToolAvailable(candidate, enabled),
 		);
-		return alias && this.#wrapToolForAcpPermission(alias);
+		if (!tool || !this.#isEvalBridgeToolAvailable(tool, enabled)) return undefined;
+		return this.#wrapToolForAcpPermission(tool);
 	}
 
-	/** Canonical and unambiguous wire names accepted by the eval bridge. */
+	#isEvalBridgeToolAvailable(tool: AgentTool, enabledNames?: ReadonlySet<string>): boolean {
+		if (enabledNames ? enabledNames.has(tool.name) : this.getEnabledToolNames().includes(tool.name)) return true;
+		if (this.#evalBridgeExcludedToolNames.has(tool.name)) return false;
+		// Explicit tool filters constrain discovery; a fork's presentation pins
+		// alone must not discard the discovery grants inherited from its parent.
+		if (!this.#evalBridgeDiscoveryAllowed || this.#host.planModeEnabled() || this.#installedVibeToolNames.size > 0)
+			return false;
+		// Eval reaches the whole registry, including inactive, hidden and
+		// default-inactive tools. Deselected tools, plan/vibe narrowing, restricted
+		// subagents, direct-only tools and approvals still apply.
+		return true;
+	}
+
+	/** Stable, bounded canonical/wire-name examples; invocation checks the live session grants. */
 	getEvalBridgeToolNames(): string[] {
+		if (this.#evalBridgeToolNames) return [...this.#evalBridgeToolNames];
 		const names = new Set<string>();
-		for (const name of this.getEnabledToolNames()) {
-			const tool = this.#toolRegistry.get(name);
-			if (!tool || !isEvalBridgeToolCallable(tool)) continue;
-			names.add(name);
-			if (tool.customWireName && resolveToolWireName(this.#toolRegistry, tool.customWireName) === tool) {
+		const enabledNames = new Set(this.getEnabledToolNames());
+		let mcpNames = 0;
+		for (const tool of this.#toolRegistry.values()) {
+			if (!this.#isEvalBridgeToolAvailable(tool, enabledNames) || !isEvalBridgeToolCallable(tool)) continue;
+			if (isMCPToolName(tool.name) && mcpNames++ >= MAX_EVAL_MCP_TOOL_NAMES) continue;
+			names.add(tool.name);
+			if (tool.customWireName && this.#resolveToolWireName(tool.customWireName) === tool) {
 				names.add(tool.customWireName);
 			}
 		}
-		return [...names];
+		this.#evalBridgeToolNames = [...names];
+		return [...this.#evalBridgeToolNames];
+	}
+
+	/** Preserve the advertised prefix separately from the live, unbounded discovery policy. */
+	getEvalBridgeSnapshot(): EvalBridgeSnapshot {
+		return {
+			toolNames: this.getEvalBridgeToolNames(),
+			discoveryAllowed:
+				this.#evalBridgeDiscoveryAllowed &&
+				!this.#host.planModeEnabled() &&
+				this.#installedVibeToolNames.size === 0,
+			excludedToolNames: [...this.#evalBridgeExcludedToolNames],
+		};
+	}
+
+	/** Exact registry names shadow every alias, including when the exact tool is disabled. */
+	#resolveToolWireName(
+		name: string,
+		rejectAmbiguous = false,
+		isMcpAliasAvailable?: (tool: AgentTool) => boolean,
+	): AgentTool | undefined {
+		const exact = this.#toolRegistry.get(name);
+		if (exact) return exact;
+		const ambiguous = (): undefined => {
+			if (rejectAmbiguous) throw new ToolError(`Ambiguous tool alias ${name}; use an exact session tool name.`);
+			return undefined;
+		};
+		let resolved: AgentTool | undefined;
+		for (const tool of this.#toolRegistry.values()) {
+			if (tool.customWireName !== name) continue;
+			if (resolved) return ambiguous();
+			resolved = tool;
+		}
+		if (resolved) return resolved;
+		const matches = new Set<string>();
+		const alias = resolveMCPToolAlias(name, candidate => {
+			const tool = this.#toolRegistry.get(candidate);
+			if (!tool || (isMcpAliasAvailable && !isMcpAliasAvailable(tool))) return undefined;
+			matches.add(tool.name);
+			return tool;
+		});
+		return matches.size > 1 ? ambiguous() : alias;
 	}
 
 	/**
@@ -1317,7 +1436,7 @@ export class SessionTools {
 	 * tool with that name wins and the alias no longer counts as built-in.
 	 */
 	hasBuiltInTool(name: string): boolean {
-		const tool = resolveToolWireName(this.#toolRegistry, name);
+		const tool = this.#resolveToolWireName(name);
 		return tool !== undefined && this.#builtInToolNames.has(tool.name);
 	}
 
@@ -1697,7 +1816,8 @@ export class SessionTools {
 						throw error;
 					}
 					await settleApproval(true);
-					return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
+					const promptedCtx = (ctx ? { ...(approvedCtx as object), acpPrompted: true } : ctx) as never;
+					return await target.execute(toolCallId, args as never, signal, onUpdate, promptedCtx);
 				};
 			},
 		}) as T;
@@ -2000,8 +2120,11 @@ export class SessionTools {
 	): Promise<RenderedHead | undefined> {
 		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
 		if (!rebuildSystemPrompt) return undefined;
+		const skillProjection = this.#resolveSkillProjection(activeToolNames);
 		const built = await this.#promptSurfaceScope.run(candidate, () =>
-			rebuildSystemPrompt(activeToolNames, this.#toolRegistry, this.#toolCommands, candidate.hiddenSkillNames),
+			rebuildSystemPrompt(activeToolNames, this.#toolRegistry, this.#toolCommands, candidate.hiddenSkillNames, {
+				skillProjection,
+			}),
 		);
 		return { built, candidate, signature, activeToolNames };
 	}
@@ -2933,10 +3056,25 @@ export class SessionTools {
 	/** Selects enabled tools, ignoring names absent from the registry. */
 	setActiveToolsByName(toolNames: string[]): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
-			await this.#applyToolPresentation(
-				normalizeToolNames(toolNames),
-				this.#toolCommands?.mountedNames ?? new Set(),
-			);
+			const normalized = normalizeToolNames(toolNames);
+			const previousExcludedToolNames = this.#evalBridgeExcludedToolNames;
+			const previousEvalBridgeToolNames = this.#evalBridgeToolNames;
+			const excludedToolNames = new Set(previousExcludedToolNames);
+			const selectedToolNames = new Set(normalized);
+			for (const name of this.getEnabledToolNames()) {
+				if (!selectedToolNames.has(name)) excludedToolNames.add(name);
+			}
+			for (const name of selectedToolNames) excludedToolNames.delete(name);
+			this.#evalBridgeExcludedToolNames = excludedToolNames;
+			// A selection change re-derives the eval examples; the committed prompt surface keeps its own.
+			this.#evalBridgeToolNames = undefined;
+			try {
+				await this.#applyToolPresentation(normalized, this.#toolCommands?.mountedNames ?? new Set());
+			} catch (error) {
+				this.#evalBridgeExcludedToolNames = previousExcludedToolNames;
+				this.#evalBridgeToolNames = previousEvalBridgeToolNames;
+				throw error;
+			}
 		});
 	}
 
@@ -3216,7 +3354,7 @@ export class SessionTools {
 			this.#computeAppliedToolSignature(activeToolNames, promptTools, mountedTools),
 		);
 		const rendered = await this.#renderHead(activeToolNames, candidate, signature);
-		if (!rendered) return;
+		if (!rendered || this.#host.isDisposed() || isCurrent?.() === false) return;
 		return {
 			systemPrompt: rendered.built.systemPrompt,
 			commit: () => {
@@ -3367,7 +3505,21 @@ export class SessionTools {
 			.sort()
 			.join("\u0002");
 		const securitySegment = surface.securityEnabled ? "1" : "0";
-		return `${nameSegment}\u0003${descriptionSegment}\u0007${instructionsSegment}\u0008${mountedMCPRouteSegment}\u0009${mountedReaderSegment}\u000a${securitySegment}`;
+		// With `eval` presented, upstream re-renders on a non-MCP mount or unmount because eval's
+		// description lists the session's tool names; the fork freezes that list at startup, so the
+		// mounted names stand in for it and the prompt's tool command catalog still follows the
+		// roster at the next allowed fold. Without `eval`, mounts ride notices only, as upstream.
+		const mountedCommandSegment = toolNames.includes("eval")
+			? mountedTools
+					.filter(tool => !isMCPToolName(tool.name))
+					.map(tool => tool.name)
+					.sort()
+					.join("\u0002")
+			: "";
+		// The skill listing a render would project (decision-layer variant, skill reader, roster): a
+		// projection change re-renders like a tool change even when the roster is the same.
+		const skillProjectionSegment = this.#resolveSkillProjection(toolNames).skillProjectionDigest;
+		return `${nameSegment}\u0003${descriptionSegment}\u0007${instructionsSegment}\u0008${mountedMCPRouteSegment}\u0009${mountedReaderSegment}\u000a${securitySegment}\u000b${skillProjectionSegment}\u000c${mountedCommandSegment}`;
 	}
 
 	/**

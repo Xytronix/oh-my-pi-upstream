@@ -80,7 +80,10 @@ describe("Verda provider support", () => {
 			"online",
 		);
 
-		expect(calls).toEqual([{ url: `${BASE_URL}/models`, authorization: "Bearer verda-key" }]);
+		// Discovery also gap-fills rows from the vendor catalog through this same fetch; assert only the project roster call.
+		expect(calls.filter(call => call.url.startsWith(BASE_URL))).toEqual([
+			{ url: `${BASE_URL}/models`, authorization: "Bearer verda-key" },
+		]);
 		expect(models.map(model => model.id)).toEqual(["kimi-k3-1-pro"]);
 
 		const bundled = getBundledModels("verda").find(model => model.id === "kimi-k3-1-pro");
@@ -109,7 +112,9 @@ describe("Verda provider support", () => {
 			},
 			"online-if-uncached",
 		);
-		expect(calls).toEqual([{ url: `${BASE_URL}/models`, authorization: "Bearer key-b" }]);
+		expect(calls.filter(call => call.url.startsWith(BASE_URL))).toEqual([
+			{ url: `${BASE_URL}/models`, authorization: "Bearer key-b" },
+		]);
 		expect(projectB.models.map(model => model.id)).toEqual(["deepseek-4-1-flash-1017"]);
 	});
 });

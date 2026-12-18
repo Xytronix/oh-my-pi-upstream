@@ -13,7 +13,10 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
+import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
+import type { ExternalAgentExecution } from "../../../registry/agent-hub-types";
+import { executionModel } from "../../overlays/pickers/agent-hub-model";
 import type {
 	AgentTranscriptViewerModel,
 	ViewerAgentStatus,
@@ -33,24 +36,50 @@ const STATUS_COLOR: Readonly<Record<ViewerAgentStatus, string>> = {
 	aborted: "error",
 };
 
-function headerLines(theme: Theme, model: AgentTranscriptViewerModel): string[] {
-	const id = model.deps.agentId;
+/** `SUPERVISOR` plus the model and effort a Supervisor job actually ran, its backend status and connection. */
+function executionBadge(theme: Theme, execution: ExternalAgentExecution): string {
 	const sep = theme.symbols.symbol("sep.dot");
-	const lines = [theme.fg("accent", `Agent Hub ${sep} ${id}`)];
+	const parts = [theme.fg("accent", "SUPERVISOR")];
+	const model = executionModel(execution);
+	if (model) {
+		const level = model.level ? ` ${theme.fg(model.levelColor ?? "muted", model.level)}` : "";
+		const text = `${theme.fg("muted", model.text)}${level}`;
+		parts.push(model.fallback ? `${theme.fg("warning", "fallback →")} ${text}` : text);
+	}
+	if (execution.status && execution.status !== "running" && execution.status !== "done") {
+		const failed = execution.status === "error" || execution.status === "timed_out";
+		parts.push(theme.fg(failed ? "error" : "muted", execution.status.replaceAll("_", " ")));
+	}
+	if (execution.connection === "disconnected") parts.push(theme.fg("warning", "disconnected"));
+	return parts.join(sep);
+}
+
+function headerLines(theme: Theme, model: AgentTranscriptViewerModel): string[] {
+	const sep = theme.symbols.symbol("sep.dot");
 	const ref = model.ref();
-	if (ref) {
+	const view = model.presentation();
+	const primary = view?.primary ?? sanitizeDisplaySingleLine(model.deps.agentId);
+	const lines = [theme.fg("accent", `Agent Hub ${sep} ${primary}`)];
+	const execution = ref?.execution;
+	if (execution) lines.push(executionBadge(theme, execution));
+	if (ref && view) {
 		const kind = ref.parentId ? `${ref.kind} ${sep} of ${ref.parentId}` : ref.kind;
-		const label = model.model ? theme.fg("muted", `${sep}${model.model}`) : "";
+		const kindTag = theme.fg("dim", ` ${view.route ? `${view.route}${sep}` : ""}${kind}`);
+		const label = !execution && model.model ? theme.fg("muted", `${sep}${model.model}`) : "";
+		const companion = view.secondary ? theme.fg("dim", view.secondary) : "";
 		lines.push(
-			`${theme.style("strong", id)} ${theme.fg(STATUS_COLOR[ref.status], ref.status)}${theme.fg("dim", ` ${kind}`)}${label}`,
+			`${theme.style("strong", primary)}${companion} ${theme.fg(STATUS_COLOR[view.state.status], view.state.label)}${kindTag}${label}`,
 		);
+		if (view.title) lines.push(theme.fg("muted", view.title));
 	}
 	return lines;
 }
 
 function statsLine(theme: Theme, model: AgentTranscriptViewerModel): string | undefined {
 	const progress = model.progress();
-	if (!progress) return undefined;
+	const runtime = model.presentation()?.runtime;
+	const elapsed = runtime ? `${formatDuration(runtime.ms)} ${runtime.live ? "elapsed" : "ran"}` : undefined;
+	if (!progress) return elapsed ? theme.fg("dim", elapsed) : undefined;
 	const sep = theme.symbols.symbol("sep.dot");
 	const stats: string[] = [];
 	if (progress.toolCount > 0)
@@ -66,7 +95,7 @@ function statsLine(theme: Theme, model: AgentTranscriptViewerModel): string | un
 				: formatNumber(progress.contextTokens),
 		);
 	}
-	if (progress.durationMs > 0) stats.push(formatDuration(progress.durationMs));
+	if (elapsed) stats.push(elapsed);
 	const parts: string[] = [];
 	if (stats.length > 0) parts.push(theme.fg("dim", stats.join(sep)));
 	if (progress.cost > 0) parts.push(theme.fg("statusLineCost", `$${progress.cost.toFixed(2)}`));
@@ -77,10 +106,17 @@ function hintLine(theme: Theme, model: AgentTranscriptViewerModel): string {
 	const keys = [
 		`${keyLabel(theme, "escape")}:close`,
 		`${keyLabel(theme, model.deps.expandKeys[0] ?? "ctrl+o")}:expand`,
-		`${model.sendable ? "empty input → " : ""}j/k:scroll`,
+		`${model.editable ? "empty input → " : ""}j/k:scroll`,
 		`g/${keyLabel(theme, "shift+g")}:top/bottom`,
 	].join("  ");
-	return theme.fg("dim", model.sendable ? `${bindingGlyph("tui.input.submit", "enter", theme)}:send  ${keys}` : keys);
+	const submit = bindingGlyph("tui.input.submit", "enter", theme);
+	const external = model.external;
+	const hint = model.sendable
+		? `${submit}:${external ? "steer owned job" : "send"}  ${keys}`
+		: model.editable
+			? `${external ? "Supervisor prompt unavailable" : "Prompt unavailable"} · draft only  ${submit}:unavailable  ${keyLabel(theme, "escape")}:discard draft`
+			: `${external ? "Supervisor prompt unavailable · " : ""}${keys}`;
+	return theme.fg("dim", hint);
 }
 
 /** The draft in the rounded field (its last row merged into the bottom border). */
@@ -187,8 +223,10 @@ defineRolePainter("card", "omp.hub.transcript", (node, cx): Block => {
 	const header = headerLines(theme, model);
 	const footer: string[] = [];
 	const notice = model.shownNotice();
-	if (notice) footer.push(theme.fg("error", sanitizeErrorLine(notice, chromeWidth)));
-	const editor = model.sendable ? findNode(node, child => child.kind === "editor") : undefined;
+	const delivered = model.deliveredNotice();
+	if (delivered) footer.push(theme.fg("success", delivered));
+	else if (notice) footer.push(theme.fg("error", sanitizeErrorLine(notice, chromeWidth)));
+	const editor = model.editable ? findNode(node, child => child.kind === "editor") : undefined;
 	if (editor) footer.push(...fieldRows(cx, editor, chromeWidth));
 	const stats = statsLine(theme, model);
 	if (stats) footer.push(stats);

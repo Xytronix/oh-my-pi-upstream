@@ -22,8 +22,9 @@
  * turn off as a process exit does, so a restart and a crash go on the same way.
  */
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
+import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
@@ -44,6 +45,7 @@ import { readStepProgress } from "./steps";
 import { formatTaskResultSummary } from "./result-summary";
 import { cfgTaskMaxRuntimeMs } from "./settings";
 import { buildWorkPoolOutputSchema } from "./workpool-yield";
+import { pendingQuotaPause, type QuotaPause } from "./quota-recovery";
 
 const SUBAGENT_REACTIVATION_CUSTOM_TYPE = "subagent_reactivation";
 
@@ -102,7 +104,13 @@ export async function restoreSession(session: AgentSession, options: RestoreOpti
 	let revivals: Revival[] = [];
 	if (manager) {
 		revivals = await findRevivals(session);
-		for (const revival of revivals) await startRevival(session, manager, revival, revivals, options);
+		// Persist ownership before launching any revival: its transcript may remain
+		// unchanged if the process dies inside ensureLive or restoreInterruptedTurn.
+		for (const { id } of revivals) session.sessionManager.appendCustomEntry(SUBAGENT_REACTIVATION_CUSTOM_TYPE, id);
+		if (revivals.length > 0) await session.sessionManager.flush();
+		// Register the batch without yielding: a job admitted earlier would otherwise
+		// leave its queued state and claim a slot before the rest are registered.
+		for (const revival of revivals) startRevival(session, manager, revival, revivals, options);
 	}
 	if (revivals.length > 0) logger.info("Restored interrupted subagents", { ids: revivals.map(r => r.id) });
 	const turn = await session.restoreInterruptedTurn(continuingOf(MAIN_AGENT_ID, revivals));
@@ -116,6 +124,8 @@ interface Revival {
 	sessionFile: string;
 	init: PersistedSessionInit;
 	entries: readonly SessionEntry[];
+	/** The quota pause it was waiting in, when it owes a retry instead of an interrupted turn. */
+	quotaPause?: QuotaPause;
 }
 
 /** The revivals `ownerId` spawned, keyed by its spawning call. */
@@ -126,6 +136,14 @@ function continuingOf(ownerId: string, revivals: readonly Revival[]): Continuing
 		(calls[init.parentToolCallId] ??= []).push(id);
 	}
 	return calls;
+}
+
+/** Restore live parent authority before a descendant revives, without waiting for the parent's turn. */
+async function ensureParentsLive(id: string): Promise<void> {
+	const parentId = AgentRegistry.global().get(id)?.parentId;
+	if (!parentId || parentId === MAIN_AGENT_ID) return;
+	await ensureParentsLive(parentId);
+	await AgentLifecycleManager.global().ensureLive(parentId);
 }
 
 /**
@@ -152,7 +170,13 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 	const revivals: Revival[] = [];
 	for (const key of keys) {
 		const sub = subSessions[key]!;
-		if (sub.aborted || !hasRestorableTurn(sub.entries)) continue;
+		// A pending quota pause is a failed tail the run still owes one retry once the reset passes.
+		const quotaPause = pendingQuotaPause(sub.entries);
+		if (sub.aborted || !(quotaPause || hasRestorableTurn(sub.entries))) continue;
+		// Its run's wall-clock cap would stop it before the retry could go out: never continued.
+		if (quotaPause?.deadlineMs !== undefined && quotaPause.deadlineMs <= Math.max(Date.now(), quotaPause.resetAtMs)) {
+			continue;
+		}
 		const lastMessage = lastMessageTime(sub.entries);
 		if (lastMessage === undefined || (lastMessage <= previous.start && !previous.reactivated.has(sub.agentId))) {
 			continue;
@@ -172,7 +196,7 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 			logger.debug("Interrupted subagent cannot be revived; not restored", { id });
 			continue;
 		}
-		revivals.push({ id, ref, sessionFile: ref.sessionFile, init, entries: sub.entries });
+		revivals.push({ id, ref, sessionFile: ref.sessionFile, init, entries: sub.entries, quotaPause });
 	}
 	return revivals;
 }
@@ -181,28 +205,30 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
  * Register `revival`'s interrupted turn as a background job of its parent, telling it
  * which of its own children in `revivals` go on beside it.
  */
-async function startRevival(
+function startRevival(
 	session: AgentSession,
 	manager: AsyncJobManagerApi,
 	revival: Revival,
 	revivals: readonly Revival[],
 	options: RestoreOptions,
-): Promise<void> {
-	const { id, ref, sessionFile, init } = revival;
+): void {
+	const { id, ref, sessionFile, init, quotaPause } = revival;
 	const agentName = persistedAgentName(ref.displayName, init);
 	const steps = readStepProgress(revival.entries);
 	const continuing = continuingOf(id, revivals);
-	// Persist ownership before launching a revival: its transcript may remain
-	// unchanged if the process dies inside ensureLive or restoreInterruptedTurn.
-	session.sessionManager.appendCustomEntry(SUBAGENT_REACTIVATION_CUSTOM_TYPE, id);
-	await session.sessionManager.flush();
 	manager.register(
 		"task",
 		id,
-		async ({ signal }) => {
+		async ({ signal, markRunning, suspendRunning, resumeRunning }) => {
+			// Queued registration admits the whole interrupted batch before any
+			// execution slots are claimed. Parent revival is the admission
+			// boundary for descendants, not completion of the parent's job.
+			await untilAborted(signal, () => ensureParentsLive(id));
+			markRunning();
 			const result = await runSubagentFollowUpTurn({
 				id,
 				agent: persistedAgentDefinition(ref.displayName, init),
+				modelRole: init.modelRole,
 				message: init.task,
 				restore: true,
 				continuing,
@@ -218,7 +244,9 @@ async function startRevival(
 				eventBus: options.eventBus,
 				subagentEventBus: options.subagentEventBus,
 				artifactsDir: path.dirname(sessionFile),
-				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
+				maxRuntimeMs: revivalRuntimeMs(cfgTaskMaxRuntimeMs.get(session.settings), quotaPause),
+				// The drive gives the running slot back while it waits for the reset and queues for it again.
+				executionSlot: { release: suspendRunning, reacquire: wait => untilAborted(wait, resumeRunning) },
 				...softRequestBudgetFor(agentName, session.settings),
 			});
 			const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
@@ -228,6 +256,13 @@ async function startRevival(
 			}
 			return structuredOutput ? { text, structured: structuredOutput } : text;
 		},
-		{ id, agentId: id, ownerId: ref.parentId },
+		{ id, agentId: id, ownerId: ref.parentId, queued: true },
 	);
+}
+
+/** A revival's wall-clock cap: what is left of the deadline a quota pause recorded, never more than `configured`. */
+function revivalRuntimeMs(configured: number, quotaPause: QuotaPause | undefined): number {
+	if (quotaPause?.deadlineMs === undefined) return configured;
+	const remaining = Math.max(1, quotaPause.deadlineMs - Date.now());
+	return configured > 0 ? Math.min(configured, remaining) : remaining;
 }

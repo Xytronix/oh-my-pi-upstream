@@ -12,6 +12,7 @@ const COPILOT_PREMIUM_MULTIPLIERS: Record<string, number> = {
 import * as path from "node:path";
 import { parseArgs } from "node:util";
 import { discoverAuthStorage } from "@oh-my-pi/pi-ai/auth-broker/discover";
+import type { OAuthAccess } from "@oh-my-pi/pi-ai/auth-storage";
 import { getGitLabDuoModels } from "@oh-my-pi/pi-ai/providers/gitlab-duo";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { $env } from "@oh-my-pi/pi-utils";
@@ -21,9 +22,15 @@ import { collapseVariants } from "../src/compat/collapse";
 import { isKimiCodeEndpoint } from "../src/compat/kimi-code";
 import { providerBaseUrl, providerEntries, providerEntry, seedModels } from "../src/compat/providers";
 import type { CompiledProvider } from "../src/compat/types";
+import {
+	ANTIGRAVITY_PRIMARY_ENDPOINT,
+	antigravityRowReference,
+	fetchAntigravityDiscoveryModels,
+} from "../src/discovery/antigravity";
 import { encodeModelCatalog } from "../src/model-catalog-format";
 import { createModelManager } from "../src/model-manager";
 import { resolveModelTokenizer } from "../src/model-tokenizer";
+import { hasTokenPrice } from "../src/pricing";
 import { getBundledModels, getBundledProviders } from "../src/models";
 import { toModelSpec } from "../src/provider-models/bundled-references";
 import {
@@ -36,6 +43,8 @@ import { PROVIDER_DESCRIPTORS } from "../src/provider-models/descriptors";
 import { filterModelsDevCatalogRows } from "../src/provider-models/models-dev-policies";
 import {
 	buildFireworksFastSeed,
+	buildQoderStaticSeed,
+	buildXaiGrokBuildStaticSeed,
 	buildXaiOAuthStaticSeed,
 	fetchWellKnownModels,
 	kimiCodeMaxTokens,
@@ -56,7 +65,6 @@ import {
 	applyGeneratedModelPolicies,
 	applyOllamaCloudOutputCap,
 	applyPricingPeerFallback,
-	hasBillableCost,
 	linkOpenAIPromotionTargets,
 } from "./generated-policies";
 
@@ -138,7 +146,9 @@ function bundledSeedRows(
 		case "always":
 			break;
 	}
-	return entry.id === "xai-oauth" ? buildXaiOAuthStaticSeed() : seedModels(entry.id);
+	if (entry.id === "xai-oauth") return buildXaiOAuthStaticSeed();
+	if (entry.id === "xai-grok-build") return buildXaiGrokBuildStaticSeed();
+	return seedModels(entry.id);
 }
 
 /** Catalog providers whose seed rows carry the given precedence. */
@@ -270,18 +280,25 @@ async function fetchProviderModelsFromCatalog(
 
 async function loadModelsDevData(): Promise<ModelSpec[]> {
 	try {
-		console.log("Fetching stencil.so catalog from catalog.stencil.so...");
+		console.log("Fetching catalog from models.dev...");
 		const data = await fetchWellKnownModels();
 		const models = mapModelsDevToModels(data as Record<string, unknown>, MODELS_DEV_PROVIDER_DESCRIPTORS);
 		models.sort((a, b) => a.id.localeCompare(b.id));
-		console.log(`Loaded ${models.length} models from stencil.so`);
+		console.log(`Loaded ${models.length} models from models.dev`);
 		return models;
 	} catch (error) {
-		console.error("Failed to load stencil.so data:", error);
+		console.error("Failed to load models.dev data:", error);
 		return [];
 	}
 }
 
+/**
+ * Same-id models.dev rows keyed by model id, preferring the largest limits.
+ * A host that publishes a model's thinking route as its own `<id>:thinking`
+ * row (NanoGPT) marks the base row `reasoning: false` for its non-thinking
+ * route, not for the model. As a cross-provider reference that base row is
+ * reasoning-capable, matching how NanoGPT discovery reads it at runtime.
+ */
 function createGlobalModelsDevReferenceMap(modelsDevModels: readonly ModelSpec[]): Map<string, ModelSpec> {
 	// NanoGPT publishes a model's thinking route as a separate `<id>:thinking`
 	// row, so its base row carries `reasoning: false`. The base is still
@@ -361,7 +378,7 @@ export function applyGlobalModelsDevFallback(
 			name: reference.name,
 			reasoning: reference.reasoning,
 			input: reference.input,
-			// Fill unknown endpoint limits from same-id stencil.so references, but keep
+			// Fill unknown endpoint limits from same-id models.dev references, but keep
 			// provider-specific values when discovery returned them explicitly.
 			contextWindow: model.contextWindow ?? reference.contextWindow,
 			maxTokens: model.maxTokens ?? reference.maxTokens,
@@ -390,20 +407,20 @@ function applyPremiumMultiplierOverrides(models: readonly ModelSpec[]): ModelSpe
 function applyUmansPricingFallback(models: readonly ModelSpec[], modelsDevModels: readonly ModelSpec[]): ModelSpec[] {
 	const paygCosts = new Map<string, ModelSpec["cost"]>();
 	for (const model of modelsDevModels) {
-		if (model.provider === "umans" && hasBillableCost(model.cost)) {
+		if (model.provider === "umans" && hasTokenPrice(model.cost)) {
 			paygCosts.set(model.id, model.cost);
 		}
 	}
 
 	// The public endpoint exposes this technical alias for Umans Flash, but
-	// stencil.so publishes pricing only for the recommended `umans-flash` id.
+	// models.dev publishes pricing only for the recommended `umans-flash` id.
 	const flashCost = paygCosts.get("umans-flash");
 	if (flashCost) {
 		paygCosts.set("umans-qwen3.6-35b-a3b", flashCost);
 	}
 
 	return models.map(model => {
-		if (model.provider !== "umans" || hasBillableCost(model.cost)) {
+		if (model.provider !== "umans" || hasTokenPrice(model.cost)) {
 			return model;
 		}
 		const cost = paygCosts.get(model.id);
@@ -414,7 +431,7 @@ function applyUmansPricingFallback(models: readonly ModelSpec[], modelsDevModels
 function applyCodexPricingFallback(models: readonly ModelSpec[]): ModelSpec[] {
 	const openAIModels = new Map(
 		models
-			.filter(model => model.provider === "openai" && hasBillableCost(model.cost))
+			.filter(model => model.provider === "openai" && hasTokenPrice(model.cost))
 			.map(model => [model.id, model.cost]),
 	);
 
@@ -422,7 +439,7 @@ function applyCodexPricingFallback(models: readonly ModelSpec[]): ModelSpec[] {
 		if (model.provider !== "openai-codex" || model.api !== "openai-codex-responses") {
 			return model;
 		}
-		if (hasBillableCost(model.cost)) {
+		if (hasTokenPrice(model.cost)) {
 			return model;
 		}
 
@@ -483,6 +500,73 @@ function applyFireworksDeepSeekReasoningShape(models: readonly ModelSpec[]): Mod
 		// `.api` equality doesn't narrow the generic; the guard makes this cast sound.
 		return stripFireworksDeepSeekThinkingToggle(model as ModelSpec<"openai-completions">, model.id);
 	});
+}
+
+function normalizeAntigravityEndpoint(models: readonly ModelSpec[]): ModelSpec[] {
+	return models.map(model => {
+		if (model.provider === "google-antigravity" && model.baseUrl) {
+			return { ...model, baseUrl: ANTIGRAVITY_PRIMARY_ENDPOINT };
+		}
+		return model;
+	});
+}
+
+const ANTIGRAVITY_ENDPOINT = ANTIGRAVITY_PRIMARY_ENDPOINT;
+
+async function getOAuthAccessFromStorage(provider: string): Promise<OAuthAccess | null> {
+	try {
+		const authStorage = await discoverAuthStorage();
+		try {
+			// `getOAuthAccess` runs the full AuthStorage refresh pipeline so an
+			// expired-but-refreshable credential gets rotated before discovery,
+			// and identity metadata (accountId/projectId/email) flows through
+			// for Codex/Antigravity downstream calls.
+			return (await authStorage.oauth.access(provider)) ?? null;
+		} finally {
+			authStorage.close();
+		}
+	} catch (err) {
+		console.warn(
+			`Warning: Failed to retrieve credentials for ${provider}:`,
+			err instanceof Error ? err.message : String(err),
+		);
+		return null;
+	}
+}
+
+/**
+ * Fetch available Antigravity models from the API using the discovery module.
+ * Returns empty array if no auth is available (previous models used as fallback).
+ */
+async function fetchAntigravityModels(): Promise<ModelSpec<"google-gemini-cli">[]> {
+	const access = await getOAuthAccessFromStorage("google-antigravity");
+	if (!access) {
+		console.log("No Antigravity credentials found, will use previous models.");
+		console.log("Tip: If you are logged in under a specific profile, run with OMP_PROFILE=<name>.");
+		return [];
+	}
+	try {
+		console.log("Fetching models from Antigravity API...");
+		const discovered = await fetchAntigravityDiscoveryModels({
+			token: access.accessToken,
+			projectId: access.projectId,
+			endpoint: ANTIGRAVITY_ENDPOINT,
+			resolveReference: antigravityRowReference,
+		});
+		if (discovered === null || discovered.rejectedStatus !== undefined) {
+			console.warn("Antigravity API fetch failed, will use previous models");
+			return [];
+		}
+		if (discovered.models.length > 0) {
+			console.log(`Fetched ${discovered.models.length} models from Antigravity API`);
+			return discovered.models;
+		}
+		console.warn("Antigravity API returned no models, will use previous models");
+		return [];
+	} catch (error) {
+		console.error("Failed to fetch Antigravity models:", error);
+		return [];
+	}
 }
 
 /**
@@ -556,7 +640,7 @@ async function generateModels(selectedProvider?: string) {
 		})),
 	);
 	// A provider is authoritative once its endpoint snapshot can replace the
-	// stencil.so / previous-snapshot rows. Requiring fetched models keeps a
+	// models.dev / previous-snapshot rows. Requiring fetched models keeps a
 	// flaky empty-but-200 discovery from silently wiping another provider's
 	// bundled catalog; only alibaba-token-plan treats an empty success as
 	// authoritative, because its `/models` allowlist reflects the subscribed
@@ -574,11 +658,15 @@ async function generateModels(selectedProvider?: string) {
 	const bundledModelsDevModels = modelsDevModels.filter(model => !authoritativeCatalogProviders.has(model.provider));
 	// getGitLabDuoModels returns built models; project back to spec stage for the bundle.
 	const gitLabDuoModels = getGitLabDuoModels().map(model => toModelSpec(model));
-	// Combine models. stencil.so has priority unless a provider's successful endpoint
-	// discovery is authoritative; those endpoint snapshots replace stencil.so rows.
+	// Combine models. models.dev has priority unless a provider's successful endpoint
+	// discovery is authoritative; those endpoint snapshots replace models.dev rows.
+	// Meta's reviewed first-party seed goes first: it carries the documented
+	// Responses capabilities and display names, and keeps first-run selection
+	// independent of credentials or live discovery.
 	// `exclude-models` filters upstream rows as they enter (here, special
-	// discovery, previous snapshot); authored seed rows never pass through it, so
-	// a family exclusion cannot drop a provider's own seeded row.
+	// discovery, previous snapshot) and the assembled bundle once more below, so
+	// chat seed rows kept only as price references (retired Anthropic snapshots)
+	// stay out; a provider's runner seed rows survive its family exclusions.
 	let allModels = applyGlobalModelsDevFallback(
 		filterModelsDevCatalogRows([...bundledModelsDevModels, ...catalogProviderModels, ...gitLabDuoModels]),
 		modelsDevModels,
@@ -590,6 +678,10 @@ async function generateModels(selectedProvider?: string) {
 	for (const entry of seededProviders("upstream")) {
 		allModels.push(...bundledSeedRows(entry, allModels, authoritativeCatalogProviders));
 	}
+	// Qoder's model list requires the CLI's native request signer, so it can't
+	// be discovered over HTTP; bundle the documented tier seed so `qoder/<tier>`
+	// resolves synchronously at boot (the KDL seeds cover every other provider).
+	allModels.push(...buildQoderStaticSeed());
 	// Seed Fireworks "Fast" serving-path variants (`<id>-fast`). Fast routers are
 	// not enumerated by the serverless control-plane list, so discovery never
 	// surfaces them; the seed projects each base entry into a fast variant.
@@ -598,6 +690,7 @@ async function generateModels(selectedProvider?: string) {
 
 	const specialDiscoverySources = [
 		{ label: "Codex", providerId: "openai-codex", authoritative: true, fetch: fetchCodexDiscoveryModels },
+		{ label: "Antigravity", providerId: "google-antigravity", authoritative: false, fetch: fetchAntigravityModels },
 	] as const;
 	const specialDiscoveries = await Promise.all(
 		specialDiscoverySources
@@ -628,21 +721,24 @@ async function generateModels(selectedProvider?: string) {
 	}
 	// Merge previous models.json entries as fallback for provider/model pairs not
 	// fetched dynamically. Providers covered by authoritative endpoint discovery
-	// or authoritative stencil.so sources keep that upstream list exactly, so
+	// or authoritative models.dev sources keep that upstream list exactly, so
 	// retired entries from the previous snapshot do not reappear during regeneration.
 	// Discovery-only providers (local inference servers) — never bundle static models.
 	const previousSnapshotExcludedProviders = new Set([
 		...authoritativeCatalogProviders,
 		...authoritativeSpecialDiscoveryProviders,
 		...modelsDevSnapshotExcludedProviders,
+		// Grok Build snapshots include non-chat image/audio rows; use its curated
+		// KDL seed as the complete supported chat roster instead.
+		"xai-grok-build",
 		"firepass",
 		// Live-discovered or re-projected from `kimi-code` below; never resurrected from the previous snapshot.
 		"kimi-code-global",
 	]);
 
-	// Previous-snapshot entries may carry an older ThinkingConfig vocabulary;
-	// applyGeneratedModelPolicies re-bakes `thinking` for every model, so the
-	// inbound shape is irrelevant beyond identity/pricing/compat fields.
+	// Previous-snapshot entries may carry an older ThinkingConfig vocabulary.
+	// Policy baking refreshes rule-derived thinking while preserving native
+	// discovery ladders and restoring missing ones from published metadata.
 	allModels = mergePreviousSnapshotModels(allModels, prevModelsJson, previousSnapshotExcludedProviders);
 	const kimiCodeGlobalDiscovered = catalogProviderModelBatches.some(
 		batch => batch.descriptor.providerId === "kimi-code-global" && batch.succeeded && batch.models.length > 0,
@@ -668,6 +764,8 @@ async function generateModels(selectedProvider?: string) {
 	allModels = applyPricingPeerFallback(allModels);
 	allModels = applyKimiCodeMaxTokens(allModels);
 	allModels = applyFireworksDeepSeekReasoningShape(allModels);
+	allModels = filterModelsDevCatalogRows(allModels);
+	allModels = normalizeAntigravityEndpoint(allModels);
 	// Previous-snapshot fallbacks keep their old baseUrl; re-base every OpenCode
 	// Go and Console row so retained rows follow gateway endpoint moves (#15722,
 	// Zen → Console `/inference`). System One judge rows keep their seeded endpoint.
@@ -677,14 +775,14 @@ async function generateModels(selectedProvider?: string) {
 			: model,
 	);
 	// Normalize display names: gateway author prefixes ("OpenAI: …"), alias
-	// markers ("(latest)"), and
+	// markers ("(latest)"), provider attribution ("(Antigravity)"), and
 	// price/promo tags are model-extrinsic — strip them from the bundle.
 	allModels = allModels.map(model => {
 		const name = cleanModelName(model.name);
 		return name === model.name ? model : { ...model, name };
 	});
-	// Re-derive the first-party gpt-5.6 pro-reasoning aliases from the current
-	// base rows (stale previous-snapshot aliases are dropped inside), before the
+	// Re-derive the first-party pro-reasoning aliases from the current base
+	// rows (stale previous-snapshot aliases are dropped inside), before the
 	// policy re-bake so the aliases get the same baked thinking metadata.
 	allModels = projectOpenAIProReasoningAliases(allModels);
 	applyGeneratedModelPolicies(allModels);

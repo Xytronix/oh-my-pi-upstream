@@ -1,7 +1,5 @@
 /**
- * Verifies parent-discovered rules, extensions, and custom tools are forwarded
- * to `createAgentSession` so subagents skip the FS scans the parent already
- * paid for. Regression guard for issue #2190.
+ * Verifies subagent policy boundaries and live parent MCP updates.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -9,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { resolveThresholdTokens, shouldCompact } from "@oh-my-pi/pi-agent-core/compaction";
-import type { Context, Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
+import type { AuthStorage, Context, Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -22,6 +20,7 @@ import type { ToolPathWithSource } from "@oh-my-pi/pi-coding-agent/extensibility
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { scopeMCPManager } from "@oh-my-pi/pi-coding-agent/mcp/server-scope";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -33,29 +32,32 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import {
 	cfgProvidersCacheRetention,
+	cfgRetryFallbackChains,
+	cfgRetryModelFallback,
 	cfgTierAnthropic,
 	cfgTierGoogle,
 	cfgTierOpenai,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/root-session";
-import { effortCeilingFor } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { manyToolName } from "../fixtures/many-tools-mcp";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import type { FetchInput } from "../helpers/fetch-mock";
 import { localSession } from "../helpers/local-session";
 import {
 	bundledModel,
 	executorOptions,
-	fakeModelRegistry,
+	type FakeSession,
 	fakeSession,
+	fakeModelRegistry,
 	mockCreateAgentSession,
 	selectorOf,
 	spawnWith,
 	taskAgent,
-	yieldEnd,
 	yieldingSession,
+	yieldEnd,
 } from "../helpers/ucodingagen9";
 
 afterEach(() => {
@@ -64,6 +66,32 @@ afterEach(() => {
 
 const sol = () => bundledModel("openai-codex", "gpt-5.6-sol");
 const sonnet = () => bundledModel("anthropic", "claude-sonnet-4-5");
+
+/** `fakeModelRegistry` plus the catalog lookups per-call model approval reads. */
+function catalogRegistry(
+	models: Model | Model[],
+	getApiKey?: (model: Model) => Promise<string | undefined>,
+): ModelRegistry {
+	const available = Array.isArray(models) ? models : [models];
+	return Object.assign(fakeModelRegistry(available, getApiKey), {
+		getAll: () => available,
+		find: (provider: string, id: string) => available.find(model => model.provider === provider && model.id === id),
+	});
+}
+
+/**
+ * Route `createAgentSession` to `fake` (a fresh yielding session per call by default), which takes on the
+ * model, settings and thinking level the executor asked for, as a real session would.
+ */
+function mirrorSession(fake?: FakeSession) {
+	return mockCreateAgentSession(options =>
+		Object.assign((fake ?? yieldingSession()).session, {
+			model: options.model,
+			settings: options.settings,
+			configuredThinkingLevel: () => options.thinkingLevel,
+		}),
+	);
+}
 
 function preloaded(extensionPath: string, toolPath: string) {
 	const preloadedExtensionPaths = [extensionPath];
@@ -175,7 +203,6 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 			outputSchemaMode: "strict",
 		});
 		expect(forwarded?.mcpManager).toBeUndefined();
-		expect(forwarded?.customTools).toBeUndefined();
 		expect(forwarded?.mcpTools).toBeUndefined();
 		expect(getTools).not.toHaveBeenCalled();
 		expect(persistedInits).toHaveLength(1);
@@ -233,80 +260,377 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		expect(forwarded?.customTools).toBeUndefined();
 	});
 
-	it("resolves thinking level: task.maxEffort caps it, a role suffix beats the agent default", async () => {
-		const resolve = async (model: Model, role: string, options: Partial<ExecutorOptions>, maxEffort?: string) => {
-			const settings = Settings.isolated(maxEffort ? { "task.maxEffort": maxEffort } : {});
-			settings.setModelRole("task", `${selectorOf(model)}${role}`);
-			const agent = { ...taskAgent, model: ["@task"] };
-			const { forwarded } = await spawnWith({
-				agent,
-				settings,
-				modelRegistry: fakeModelRegistry(model),
-				...options,
-			});
-			return [forwarded?.thinkingLevel, forwarded?.thinkingLevelCeiling];
-		};
+	it("refuses a caller-requested effort outside modelPolicy.models before starting a session", async () => {
+		const model = sol();
+		const selector = selectorOf(model);
+		const settings = Settings.isolated({
+			modelRoles: { task: selector },
+			"modelPolicy.models": { [selector]: [Effort.Low] },
+		});
+		const spy = vi.spyOn(sdkModule, "createAgentSession");
 
-		// The ceiling rides into the session so retry-fallback recovery can re-clamp after model swaps.
-		expect(await resolve(sol(), "", { effort: "hi" }, "low")).toEqual([ThinkingLevel.Low, Effort.Low]);
-		expect((await resolve(sol(), "", { effort: "hi" }))[0]).toBe(ThinkingLevel.Max);
-		expect((await resolve(sonnet(), ":high", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.High);
-		expect((await resolve(sonnet(), "", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.Low);
+		const result = await runSubprocess(
+			executorOptions({
+				modelOverride: [selector],
+				perCallModelGrants: { settings, agentName: taskAgent.name },
+				effort: Effort.High,
+				settings,
+				modelRegistry: catalogRegistry(model),
+			}),
+		);
+
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("refused by modelPolicy");
+		expect(result.stderr).toContain(`effort high is not allowed for ${selector}`);
+		expect(spy).not.toHaveBeenCalled();
 	});
 
-	it("task.maxEffortByModel lowers the effort ceiling only for matching models", async () => {
-		const spawn = async (model: Model, config: Record<string, unknown>) => {
-			const settings = Settings.isolated(config);
-			settings.setModelRole("task", selectorOf(model));
-			const { forwarded } = await spawnWith({
-				agent: { ...taskAgent, model: ["@task"] },
-				settings,
-				modelRegistry: fakeModelRegistry(model),
-				effort: "hi",
-			});
-			return forwarded;
-		};
-		const byModel = { "task.maxEffortByModel": { "GPT-5.6-SOL": "low" } };
-
-		const capped = await spawn(sol(), byModel);
-		expect(capped?.thinkingLevel).toBe(ThinkingLevel.Low);
-		// The session keeps a per-model ceiling, so a retry fallback onto another model gets that model's own cap.
-		expect(effortCeilingFor(capped?.thinkingLevelCeiling, sol())).toBe(Effort.Low);
-		expect(effortCeilingFor(capped?.thinkingLevelCeiling, sonnet())).toBe(Effort.Max);
-		// Non-matching models keep the global ceiling.
-		expect((await spawn(sonnet(), byModel))?.thinkingLevel).toBe((await spawn(sonnet(), {}))?.thinkingLevel);
-		// A per-model entry never raises task.maxEffort.
-		expect(
-			(await spawn(sol(), { "task.maxEffort": "low", "task.maxEffortByModel": { "gpt-5.6-sol": "max" } }))
-				?.thinkingLevel,
-		).toBe(ThinkingLevel.Low);
-	});
-
-	it("rejects a spawn when task.maxEffort is below the model floor", async () => {
+	it("rejects an unsupported exact effort before starting a session", async () => {
 		const model = {
 			...sol(),
 			id: "mock-high-only",
 			provider: "mock",
 			thinking: { mode: "effort", efforts: [Effort.High] },
 		} as Model;
-		const settings = Settings.isolated({ "task.maxEffort": "low" });
+		const settings = Settings.isolated();
 		settings.setModelRole("task", selectorOf(model));
 		const spy = vi.spyOn(sdkModule, "createAgentSession");
 
 		const result = await runSubprocess(
 			executorOptions({
 				agent: { ...taskAgent, model: ["@task"] },
-				effort: "hi",
+				effort: Effort.Low,
 				settings,
-				modelRegistry: fakeModelRegistry(model),
+				modelRegistry: catalogRegistry(model),
 			}),
 		);
 
 		expect(result.exitCode).toBe(1);
-		expect(result.stderr).toContain(
-			"mock/mock-high-only has no supported thinking effort at or below task.maxEffort=low",
-		);
+		expect(result.stderr).toMatch(/^RangeError:/);
+		expect(result.stderr).toContain(`${model.provider}/${model.id}`);
+		expect(result.stderr).toContain(Effort.Low);
 		expect(spy).not.toHaveBeenCalled();
+	});
+
+	it("resolves thinking level: a role suffix beats the agent default, which applies without one", async () => {
+		const resolve = async (role: string) => {
+			const model = sonnet();
+			const settings = Settings.isolated();
+			settings.setModelRole("task", `${selectorOf(model)}${role}`);
+			const { result, forwarded } = await spawnWith({
+				agent: { ...taskAgent, model: ["@task"] },
+				settings,
+				modelRegistry: catalogRegistry(model),
+				thinkingLevel: ThinkingLevel.Low,
+			});
+			expect(result.exitCode).toBe(0);
+			return forwarded?.thinkingLevel;
+		};
+
+		// The user's explicit `:high` suffix on the resolved role pattern wins over
+		// the agent definition's default level (e.g. task's `auto`).
+		expect(await resolve(":high")).toBe(ThinkingLevel.High);
+		expect(await resolve("")).toBe(ThinkingLevel.Low);
+	});
+
+	it("installs the per-call dispatch check and persists the revival flag", async () => {
+		const model = sonnet();
+		const other = sol();
+		const fake = yieldingSession();
+		const init = vi.spyOn(fake.session.sessionManager, "appendSessionInit");
+		const create = mirrorSession(fake);
+		const settings = Settings.isolated({ modelRoles: { review: selectorOf(model) } });
+		const result = await runSubprocess(
+			executorOptions({
+				modelOverride: [selectorOf(model)],
+				perCallModelGrants: { settings, agentName: taskAgent.name },
+				settings,
+				modelRegistry: catalogRegistry([model, other]),
+			}),
+		);
+		expect(result.exitCode).toBe(0);
+		const check = create.mock.calls[0]?.[0]?.assertDispatchModel;
+		expect(check).toBeDefined();
+		expect(() => check?.(model)).not.toThrow();
+		expect(() => check?.(other)).toThrow(/not approved/);
+		expect(init).toHaveBeenCalledWith(
+			expect.objectContaining({
+				perCallModel: true,
+				perCallModelIdentity: selectorOf(model),
+				perCallThinkingLevel: null,
+			}),
+		);
+	});
+
+	it.each([
+		["off", true],
+		["within-policy", false],
+	] as const)(
+		"applies modelPolicy.fallback %s only to the worker's session options",
+		async (mode, disableModelFallback) => {
+			const model = sonnet();
+			const create = mirrorSession();
+			const settings = Settings.isolated({
+				modelRoles: { review: selectorOf(model) },
+				"retry.modelFallback": true,
+				"modelPolicy.fallback": mode,
+			});
+			const registry = catalogRegistry(model);
+			const worker = await runSubprocess(
+				executorOptions({
+					id: `per-call-fallback-${mode}`,
+					modelOverride: [selectorOf(model)],
+					perCallModelGrants: { settings, agentName: taskAgent.name },
+					settings,
+					modelRegistry: registry,
+				}),
+			);
+			expect(worker.exitCode).toBe(0);
+			const workerOptions = create.mock.calls[0]?.[0];
+			const childSettings = workerOptions?.settings;
+			if (!childSettings) throw new Error("Expected child settings");
+			expect(workerOptions?.disableModelFallback).toBe(disableModelFallback);
+			expect(workerOptions?.disableContextPromotion).toBe(true);
+			expect(workerOptions?.disableServerSideFallback).toBe(true);
+			expect(workerOptions?.pinnedRetryFallbackRole).toBe(`subagent:per-call-fallback-${mode}`);
+			expect(cfgRetryModelFallback.get(settings)).toBe(true);
+			expect(cfgRetryModelFallback.get(childSettings)).toBe(true);
+
+			const nested = await runSubprocess(
+				executorOptions({
+					modelOverride: [selectorOf(model)],
+					settings: childSettings,
+					modelRegistry: registry,
+				}),
+			);
+			expect(nested.exitCode).toBe(0);
+			const nestedOptions = create.mock.calls[1]?.[0];
+			expect(nestedOptions?.disableModelFallback).toBeUndefined();
+			expect(nestedOptions?.disableContextPromotion).toBeUndefined();
+			expect(nestedOptions?.disableServerSideFallback).toBeUndefined();
+			expect(nestedOptions?.pinnedRetryFallbackRole).toBeUndefined();
+			expect(nestedOptions?.assertDispatchModel).toBeUndefined();
+			const nestedSettings = nestedOptions?.settings;
+			if (!nestedSettings) throw new Error("Expected nested child settings");
+			expect(cfgRetryModelFallback.get(nestedSettings)).toBe(true);
+		},
+	);
+
+	it("inherits the selected role's retry chain from a single per-call list candidate", async () => {
+		const model = sonnet();
+		const fallback = sol();
+		const pattern = selectorOf(model);
+		const fallbackPattern = selectorOf(fallback);
+		const settings = Settings.isolated({
+			modelRoles: { review: pattern },
+			"modelPolicy.fallback": "within-policy",
+			"retry.fallbackChains": { default: [], review: [fallbackPattern] },
+		});
+		const create = mirrorSession();
+		const result = await runSubprocess(
+			executorOptions({
+				id: "per-call-list-role",
+				modelOverride: [pattern],
+				modelPatternSources: [{ pattern, role: "review" }],
+				perCallModelGrants: { settings, agentName: taskAgent.name },
+				settings,
+				modelRegistry: catalogRegistry([model, fallback]),
+			}),
+		);
+		expect(result.exitCode).toBe(0);
+		const forwarded = create.mock.calls[0]?.[0];
+		if (!forwarded?.settings) throw new Error("Expected child settings");
+		expect(forwarded.modelRole).toBe("review");
+		expect(cfgRetryFallbackChains.get(forwarded.settings)["subagent:per-call-list-role"]).toEqual([fallbackPattern]);
+		expect(() => forwarded.assertDispatchModel?.(fallback)).not.toThrow();
+	});
+
+	it("refuses an explicit per-call selector suffix outside modelPolicy.models under enforce", async () => {
+		const model = sonnet();
+		const selector = selectorOf(model);
+		const create = vi.spyOn(sdkModule, "createAgentSession");
+		const settings = Settings.isolated({
+			modelRoles: { review: selector },
+			"modelPolicy.models": { [selector]: [Effort.Low] },
+			"modelPolicy.mode": "enforce",
+		});
+		const result = await runSubprocess(
+			executorOptions({
+				modelOverride: [`${selector}:high`],
+				perCallModelGrants: { settings, agentName: taskAgent.name },
+				settings,
+				modelRegistry: catalogRegistry(model),
+			}),
+		);
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("refused by modelPolicy");
+		expect(create).not.toHaveBeenCalled();
+	});
+
+	it("runs an explicit per-call selector suffix outside modelPolicy.models under report and records it", async () => {
+		const model = sonnet();
+		const selector = selectorOf(model);
+		const fake = yieldingSession();
+		const addModelPolicyViolation = vi.spyOn(fake.session, "addModelPolicyViolation");
+		const create = mirrorSession(fake);
+		const settings = Settings.isolated({
+			modelRoles: { review: selector },
+			"modelPolicy.models": { [selector]: [Effort.Low] },
+			"modelPolicy.mode": "report",
+		});
+		const result = await runSubprocess(
+			executorOptions({
+				modelOverride: [`${selector}:high`],
+				perCallModelGrants: { settings, agentName: taskAgent.name },
+				settings,
+				modelRegistry: catalogRegistry(model),
+			}),
+		);
+		expect(result.exitCode).toBe(0);
+		expect(create.mock.calls[0]?.[0]?.thinkingLevelCeiling).toBeUndefined();
+		expect(create.mock.calls[0]?.[0]?.thinkingLevel).toBe(Effort.High);
+		expect(addModelPolicyViolation).toHaveBeenCalledTimes(1);
+		expect(addModelPolicyViolation.mock.calls[0]?.[0]).toContain(`effort high is not allowed for ${selector}`);
+	});
+
+	it("fails a spawn whose agent override is outside an enforcing policy, naming the setting", async () => {
+		const model = sonnet();
+		const create = vi.spyOn(sdkModule, "createAgentSession");
+		const settings = Settings.isolated({
+			"modelPolicy.models": { "anthropic/claude-opus-5-5": [Effort.High] },
+			"modelPolicy.mode": "enforce",
+		});
+		const result = await runSubprocess(
+			executorOptions({
+				modelOverride: [selectorOf(model)],
+				selectionTier: "agent-override",
+				settings,
+				modelRegistry: catalogRegistry(model),
+			}),
+		);
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain(`from task.agentModelOverrides.${taskAgent.name} refused by modelPolicy`);
+		expect(create).not.toHaveBeenCalled();
+	});
+
+	it("runs frontmatter outside a reporting policy and records it with the setting", async () => {
+		const model = sonnet();
+		const fake = yieldingSession();
+		const addModelPolicyViolation = vi.spyOn(fake.session, "addModelPolicyViolation");
+		mirrorSession(fake);
+		const settings = Settings.isolated({
+			"modelPolicy.models": { "anthropic/claude-opus-5-5": [Effort.High] },
+			"modelPolicy.mode": "report",
+		});
+		const result = await runSubprocess(
+			executorOptions({
+				agent: { ...taskAgent, model: [`${selectorOf(model)}:low`] },
+				settings,
+				modelRegistry: catalogRegistry(model),
+			}),
+		);
+		expect(result.exitCode).toBe(0);
+		expect(addModelPolicyViolation).toHaveBeenCalledTimes(1);
+		expect(addModelPolicyViolation.mock.calls[0]?.[0]).toContain(
+			`from the ${taskAgent.name} agent's frontmatter model: ${selectorOf(model)} is not in modelPolicy.models`,
+		);
+	});
+
+	it("does not check the human's model inherited by a top-level session's child", async () => {
+		const model = sonnet();
+		const fake = yieldingSession();
+		const addModelPolicyViolation = vi.spyOn(fake.session, "addModelPolicyViolation");
+		mirrorSession(fake);
+		const settings = Settings.isolated({
+			"modelPolicy.models": { "anthropic/claude-opus-5-5": [Effort.High] },
+			"modelPolicy.mode": "enforce",
+		});
+		const result = await runSubprocess(
+			executorOptions({
+				parentActiveModelPattern: selectorOf(model),
+				taskDepth: 0,
+				settings,
+				modelRegistry: catalogRegistry(model),
+			}),
+		);
+		expect(result.exitCode).toBe(0);
+		expect(addModelPolicyViolation).not.toHaveBeenCalled();
+	});
+
+	it("leaves ordinary spawns without a dispatch check", async () => {
+		const model = sonnet();
+		const { forwarded } = await spawnWith({
+			modelOverride: [selectorOf(model)],
+			modelRegistry: catalogRegistry(model),
+		});
+		expect(forwarded?.assertDispatchModel).toBeUndefined();
+	});
+
+	it("disables agent prewalk for a per-call child", async () => {
+		const model = sonnet();
+		const other = sol();
+		const create = mirrorSession();
+		const settings = Settings.isolated({ modelRoles: { review: selectorOf(model) } });
+		const result = await runSubprocess(
+			executorOptions({
+				agent: { ...taskAgent, prewalk: selectorOf(other) },
+				modelOverride: [selectorOf(model)],
+				perCallModelGrants: { settings, agentName: taskAgent.name },
+				settings,
+				modelRegistry: catalogRegistry([model, other]),
+			}),
+		);
+		expect(result.exitCode).toBe(0);
+		expect(create.mock.calls[0]?.[0]?.prewalk).toBeUndefined();
+	});
+
+	it("ranks the agent-definition thinking level above the parent's inherited live effort", async () => {
+		const model = sonnet();
+		const spy = mirrorSession();
+
+		// An agent that inherits the session model receives the parent's live selector, `:high` included.
+		const result = await runSubprocess(
+			executorOptions({
+				modelOverride: [`${selectorOf(model)}:high`],
+				modelPatternSources: [
+					{
+						pattern: `${selectorOf(model)}:high`,
+						role: "default",
+						inheritsLiveThinkingLevel: true,
+					},
+				],
+				modelRegistry: catalogRegistry(model),
+				thinkingLevel: ThinkingLevel.Low,
+			}),
+		);
+
+		expect(result.exitCode).toBe(0);
+		expect(spy.mock.calls[0]?.[0]?.thinkingLevel).toBe(ThinkingLevel.Low);
+		expect(result.resolvedModel).toBe(`${selectorOf(model)}:low`);
+	});
+
+	it("keeps the agent-definition thinking level when credentials fall back to the parent", async () => {
+		const requested = sonnet();
+		const parentModel = sol();
+		const spy = mirrorSession();
+		// Unqualified configured roles permit auth fallback; explicit provider pins do not.
+		const settings = Settings.isolated({ modelRoles: { task: requested.id } });
+
+		const result = await runSubprocess(
+			executorOptions({
+				agent: { ...taskAgent, model: ["@task"] },
+				parentActiveModelPattern: `${selectorOf(parentModel)}:high`,
+				settings,
+				modelRegistry: catalogRegistry([requested, parentModel], async model =>
+					model.provider === parentModel.provider ? "test-key" : undefined,
+				),
+				thinkingLevel: ThinkingLevel.Low,
+			}),
+		);
+
+		expect(result.exitCode).toBe(0);
+		expect(spy.mock.calls[0]?.[0]?.model?.provider).toBe(parentModel.provider);
+		expect(spy.mock.calls[0]?.[0]?.thinkingLevel).toBe(ThinkingLevel.Low);
 	});
 
 	it("persists an explicit role from a caller model override", async () => {
@@ -318,7 +642,7 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 			{
 				modelOverride: "@reviewer",
 				settings: Settings.isolated({ modelRoles: { reviewer: selectorOf(model) } }),
-				modelRegistry: fakeModelRegistry(model),
+				modelRegistry: catalogRegistry(model),
 			},
 			fake,
 		);
@@ -396,7 +720,7 @@ describe("runSubprocess per-agent service-tier overrides", () => {
 			modelOverride: [selectorOf(sol())],
 			serviceTierOverride: "scale",
 			settings: Settings.isolated({ "tier.subagent": "priority" }),
-			modelRegistry: fakeModelRegistry(sol()),
+			modelRegistry: catalogRegistry(sol()),
 		});
 
 		expect(result.exitCode).toBe(0);
@@ -407,7 +731,7 @@ describe("runSubprocess per-agent service-tier overrides", () => {
 		const { forwarded } = await spawnWith({
 			agent: scout(selectorOf(sol())),
 			settings: Settings.isolated({ "tier.subagent": "flex" }),
-			modelRegistry: fakeModelRegistry(sol()),
+			modelRegistry: catalogRegistry(sol()),
 		});
 
 		expect(forwarded?.resolveServiceTierByFamily).toBeUndefined();
@@ -420,7 +744,7 @@ describe("runSubprocess per-agent service-tier overrides", () => {
 			agent: scout(selectorOf(sol())),
 			settings: Settings.isolated({ "tier.subagent": "inherit" }),
 			parentServiceTier: { openai: "flex", anthropic: "flex" },
-			modelRegistry: fakeModelRegistry(sol()),
+			modelRegistry: catalogRegistry(sol()),
 		});
 
 		expect(result.exitCode).toBe(0);
@@ -432,21 +756,21 @@ describe("runSubprocess per-agent service-tier overrides", () => {
 			agent: { ...taskAgent, name: "reviewer", model: [selectorOf(sonnet())] },
 			serviceTierOverride: "scale",
 			settings: Settings.isolated({ "tier.subagent": "priority" }),
-			modelRegistry: fakeModelRegistry(sonnet()),
+			modelRegistry: catalogRegistry(sonnet()),
 		});
 
 		expect(childTiers(forwarded)).toEqual({});
 	});
 
-	it("resolves the override against the auth-fallback model rather than the requested one", async () => {
+	it("resolves an unqualified host override against the authenticated fallback family", async () => {
 		const parentModel = sol();
 		// The requested Anthropic model has no working credentials; the parent's OpenAI model does.
 		const { result, forwarded } = await spawnWith({
-			agent: scout(selectorOf(sonnet())),
+			agent: scout("@task"),
 			parentActiveModelPattern: selectorOf(parentModel),
 			serviceTierOverride: "scale",
-			settings: Settings.isolated({ "tier.subagent": "priority" }),
-			modelRegistry: fakeModelRegistry([sonnet(), parentModel], async model =>
+			settings: Settings.isolated({ "tier.subagent": "priority", modelRoles: { task: sonnet().id } }),
+			modelRegistry: catalogRegistry([sonnet(), parentModel], async model =>
 				model.provider === parentModel.provider ? "test-key" : undefined,
 			),
 		});
@@ -463,7 +787,7 @@ describe("runSubprocess per-agent service-tier overrides", () => {
 			modelOverride: ["extension/deferred-model"],
 			serviceTierOverride: "priority",
 			settings: Settings.isolated({ "tier.subagent": "none" }),
-			modelRegistry: fakeModelRegistry([]),
+			modelRegistry: catalogRegistry([]),
 		});
 
 		expect(forwarded?.model).toBeUndefined();
@@ -508,15 +832,29 @@ describe("runSubprocess user-tagged model agents", () => {
 });
 
 describe("runSubprocess follows the parent's MCP manager", () => {
+	const provider = "executor-mcp-follow";
+	const modelSelector = `${provider}/child:low`;
+	const directoryEnvKeys = ["PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 	const FIXTURE_PATH = path.join(import.meta.dir, "..", "fixtures", "many-tools-mcp.ts");
 	const fixtureConfig = (): MCPStdioServerConfig => ({
 		type: "stdio",
 		command: process.execPath,
 		args: [FIXTURE_PATH],
 	});
-	const toolOf = (server: string) => `mcp__${server}_${manyToolName(0)}`;
+	const toolOf = (server: string) => createMCPToolName(server, manyToolName(0));
 	let workDir: string;
 	let manager: MCPManager;
+	let authStorage: AuthStorage;
+	let registry: ModelRegistry;
+	let settings: Settings;
+	let savedEnv: Record<string, string | undefined>;
+	let networkCalls: number;
+	let originalFetch: typeof fetch;
+	let server: Bun.Server<undefined>;
+	let serveChild: ((request: Request) => Promise<Response>) | undefined;
+	const sessions: AgentSession[] = [];
+	const runs: Array<{ controller: AbortController; completion: Promise<unknown> }> = [];
+	const transports: Promise<Response>[] = [];
 
 	/** `connectServers` alone returns after its startup window, which a loaded runner can outlast. */
 	const connectReady = async (configs: Record<string, MCPStdioServerConfig>): Promise<void> => {
@@ -526,106 +864,317 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 
 	beforeEach(() => {
 		workDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-subagent-mcp-follow-"));
-		manager = new MCPManager(workDir);
+		savedEnv = Object.fromEntries(directoryEnvKeys.map(key => [key, process.env[key]]));
+		setAgentDir(workDir);
+		manager = new MCPManager(workDir, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
+		authStorage = createInMemoryAuthStorage();
+		registry = new ModelRegistry(authStorage, path.join(workDir, "models.yml"));
+		serveChild = undefined;
+		server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request) {
+				if (!serveChild) throw new Error("MCP-follow request arrived before the child was ready");
+				return serveChild(request);
+			},
+		});
+		registry.registerProvider(provider, {
+			api: "openai-completions",
+			baseUrl: `${server.url.origin}/v1`,
+			apiKey: "local-fixture-key",
+			models: [
+				{
+					id: "child",
+					name: "MCP-follow fixture",
+					reasoning: true,
+					thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] },
+					compat: { supportsReasoningEffort: true, thinkingFormat: "openai" },
+					input: ["text"],
+					contextWindow: 100_000,
+					maxTokens: 1024,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				},
+			],
+		});
+		settings = Settings.isolated({
+			modelRoles: { mcp_fixture: modelSelector },
+			enabledModels: [`${provider}/child`],
+			"retry.enabled": false,
+			"retry.modelFallback": false,
+			"compaction.enabled": false,
+			"todo.enabled": false,
+			"autolearn.enabled": false,
+			"advisor.enabled": false,
+			"prewalk.enabled": false,
+			"features.unexpectedStopDetection": "none",
+			"task.agentIdleTtlMs": 0,
+		});
+		networkCalls = 0;
+		originalFetch = globalThis.fetch;
+		const deniedFetch: typeof fetch = Object.assign(
+			async (input: FetchInput, init?: RequestInit) => {
+				const url = input instanceof Request ? input.url : input instanceof URL ? input.href : input;
+				if (new URL(url).origin === server.url.origin) return originalFetch(input, init);
+				networkCalls++;
+				throw new Error("Network disabled outside the MCP-follow fixture");
+			},
+			{ preconnect: () => {} },
+		);
+		globalThis.fetch = deniedFetch;
 	});
 
 	afterEach(async () => {
+		const activeRuns = runs.splice(0);
+		for (const run of activeRuns) run.controller.abort(new Error("MCP-follow fixture teardown"));
 		await manager.disconnectAll();
+		await Promise.all(activeRuns.map(run => run.completion));
+		await Promise.all(transports.splice(0));
+		for (const session of sessions.splice(0)) await session.dispose();
+		await AgentLifecycleManager.global().dispose();
+		server.stop(true);
+		globalThis.fetch = originalFetch;
+		vi.restoreAllMocks();
+		registry.unregisterProvider(provider);
+		authStorage.close();
+		AgentStorage.close();
+		closeModelCache();
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+		for (const key of directoryEnvKeys) {
+			if (savedEnv[key] === undefined) {
+				delete process.env[key];
+				delete Bun.env[key];
+			} else {
+				process.env[key] = savedEnv[key];
+				Bun.env[key] = savedEnv[key];
+			}
+		}
+		__resetDirsFromEnvForTests();
 		removeSyncWithRetries(workDir);
 	});
 
-	/** A live child that records MCP rebinds and the teardowns it registers. */
-	function followingChild(onPrompt: (refreshedWith: (names: string[]) => Promise<void>) => Promise<void>) {
+	/** Observe completed mutations on an actual SDK child, without replacing its tools or model guards. */
+	function followingChild(
+		onPrompt: (child: {
+			session: AgentSession;
+			refreshedWith: (names: string[], absent?: string[]) => Promise<void>;
+		}) => Promise<void>,
+		duringCreation?: () => Promise<void>,
+	) {
+		let session: AgentSession | undefined;
+		let refreshCalls = 0;
+		let promptCount = 0;
+		const initialTools: string[] = [];
 		const refreshed: string[][] = [];
-		const disposers: Array<() => void> = [];
-		const waiters: Array<{ names: string[]; resolve: () => void }> = [];
-		const covers = (tools: string[], names: string[]) => names.every(name => tools.includes(name));
-		/** Resolves once a rebind carries every name — awaits the signal, not a guessed delay. */
-		const refreshedWith = (names: string[]): Promise<void> => {
-			if (covers(refreshed.at(-1) ?? [], names)) return Promise.resolve();
-			const { promise, resolve } = Promise.withResolvers<void>();
-			waiters.push({ names, resolve });
+		const waiters: Array<{
+			names: string[];
+			absent: string[];
+			resolve: () => void;
+			reject: (error: unknown) => void;
+		}> = [];
+		const covers = (tools: string[], names: string[], absent: string[]) =>
+			names.every(name => tools.includes(name)) && absent.every(name => !tools.includes(name));
+		const refreshedWith = (names: string[], absent: string[] = []): Promise<void> => {
+			const latest = refreshed.at(-1);
+			if (latest && covers(latest, names, absent)) return Promise.resolve();
+			const { promise, resolve, reject } = Promise.withResolvers<void>();
+			waiters.push({ names, absent, resolve, reject });
 			return promise;
 		};
-		const fake = fakeSession({
-			onPrompt: async child => {
-				await onPrompt(refreshedWith);
-				child.emit(yieldEnd());
-			},
-			extra: {
-				refreshMCPTools: async (tools: CustomTool[]) => {
-					const names = tools.map(tool => tool.name);
-					refreshed.push(names);
-					for (const waiter of waiters.splice(0)) {
-						if (covers(names, waiter.names)) waiter.resolve();
-						else waiters.push(waiter);
-					}
-				},
-				addDisposer: (dispose: () => void) => disposers.push(dispose),
-			},
+		const getSession = (): AgentSession => {
+			if (!session) throw new Error("The MCP-follow child has not been created");
+			return session;
+		};
+		const createSession = sdkModule.createAgentSession;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			const created = await createSession({
+				...options,
+				agentDir: workDir,
+				disableExtensionDiscovery: true,
+				slashCommands: [],
+				skipPythonPreflight: true,
+			});
+			const liveSession = created.session;
+			session = liveSession;
+			sessions.push(liveSession);
+			initialTools.push(...liveSession.getEnabledToolNames());
+			const refreshMCPTools = liveSession.refreshMCPTools.bind(liveSession);
+			vi.spyOn(liveSession, "refreshMCPTools").mockImplementation(async tools => {
+				refreshCalls++;
+				try {
+					await refreshMCPTools(tools);
+				} catch (error) {
+					for (const waiter of waiters.splice(0)) waiter.reject(error);
+					throw error;
+				}
+				const names = liveSession.getEnabledToolNames();
+				refreshed.push(names);
+				for (const waiter of waiters.splice(0)) {
+					if (covers(names, waiter.names, waiter.absent)) waiter.resolve();
+					else waiters.push(waiter);
+				}
+			});
+			// The executor subscribed before minting proxies, but cannot bind until this SDK call returns.
+			await duringCreation?.();
+			return created;
 		});
-		return { fake, refreshed, disposers };
+		serveChild = request => {
+			const transport = (async () => {
+				const onAbort = () => {
+					for (const waiter of waiters.splice(0)) {
+						waiter.reject(request.signal.reason ?? new Error("MCP-follow child aborted"));
+					}
+				};
+				request.signal.addEventListener("abort", onAbort, { once: true });
+				try {
+					request.signal.throwIfAborted();
+					const body = (await request.json()) as { model: string; reasoning_effort?: string };
+					expect(body.model).toBe("child");
+					expect(body.reasoning_effort).toBe("low");
+					if (++promptCount !== 1) throw new Error("The MCP-follow fixture expected one child prompt");
+					await onPrompt({ session: getSession(), refreshedWith });
+					request.signal.throwIfAborted();
+					return new Response(
+						'data: {"id":"mcp-follow","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"mcp-follow-yield","type":"function","function":{"name":"yield","arguments":"{\\"data\\":{\\"ok\\":true}}"}}]},"finish_reason":null}]}\n\n' +
+							'data: {"id":"mcp-follow","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n',
+						{ headers: { "content-type": "text/event-stream" } },
+					);
+				} catch (error) {
+					return Response.json(
+						{ error: { message: error instanceof Error ? (error.stack ?? error.message) : String(error) } },
+						{ status: 500 },
+					);
+				} finally {
+					request.signal.removeEventListener("abort", onAbort);
+				}
+			})();
+			transports.push(transport);
+			return transport;
+		};
+		return {
+			getSession,
+			initialTools,
+			refreshed,
+			refreshCalls: () => refreshCalls,
+			run: (id: string, customTools?: CustomTool[]) => {
+				const controller = new AbortController();
+				const completion = runSubprocess(
+					executorOptions({
+						// The fixture child answers through `yield`, which only a schema-bound run has.
+						outputSchema: {},
+						cwd: workDir,
+						id,
+						signal: controller.signal,
+						agent: { ...taskAgent, tools: ["yield"] },
+						settings,
+						modelRegistry: registry,
+						modelOverride: "@mcp_fixture",
+						perCallModelGrants: { settings, agentName: taskAgent.name },
+						thinkingLevel: ThinkingLevel.Low,
+						mcpManager: manager,
+						customTools,
+						contextFiles: [],
+						skills: [],
+						rules: [],
+						promptTemplates: [],
+						preloadedPreparedExtensions: [],
+						preloadedCustomToolPaths: [],
+						enableIrc: false,
+						keepAlive: false,
+					}),
+				);
+				runs.push({ controller, completion });
+				return completion;
+			},
+		};
 	}
 
 	it("rebinds a live subagent's MCP tools when the parent adds a server and reloads mid-run", async () => {
 		await connectReady({ alpha: fixtureConfig() });
-		const child = followingChild(async refreshedWith => {
-			// `/mcp add bravo` then `/mcp reload` in the parent while the child runs.
+		const child = followingChild(async ({ session, refreshedWith }) => {
+			expect(session.getEnabledToolNames()).toContain(toolOf("alpha"));
+			expect(session.getEnabledToolNames()).not.toContain(toolOf("bravo"));
+			// `/mcp add bravo` then `/mcp reload` in the parent while the child streams.
 			await manager.disconnectAll();
-			await manager.connectServers({ alpha: fixtureConfig(), bravo: fixtureConfig() }, {});
+			await refreshedWith([], [toolOf("alpha")]);
+			await connectReady({ alpha: fixtureConfig(), bravo: fixtureConfig() });
 			await refreshedWith([toolOf("alpha"), toolOf("bravo")]);
 		});
 
-		const { result, forwarded } = await spawnWith({ mcpManager: manager }, child.fake);
+		const result = await child.run("mcp-follow-reload");
 
+		expect(result.error).toBeUndefined();
 		expect(result.exitCode).toBe(0);
-		const spawnTools = forwarded?.mcpTools?.map(tool => tool.name) ?? [];
-		expect(spawnTools).toContain(toolOf("alpha"));
-		expect(spawnTools).not.toContain(toolOf("bravo"));
+		expect(child.refreshed.at(-1)).toContain(toolOf("alpha"));
+		expect(child.refreshed.at(-1)).toContain(toolOf("bravo"));
+		expect(child.getSession().isDisposed).toBe(true);
 
-		// Session teardown releases the subscription: later reloads leave it alone.
-		for (const dispose of child.disposers) dispose();
-		const refreshCount = child.refreshed.length;
+		// Real session teardown releases the subscription, rather than manually invoking a captured disposer.
+		const refreshCount = child.refreshCalls();
 		await manager.disconnectAll();
-		expect(child.refreshed).toHaveLength(refreshCount);
+		expect(child.refreshCalls()).toBe(refreshCount);
+		expect(networkCalls).toBe(0);
 	}, 20_000);
 
 	it("replays a manager change that lands while the subagent session is still being created", async () => {
-		const child = followingChild(refreshedWith => refreshedWith([toolOf("alpha")]));
-		const spy = mockCreateAgentSession(async () => {
-			// The server finishes connecting after proxies were minted but before bind.
-			await connectReady({ alpha: fixtureConfig() });
-			return child.fake.session;
-		});
+		const child = followingChild(
+			async ({ session, refreshedWith }) => {
+				await refreshedWith([toolOf("alpha")]);
+				expect(session.getToolByName(toolOf("alpha"))).toBeDefined();
+			},
+			async () => {
+				// The server finishes connecting after proxies were minted but before the executor can bind.
+				await connectReady({ alpha: fixtureConfig() });
+			},
+		);
 
-		const result = await runSubprocess(executorOptions({ mcpManager: manager }));
+		const result = await child.run("mcp-follow-startup");
 
+		expect(result.error).toBeUndefined();
 		expect(result.exitCode).toBe(0);
-		expect(spy.mock.calls[0]?.[0]?.mcpTools).toBeUndefined();
+		expect(child.initialTools).not.toContain(toolOf("alpha"));
 		expect(child.refreshed.at(-1)).toContain(toolOf("alpha"));
+		expect(networkCalls).toBe(0);
 	}, 20_000);
 
 	it("never rebinds an MCP proxy over an explicitly supplied same-name child tool", async () => {
-		// Kernel-defined (eval) tools reach children through `customTools` and may carry `mcp__…` names.
+		const kernelResult = "kernel-defined tool ran";
+		let kernelCalls = 0;
+		// Kernel-defined tools may carry `mcp__…` names; the child's own tool must keep the name on reload.
 		const kernelTool: CustomTool = {
 			name: toolOf("alpha"),
 			label: toolOf("alpha"),
 			description: "Kernel-defined tool sharing an MCP tool's minted name.",
 			parameters: { type: "object", properties: {} },
-			execute: async () => ({ content: [{ type: "text", text: "kernel" }] }),
+			execute: async () => {
+				kernelCalls++;
+				return { content: [{ type: "text", text: kernelResult }] };
+			},
 		};
+		const siblingProxy = createMCPToolName("alpha", manyToolName(1));
 		await connectReady({ alpha: fixtureConfig() });
-		const child = followingChild(async refreshedWith => {
+		const child = followingChild(async ({ session, refreshedWith }) => {
+			const runKernelTool = async () => {
+				const tool = session.getToolByName(toolOf("alpha"));
+				if (!tool) throw new Error("The child's same-name kernel tool is missing");
+				const result = await tool.execute(`kernel-${kernelCalls}`, {});
+				expect(result.content.map(part => (part.type === "text" ? part.text : "")).join("")).toBe(kernelResult);
+			};
+			await runKernelTool();
 			await manager.disconnectAll();
-			await manager.connectServers({ alpha: fixtureConfig() }, {});
-			await refreshedWith([`mcp__alpha_${manyToolName(1)}`]);
+			await refreshedWith([], [siblingProxy]);
+			await connectReady({ alpha: fixtureConfig() });
+			await refreshedWith([siblingProxy]);
+			expect(session.getToolByName(siblingProxy)).toBeDefined();
+			await runKernelTool();
 		});
 
-		const { result, forwarded } = await spawnWith({ mcpManager: manager, customTools: [kernelTool] }, child.fake);
+		const result = await child.run("mcp-follow-collision", [kernelTool]);
 
+		expect(result.error).toBeUndefined();
 		expect(result.exitCode).toBe(0);
-		expect(forwarded?.customTools).toEqual([kernelTool]);
-		expect(child.refreshed.at(-1)).not.toContain(toolOf("alpha"));
+		expect(kernelCalls).toBe(2);
+		expect(networkCalls).toBe(0);
 	}, 20_000);
 });
 
@@ -636,7 +1185,7 @@ describe("runSubprocess scopes MCP servers by the agent's `mcp:`", () => {
 		command: process.execPath,
 		args: [FIXTURE_PATH],
 	});
-	const toolOf = (server: string) => `mcp__${server}_${manyToolName(0)}`;
+	const toolOf = (server: string) => createMCPToolName(server, manyToolName(0));
 	/** A child that accepts the follower's MCP rebinds a late server announcement may trigger. */
 	const child = () =>
 		fakeSession({
@@ -667,7 +1216,7 @@ describe("runSubprocess scopes MCP servers by the agent's `mcp:`", () => {
 		expect(result.exitCode).toBe(0);
 		const names = forwarded?.mcpTools?.map(tool => tool.name) ?? [];
 		expect(names).toContain(toolOf("bravo"));
-		expect(names.some(name => name.startsWith("mcp__alpha_"))).toBe(false);
+		expect(names.some(name => name.startsWith("mcp__alpha__"))).toBe(false);
 	}, 20_000);
 
 	it("gives a child declaring `mcp: none` no MCP at all", async () => {
@@ -704,7 +1253,7 @@ describe("runSubprocess scopes MCP servers by the agent's `mcp:`", () => {
 		expect(result.exitCode).toBe(0);
 		const names = forwarded?.mcpTools?.map(tool => tool.name) ?? [];
 		expect(names).toContain(toolOf("alpha"));
-		expect(names.some(name => name.startsWith("mcp__bravo_"))).toBe(false);
+		expect(names.some(name => name.startsWith("mcp__bravo__"))).toBe(false);
 		expect(forwarded?.mcpServers).toEqual(["alpha"]);
 	}, 20_000);
 });
@@ -847,6 +1396,11 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 			});
 			const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 			vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+			// A revive restores the journal's serving model by exact identity lookup.
+			const catalogFind = modelRegistry.find.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "find").mockImplementation((provider, id) =>
+				provider === mock.provider && id === mock.id ? mock : catalogFind(provider, id),
+			);
 			const settings = Settings.isolated({
 				// No TTL timer: the test parks explicitly through the same path the timer takes.
 				"task.agentIdleTtlMs": 0,

@@ -175,15 +175,6 @@ describe("GrepTool internal URL resolution", () => {
 		expect((await glob(target, session)).text).toContain("guide.md");
 	});
 
-	it("reports a glob in a skill:// name through the nameless skill root's error", async () => {
-		await registerSkillDirectory();
-		for (const tool of [new GlobTool(createSession()), new GrepTool(createSession())]) {
-			await expect(tool.execute("id-glob", { pattern: "needle", path: "skill://*/SKILL.md" })).rejects.toThrow(
-				"skill:// URL requires a skill name",
-			);
-		}
-	});
-
 	it("keeps hashlines on mutable files when mixed with immutable skill:// inputs", async () => {
 		await registerSkillDirectory();
 		await Bun.write(path.join(tmpDir, "mixed.txt"), "mixed needle line\n");

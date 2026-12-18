@@ -4,7 +4,12 @@
  * from the live `judge` role chain resolved by {@link resolveJudge}.
  */
 import type { AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
-import { type AssistantMessage, type JudgmentState, judgeQuestions, type Model } from "@oh-my-pi/pi-ai";
+import {
+	type AssistantMessage,
+	type InferenceSessionContext,
+	type JudgmentState,
+	judgeQuestions,
+} from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
@@ -13,15 +18,12 @@ import questionFile from "../prompts/judge/unexpected-stop.json" with { type: "j
 
 /**
  * Yes-probability at or above which a turn counts as an unexpected stop.
- * Keyword judges answer exactly 0 or 1; TypeSafe's calibrated probability
- * lands in between, and a coin-flip message must not trigger a retry.
+ * SystemOne supplies the calibrated yes-probability, not a categorical
+ * completion.
  */
 const UNEXPECTED_STOP_THRESHOLD = 0.5;
 
-/**
- * The yes/no `stopped` question. Criteria stay bulleted examples: on
- * lfm2-1.2b / qwen2.5-1.5b, prose criteria cost ~3 points of recall.
- */
+/** The yes/no `stopped` question sent through the configured native judge role. */
 const QUESTIONS = judgeQuestions(questionFile);
 
 /**
@@ -46,9 +48,7 @@ export interface ClassifyUnexpectedStopDeps {
 	settings: Settings;
 	registry: ModelRegistry;
 	sessionId: string;
-	/** Active session model; last resort of the judge role chain. */
-	model?: Model;
-	metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
+	inferenceSession?: InferenceSessionContext | Promise<InferenceSessionContext>;
 	/** Session ledger for the classification's billed attempts. */
 	onUsage?: (usage: JudgmentUsage) => void;
 	telemetry?: AgentTelemetryConfig;
@@ -88,9 +88,8 @@ export async function classifyUnexpectedStop(
 		const judge = resolveJudge({
 			settings: deps.settings,
 			registry: deps.registry,
-			sessionModel: deps.model,
 			sessionId: deps.sessionId,
-			metadataResolver: deps.metadataResolver,
+			inferenceSession: deps.inferenceSession,
 			purpose: "unexpected-stop",
 			onUsage: deps.onUsage,
 			telemetry: deps.telemetry,

@@ -11,6 +11,7 @@ import type { PreparedExtension } from "../../src/extensibility/extensions/types
 import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-urls/local-protocol";
 import { IrcBus } from "../../src/irc/bus";
 import { MCPManager } from "../../src/mcp/manager";
+import { createMCPToolName } from "../../src/mcp/tool-bridge";
 import type { MCPStdioServerConfig } from "../../src/mcp/types";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry } from "../../src/registry/agent-registry";
@@ -133,9 +134,9 @@ describe("integrations thread service", () => {
 			.sort();
 	}
 
-	function toolNamed(suffix: string): string {
-		const name = manager.getTools().find(tool => tool.name.endsWith(suffix))?.name;
-		if (!name) throw new Error(`no MCP tool ending in ${suffix}`);
+	function toolNamed(server: string, tool: string): string {
+		const name = createMCPToolName(server, tool);
+		if (!manager.getTools().some(registered => registered.name === name)) throw new Error(`no MCP tool ${name}`);
 		return name;
 	}
 
@@ -146,19 +147,19 @@ describe("integrations thread service", () => {
 		expect(global.servers.sort()).toEqual(["cancel", "progress"]);
 		expect(global.tools.sort()).toEqual(mainToolNames());
 
-		const outcome = await probe.mcpCall(registry, toolNamed("progress_tool"), { steps: 3 });
+		const outcome = await probe.mcpCall(registry, toolNamed("progress", "progress_tool"), { steps: 3 });
 		expect(outcome.error).toBeUndefined();
 		expect(outcome.text).toStartWith("progress complete");
 		// The MCP tool throttles progress to one update per interval; at least the first must stream through.
 		expect(outcome.updates.length).toBeGreaterThanOrEqual(1);
 
-		const echoed = await probe.mcpCall(registry, toolNamed("echo"), { text: "from worker" });
+		const echoed = await probe.mcpCall(registry, toolNamed("cancel", "echo"), { text: "from worker" });
 		expect(echoed.text).toBe("from worker");
 	}, 20_000);
 
 	it("aborts a worker's MCP call on main's connection", async () => {
 		const controller = new AbortController();
-		const call = probe.mcpCall(registry, toolNamed("hang"), { text: "x" }, controller.signal);
+		const call = probe.mcpCall(registry, toolNamed("cancel", "hang"), { text: "x" }, controller.signal);
 		await untilLogged(frameLog, '"tools/call"');
 		controller.abort();
 		const outcome = await call;

@@ -596,15 +596,16 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 	});
 
 	test("hands a provider's lone usage report only to a credential its identity cannot contradict", async () => {
-		// Bob's fetch succeeded and Alice's failed: the shared project must not give
-		// Alice Bob's exhausted pool, and her header overlay must not land on his row.
+		// Bob's fetch succeeded and Alice's failed, so the aggregate holds one
+		// Antigravity report: the shared project must not give Alice Bob's
+		// exhausted pool, and her header overlay must not land on his row.
 		const projectId = "shared-project";
-		const weekly = (used: number) => limit("google-vertex:weekly", used, { scope: { projectId } });
+		const weekly = (used: number) => limit("google-antigravity:weekly", used, { scope: { projectId } });
 		// Lone reports stay usable when they share no identity field with the
 		// credential, or match one Gemini copied verbatim into a limit scope.
 		const { store } = offlineStore({
 			reports: [
-				report("google-vertex", { email: "bob@example.com", projectId }, [weekly(100)]),
+				report("google-antigravity", { email: "bob@example.com", projectId }, [weekly(100)]),
 				report("cursor", { email: "carol@example.com" }),
 				report("zai", { currentTierId: "standard-tier" }, [
 					limit("zai:pro", 20, { scope: { accountId: " account-dave " } }),
@@ -614,8 +615,8 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		const credential = (identity: { email?: string; accountId?: string; projectId?: string }) =>
 			oauth({ access: `remote-access-${identity.email ?? "anonymous"}`, ...identity });
 		const alice = credential({ email: "alice@example.com", projectId });
-		expect(await store.getUsageReport("google-vertex", alice)).toBeNull();
-		const bob = await store.getUsageReport("google-vertex", credential({ email: "bob@example.com", projectId }));
+		expect(await store.getUsageReport("google-antigravity", alice)).toBeNull();
+		const bob = await store.getUsageReport("google-antigravity", credential({ email: "bob@example.com", projectId }));
 		expect(bob?.metadata?.email).toBe("bob@example.com");
 		expect((await store.getUsageReport("cursor", credential({})))?.metadata?.email).toBe("carol@example.com");
 		for (const dave of [{ email: "dave@example.com" }, { email: "dave@example.com", accountId: " account-dave " }]) {
@@ -623,13 +624,13 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 			expect(gemini?.metadata?.currentTierId).toBe("standard-tier");
 		}
 
-		const aliceOverlay = report("google-vertex", { email: "alice@example.com", projectId }, [weekly(10)]);
-		expect(store.ingestUsageReport("google-vertex", alice, aliceOverlay)).toBe(true);
-		const sharedProjectRows = (await store.fetchUsageReports())
-			?.filter(r => r.provider === "google-vertex")
-			.map(r => [r.metadata?.email, requireLimit(r, "google-vertex:weekly").status])
+		const aliceOverlay = report("google-antigravity", { email: "alice@example.com", projectId }, [weekly(10)]);
+		expect(store.ingestUsageReport("google-antigravity", alice, aliceOverlay)).toBe(true);
+		const antigravityRows = (await store.fetchUsageReports())
+			?.filter(r => r.provider === "google-antigravity")
+			.map(r => [r.metadata?.email, requireLimit(r, "google-antigravity:weekly").status])
 			.toSorted();
-		expect(sharedProjectRows).toEqual([
+		expect(antigravityRows).toEqual([
 			["alice@example.com", "ok"],
 			["bob@example.com", "exhausted"],
 		]);

@@ -3,6 +3,7 @@ import { fetchWithRetry, parseStreamingJson, readJsonl } from "@oh-my-pi/pi-util
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { getEnvApiKey } from "../env-api-key";
+import { applyInferenceHeaders, setHeader, setHeaderIfAbsent } from "./inference-headers";
 import type {
 	Api,
 	AssistantMessage,
@@ -578,9 +579,8 @@ const streamOllamaOnce = (
 			const baseUrl = normalizeBaseUrl(model.baseUrl);
 			let body = createChatBody(model, context, options);
 			const replacementPayload = await options.onPayload?.(body, model);
-			if (replacementPayload !== undefined) {
-				body = replacementPayload as typeof body;
-			}
+			if (replacementPayload !== undefined) body = replacementPayload as typeof body;
+			const bodyJson = JSON.stringify(body);
 			rawRequestDump = {
 				provider: model.provider,
 				api: model.api,
@@ -601,17 +601,25 @@ const streamOllamaOnce = (
 			// `AbortSignal.timeout` would (issue #2422).
 			const watchdog = armPreResponseTimeout(options.signal, firstEventTimeoutMs);
 			let response: Response;
+			const headers = { ...model.headers };
+			if (options.headers) {
+				for (const name in options.headers) setHeader(headers, name, options.headers[name]);
+			}
+			setHeaderIfAbsent(headers, "Authorization", `Bearer ${apiKey}`);
+			setHeaderIfAbsent(headers, "Content-Type", "application/json");
+			applyInferenceHeaders(headers, {
+				provider: model.provider,
+				baseUrl,
+				protocol: "ollama",
+				sessionId: options.sessionId,
+				inferenceSession: options.inferenceSession,
+			});
 			try {
 				response = await fetchWithRetry(`${baseUrl}/api/chat`, {
 					method: "POST",
 					onRetry: retry => notifyProviderRetry(options, model, retry),
-					headers: {
-						...model.headers,
-						...options.headers,
-						Authorization: `Bearer ${apiKey}`,
-						"Content-Type": "application/json",
-					},
-					body: JSON.stringify(body),
+					headers,
+					body: bodyJson,
 					signal: watchdog.signal,
 					defaultDelayMs: OLLAMA_RETRY_DELAYS_MS,
 					shouldRetryResponse: shouldRetryOllamaResponse,

@@ -4,6 +4,18 @@ import { discoveryFetch, isRecord } from "../utils";
 /** Public TypeSafe API root shared by discovery and judgment requests. */
 export const TYPESAFE_DEFAULT_BASE_URL = "https://api.typesafe.ai";
 
+const DOCUMENTED_JEV_MODELS: Record<string, true> = {
+	"jev-latest": true,
+	"jev-preview": true,
+	"jev-1.13.0": true,
+	"jev-1.14.0": true,
+};
+
+/** Whether `name` is a documented JEV model, whose System One judgments accept image assets. */
+export function isDocumentedJevModel(name: string): boolean {
+	return Object.hasOwn(DOCUMENTED_JEV_MODELS, name);
+}
+
 /** Wire card returned by TypeSafe's authenticated `GET /v1/models`. */
 export interface TypeSafeModelCard {
 	name: string;
@@ -99,6 +111,7 @@ export async function fetchTypeSafeModels(
 
 	const models: ModelSpec<"typesafe">[] = [];
 	for (const card of cards) {
+		const documented = Object.hasOwn(DOCUMENTED_JEV_MODELS, card.name);
 		models.push({
 			id: card.name,
 			name: card.description || card.name,
@@ -107,10 +120,12 @@ export async function fetchTypeSafeModels(
 			baseUrl,
 			kind: "judge",
 			reasoning: false,
-			input: ["text"],
+			input: documented ? ["text", "image"] : ["text"],
 			supportsTools: false,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: null,
+			cost: documented
+				? { input: 0.042, output: 0, cacheRead: 0, cacheWrite: 0 }
+				: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true },
+			contextWindow: documented ? 64000 : null,
 			maxTokens: null,
 		});
 	}

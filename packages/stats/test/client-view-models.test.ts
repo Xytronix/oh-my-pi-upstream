@@ -6,6 +6,11 @@ import {
 	buildDecisionModelShare,
 	buildModelPerformanceLookup,
 	buildUsageTokenShare,
+	promptBreakdownTitle,
+	sumConversationTokens,
+	sumPromptTokens,
+	sumUsagePromptTokens,
+	usagePromptStats,
 } from "../src/client/data/view-models";
 import type { AgentTypeStats, CostTimeSeriesPoint, ModelPerformancePoint, SideChannelStats } from "../src/shared-types";
 
@@ -121,6 +126,42 @@ describe("buildUsageTokenShare", () => {
 		const present = buildUsageTokenShare([agentStats("main", { input: 5, output: 5 })], []);
 		expect(present.segments.map(s => [s.key, s.share])).toEqual([["agent:main", 1]]);
 		expect(buildUsageTokenShare([], [])).toMatchObject({ totalTokens: 0, segments: [] });
+	});
+});
+
+describe("sumPromptTokens", () => {
+	it("counts uncached input and both cache buckets exactly once and never output", () => {
+		const stats = {
+			totalInputTokens: 10,
+			totalCacheReadTokens: 200,
+			totalCacheWriteTokens: 3_000,
+			totalOutputTokens: 40_000,
+		};
+		expect(sumPromptTokens(stats)).toBe(3_210);
+		// Conversation tokens are the prompt plus output; the prompt is not a fifth bucket.
+		expect(sumConversationTokens(stats)).toBe(3_210 + 40_000);
+	});
+
+	it("reports a fully cached prompt and zero usage", () => {
+		expect(sumPromptTokens({ totalInputTokens: 0, totalCacheReadTokens: 5_000, totalCacheWriteTokens: 0 })).toBe(
+			5_000,
+		);
+		expect(sumPromptTokens({ totalInputTokens: 0, totalCacheReadTokens: 0, totalCacheWriteTokens: 0 })).toBe(0);
+		expect(sumUsagePromptTokens({ input: 0, cacheRead: 0, cacheWrite: 0 })).toBe(0);
+	});
+
+	it("shows a live Claude request's full prompt instead of its tiny uncached input", () => {
+		// Anthropic reports `input_tokens` after the last cache breakpoint; reads and writes arrive separately.
+		const usage = { input: 2, output: 1_234, cacheRead: 151_640, cacheWrite: 2_827 };
+		expect(sumUsagePromptTokens(usage)).toBe(154_469);
+		expect(usagePromptStats(usage)).toEqual({
+			totalInputTokens: 2,
+			totalCacheReadTokens: 151_640,
+			totalCacheWriteTokens: 2_827,
+		});
+		expect(promptBreakdownTitle(usagePromptStats(usage))).toBe(
+			"Total prompt 154,469 = uncached input 2 + cache read 151,640 + cache write 2,827",
+		);
 	});
 });
 

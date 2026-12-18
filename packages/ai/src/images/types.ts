@@ -1,5 +1,7 @@
+import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import type { ApiKey } from "../auth-retry";
+import type { MediaGatewayContext, MediaGatewayResult } from "./gateway-request";
 
 export interface ImageInput {
 	data: string;
@@ -12,6 +14,8 @@ export interface ImageGenerationRequest {
 	aspectRatio?: string;
 	imageSize?: string;
 	count?: number;
+	/** Per-request thinking effort for image models that advertise a reasoning ladder; ignored by models without one. */
+	effort?: Effort;
 }
 
 export interface GeneratedImage {
@@ -23,7 +27,7 @@ export interface GeneratedImage {
 	quality?: string;
 }
 
-export interface ImageGenerationResult {
+export interface ImageGenerationResult extends MediaGatewayResult {
 	images: GeneratedImage[];
 	text?: string;
 	usage: Usage;
@@ -34,12 +38,10 @@ export interface ImageGenerationResult {
 	model?: string;
 }
 
-export interface ImageGenerationOptions {
+export interface ImageGenerationOptions extends MediaGatewayContext {
 	apiKey: ApiKey;
 	fetch?: FetchImpl;
 	signal?: AbortSignal;
 	/** Chat model that carries a Responses `image_generation` tool call. */
 	carrier?: Model<Api>;
-	/** Stable provider session id, used by the Codex Responses carrier. */
-	sessionId?: string;
 }

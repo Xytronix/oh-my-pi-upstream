@@ -1,17 +1,20 @@
 /**
- * Hub Enter contract: activating a non-remote agent row delegates to the
- * `focusAgent` dep (session focus proxy) and closes the hub on success; a
- * focus failure keeps the hub open and surfaces the error as a notice.
+ * Hub Enter contract: an owned native sub or supervisor row inspects through
+ * `focusAgent` and closes the hub on success. Advisors stay on the fullscreen
+ * live-tail transcript viewer. Inspection does not resume or cancel. A focus
+ * failure keeps the hub open and surfaces the error as a notice. Resume and
+ * cancel follow the owned capability, not a boolean prompt flag.
+ * `history.readOnly` is a workspace permission, not a chat lock.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model, Usage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
-import { createAgentHubRuntime } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
+import { agentTranscriptSource, createAgentHubRuntime } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import {
 	type AgentMetrics,
 	aggregateMetrics,
@@ -20,7 +23,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub-projection";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { AgentRecordLike } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
+import type {
+	AgentRecordLike,
+	ExternalAgentControls,
+	OwnedSupervisorJobs,
+} from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { visitEntriesFromFileStream } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -29,6 +36,9 @@ import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type HubProps, type MountedHub, mountAgentHub } from "./helpers/agent-hub";
+import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
+import { AgentTranscriptViewer } from "../src/ui/overlays/panels/agent-transcript-viewer";
+import { AgentTranscriptViewerModel } from "../src/ui/overlays/panels/agent-transcript-viewer-model";
 
 const AGENT_ID = "Worker";
 const TEST_CWD = path.resolve("agent-hub-cwd");
@@ -137,6 +147,64 @@ function renderedRosterEntry(hub: MountedHub, id: string): string {
 	return entry.join("\n");
 }
 
+function externalControls(partial: {
+	readTranscript: ExternalAgentControls["readTranscript"];
+	cancel: ExternalAgentControls["cancel"];
+}): ExternalAgentControls {
+	const unavailable = { available: false as const, reason: "not used by this test" };
+	return {
+		capabilities: {
+			steer: { available: true as const },
+			followUp: unavailable,
+			interrupt: unavailable,
+			cancel: { available: true as const },
+			resume: unavailable,
+			images: unavailable,
+		},
+		messages: [] as AgentMessage[],
+		subscribe: () => () => {},
+		readTranscript: partial.readTranscript,
+		steer: async () => {
+			throw new Error("The viewer must use the owned control capability");
+		},
+		followUp: async () => {
+			throw new Error("The viewer must use the owned control capability");
+		},
+		resume: async () => {
+			throw new Error("The viewer must use the owned control capability");
+		},
+		cancel: partial.cancel,
+	};
+}
+
+/** The fullscreen transcript viewer the host opens for `openTranscript`, mounted on its own layer. */
+function mountTranscriptViewer(options: {
+	agentId: string;
+	registry: AgentRegistry;
+	supervisorOwned?: OwnedSupervisorJobs;
+	onClose?: () => void;
+}): LayerTerminal {
+	const model = new AgentTranscriptViewerModel({
+		transcript: agentTranscriptSource,
+		agentId: options.agentId,
+		registry: options.registry,
+		supervisorOwned: options.supervisorOwned,
+		terminalRows: () => 24,
+		expandKeys: ["ctrl+o"],
+		hubKeys: [],
+		onClose: options.onClose ?? (() => {}),
+		onHubClose: () => {},
+	});
+	const viewer = mountLayer(() => AgentTranscriptViewer({ model }), { columns: 160, rows: 24, focusKind: "editor" });
+	return {
+		...viewer,
+		dispose() {
+			viewer.dispose();
+			model.dispose();
+		},
+	};
+}
+
 describe("Agent hub Enter activation", () => {
 	beforeEach(async () => {
 		resetSettingsForTest();
@@ -148,7 +216,7 @@ describe("Agent hub Enter activation", () => {
 
 	it.each([
 		["a running agent and closes the hub", "running", STUB_SESSION],
-		// Focus revives a killed agent instead of opening a read-only transcript.
+		// Enter on a killed agent inspects it through focus; reviving needs an explicit resume.
 		["a killed agent", "aborted", null],
 	] as const)("Enter focuses %s", async (_case, status, session) => {
 		const agents = new AgentRegistry();
@@ -201,6 +269,449 @@ describe("Agent hub Enter activation", () => {
 		hub.dispose();
 	});
 
+	it("Enter inspects an aborted file-backed worker without reviving or terminating it", async () => {
+		using temp = TempDir.createSync("@omp-hub-aborted-");
+		const sessionFile = path.join(temp.path(), "worker.jsonl");
+		await Bun.write(sessionFile, `${childJsonl("worker")}\n`);
+		const agents = new AgentRegistry();
+		agents.register({
+			id: AGENT_ID,
+			displayName: AGENT_ID,
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			sessionFile,
+			status: "aborted",
+		});
+		const ensureLive = vi.fn(async () => {
+			throw new Error("Aborted workers must not revive");
+		});
+		const release = vi.fn(async () => {
+			throw new Error("Aborted workers must not terminate again");
+		});
+		const focusAgent = vi.fn(async (_id: string) => {});
+		const openTranscript = vi.fn();
+		const done = Promise.withResolvers<void>();
+		const hub = mountAgentHub({
+			...createAgentHubRuntime({ settings: Settings.isolated(), registry: agents }),
+			lifecycle: () => ({ ensureLive, release }) as never,
+			onDone: () => done.resolve(),
+			registry: agents,
+			irc: new IrcBus(agents),
+			focusAgent,
+			openTranscript,
+		});
+		try {
+			hub.press("x");
+			hub.press("enter");
+			await done.promise;
+			expect(focusAgent).toHaveBeenCalledWith(AGENT_ID);
+			expect(openTranscript).not.toHaveBeenCalled();
+			expect(ensureLive).not.toHaveBeenCalled();
+			expect(release).not.toHaveBeenCalled();
+		} finally {
+			hub.dispose();
+		}
+	});
+
+	it("revives an aborted native worker only after an explicit resume command", async () => {
+		using temp = TempDir.createSync("@omp-hub-resume-aborted-");
+		const sessionFile = path.join(temp.path(), "worker.jsonl");
+		await Bun.write(sessionFile, `${childJsonl("worker")}\n`);
+		const agents = new AgentRegistry();
+		agents.register({
+			id: AGENT_ID,
+			displayName: AGENT_ID,
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			sessionFile,
+			status: "aborted",
+		});
+		const ensureLive = vi.fn(async (_id: string) => ({}) as AgentSession);
+		const release = vi.fn(async () => true);
+		const focusAgent = vi.fn(async (_id: string) => {});
+		const hub = mountAgentHub({
+			...createAgentHubRuntime({ settings: Settings.isolated(), registry: agents }),
+			lifecycle: () => ({ ensureLive, release }) as never,
+			registry: agents,
+			irc: new IrcBus(agents),
+			focusAgent,
+		});
+		try {
+			hub.press("r");
+			await Promise.resolve();
+			expect(ensureLive).toHaveBeenCalledWith(AGENT_ID);
+			expect(focusAgent).not.toHaveBeenCalled();
+			expect(release).not.toHaveBeenCalled();
+		} finally {
+			hub.dispose();
+		}
+	});
+
+	it("keeps advisor Enter on the fullscreen live-tail transcript viewer", async () => {
+		using temp = TempDir.createSync("@omp-hub-advisor-view-");
+		const sessionFile = path.join(temp.path(), "advisor.jsonl");
+		await Bun.write(
+			sessionFile,
+			`${JSON.stringify({ type: "session", version: 3, id: "advisor", timestamp: "2026-07-30T01:13:37.835Z", cwd: TEST_CWD })}\n${JSON.stringify(
+				{
+					type: "message",
+					id: "tail",
+					parentId: null,
+					timestamp: "2026-07-30T01:13:37.835Z",
+					message: { role: "user", content: "ADVISOR_TAIL", timestamp: 1 },
+				},
+			)}\n`,
+		);
+		const agents = new AgentRegistry();
+		agents.register({
+			id: "Advisor",
+			displayName: "Advisor",
+			kind: "advisor",
+			parentId: "Main",
+			session: null,
+			sessionFile,
+			status: "idle",
+		});
+		const focusAgent = vi.fn(async () => {});
+		const openTranscript = vi.fn();
+		const ensured: string[] = [];
+		const released: string[] = [];
+		vi.useFakeTimers();
+		const hub = mountAgentHub({
+			...createAgentHubRuntime({
+				settings: Settings.isolated(),
+				registry: agents,
+				lifecycle: {
+					ensureLive: async (id: string) => {
+						ensured.push(id);
+						return {} as AgentSession;
+					},
+					release: async (id: string) => {
+						released.push(id);
+						return true;
+					},
+				} as never,
+			}),
+			registry: agents,
+			irc: new IrcBus(agents),
+			focusAgent,
+			openTranscript,
+		});
+		const viewer = mountTranscriptViewer({ agentId: "Advisor", registry: agents });
+		try {
+			hub.press("enter");
+			expect(focusAgent).not.toHaveBeenCalled();
+			// The hub opens the advisor's transcript at its tail: no entry to deep-link.
+			expect(openTranscript).toHaveBeenCalledWith("Advisor", undefined);
+			expect(viewer.text(80)).toContain("ADVISOR_TAIL");
+			viewer.handleInput("NO_ADVISOR_DRAFT");
+			viewer.press("enter");
+			expect(viewer.text(80)).not.toContain("NO_ADVISOR_DRAFT");
+			expect(ensured).toEqual([]);
+
+			await fs.appendFile(
+				sessionFile,
+				`${JSON.stringify({
+					type: "message",
+					id: "next",
+					parentId: "tail",
+					timestamp: "2026-07-30T01:13:38.835Z",
+					message: { role: "user", content: "ADVISOR_APPENDED", timestamp: 2 },
+				})}\n`,
+			);
+			vi.advanceTimersByTime(1_000);
+			expect(viewer.text(80)).toContain("ADVISOR_APPENDED");
+
+			hub.press("r");
+			expect(ensured).toEqual([]);
+			hub.press("x");
+			expect(released).toEqual([]);
+
+			hub.press("enter");
+			expect(focusAgent).not.toHaveBeenCalled();
+			expect(openTranscript).toHaveBeenCalledTimes(2);
+		} finally {
+			viewer.dispose();
+			hub.dispose();
+			vi.useRealTimers();
+		}
+	});
+
+	it("keeps workspace-readOnly native scouts resumable and terminable", async () => {
+		using temp = TempDir.createSync("@omp-hub-readonly-scout-");
+		const sessionFile = path.join(temp.path(), "scout.jsonl");
+		await Bun.write(sessionFile, `${childJsonl("scout")}\n`);
+		const agents = new AgentRegistry();
+		const aborts: unknown[] = [];
+		const session = {
+			isStreaming: true,
+			subscribe: () => () => {},
+			abort: async (reason?: unknown) => {
+				aborts.push(reason);
+			},
+		} as unknown as AgentSession;
+		agents.register({
+			id: "Scout",
+			displayName: "Scout",
+			kind: "sub",
+			parentId: "Main",
+			session,
+			sessionFile: null,
+			status: "running",
+			history: { readOnly: true },
+		});
+		const focused = Promise.withResolvers<void>();
+		const focusAgent = vi.fn(async () => focused.resolve());
+		const openTranscript = vi.fn();
+		const ensured: string[] = [];
+		const released: Array<{ id: string; tombstone: boolean }> = [];
+		const running = mountAgentHub({
+			...createAgentHubRuntime({
+				settings: Settings.isolated(),
+				registry: agents,
+				lifecycle: {
+					ensureLive: async (id: string) => {
+						ensured.push(id);
+						return session;
+					},
+					release: async (id: string, _ref?: unknown, options?: { tombstone?: boolean }) => {
+						released.push({ id, tombstone: options?.tombstone === true });
+						return true;
+					},
+				} as never,
+			}),
+			registry: agents,
+			irc: new IrcBus(agents),
+			focusAgent,
+			openTranscript,
+		});
+		try {
+			running.press("enter");
+			await focused.promise;
+			expect(focusAgent).toHaveBeenCalledWith("Scout");
+			expect(openTranscript).not.toHaveBeenCalled();
+			expect(ensured).toEqual([]);
+
+			running.press("r");
+			expect(ensured).toEqual([]);
+
+			running.press("x");
+			for (let i = 0; i < 10; i++) {
+				if (released.length > 0) break;
+				await Promise.resolve();
+			}
+			expect(aborts).toHaveLength(1);
+			expect(released).toEqual([{ id: "Scout", tombstone: true }]);
+		} finally {
+			running.dispose();
+		}
+
+		const parkedAgents = new AgentRegistry();
+		parkedAgents.register({
+			id: "ParkedScout",
+			displayName: "ParkedScout",
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			sessionFile,
+			status: "parked",
+			history: { readOnly: true },
+		});
+		const parkedEnsured: string[] = [];
+		const parked = mountAgentHub({
+			...createAgentHubRuntime({
+				settings: Settings.isolated(),
+				registry: parkedAgents,
+				lifecycle: {
+					ensureLive: async (id: string) => {
+						parkedEnsured.push(id);
+						return {} as AgentSession;
+					},
+					release: async () => true,
+				} as never,
+			}),
+			registry: parkedAgents,
+			irc: new IrcBus(parkedAgents),
+			focusAgent: async () => {},
+		});
+		try {
+			parked.press("r");
+			expect(parkedEnsured).toEqual(["ParkedScout"]);
+		} finally {
+			parked.dispose();
+		}
+	});
+
+	it("resume and cancel keys follow owned capabilities", async () => {
+		const agents = new AgentRegistry();
+		const directCancel = vi.fn(async () => {
+			throw new Error("direct external cancel");
+		});
+		agents.register({
+			id: "sub_remote",
+			displayName: "Remote worker",
+			kind: "external",
+			parentId: "Main",
+			session: null,
+			status: "running",
+			execution: { backend: "supervisor", jobId: "sub_remote", connection: "connected" },
+			external: externalControls({
+				readTranscript: async () => ({ text: "", newSize: 0 }),
+				cancel: directCancel,
+			}),
+		});
+		const resume = vi.fn(async () => {
+			agents.register({
+				id: "sub_next",
+				displayName: "Next",
+				kind: "external",
+				parentId: "Main",
+				session: null,
+				status: "running",
+				execution: { backend: "supervisor", jobId: "sub_next" },
+				external: externalControls({
+					readTranscript: async () => ({ text: "", newSize: 0 }),
+					cancel: async () => {},
+				}),
+			});
+			return "sub_next";
+		});
+		const cancel = vi.fn(async () => {
+			throw new Error("remote cancellation rejected");
+		});
+		let resumeAvailable = false;
+		let cancelAvailable = false;
+		const focusAgent = vi.fn(async (_id: string) => {});
+		const supervisorOwned: OwnedSupervisorJobs = {
+			capabilities: () => ({
+				steer: { available: true as const },
+				followUp: { available: false as const, reason: "follow-up is closed" },
+				interrupt: { available: false as const, reason: "interrupt is closed" },
+				cancel: cancelAvailable
+					? { available: true as const }
+					: { available: false as const, reason: "cancel is closed" },
+				resume: resumeAvailable
+					? { available: true as const }
+					: { available: false as const, reason: "resume is closed" },
+				images: { available: false as const, reason: "images are closed" },
+			}),
+			prompt: async () => {},
+			cancel,
+			resume,
+		};
+		const hub = mountAgentHub({
+			...createAgentHubRuntime({ registry: agents }),
+			supervisorOwned,
+			focusAgent,
+		});
+		try {
+			hub.press("r");
+			await Promise.resolve();
+			expect(resume).not.toHaveBeenCalled();
+			expect(focusAgent).not.toHaveBeenCalled();
+
+			resumeAvailable = true;
+			const resumed = Promise.withResolvers<void>();
+			focusAgent.mockImplementation(async (id: string) => {
+				if (id === "sub_next") resumed.resolve();
+			});
+			hub.press("r");
+			await resumed.promise;
+			expect(resume).toHaveBeenCalledWith("sub_remote");
+			expect(focusAgent).toHaveBeenCalledWith("sub_next");
+
+			hub.press("x");
+			await Promise.resolve();
+			expect(cancel).not.toHaveBeenCalled();
+			expect(directCancel).not.toHaveBeenCalled();
+
+			cancelAvailable = true;
+			hub.press("x");
+			for (let i = 0; i < 10; i++) {
+				if (hub.text(160).includes("remote cancellation rejected")) break;
+				await Promise.resolve();
+			}
+			expect(cancel).toHaveBeenCalledWith("sub_remote");
+			expect(directCancel).not.toHaveBeenCalled();
+			expect(hub.text(160)).toContain("remote cancellation rejected");
+		} finally {
+			hub.dispose();
+		}
+	});
+
+	it("keeps a rejected draft editable after the owned job ends, without permitting another send", async () => {
+		const agents = new AgentRegistry();
+		const ref = agents.register({
+			id: "sub_draft",
+			displayName: "Draft worker",
+			kind: "external",
+			parentId: "Main",
+			session: null,
+			status: "running",
+			execution: { backend: "supervisor", jobId: "sub_draft", connection: "connected" },
+			external: externalControls({
+				readTranscript: async () => ({ text: "", newSize: 0 }),
+				cancel: async () => {
+					ref.status = "aborted";
+				},
+			}),
+		});
+		const prompt = vi.fn(async () => {
+			throw new Error("RPC unavailable");
+		});
+		const onClose = vi.fn();
+		const supervisorOwned: OwnedSupervisorJobs = {
+			capabilities: () => ({
+				steer:
+					ref.status === "running"
+						? { available: true as const }
+						: { available: false as const, reason: "Supervisor prompting is unavailable" },
+				followUp: { available: false as const, reason: "Follow-up is not supported for this worker" },
+				interrupt: { available: false as const, reason: "Interrupt is not supported for this worker" },
+				cancel:
+					ref.status === "running"
+						? { available: true as const }
+						: { available: false as const, reason: "The worker is not running" },
+				resume: { available: false as const, reason: "Resume is not available" },
+				images: { available: false as const, reason: "Images are not supported" },
+			}),
+			prompt,
+			cancel: async () => {
+				ref.status = "aborted";
+			},
+			resume: async () => ref.id,
+		};
+		const viewer = mountTranscriptViewer({ agentId: ref.id, registry: agents, supervisorOwned, onClose });
+		try {
+			viewer.handleInput("Keep this draft");
+			viewer.press("enter");
+			for (let i = 0; i < 20 && !viewer.text(160).includes("RPC unavailable"); i++) await Promise.resolve();
+			expect(viewer.text(160)).toContain("RPC unavailable");
+			await ref.external!.cancel();
+			expect(viewer.text(160)).toContain("Keep this draft");
+			viewer.handleInput(" with edits");
+			viewer.press("enter");
+			expect(prompt).toHaveBeenCalledTimes(1);
+			expect(viewer.text(160)).toContain("Keep this draft with edits");
+			viewer.press("backspace");
+			expect(viewer.text(160)).toContain("Keep this draft with edit");
+			expect(viewer.text(160)).not.toContain("Keep this draft with edits");
+			viewer.press("escape");
+			expect(onClose).not.toHaveBeenCalled();
+			expect(viewer.text(160)).not.toContain("Keep this draft");
+			viewer.handleInput("No new terminal draft");
+			viewer.press("enter");
+			expect(viewer.text(160)).not.toContain("No new terminal draft");
+			expect(prompt).toHaveBeenCalledTimes(1);
+			viewer.press("escape");
+			expect(onClose).toHaveBeenCalledTimes(1);
+		} finally {
+			viewer.dispose();
+		}
+	});
+
 	it("lists persisted subagent session files and their nested lineage after restart", async () => {
 		using tempDir = TempDir.createSync("omp-agent-hub-persisted-");
 		const { hub, agents } = await persistedHub(tempDir.path(), {
@@ -214,7 +725,7 @@ describe("Agent hub Enter activation", () => {
 			parentId: "Main",
 		});
 		expect(agents.get("Child")?.parentId).toBe("Worker");
-		hub.press("t");
+		// By parent (tree) is the default roster view.
 		expect(renderedRosterEntry(hub, "Child")).toContain("└── ○ Child");
 		hub.dispose();
 	});

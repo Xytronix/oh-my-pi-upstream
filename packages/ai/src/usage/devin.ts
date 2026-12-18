@@ -21,7 +21,12 @@ import {
 	type Timestamp,
 } from "@oh-my-pi/pi-catalog/discovery/devin-proto";
 import { create, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
-import { DEVIN_DEFAULT_BASE_URL, devinCliMetadata } from "@oh-my-pi/pi-catalog/wire/devin";
+import {
+	DEVIN_USER_AGENT_HEADER,
+	devinCliMetadata,
+	parseDevinCredential,
+	resolveDevinBaseUrl,
+} from "@oh-my-pi/pi-catalog/wire/devin";
 import { decodeDevinUnaryMessage } from "@oh-my-pi/pi-catalog/wire/devin-proto";
 import type {
 	CredentialRankingStrategy,
@@ -38,9 +43,10 @@ import type {
 import { DAY_MS, parsePositiveTimestamp, usageStatus, WEEK_MS } from "./shared";
 
 const PROVIDER = "devin";
-// Seat management lives on the Cascade backend, never on the `api.devin.ai`
-// host stored as the credential's `apiEndpoint` (that one only mints the CLI
-// session token), so the credential endpoint is deliberately not consulted.
+// Seat management lives on the Cascade backend: the server a Windsurf or
+// adopted-CLI key names in its stored envelope, else the default host. Never
+// the `api.devin.ai` host stored as an OAuth row's `apiEndpoint` (that one only
+// mints the CLI session token).
 const GET_USER_STATUS_PATH = "/exa.seat_management_pb.SeatManagementService/GetUserStatus";
 
 const MICROS_PER_USD = 1_000_000;
@@ -272,7 +278,7 @@ async function fetchDevinUsage(params: UsageFetchParams, ctx: UsageFetchContext)
 	if (params.provider !== PROVIDER) return null;
 	const token = devinCredential(params.credential);
 	if (!token) return null;
-	const baseUrl = (params.baseUrl ?? DEVIN_DEFAULT_BASE_URL).replace(/\/+$/, "");
+	const baseUrl = resolveDevinBaseUrl(params.baseUrl, parseDevinCredential(token).apiServerUrl);
 
 	const metadata = devinCliMetadata(token);
 	try {
@@ -285,6 +291,7 @@ async function fetchDevinUsage(params: UsageFetchParams, ctx: UsageFetchContext)
 				"content-type": "application/proto",
 				"connect-protocol-version": "1",
 				accept: "*/*",
+				...DEVIN_USER_AGENT_HEADER,
 			},
 			body: toBinary(GetUserStatusRequestSchema, request),
 			signal: params.signal,

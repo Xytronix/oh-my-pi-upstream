@@ -29,7 +29,7 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { formatAge, formatNumber } from "@oh-my-pi/pi-utils";
+import { formatAge, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type {
 	TspKvProps,
 	TspPickerColumn,
@@ -48,9 +48,15 @@ import {
 import {
 	type AgentMetrics,
 	type AggregateMetrics,
+	agentDisplayState,
+	agentPresentation,
+	agentRuntime,
 	aggregateMetrics,
+	hasObservedActivity,
 	hubFallbackStatsSession,
 	hubRowMetrics,
+	leadsWithId,
+	withRuntime,
 } from "../../../modes/view-model/overlays/agent-hub-projection";
 import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
 import {
@@ -58,6 +64,8 @@ import {
 	type AgentRecordLike,
 	type AgentStatus,
 	MAIN_AGENT_ID,
+	type OwnedSupervisorJobs,
+	type WorkerCapability,
 } from "../../../registry/agent-hub-types";
 import type { ObservableSession } from "../../../task/session-observer-registry";
 import { fuzzyMatch } from "../../../utils/fuzzy";
@@ -71,6 +79,7 @@ import type {
 	HubEntries,
 	HubEntry,
 	HubLookTerm,
+	HubStatusFilter,
 } from "../../styles/pickers/agent-hub";
 import { contextLevel, contextTone } from "../../status/format";
 import {
@@ -161,6 +170,11 @@ export interface AgentHubProps<T extends AgentRecordLike = AgentRecordLike> {
 	/** Open an agent's transcript (at an entry). */
 	readonly openTranscript?: (id: string, entryId?: string) => void;
 	readonly remote?: AgentHubRemote;
+	/**
+	 * Explicit control capability for this session's durable Supervisor children only:
+	 * `r`/`x` on an external row resume/cancel through it, gated by its capabilities.
+	 */
+	readonly supervisorOwned?: OwnedSupervisorJobs;
 	readonly onDone: () => void;
 	/** Wall clock (ms); default `Date.now`. */
 	readonly now?: () => number;
@@ -295,8 +309,11 @@ export function AgentHub<T extends AgentRecordLike>(
 	let disposed = false;
 	let section: AgentHubSection = props.initialSection ?? "agents";
 	let loading = !props.remote && Boolean(props.sessionFile?.endsWith(".jsonl"));
-	let viewMode: ViewMode = "roster";
+	/** Group descendants under their spawner; the flat operational roster remains available. */
+	let viewMode: ViewMode = "tree";
 	let statusScope: StatusScope = "all";
+	/** `f` cycles the roster between every agent, the running ones and the settled history. */
+	let statusFilter: HubStatusFilter = "all";
 	const filter: LineInput = { text: "", cursor: 0, editing: false };
 	const search: LineInput = { text: "", cursor: 0, editing: false };
 	let activityFilter: ActivityFilter = "all";
@@ -323,7 +340,10 @@ export function AgentHub<T extends AgentRecordLike>(
 		durationKind: "active",
 		reportedAgents: 0,
 		activeDurationAgents: 0,
+		liveDurationAgents: 0,
 	};
+	/** When {@link aggregate} was measured; its live rows' time advances from here. */
+	let aggregateAt = 0;
 	let fallbackLive = false;
 	const sessionMetrics = new WeakMap<object, { metrics: AgentMetrics | undefined }>();
 	const frozenRank = new Map<T, FrozenRank>();
@@ -346,17 +366,38 @@ export function AgentHub<T extends AgentRecordLike>(
 	const foundOnDisk = (ref: T): boolean =>
 		loading && ref.session === null && (ref.status === "parked" || ref.status === "aborted") && !seenIds.has(ref.id);
 
+	/**
+	 * Roster totals from the same per-row timing the rows show ({@link agentRuntime}): a
+	 * quiet current run counts its elapsed time, a draining or settled run its frozen span.
+	 */
 	const refreshAggregate = (refreshFallback: boolean): void => {
+		const at = now();
+		const live = new Set<T>();
 		const result = aggregateMetrics({
 			rows,
 			observedById,
-			metricsFor,
+			metricsFor: (ref, session) => {
+				const metrics = metricsFor(ref, session);
+				if (!metrics) return undefined;
+				const runtime = agentRuntime(ref, session, metrics, at);
+				if (runtime?.live) live.add(ref);
+				return withRuntime(metrics, runtime);
+			},
+			isLive: ref => live.has(ref),
 			fallbackStatsSession: hubFallbackStatsSession,
 			sessionMetrics,
 			refreshFallback,
 		});
 		aggregate = result.metrics;
+		aggregateAt = at;
 		fallbackLive = result.hasFallbackLiveSessions;
+	};
+
+	/** {@link aggregate} with each live row's run time advanced to now, as the rows themselves advance. */
+	const aggregateNow = (at: number): AggregateMetrics => {
+		if (aggregate.liveDurationAgents === 0) return aggregate;
+		const advanced = aggregate.liveDurationAgents * Math.max(0, at - aggregateAt);
+		return { ...aggregate, durationMs: aggregate.durationMs + advanced };
 	};
 
 	const activityAgentIds = (): ReadonlySet<string> | undefined => {
@@ -399,11 +440,29 @@ export function AgentHub<T extends AgentRecordLike>(
 	const syncActivity = (refs: readonly T[]): void => {
 		if (props.manageActivityLive ?? true) {
 			for (const ref of refs) {
-				const progress = observedById.get(ref.id)?.progress;
-				props.activity.setLive(
-					ref.id,
-					progress ? activityRowsFromProgress(progress, observedById.get(ref.id)!.lastUpdate) : [],
-				);
+				const session = observedById.get(ref.id);
+				const progress = session?.progress;
+				if (!progress) {
+					props.activity.setLive(ref.id, []);
+					continue;
+				}
+				// A frame still saying `running` for an execution that settled (a backend-finished
+				// job draining its result) shows the settled state at its observed end, not "now".
+				const state = agentDisplayState(ref);
+				const settled =
+					state.executing || !ref.execution || progress.status !== "running"
+						? undefined
+						: {
+								label: state.label,
+								status:
+									state.status === "idle"
+										? ("success" as const)
+										: state.status === "parked"
+											? ("aborted" as const)
+											: ("error" as const),
+								at: ref.execution?.endedAt ?? ref.lifecycle?.terminalAt,
+							};
+				props.activity.setLive(ref.id, activityRowsFromProgress(progress, session.lastUpdate, settled));
 			}
 		}
 		const generation = ++syncGeneration;
@@ -448,10 +507,23 @@ export function AgentHub<T extends AgentRecordLike>(
 		refs.sort((a, b) => compareFrozenRanks(frozenRank.get(a)!, frozenRank.get(b)!));
 		const query = filter.text.trim();
 		const matched = query
-			? refs.filter(ref => fuzzyMatch(query, `${ref.id} ${ref.displayName ?? ""}`).matches)
+			? refs.filter(ref => {
+					const { name, title } = agentPresentation(ref);
+					return fuzzyMatch(query, [ref.id, ref.displayName, name, title].filter(Boolean).join(" ")).matches;
+				})
 			: refs;
+		// Scopes and counts follow the execution a row can truthfully claim:
+		// a backend-finished job draining its result is not running.
+		const filtered =
+			statusFilter === "all"
+				? matched
+				: matched.filter(ref =>
+						statusFilter === "running"
+							? agentDisplayState(ref).status === "running"
+							: agentDisplayState(ref).status !== "running",
+					);
 		const status = STATUS_SCOPES.find(scope => scope.id === statusScope)?.status;
-		const scoped = status ? matched.filter(ref => ref.status === status) : matched;
+		const scoped = status ? filtered.filter(ref => agentDisplayState(ref).status === status) : filtered;
 		if (viewMode === "tree") {
 			tree = projectAgentTree(scoped, ref => frozenRank.get(ref)!.batch < 0);
 			rows = tree.rows;
@@ -471,7 +543,7 @@ export function AgentHub<T extends AgentRecordLike>(
 			else childrenByParent.set(parent, [ref]);
 		}
 		statusCounts = { running: 0, idle: 0, parked: 0, aborted: 0 };
-		for (const ref of matched) statusCounts[ref.status]++;
+		for (const ref of matched) statusCounts[agentDisplayState(ref).status]++;
 		refreshAggregate(false);
 		syncActivity(matched);
 		if (section === "activity") refreshActivityRows();
@@ -529,12 +601,20 @@ export function AgentHub<T extends AgentRecordLike>(
 	};
 
 	const openChat = (id: string, entryId?: string): void => {
-		if (disposed || !registry.get(id) || !props.openTranscript) return;
+		const ref = registry.get(id);
+		if (disposed || !ref) return;
+		// An external execution has no local entries to drill into: it activates in the shared view.
+		if (ref.kind === "external" && props.focusAgent && !props.remote) {
+			activate(ref);
+			return;
+		}
+		if (!props.openTranscript) return;
 		notice = undefined;
 		props.openTranscript(id, entryId);
 		touch();
 	};
 
+	/** Enter/click inspects either backend through the same controller; it never resumes work. */
 	const activate = (ref: T): void => {
 		notice = undefined;
 		const focusAgent = props.focusAgent;
@@ -555,9 +635,45 @@ export function AgentHub<T extends AgentRecordLike>(
 		touch();
 	};
 
+	/** The owned Supervisor capability an external row's `r`/`x` go through; undefined for natives and guests. */
+	const ownedCapability = (ref: T | undefined, action: "resume" | "cancel"): WorkerCapability | undefined => {
+		if (ref?.kind !== "external" || props.remote) return undefined;
+		return (
+			props.supervisorOwned?.capabilities(ref.id)[action] ?? {
+				available: false,
+				reason: "Supervisor controls are unavailable",
+			}
+		);
+	};
+
 	const revive = (): void => {
 		const ref = rows[selectedRow];
 		if (!ref) return;
+		const owned = ownedCapability(ref, "resume");
+		if (owned) {
+			if (!owned.available) {
+				notice = owned.reason;
+				touch();
+				return;
+			}
+			notice = undefined;
+			void props
+				.supervisorOwned!.resume(ref.id)
+				.then(id => {
+					if (disposed) return;
+					// The continuation is a new owned execution: inspect it like any row.
+					const next = registry.get(id);
+					if (next) activate(next);
+					else openChat(id);
+				})
+				.catch((error: unknown) => {
+					if (disposed) return;
+					notice = error instanceof Error ? error.message : String(error);
+					touch();
+				});
+			touch();
+			return;
+		}
 		if (ref.kind === "advisor") notice = `"${ref.id}" is a read-only advisor transcript — nothing to revive.`;
 		else if (ref.runsElsewhere)
 			notice =
@@ -586,6 +702,33 @@ export function AgentHub<T extends AgentRecordLike>(
 		if (!ref) return;
 		if (ref.kind === "advisor") {
 			notice = `"${ref.id}" is a read-only advisor transcript — cannot be killed.`;
+			touch();
+			return;
+		}
+		// A killed worker has nothing left to terminate; `x` never releases it again.
+		if (ref.kind === "main" || ref.status === "aborted") {
+			notice = `"${ref.id}" is not a terminable worker execution.`;
+			touch();
+			return;
+		}
+		const owned = ownedCapability(ref, "cancel");
+		if (owned) {
+			if (!owned.available) {
+				notice = owned.reason;
+				touch();
+				return;
+			}
+			notice = undefined;
+			void props
+				.supervisorOwned!.cancel(ref.id)
+				.catch((error: unknown) => {
+					notice = error instanceof Error ? error.message : String(error);
+				})
+				.finally(() => {
+					if (disposed) return;
+					refreshRows();
+					touch();
+				});
 			touch();
 			return;
 		}
@@ -766,6 +909,12 @@ export function AgentHub<T extends AgentRecordLike>(
 			case "t":
 				toggleView();
 				return true;
+			case "f":
+				statusFilter = statusFilter === "all" ? "running" : statusFilter === "running" ? "history" : "all";
+				unhover();
+				refreshRows();
+				touch();
+				return true;
 			case "left": {
 				if (narrowDetails && !split()) {
 					narrowDetails = false;
@@ -818,6 +967,8 @@ export function AgentHub<T extends AgentRecordLike>(
 			return true;
 		}
 		if (section === "activity" && search.editing) return onSearchKey(key);
+		// A name filter being typed takes digits too (`Stopped2`), not the section switch.
+		if (section === "agents" && filter.editing) return onFilterKey(key);
 		if (key.id === "1") {
 			switchSection("agents");
 			return true;
@@ -925,11 +1076,49 @@ export function AgentHub<T extends AgentRecordLike>(
 	/** Preview activity rows by node key, for their pointer actions. */
 	const recentByKey = new Map<string, AgentActivityRow>();
 
+	/**
+	 * Leading handle and its companion for one record. Natives lead with their stable id
+	 * and keep the known display label (`AuthLoader · scout`); external executions lead
+	 * with their readable name and keep the id beside it (`SleepHaiku sub_…`). The id is
+	 * always present; neither string is ever used to address the record.
+	 */
+	const handleOf = (ref: T): { primary: string; secondary?: string; title?: string } => {
+		const identity = agentPresentation(ref);
+		const id = sanitizeDisplaySingleLine(ref.id);
+		if (!identity.name) return { primary: id, title: identity.title };
+		return leadsWithId(ref)
+			? { primary: id, secondary: `${SEP}${identity.name}`, title: identity.title }
+			: { primary: identity.name, secondary: ` ${id}`, title: identity.title };
+	};
+
+	/** The activity log's agent column: the readable name when one is known, then the id it routes by. */
+	const activityAgent = (agentId: string): { primary: string; secondary?: string } => {
+		const ref = registry.get(agentId);
+		return ref ? handleOf(ref) : { primary: sanitizeDisplaySingleLine(agentId) };
+	};
+
+	/** Route, machine, worker session and connection of a row's execution. */
+	const routeParts = (ref: T, session: ObservableSession | undefined): string[] => {
+		const execution = ref.execution ?? session?.execution;
+		return [
+			agentPresentation(ref).route ?? "unknown",
+			execution?.machine ? sanitizeDisplaySingleLine(execution.machine) : undefined,
+			execution?.sessionId ? `session ${sanitizeDisplaySingleLine(execution.sessionId)}` : undefined,
+			execution?.connection === "disconnected" ? "disconnected" : undefined,
+		].filter((part): part is string => part !== undefined);
+	};
+
 	const agentItem = (ref: T, at: number): TspPickerItem => {
 		const session = observed(ref.id);
 		const metrics = metricsFor(ref, session);
 		const task = agentTask(ref, session);
+		const state = agentDisplayState(ref);
+		const runtime = agentRuntime(ref, session, metrics, at);
+		const identity = agentPresentation(ref);
 		const badges: NonNullable<TspPickerItem["badges"]>[number][] = [];
+		if (state.label !== ref.status) badges.push({ text: state.label, tone: "muted", title: "Execution state" });
+		if (identity.route && identity.route !== "omp")
+			badges.push({ text: identity.route, tone: "muted", title: "Route" });
 		const role = session?.progress?.modelRole ?? ref.history?.modelRole;
 		if (role && props.getRoleInfo)
 			badges.push({ text: roleBadge(role, props.getRoleInfo(role)).text, title: "Model role" });
@@ -939,12 +1128,15 @@ export function AgentHub<T extends AgentRecordLike>(
 		if (viewMode === "roster" && ref.parentId && ref.parentId !== MAIN_AGENT_ID)
 			badges.push({ text: `↳ ${sanitizeDisplaySingleLine(ref.parentId)}`, tone: "muted", title: "Spawned by" });
 		const model = hubModel(ref, session);
+		const handle = handleOf(ref);
+		const detail = [handle.title, task ? taskSummary(task) : undefined].filter(Boolean).join(SEP);
 		let item: TspPickerItem = {
 			id: ref.id,
-			label: sanitizeDisplaySingleLine(ref.id),
-			mono: true,
-			dot: STATUS_DOT[ref.status],
-			detail: task ? taskSummary(task) : undefined,
+			// The id stays visible beside a readable label; selection and actions key on `id` alone.
+			label: handle.secondary ? [span(handle.primary, "strong"), span(handle.secondary, "dim")] : handle.primary,
+			mono: handle.secondary ? undefined : true,
+			dot: STATUS_DOT[state.status],
+			detail: detail || undefined,
 			chips: model
 				? [
 						{
@@ -957,7 +1149,7 @@ export function AgentHub<T extends AgentRecordLike>(
 						},
 					]
 				: undefined,
-			badges: badges.length > 0 ? badges.slice(0, 3) : undefined,
+			badges: badges.length > 0 ? badges.slice(0, 4) : undefined,
 		};
 		if (viewMode === "tree")
 			item = {
@@ -965,15 +1157,13 @@ export function AgentHub<T extends AgentRecordLike>(
 				depth: tree.depthById.get(ref.id) ?? 0,
 				open: childrenByParent.has(ref.id) ? true : undefined,
 			};
-		if (!metrics) return item;
-		// A running agent's active time ticks terminal-side from its age at send.
-		const progressAt = session?.progress ? session.progressAt : undefined;
-		const clocked = ref.status === "running" && (metrics.durationMs > 0 || progressAt !== undefined);
+		// A live run's time ticks terminal-side from its age at send; a settled one is frozen
+		// text. The runtime comes from actual run timing, so a draining or finished run never advances.
+		const time = runtime ? (runtime.live ? runtime.ms : formatDuration(runtime.ms)) : undefined;
+		if (!metrics) return time === undefined ? item : { ...item, facts: { time } };
 		const facts: Record<string, string | number> = {
 			cost: formatCost(metrics.cost),
-			time: clocked
-				? metrics.durationMs + (progressAt === undefined ? 0 : Math.max(0, at - progressAt))
-				: (formatMetricDuration(metrics)?.replace(/ \w+$/, "") ?? "0ms"),
+			time: time ?? "—",
 			req: metrics.requests,
 			tools: metrics.tools,
 			tok: metrics.tokens,
@@ -1002,14 +1192,25 @@ export function AgentHub<T extends AgentRecordLike>(
 		if (task) facts.push({ k: "Task", v: taskSummary(task) });
 		const current = agentCurrent(ref, session, SEP);
 		if (current) {
+			// Only an executing turn has current work; a settled or draining run shows its last tool.
+			const executing = agentDisplayState(ref).executing;
 			const value = [span(sanitizeDisplaySingleLine(current))];
-			if (progress?.retryState)
+			if (executing && progress?.retryState)
 				value.push(
 					span(`${SEP}retry ${progress.retryState.attempt}/${progress.retryState.maxAttempts}`, "warning"),
 				);
-			facts.push({ k: "Current", v: value });
+			facts.push({ k: executing ? "Current" : "Last", v: value });
 		}
-		facts.push({ k: "Usage", v: metrics ? metricsText(metrics, SEP) : [span("usage —", "dim")] });
+		const identity = agentPresentation(ref);
+		facts.push({ k: "Address", v: [span(sanitizeDisplaySingleLine(ref.id), "code")] });
+		if (identity.title) facts.push({ k: "Session", v: [span(identity.title, "muted")] });
+		facts.push({ k: "Route", v: [span(routeParts(ref, session).join(SEP), "dim")] });
+		const runtime = agentRuntime(ref, session, metrics, now());
+		if (runtime) facts.push({ k: "Runtime", v: `${formatDuration(runtime.ms)} ${runtime.live ? "elapsed" : "ran"}` });
+		facts.push({
+			k: "Usage",
+			v: metrics ? metricsText(withRuntime(metrics, runtime), SEP) : [span("usage —", "dim")],
+		});
 		facts.push({
 			k: "Lineage",
 			v: `Spawned by ${sanitizeDisplaySingleLine(ref.parentId ?? MAIN_AGENT_ID)}${children.length > 0 ? `${SEP}${children.length} ${children.length === 1 ? "child" : "children"}` : ""}`,
@@ -1019,7 +1220,8 @@ export function AgentHub<T extends AgentRecordLike>(
 			const more = children.length - named.length;
 			facts.push({ k: "Children", v: [span(`${named.join(", ")}${more > 0 ? `, … +${more}` : ""}`, "dim")] });
 		}
-		facts.push({ k: "Registered", v: [span(localDateTime(ref.createdAt), "dim")] });
+		// A virtual endpoint's timestamps are local resolution times, not activity.
+		if (hasObservedActivity(ref)) facts.push({ k: "Registered", v: [span(localDateTime(ref.createdAt), "dim")] });
 		facts.push({
 			k: "Changes",
 			v: [
@@ -1066,8 +1268,8 @@ export function AgentHub<T extends AgentRecordLike>(
 		}
 		const out: JSXNode[] = [
 			<row key="title" role="omp.hub.title" gap="sm" align="center">
-				<text role="omp.picker.title" text={sanitizeDisplaySingleLine(ref.displayName || ref.id)} truncate="end" />
-				<badge text={ref.status} tone={STATUS_DOT[ref.status]} />
+				<text role="omp.picker.title" text={handleOf(ref).primary} truncate="end" />
+				<badge text={agentDisplayState(ref).label} tone={STATUS_DOT[agentDisplayState(ref).status]} />
 			</row>,
 		];
 		if (notice) out.push(<text key="notice" text={notice} tone="error" wrap="word" />);
@@ -1123,9 +1325,17 @@ export function AgentHub<T extends AgentRecordLike>(
 		icon: ACTIVITY_KIND_ICON[row.kind],
 		dot: row.status === "pending" ? "pending" : undefined,
 		tone: row.status === "error" ? "error" : row.status === "aborted" ? "warning" : undefined,
-		facts: { agent: [span(sanitizeDisplaySingleLine(row.agentId), "mono")], at: activityClock(row.timestamp) },
+		facts: { agent: activityAgentSpans(row.agentId), at: activityClock(row.timestamp) },
 		title: localDateTime(row.timestamp),
 	});
+
+	/** Activity agent column: readable name when one is known, then the stable id it routes by. */
+	const activityAgentSpans = (agentId: string): TspSpan[] => {
+		const handle = activityAgent(agentId);
+		return handle.secondary
+			? [span(handle.primary, "mono"), span(handle.secondary, "dim")]
+			: [span(handle.primary, "mono")];
+	};
 
 	const activityScopeLabel = (capitalized: boolean): string => {
 		const agent = rows[selectedRow]?.id;
@@ -1137,16 +1347,17 @@ export function AgentHub<T extends AgentRecordLike>(
 	const pickerProps = computed((): TspPickerProps => {
 		revision();
 		const at = untrack(now);
+		const totals = aggregateNow(at);
 		const head: TspPickerProps = {
 			title: "Agents",
 			subtitle:
-				aggregate.reportedAgents === 0
+				totals.reportedAgents === 0
 					? "No usage reported yet"
 					: [
-							formatCost(aggregate.cost),
-							...(aggregate.durationMs > 0 ? [formatMetricDuration(aggregate)!.replace(/ \w+$/, "")] : []),
-							`${formatNumber(aggregate.requests)} req`,
-							`${formatNumber(aggregate.tokens)} tok`,
+							formatCost(totals.cost),
+							...(totals.durationMs > 0 ? [formatMetricDuration(totals)!.replace(/ \w+$/, "")] : []),
+							`${formatNumber(totals.requests)} req`,
+							`${formatNumber(totals.tokens)} tok`,
 						].join(SEP),
 			icon: "users",
 			size: "lg",
@@ -1186,6 +1397,8 @@ export function AgentHub<T extends AgentRecordLike>(
 		}
 		const selected = rows[selectedRow];
 		const readOnly = selected?.kind === "advisor" ? "Read-only advisor transcript" : undefined;
+		const ownedResume = ownedCapability(selected, "resume");
+		const ownedCancel = ownedCapability(selected, "cancel");
 		const refs = sessionRefs();
 		return {
 			...head,
@@ -1198,7 +1411,9 @@ export function AgentHub<T extends AgentRecordLike>(
 				id: scope.id,
 				label: scope.label,
 				icon: scope.icon,
-				count: scope.status ? refs.filter(ref => ref.status === scope.status).length : refs.length,
+				count: scope.status
+					? refs.filter(ref => agentDisplayState(ref).status === scope.status).length
+					: refs.length,
 			})),
 			scope: statusScope,
 			columns: AGENT_COLUMNS,
@@ -1217,20 +1432,32 @@ export function AgentHub<T extends AgentRecordLike>(
 				},
 				{
 					id: "revive",
-					label: "Revive",
+					label: ownedResume ? "Resume" : "Revive",
 					keys: ["r"],
 					disabled:
 						readOnly ??
-						(selected?.status === "parked" || selected?.status === "aborted"
-							? undefined
-							: "Only parked or killed agents can be revived"),
+						(ownedResume
+							? ownedResume.available
+								? undefined
+								: ownedResume.reason
+							: selected?.status === "parked" || selected?.status === "aborted"
+								? undefined
+								: "Only parked or killed agents can be revived"),
 				},
 				{
 					id: "kill",
-					label: "Kill",
+					label: ownedCancel ? "Terminate" : "Kill",
 					keys: ["x"],
 					danger: true,
-					disabled: readOnly ?? (selected ? undefined : true),
+					disabled:
+						readOnly ??
+						(!selected
+							? true
+							: selected.status === "aborted"
+								? "Killed agents have nothing left to terminate"
+								: ownedCancel && !ownedCancel.available
+									? ownedCancel.reason
+									: undefined),
 				},
 				{ id: "view", label: "By parent", keys: ["t"], on: viewMode === "tree" },
 				{ id: "filter", label: "Filter", keys: ["/"] },
@@ -1242,21 +1469,41 @@ export function AgentHub<T extends AgentRecordLike>(
 
 	// ─── Terminal look ──────────────────────────────────────────────────────
 
+	/** The observer's word for a settled row (`failed`, `completed`) when it says more than the registry. */
+	const observedStatus = (ref: T, session: ObservableSession | undefined): string | undefined =>
+		ref.status !== "running" && ref.status !== "aborted" && session && session.status !== "active"
+			? session.status
+			: undefined;
+
 	const entryOf = (ref: T, at: number): HubEntry => {
 		const session = observed(ref.id);
 		const role = session?.progress?.modelRole ?? ref.history?.modelRole;
 		const task = agentTask(ref, session);
+		const state = agentDisplayState(ref);
+		const handle = handleOf(ref);
+		const route = agentPresentation(ref).route;
+		const raw = metricsFor(ref, session);
+		const runtime = agentRuntime(ref, session, raw, at);
 		return {
 			id: ref.id,
-			status: ref.status,
+			status: state.status,
+			state: state.label,
+			handle: handle.primary,
+			companion: handle.secondary,
+			idLeads: leadsWithId(ref) || !handle.secondary,
+			title: handle.title,
+			route: route && route !== "omp" ? route : undefined,
+			observed: observedStatus(ref, session),
 			parent: viewMode === "roster" && ref.parentId && ref.parentId !== MAIN_AGENT_ID ? ref.parentId : undefined,
 			readOnly: ref.kind === "advisor",
 			unread: props.irc.unreadCount(ref.id),
 			role: role && props.getRoleInfo ? roleBadge(role, props.getRoleInfo(role)) : undefined,
 			model: hubModel(ref, session),
-			task,
-			age: formatAge(Math.max(1, Math.round((at - ref.lastActivity) / 1000))),
-			metrics: metricsFor(ref, session),
+			task: task ? taskSummary(task) : undefined,
+			// A virtual endpoint's timestamps are local resolution times, not activity.
+			age: hasObservedActivity(ref) ? formatAge(Math.max(1, Math.round((at - ref.lastActivity) / 1000))) : "—",
+			metrics: raw ? withRuntime(raw, runtime) : undefined,
+			runtime: runtime ? formatDuration(runtime.ms) : undefined,
 			branch: treeSegments(ref, tree, false),
 			continuation: treeSegments(ref, tree, true),
 			hasChildren: childrenByParent.has(ref.id),
@@ -1285,23 +1532,36 @@ export function AgentHub<T extends AgentRecordLike>(
 		const metrics = metricsFor(ref, session);
 		const role = progress?.modelRole ?? ref.history?.modelRole;
 		const artifacts = ref.history;
+		const state = agentDisplayState(ref);
+		const handle = handleOf(ref);
+		const runtime = agentRuntime(ref, session, metrics, at);
+		const observedActivity = hasObservedActivity(ref);
+		const task = agentTask(ref, session);
 		return {
 			id: ref.id,
-			name: ref.displayName,
-			status: ref.status,
-			duration: metrics ? formatMetricDuration(metrics) : undefined,
-			active: formatAge(Math.max(1, Math.round((at - ref.lastActivity) / 1000))),
+			handle: handle.primary,
+			companion: handle.secondary,
+			title: handle.title,
+			status: state.status,
+			state: state.label,
+			executing: state.executing,
+			external: ref.execution !== undefined,
+			route: routeParts(ref, session),
+			observed: observedStatus(ref, session),
+			runtime: runtime ? `${formatDuration(runtime.ms)} ${runtime.live ? "elapsed" : "ran"}` : undefined,
+			active: observedActivity ? formatAge(Math.max(1, Math.round((at - ref.lastActivity) / 1000))) : undefined,
 			role: role && props.getRoleInfo ? roleBadge(role, props.getRoleInfo(role)) : undefined,
 			model: hubModel(ref, session),
-			task: agentTask(ref, session),
+			task: task ? taskSummary(task) : undefined,
 			current: agentCurrent(ref, session, SEP),
-			retry: progress?.retryState
-				? `retry ${progress.retryState.attempt}/${progress.retryState.maxAttempts}`
-				: undefined,
-			metrics,
+			retry:
+				state.executing && progress?.retryState
+					? `retry ${progress.retryState.attempt}/${progress.retryState.maxAttempts}`
+					: undefined,
+			metrics: metrics ? withRuntime(metrics, runtime) : undefined,
 			parent: ref.parentId ?? MAIN_AGENT_ID,
 			children: (childrenByParent.get(ref.id) ?? []).map(child => child.id),
-			registered: localDateTime(ref.createdAt),
+			registered: observedActivity ? localDateTime(ref.createdAt) : undefined,
 			readOnly: ref.kind === "advisor" || ref.history?.readOnly === true,
 			artifacts: [
 				...(artifacts?.outputPath ? [`Output ${shortenPath(artifacts.outputPath)}`] : []),
@@ -1316,10 +1576,12 @@ export function AgentHub<T extends AgentRecordLike>(
 	const activityLine = (row: AgentActivityRow): HubActivityLine => {
 		const ref = registry.get(row.agentId);
 		const role = observedById.get(row.agentId)?.progress?.modelRole ?? ref?.history?.modelRole;
+		const handle = activityAgent(row.agentId);
 		return {
 			...recentActivityLine(row),
 			id: row.id,
-			agent: row.agentId,
+			agent: handle.primary,
+			agentCompanion: handle.secondary,
 			role: role && props.getRoleInfo ? roleBadge(role, props.getRoleInfo(role)) : undefined,
 			response: row.kind === "response",
 		};
@@ -1341,12 +1603,26 @@ export function AgentHub<T extends AgentRecordLike>(
 			return { look: "omp.hub", role: "omp.hub", hub: { section: "activity", height, activity: view } };
 		}
 		const selected = rows[selectedRow];
+		const ownedResume = ownedCapability(selected, "resume");
+		const ownedCancel = ownedCapability(selected, "cancel");
 		const view: HubAgentsView = {
 			viewMode,
 			counts: statusCounts,
-			aggregate,
+			aggregate: aggregateNow(at),
 			notice,
+			controls: {
+				resume: ownedResume
+					? ownedResume.available
+					: selected?.kind === "sub" && (selected.status === "parked" || selected.status === "aborted"),
+				cancel: ownedCancel
+					? ownedCancel.available
+					: selected !== undefined &&
+						selected.kind !== "advisor" &&
+						selected.kind !== "main" &&
+						selected.status !== "aborted",
+			},
 			loading,
+			statusFilter,
 			filter: { ...filter },
 			entries: lazyEntries(rows, at),
 			selected: selectedRow,

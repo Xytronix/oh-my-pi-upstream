@@ -1,0 +1,129 @@
+modelRoles:
+  mechanical: sample1/model-1:xhigh
+  default: sample1/model-1:xhigh
+  smol: sample1/model-1:xhigh
+  slow: sample2/model-2:high
+  vision: sample3/model-3:high
+  plan: sample2/model-2:high
+  commit: sample1/model-1:xhigh
+  tiny: sample4/model-4:high
+  advisor: sample1/model-1:xhigh
+  spatial: sample2/model-2:high
+  review: sample2/model-2:high
+  web: sample1/model-5
+  image: sample2/model-6
+  memory: sample3/model-7
+  frontend: sample4/model-8:xhigh
+  backend: sample4/model-8:medium
+  judge: sample1/model-9
+  task: sample4/model-8:medium
+  designer: sample4/model-8:xhigh
+  security-reviewer: sample2/model-2:high
+  widget: sample4/model-4:high
+  analysis: sample2/model-10:free:max
+  dictation: sample3/model-11
+  speech: sample4/model-12
+task:
+  perCallModel: "on"
+  perCallModelFallbacks: runtime
+  perCallModelAllow:
+    - sample1/model-1
+    - sample4/model-8
+    - sample1/model-13
+    - sample2/model-14
+    - sample3/model-15
+    - sample4/model-16
+    - sample1/model-17
+    - sample2/model-18
+  agentModelOverrides:
+    designer: "@designer"
+    security-reviewer: "@security-reviewer"
+    browser-user: sample4/model-16:max
+retry:
+  fallbackChains:
+    default:
+      - sample3/model-19:max
+      - sample4/model-20:max
+      - sample1/model-21:xhigh
+    mechanical:
+      - sample3/model-19:max
+      - sample3/model-3:high
+      - sample1/model-21:xhigh
+    advisor:
+      - sample3/model-3:high
+    review:
+      - sample4/model-8:high
+    designer:
+      - sample2/model-22:xhigh
+    spatial:
+      - sample4/model-8:high
+    task:
+      - sample2/model-22:medium
+    web:
+      - sample3/model-23
+      - sample3/model-3:high
+      - sample4/model-24
+      - sample1/model-25
+      - sample2/model-26
+      - sample3/model-27
+      - sample4/model-28
+      - sample1/model-29
+      - sample2/model-30
+      - sample3/model-31
+      - sample4/model-32
+      - sample1/model-33
+      - sample2/model-34
+      - sample3/model-35
+      - sample4/model-36
+      - sample1/model-37
+      - sample2/model-38
+      - sample3/model-39
+      - sample4/model-40
+    speech:
+      - sample1/model-41
+      - sample2/model-42
+    image:
+      - sample3/model-43
+      - sample4/model-44
+      - sample1/model-45
+    slow:
+      - sample4/model-8:high
+    smol:
+      - sample3/model-19:max
+      - sample4/model-20:max
+      - sample1/model-21:xhigh
+    vision:
+      - sample4/model-16:max
+      - sample1/model-17:max
+    judge:
+      - sample2/model-46
+      - sample3/model-47
+      - sample4/model-48
+      - sample1/model-49:free
+      - sample2/model-50
+      - sample3/model-51
+    analysis:
+      - sample3/model-19:max
+      - sample2/model-18:xhigh
+    security-reviewer:
+      - sample4/model-8:high
+    tiny:
+      - sample3/model-19:max
+      - sample1/model-1:xhigh
+    commit:
+      - sample3/model-19:max
+    widget:
+      - sample3/model-19:max
+    plan:
+      - sample4/model-8:high
+    memory:
+      - sample3/model-3:high
+    frontend:
+      - sample2/model-22:xhigh
+    backend:
+      - sample2/model-22:medium
+    dictation:
+      - sample4/model-52
+      - sample1/model-53
+      - sample2/model-54
+      - sample3/model-55

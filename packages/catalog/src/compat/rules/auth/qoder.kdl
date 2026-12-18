@@ -1,0 +1,5 @@
+auth "qoder" {
+	name "Qoder"
+	login "custom" hook="qoder"
+	refresh hook="qoder"
+}

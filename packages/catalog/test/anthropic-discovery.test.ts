@@ -4,7 +4,7 @@ import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 
 it("discovers /v1/models from a bare host and merges vision for bundled and unbundled Claude", async () => {
 	const baseUrl = "https://api.anthropic.com";
-	const catalog = "https://catalog.stencil.so/models.json.zstd";
+	const catalog = "https://models.dev/api.json";
 	const bundled = "claude-opus-5";
 	const fresh = "claude-test-vision-1";
 	const requests: string[] = [];
@@ -24,7 +24,7 @@ it("discovers /v1/models from a bare host and merges vision for bundled and unbu
 		return new Response(null, { status: 404 });
 	};
 	const models = await anthropicModelManagerOptions({ apiKey: "sk-ant-test", baseUrl, fetch }).fetchDynamicModels?.();
-	expect(requests.sort()).toEqual([`${baseUrl}/v1/models`, catalog]);
+	expect(new Set(requests)).toEqual(new Set([`${baseUrl}/v1/models`, catalog]));
 	for (const id of [bundled, fresh]) {
 		expect(models?.find(model => model.id === id)).toMatchObject({ baseUrl, input: ["text", "image"] });
 	}

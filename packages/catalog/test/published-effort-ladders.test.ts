@@ -1,172 +1,239 @@
+/**
+ * Native discovery fills missing effort metadata from the endpoint's exact
+ * publishing host and model id. Explicit endpoint capabilities remain
+ * authoritative; missing metadata stays unknown rather than borrowing a
+ * foreign deployment's ladder.
+ */
 import { expect, test } from "bun:test";
-import { hasModelScopedEffortLadder, resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	moonshotModelManagerOptions,
 	novitaModelManagerOptions,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
-import { fixtureModel } from "./helpers/ucatalog1";
+import type { FetchImpl, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 
-const catalogUrl = "https://catalog.stencil.so/models.json.zstd";
-const baseUrl = "https://api.moonshot.ai/v1";
-const id = "nebula-9b-thinking";
-const qualified = `acme/${id}`;
-const reviewed = "kimi-k3";
-const lowHigh = [Effort.Low, Effort.High];
-const full = [...lowHigh, Effort.Max];
-const foreign = [Effort.Minimal, Effort.Low];
-const ladder = (efforts: Effort[]) => ({ mode: "effort" as const, efforts });
+const SHARED_CATALOG_URL = "https://models.dev/api.json";
+const MOONSHOT_BASE_URL = "https://api.moonshot.ai/v1";
+const MOONSHOT_MODELS_URL = `${MOONSHOT_BASE_URL}/models`;
 
-type Catalog = Record<string, Record<string, Effort[] | null>>;
+const UNREVIEWED_ID = "nebula-9b-thinking";
 
-function sharedCatalog(hosts: Catalog) {
-	return Object.fromEntries(
-		Object.entries(hosts).map(([host, rows]) => [
-			host,
-			{
-				models: Object.fromEntries(
-					Object.entries(rows).map(([modelId, efforts]) => [
-						modelId,
-						{
-							tool_call: true,
-							reasoning: true,
-							modalities: { input: ["text"] },
-							limit: { context: 131_072, output: 32_768 },
-							cost: { input: 1, output: 2 },
-							...(efforts && { reasoning_options: [{ type: "effort", values: efforts }] }),
-						},
-					]),
-				),
-			},
-		]),
+function catalogRow(ladder?: string[]): Record<string, unknown> {
+	return {
+		tool_call: true,
+		reasoning: true,
+		modalities: { input: ["text"] },
+		limit: { context: 131_072, output: 32_768 },
+		cost: { input: 1, output: 2 },
+		...(ladder && { reasoning_options: [{ type: "effort", values: ladder }] }),
+	};
+}
+
+function stubFetch(
+	routes: Record<string, unknown>,
+	calls: string[],
+	models: (string | { id: string; reasoning: boolean })[],
+): FetchImpl {
+	return (async (input: string | URL | Request) => {
+		const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+		calls.push(url);
+		if (url.startsWith(MOONSHOT_MODELS_URL)) {
+			return Response.json({
+				data: models.map(model => (typeof model === "string" ? { id: model, object: "model" } : model)),
+			});
+		}
+		const payload = routes[url];
+		return payload === undefined ? new Response("not found", { status: 404 }) : Response.json(payload);
+	}) as FetchImpl;
+}
+
+function discover(fetchImpl: FetchImpl): Promise<readonly ModelSpec<"openai-completions">[] | null | undefined> {
+	return Promise.resolve(
+		moonshotModelManagerOptions({
+			apiKey: "moonshot-test-key",
+			baseUrl: MOONSHOT_BASE_URL,
+			fetch: fetchImpl,
+		}).fetchDynamicModels?.(),
 	);
 }
 
-function host(initial: Catalog | undefined, modelIds = [id]) {
-	let catalog = initial;
-	const catalogRequests: string[] = [];
-	const fetch: FetchImpl = async input => {
-		const url = String(input);
-		if (url.startsWith(`${baseUrl}/models`))
-			return Response.json({ data: modelIds.map(id => ({ id, object: "model" })) });
-		catalogRequests.push(url);
-		return url === catalogUrl && catalog
-			? Response.json(sharedCatalog(catalog))
-			: new Response(null, { status: 404 });
-	};
-	const options = moonshotModelManagerOptions({ apiKey: "key", baseUrl, fetch });
-	return {
-		discover: options.fetchDynamicModels!,
-		catalogRequests,
-		fail: () => {
-			catalog = undefined;
-		},
-	};
-}
+test("published tiers fill missing native effort metadata", async () => {
+	const calls: string[] = [];
+	const models = await discover(
+		stubFetch(
+			{ [SHARED_CATALOG_URL]: { moonshotai: { models: { [UNREVIEWED_ID]: catalogRow(["low", "high", "max"]) } } } },
+			calls,
+			[UNREVIEWED_ID],
+		),
+	);
+	const model = models?.find(candidate => candidate.id === UNREVIEWED_ID);
 
-test("only the reviewed ladder is model-scoped before enrichment", () => {
-	const spec = fixtureModel(id, "openai-completions", "moonshot", { baseUrl });
-	expect(hasModelScopedEffortLadder(spec)).toBe(false);
-	expect(hasModelScopedEffortLadder({ ...spec, id: reviewed })).toBe(true);
+	expect(model?.thinking).toEqual({ mode: "effort", efforts: [Effort.Low, Effort.High, Effort.Max] });
+	expect(model?.reasoningEffortSupport).toBe("supported");
+	// The shared catalog is the only source consulted.
+	expect(calls.filter(url => url !== MOONSHOT_MODELS_URL)).toEqual([SHARED_CATALOG_URL]);
 });
 
-const cases: { label: string; catalog: Catalog | undefined; result?: Effort[]; target?: string }[] = [
-	{ label: "replaces the neutral guess", catalog: { moonshotai: { [id]: full } }, result: full },
-	{
-		label: "resolves a gateway prefix to the upstream host",
-		catalog: { acme: { [id]: lowHigh } },
-		result: lowHigh,
-		target: qualified,
-	},
-	{
-		label: "prefers the model's own host",
-		catalog: { acme: { [id]: foreign }, moonshotai: { [id]: full } },
-		result: full,
-	},
-	{
-		label: "prefers an inferred host to a foreign full id",
-		catalog: { zeta: { [qualified]: foreign }, acme: { [id]: lowHigh } },
-		result: lowHigh,
-		target: qualified,
-	},
-	{
-		label: "honors the inferred host's dial veto",
-		catalog: { zeta: { [qualified]: foreign }, acme: { [id]: null } },
-		target: qualified,
-	},
-	{ label: "honors the own host's dial veto", catalog: { acme: { [id]: lowHigh }, moonshotai: { [id]: null } } },
-	{ label: "ignores disagreeing foreign hosts", catalog: { acme: { [id]: lowHigh }, zeta: { [id]: full } } },
-	{
-		label: "accepts agreeing foreign hosts",
-		catalog: { acme: { [id]: lowHigh }, zeta: { [id]: lowHigh } },
-		result: lowHigh,
-	},
-	{ label: "honors a bare-id veto before a dial", catalog: { acme: { [id]: null }, zeta: { [id]: lowHigh } } },
-	{ label: "honors a bare-id veto after a dial", catalog: { acme: { [id]: lowHigh }, zeta: { [id]: null } } },
-	{ label: "retains the guess on network failure", catalog: undefined },
-	{ label: "retains the guess when the catalog has no match", catalog: { acme: { other: lowHigh } } },
-];
-
-test.each(cases)("$label", async ({ catalog, result, target = id }) => {
-	const { discover, catalogRequests } = host(catalog, [target]);
-	const models = await discover();
-	expect(models?.map(model => model.id)).toEqual([target]);
-	expect(models?.[0]?.thinking).toEqual(result ? ladder(result) : undefined);
-	expect(catalogRequests).toEqual([catalogUrl]);
-});
-
-test("does not consult the catalog for reviewed tiers or non-reasoning rows", async () => {
-	const plain = "plain-chat-9b";
-	const { discover, catalogRequests } = host({ moonshotai: { [reviewed]: foreign, [plain]: lowHigh } }, [
-		reviewed,
-		plain,
-	]);
-	const models = await discover();
-	expect(models?.find(model => model.id === reviewed)?.thinking?.efforts).toEqual(full);
-	expect(models?.find(model => model.id === plain)?.reasoning).toBeUndefined();
-	expect(models?.find(model => model.id === plain)?.thinking).toBeUndefined();
-	expect(catalogRequests).toEqual([]);
-});
-
-test("a provider-wide unknown-class ladder yields to published tiers", async () => {
+test("published tiers fill missing Novita effort metadata", async () => {
 	const baseUrl = "https://api.novita.ai/openai/v1";
 	const id = "acme/nebula-9b";
-	const fetch: FetchImpl = async input =>
-		String(input) === `${baseUrl}/models`
-			? Response.json({
-					data: [
-						{
-							id,
-							features: ["reasoning", "function-calling"],
-							endpoints: ["chat/completions"],
-							max_output_tokens: 32_768,
-						},
-					],
-				})
-			: Response.json(sharedCatalog({ novita: { [id]: lowHigh } }));
-	const models = await novitaModelManagerOptions({ apiKey: "key", baseUrl, fetch }).fetchDynamicModels?.();
-	const model = models?.[0];
-	if (!model) throw new Error("Novita did not discover the model");
-	expect(resolveModelPolicy({ ...model, thinking: undefined }).thinking?.efforts).not.toEqual(lowHigh);
-	expect(resolveModelPolicy(model).thinking?.efforts).toEqual(lowHigh);
+	const fetchImpl = (async (input: string | URL | Request) => {
+		const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+		if (url === `${baseUrl}/models`) {
+			return Response.json({
+				data: [
+					{
+						id,
+						features: ["reasoning", "function-calling"],
+						endpoints: ["chat/completions"],
+						max_output_tokens: 32_768,
+					},
+				],
+			});
+		}
+		return Response.json({ novita: { models: { [id]: catalogRow(["low", "high"]) } } });
+	}) as FetchImpl;
+	const models = await novitaModelManagerOptions({
+		apiKey: "novita-test-key",
+		baseUrl,
+		fetch: fetchImpl,
+	}).fetchDynamicModels?.();
+	const model = models?.find(candidate => candidate.id === id);
+
+	expect(model?.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
+	expect(resolveModelPolicy(model!).thinking?.efforts).toEqual([Effort.Low, Effort.High]);
 });
 
-test("coalesces concurrent refreshes, but isolates data by fetch implementation", async () => {
-	const a = host({ moonshotai: { [id]: lowHigh } });
-	const b = host({ moonshotai: { [id]: foreign } });
-	const [first, concurrent, other] = await Promise.all([a.discover(), a.discover(), b.discover()]);
-	expect(first?.[0]?.thinking).toEqual(ladder(lowHigh));
-	expect(concurrent?.[0]?.thinking).toEqual(ladder(lowHigh));
-	expect(other?.[0]?.thinking).toEqual(ladder(foreign));
-	expect(a.catalogRequests).toEqual([catalogUrl]);
-	expect(b.catalogRequests).toEqual([catalogUrl]);
+test("an explicit non-reasoning endpoint row vetoes published tiers", async () => {
+	const id = "plain-chat-9b";
+	const models = await discover(
+		stubFetch(
+			{ [SHARED_CATALOG_URL]: { moonshotai: { models: { [id]: catalogRow(["low", "high"]) } } } },
+			[],
+			[{ id, reasoning: false }],
+		),
+	);
+	const model = models?.find(candidate => candidate.id === id);
+
+	expect(model?.reasoning).toBe(false);
+	expect(model?.reasoningEffortSupport).toBe("unsupported");
+	expect(model?.thinking).toBeUndefined();
+	expect(resolveModelPolicy(model!).thinking).toBeUndefined();
 });
 
-test("keeps the last good ladder when the catalog refresh fails", async () => {
-	const { discover, catalogRequests, fail } = host({ moonshotai: { [id]: lowHigh } });
-	expect((await discover())?.[0]?.thinking).toEqual(ladder(lowHigh));
-	fail();
-	expect((await discover())?.[0]?.thinking).toEqual(ladder(lowHigh));
-	expect(catalogRequests).toEqual([catalogUrl, catalogUrl]);
+test("an unreachable catalog, or one that knows nothing about the id, leaves effort metadata unknown", async () => {
+	const calls: string[] = [];
+	const unreachable = await discover(stubFetch({}, calls, [UNREVIEWED_ID]));
+	expect(calls).toContain(SHARED_CATALOG_URL);
+	expect(unreachable?.find(candidate => candidate.id === UNREVIEWED_ID)?.thinking).toBeUndefined();
+
+	const unknown = await discover(
+		stubFetch(
+			{ [SHARED_CATALOG_URL]: { moonshotai: { models: { "other-model": catalogRow(["low"]) } } } },
+			[],
+			[UNREVIEWED_ID],
+		),
+	);
+	expect(unknown?.find(candidate => candidate.id === UNREVIEWED_ID)?.thinking).toBeUndefined();
+});
+
+test("a duplicated id takes the ladder its own host published", async () => {
+	const models = await discover(
+		stubFetch(
+			{
+				[SHARED_CATALOG_URL]: {
+					// Listed first, so a bare-id index would hand this ladder to Moonshot.
+					acme: { models: { [UNREVIEWED_ID]: catalogRow(["minimal", "low"]) } },
+					moonshotai: { models: { [UNREVIEWED_ID]: catalogRow(["low", "high", "max"]) } },
+				},
+			},
+			[],
+			[UNREVIEWED_ID],
+		),
+	);
+
+	expect(models?.find(candidate => candidate.id === UNREVIEWED_ID)?.thinking).toEqual({
+		mode: "effort",
+		efforts: [Effort.Low, Effort.High, Effort.Max],
+	});
+});
+
+test("foreign full-id tiers cannot fill an unknown native row", async () => {
+	const id = `acme/${UNREVIEWED_ID}`;
+	const models = await discover(
+		stubFetch(
+			{
+				[SHARED_CATALOG_URL]: {
+					zeta: { models: { [id]: catalogRow(["minimal", "low"]) } },
+					acme: { models: { [UNREVIEWED_ID]: catalogRow() } },
+				},
+			},
+			[],
+			[id],
+		),
+	);
+
+	expect(models?.find(model => model.id === id)?.thinking).toBeUndefined();
+});
+
+test("a host row without an effort ladder blocks a foreign bare-id ladder", async () => {
+	const models = await discover(
+		stubFetch(
+			{
+				[SHARED_CATALOG_URL]: {
+					acme: { models: { [UNREVIEWED_ID]: catalogRow(["low", "high"]) } },
+					moonshotai: { models: { [UNREVIEWED_ID]: catalogRow() } },
+				},
+			},
+			[],
+			[UNREVIEWED_ID],
+		),
+	);
+	expect(models?.find(model => model.id === UNREVIEWED_ID)?.thinking).toBeUndefined();
+});
+
+test("concurrent discovery refreshes share one catalog request", async () => {
+	const calls: string[] = [];
+	const fetchImpl = stubFetch(
+		{ [SHARED_CATALOG_URL]: { moonshotai: { models: { [UNREVIEWED_ID]: catalogRow(["low", "high"]) } } } },
+		calls,
+		[UNREVIEWED_ID],
+	);
+
+	const refreshes = await Promise.all([discover(fetchImpl), discover(fetchImpl)]);
+
+	expect(calls.filter(url => url === SHARED_CATALOG_URL)).toHaveLength(1);
+	for (const models of refreshes) {
+		expect(models?.find(candidate => candidate.id === UNREVIEWED_ID)?.thinking).toEqual({
+			mode: "effort",
+			efforts: [Effort.Low, Effort.High],
+		});
+	}
+});
+
+test("isolates published ladders by fetch implementation", async () => {
+	const callsA: string[] = [];
+	const callsB: string[] = [];
+	const fetchA = stubFetch(
+		{ [SHARED_CATALOG_URL]: { moonshotai: { models: { [UNREVIEWED_ID]: catalogRow(["low"]) } } } },
+		callsA,
+		[UNREVIEWED_ID],
+	);
+	const fetchB = stubFetch(
+		{ [SHARED_CATALOG_URL]: { moonshotai: { models: { [UNREVIEWED_ID]: catalogRow(["high"]) } } } },
+		callsB,
+		[UNREVIEWED_ID],
+	);
+	const [modelsA, modelsB] = await Promise.all([discover(fetchA), discover(fetchB)]);
+	expect(modelsA?.find(model => model.id === UNREVIEWED_ID)?.thinking).toEqual({
+		mode: "effort",
+		efforts: [Effort.Low],
+	});
+	expect(modelsB?.find(model => model.id === UNREVIEWED_ID)?.thinking).toEqual({
+		mode: "effort",
+		efforts: [Effort.High],
+	});
+	expect(callsA.filter(url => url === SHARED_CATALOG_URL)).toHaveLength(1);
+	expect(callsB.filter(url => url === SHARED_CATALOG_URL)).toHaveLength(1);
 });

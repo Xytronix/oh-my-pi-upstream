@@ -6,6 +6,8 @@ import { modelKey } from "../data/colors";
 import { formatCompact, formatFolder, formatInteger, formatRelativeTime, formatTimestamp } from "../data/formatters";
 import { useQuery } from "../data/query";
 import { rangeMeta } from "../data/range";
+import { formatRoute, type RouteSelection } from "../data/routes";
+import type { SourceSelection } from "../data/sources";
 import { type ErrorGroupView, errorSignature, groupErrorsBySignature } from "../data/view-models";
 import type { MessageStats, TimeRange } from "../types";
 import {
@@ -29,18 +31,22 @@ import "./errors.css";
 export interface ErrorsRouteProps {
 	active: boolean;
 	range: TimeRange;
+	sources: SourceSelection;
+	route: RouteSelection;
 	onRequestClick: (id: number) => void;
 }
 
 /** How many of the newest failures to load; "Load more" steps through these. */
 const LOAD_STEPS = [50, 200, 1_000] as const;
 
-export function ErrorsRoute({ active, range, onRequestClick }: ErrorsRouteProps) {
+export function ErrorsRoute({ active, range, sources, route, onRequestClick }: ErrorsRouteProps) {
 	const [step, setStep] = useState(0);
 	const limit = LOAD_STEPS[step];
-	const errors = useQuery(["errors", range, limit], ({ signal }) => getRecentErrors(range, limit, signal), {
-		enabled: active,
-	});
+	const errors = useQuery(
+		["errors", range, sources, route, limit],
+		({ signal }) => getRecentErrors(range, sources, route, limit, signal),
+		{ enabled: active },
+	);
 	const [selectedSignature, setSelectedSignature] = useState<string | null>(null);
 	const [selectedModel, setSelectedModel] = useState<string | null>(null);
 	const [search, setSearch] = useState("");
@@ -375,6 +381,13 @@ const FAILURE_COLUMNS: readonly Column<MessageStats>[] = [
 		header: "Model",
 		sort: row => row.model,
 		render: row => <LabelCell primary={<span className="mono">{row.model}</span>} secondary={row.provider} />,
+	},
+	{
+		key: "route",
+		header: "Route",
+		title: "Gateway hops the request crossed",
+		sort: row => row.route ?? "",
+		render: row => <span className="mono muted">{formatRoute(row.route)}</span>,
 	},
 	{
 		key: "error",

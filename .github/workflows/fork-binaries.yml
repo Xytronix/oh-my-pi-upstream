@@ -1,0 +1,104 @@
+name: Fork binaries
+
+on:
+   workflow_dispatch:
+      inputs:
+         version:
+            description: Fork version (X.Y.Z-xy.N)
+            required: true
+            type: string
+
+permissions:
+   contents: read
+
+env:
+   OMP_BUILD_VERSION: ${{ inputs.version }}
+
+jobs:
+   build:
+      runs-on: ubuntu-24.04
+      strategy:
+         fail-fast: false
+         matrix:
+            target: [linux-x64, linux-arm64, linux-musl-x64, linux-musl-arm64, darwin-arm64, darwin-x64, win32-x64, win32-arm64]
+      steps:
+         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+           with:
+              persist-credentials: false
+         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version: 1.4.4
+         - name: Compile native addon from this checkout
+           run: |
+              base=$(jq -r .version packages/coding-agent/package.json)
+              [[ ${OMP_BUILD_VERSION%-xy.*} == "$base" && ${OMP_BUILD_VERSION#"$base"-xy.} =~ ^[1-9][0-9]*$ ]]
+              bun scripts/bazel-natives.ts '${{ matrix.target }}' -- --jobs=3
+              bazel shutdown
+         - name: Compile standalone binary
+           env:
+              PI_NATIVES_REQUIRE_FORK: '1'
+           run: |
+              bun install --frozen-lockfile
+              bun scripts/ci-release-build-binaries.ts --targets '${{ matrix.target }}'
+         - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: compiled-${{ matrix.target }}
+              path: packages/coding-agent/binaries/omp-*
+              if-no-files-found: error
+              retention-days: 2
+              compression-level: 1
+
+   smoke:
+      needs: build
+      strategy:
+         fail-fast: false
+         matrix:
+            include:
+               - { target: linux-x64, os: ubuntu-24.04 }
+               - { target: linux-arm64, os: ubuntu-24.04-arm }
+               - { target: linux-musl-x64, os: ubuntu-24.04 }
+               - { target: linux-musl-arm64, os: ubuntu-24.04-arm }
+               - { target: darwin-arm64, os: macos-15 }
+               - { target: darwin-x64, os: macos-15-intel }
+               - { target: win32-x64, os: windows-2025 }
+               - { target: win32-arm64, os: windows-11-arm }
+      runs-on: ${{ matrix.os }}
+      steps:
+         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+           if: runner.os == 'macOS'
+           with:
+              persist-credentials: false
+              sparse-checkout: scripts
+         - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+           with:
+              name: compiled-${{ matrix.target }}
+              path: dist
+         - name: Verify binary version and load embedded addon
+           shell: bash
+           run: |
+              set -- dist/omp-*
+              test "$#" = 1
+              binary=$1
+              chmod +x "$binary"
+              if [[ $RUNNER_OS == macOS ]]; then
+                codesign --force --sign - --entitlements scripts/macos-entitlements.plist "$binary"
+                codesign --verify --strict "$binary"
+              fi
+              if [[ $binary == *-musl-* ]]; then
+                docker run --rm -e OMP_BUILD_VERSION -v "$PWD/$binary:/usr/local/bin/omp:ro" alpine:3.22 sh -ec '
+                  apk add --no-cache libstdc++ libgcc >/dev/null
+                  test "$(omp --version)" = "omp/$OMP_BUILD_VERSION"
+                  omp --smoke-test
+                '
+              else
+                test "$("$binary" --version | tr -d '\r')" = "omp/$OMP_BUILD_VERSION"
+                "$binary" --smoke-test
+              fi
+         - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           if: runner.os == 'macOS'
+           with:
+              name: signed-${{ matrix.target }}
+              path: dist/omp-*
+              if-no-files-found: error
+              retention-days: 2
+              compression-level: 1

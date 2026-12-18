@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
 	type AgentEvent,
@@ -9,23 +10,49 @@ import {
 	type AgentToolUpdateCallback,
 	joinAdditionalContext,
 	resolveToolEffect,
+	TOOL_INTERRUPT_ABORT_REASON,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
 import type {
+	CursorAgentStoreConflictEvent,
+	CursorAgentStoreConflictRequest,
+	CursorAgentStoreConflictResponse,
+	CursorAgentStoreCursor,
+	CursorBackgroundedShell,
+	CursorBackgroundShellSpawnRequest,
+	CursorBackgroundShellSpawnResponse,
+	CursorCanvasDiagnosticsRequest,
+	CursorCanvasDiagnosticsResponse,
+	CursorConversationSearchHit,
+	CursorConversationSearchRequest,
+	CursorConversationSearchResponse,
+	CursorFetchRequest,
+	CursorFetchResponse,
 	CursorExecFrameContext,
 	CursorMcpCall,
 	CursorMcpResource,
 	CursorMcpResourceContent,
 	Judge,
 	CursorShellStreamCallbacks,
+	CursorSmartModeClassifyRequest,
+	CursorSmartModeClassifyResponse,
+	CursorSubagentAwaitResponse,
+	CursorSubagentRequest,
+	CursorSubagentResponse,
 	CursorTodoSnapshot,
+	CursorWriteShellStdinResponse,
 	CursorExecHandlers as ICursorExecHandlers,
 	ToolEffect,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
+import type { AskToolDetails } from "./tools/details/ask";
+import type { ReadUrlToolDetails } from "./tools/details/fetch";
+import type { LspToolDetails } from "./tools/details/lsp";
+import { SessionSearch } from "./modes/view-model/overlays/session-selector";
 import {
+	cursorFetchReadPath,
 	cursorRawReadPath,
 	omitUndefinedArgs,
 	piEscapeRegexLiteral,
@@ -38,20 +65,39 @@ import {
 	shellDeadlineSeconds,
 } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
 import { editDiffString } from "@oh-my-pi/pi-natives";
-import { isEnoent, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
-import { cfgJudgmentAttemptTimeoutMs } from "./config/model-settings";
+import {
+	escapeXmlAttribute,
+	escapeXmlText,
+	isEnoent,
+	isRecord,
+	logger,
+	sanitizeText,
+	untilAborted,
+} from "@oh-my-pi/pi-utils";
+import type { AsyncJobDetails } from "./async";
 import type { Settings } from "./config/settings";
+import type { CursorInteractiveHost, CursorInteractivePlan } from "./cursor-interactive";
 import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./cursor-replace-args";
 import { createCheckoutNotice } from "./edit/checkout-notice";
 import { normalizeToLF, stripBom } from "./edit/normalize";
+import { cfgJudgmentAttemptTimeoutMs } from "./judgment/settings";
+import { discoverAgents } from "./task/discovery";
+import { isReadOnlyAgent } from "./task/read-only-policy";
 import type { MCPResourceReadResult } from "./mcp/types";
+import { serviceLogPath, stopService } from "./launch/services";
+import type { ToolSession } from "./tools";
+import type { SessionInfo } from "./session/session-listing";
+import { replaceFileAtomically } from "./utils/atomic-file";
 import {
 	approvalRestrictions,
+	denyError,
+	type ResolvedApproval,
 	resolveApproval,
 	resolveApprovalFromContext,
 	restrictedFolderReason,
 } from "./tools/approval";
 import { approvalTargetKey } from "./tools/approval-targets";
+import { isFailedReadUrlMethod, URL_READ_BODY_SEPARATOR } from "./tools/fetch";
 import { getApprovalGrants } from "./tools/approval-cache";
 import {
 	confineToWorkspace,
@@ -60,6 +106,7 @@ import {
 	resolveToCwd,
 	splitPathAndSelPreferringLiteral,
 } from "./tools/path-utils";
+import { foregroundTaskContext } from "./task/foreground";
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "./tools/settings";
 import { checkToolInterception, formatInterceptionDenyReason } from "./tools/tool-interceptor";
 import type { EditToolDetails } from "./tools/details/edit";
@@ -74,6 +121,36 @@ const CURSOR_TODO_PHASE = "Tasks";
  * types than the default `AgentTool`, which only unify through this alias.
  */
 type CursorBridgeTool = AgentTool<any, any, any>;
+
+type CursorMcpExecution = {
+	signal?: AbortSignal;
+	steeringSignal?: AbortSignal;
+	forceForeground?: boolean;
+	/** Receives the tool's raw progress updates, alongside the emitted events. */
+	onUpdate?: AgentToolUpdateCallback<unknown>;
+};
+
+/**
+ * A shell Cursor addresses by numeric id: a supervised service this session
+ * spawned, or a foreground bash call that bash moved into a background job.
+ */
+type CursorShellEntry =
+	| { kind: "service"; name: string }
+	| { kind: "job"; toolCallId: string; shell: CursorBackgroundedShell };
+
+/**
+ * How long a forced foreground shell may take to come back as a background
+ * job. Bash answers its steering signal within a tick; a call still running
+ * after this ran on a path with no job to move (cap reached at its start,
+ * client terminal, still awaiting approval), so the force is refused.
+ */
+const FORCE_BACKGROUND_SHELL_GRACE_MS = 1_000;
+
+/** How often a backgrounded bash job's terminal file is refreshed from its live output. */
+const JOB_TERMINAL_REFRESH_MS = 1_000;
+
+/** A subagent run that settled: what a foreground call or an await reports. */
+type CursorSubagentFinal = Exclude<CursorSubagentResponse, { backgrounded: true }>;
 
 /**
  * The live MCP connections Cursor's resource frames are answered from.
@@ -108,6 +185,12 @@ interface CursorExecBridgeOptions {
 	 */
 	getEditReplaceTool?: () => CursorBridgeTool | undefined;
 	getToolContext?: () => AgentToolContext | undefined;
+	/**
+	 * The owning session. Its job manager and agent id scope background
+	 * subagents and shells to this session. Unset (advisors), every lifecycle
+	 * frame — background spawn, stdin, await, force-background — is refused.
+	 */
+	toolSession?: ToolSession;
 	getJudge?: (purpose: string, settings?: Settings) => Judge | undefined;
 	emitEvent?: (event: AgentEvent) => void;
 	/**
@@ -168,6 +251,320 @@ interface CursorExecBridgeOptions {
 	 * which is indistinguishable from a server that advertises nothing.
 	 */
 	mcpResources?: CursorMcpResourceAdapter;
+	/**
+	 * True only for sessions that can prompt. Print and RPC leave this unset so
+	 * ask / plan / mode frames keep the provider's rejection.
+	 */
+	canPromptUser?: boolean;
+	/** Installed by interactive mode after the session exists. */
+	getCursorInteractive?: () => CursorInteractiveHost | undefined;
+	/**
+	 * Where Cursor's agent-store conflict journal and its replay cursor live.
+	 * Defaults to the reference client's fixed FUSE paths
+	 * ({@link AGENT_STORE_JOURNAL}); only tests point it elsewhere.
+	 */
+	agentStoreJournal?: AgentStoreJournalPaths;
+}
+
+/** Hits a conversation search returns when the frame sets no `limit`. */
+const CONVERSATION_SEARCH_DEFAULT_LIMIT = 20;
+/** Longest snippet a conversation search hit carries. */
+const CONVERSATION_SNIPPET_CHARS = 200;
+
+/**
+ * The wire answer for one raw URL read: the HTTP exchange as the read tool
+ * recorded it, or an error when no HTTP response arrived.
+ */
+function fetchResponseFromRead(url: string, toolResult: ToolResultMessage): CursorFetchResponse {
+	const text = toolResultText(toolResult);
+	const details = toolResult.details as ReadUrlToolDetails | undefined;
+	if (toolResult.isError || details?.kind !== "url") return { url, error: text || "Fetch failed" };
+	if (details.status === undefined) return { url, error: details.notes.join("; ") || "Fetch failed" };
+	// A raw read is the body alone unless the response failed or came back empty: then the status
+	// header precedes it, as in a rendered read.
+	const headed =
+		!details.raw ||
+		isFailedReadUrlMethod(details.method) ||
+		(text.startsWith("URL: ") && text.endsWith(URL_READ_BODY_SEPARATOR));
+	const bodyStart = headed ? text.indexOf(URL_READ_BODY_SEPARATOR) : -1;
+	return {
+		url,
+		content: bodyStart === -1 ? text : text.slice(bodyStart + URL_READ_BODY_SEPARATOR.length),
+		statusCode: details.status,
+		contentType: details.contentType,
+	};
+}
+
+function toConversationSearchHit(session: SessionInfo): CursorConversationSearchHit {
+	const firstMessage =
+		session.firstMessage === "(no messages)" ? "" : session.firstMessage.replace(/\s+/g, " ").trim();
+	const snippet =
+		firstMessage.length > CONVERSATION_SNIPPET_CHARS
+			? `${firstMessage.slice(0, CONVERSATION_SNIPPET_CHARS)}…`
+			: firstMessage || undefined;
+	return {
+		conversationId: session.id,
+		title: session.title?.trim() || snippet || session.id,
+		updatedAtMs: session.modified.getTime(),
+		snippet,
+	};
+}
+
+interface AgentStoreJournalPaths {
+	/** Append-only JSONL of conflict events. */
+	eventsPath: string;
+	/** The persisted replay position. */
+	cursorPath: string;
+}
+
+/**
+ * Cursor's agent-store conflict journal: its agent-store FUSE runtime appends
+ * one JSON event per line, and the reference client (`local-exec` drainer,
+ * constants `agent-store-fuse.js`) replays it for `agent_store_conflict_args`,
+ * keeping its read position beside it. A host without that store has no
+ * journal file, which the reference answers — and so does this — as no events
+ * at the unchanged cursor.
+ */
+const AGENT_STORE_JOURNAL: AgentStoreJournalPaths = {
+	eventsPath: "/run/agent-store-fuse/events.jsonl",
+	cursorPath: "/run/agent-store-fuse/notice-cursor.json",
+};
+
+/** Event kinds the reference replays; other lines are not conflict events. */
+const AGENT_STORE_EVENT_KINDS: Record<string, true> = {
+	write_conflict: true,
+	create_conflict: true,
+	truncate_conflict_failed: true,
+	conflict_fallback_failed: true,
+	quota_exceeded: true,
+	gap: true,
+};
+
+/** Absolute paths are only reported inside the agent store's mount root. */
+const AGENT_STORE_ROOT = "/cursor/stores";
+
+const EMPTY_AGENT_STORE_CURSOR: CursorAgentStoreCursor = { journalEpoch: "", seq: 0, lastEventId: "" };
+
+function stripControlChars(value: string): string {
+	let out = "";
+	for (const char of value) {
+		const code = char.codePointAt(0) ?? 0;
+		if (code >= 32 && code !== 127) out += char;
+	}
+	return out;
+}
+
+/** A store-relative path, or `undefined` when it is absolute or escapes the store. */
+function agentStoreRelPath(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const cleaned = stripControlChars(value);
+	if (!cleaned || cleaned.startsWith("/")) return undefined;
+	const normalized = path.posix.normalize(cleaned);
+	if (normalized === "." || normalized.split("/").includes("..")) return undefined;
+	return normalized;
+}
+
+/** An absolute path under {@link AGENT_STORE_ROOT}, or `undefined`. */
+function agentStoreAbsPath(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const cleaned = stripControlChars(value);
+	if (!cleaned) return undefined;
+	const normalized = path.posix.normalize(cleaned);
+	return normalized === AGENT_STORE_ROOT || normalized.startsWith(`${AGENT_STORE_ROOT}/`) ? normalized : undefined;
+}
+
+function journalString(value: unknown): string | undefined {
+	return typeof value === "string" ? value : undefined;
+}
+
+/** Wire counters are unsigned 64-bit; a journal number outside that is malformed. */
+function journalCount(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/** One journal line as an event; `undefined` for anything malformed or of another kind. */
+function parseAgentStoreEvent(line: string): CursorAgentStoreConflictEvent | undefined {
+	let raw: unknown;
+	try {
+		raw = JSON.parse(line);
+	} catch {
+		return undefined;
+	}
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+	const record = raw as Record<string, unknown>;
+	const eventId = journalString(record.event_id);
+	const journalEpoch = journalString(record.journal_epoch);
+	const kind = journalString(record.kind);
+	const seq = journalCount(record.seq);
+	const tsMs = journalCount(record.ts_ms);
+	const v = journalCount(record.v);
+	if (
+		eventId === undefined ||
+		journalEpoch === undefined ||
+		kind === undefined ||
+		!Object.hasOwn(AGENT_STORE_EVENT_KINDS, kind) ||
+		seq === undefined ||
+		tsMs === undefined ||
+		v === undefined
+	) {
+		return undefined;
+	}
+	return {
+		v,
+		eventId,
+		journalEpoch,
+		seq,
+		tsMs,
+		kind,
+		storeId: journalString(record.store_id),
+		originalRelPath: agentStoreRelPath(record.original_rel_path),
+		conflictRelPath: agentStoreRelPath(record.conflict_rel_path),
+		originalAbsPath: agentStoreAbsPath(record.original_abs_path),
+		conflictAbsPath: agentStoreAbsPath(record.conflict_abs_path),
+		preservedBytes: journalCount(record.preserved_bytes),
+		scopeKind: journalString(record.scope_kind),
+		limitBytes: journalCount(record.limit_bytes),
+		usageBytes: journalCount(record.usage_bytes),
+	};
+}
+
+/**
+ * The events after `cursor`, as the reference slices them. The cursor matches
+ * the newest event carrying its id, or of its epoch at or below its sequence;
+ * everything after that is new. An empty epoch replays the whole journal. A
+ * cursor matching nothing in a non-empty journal means events were lost — as
+ * does a recorded `gap` event — and `gap` events themselves are not replayed.
+ */
+function sliceAgentStoreJournal(
+	events: readonly CursorAgentStoreConflictEvent[],
+	cursor: CursorAgentStoreCursor,
+): CursorAgentStoreConflictResponse {
+	const positioned = cursor.journalEpoch.length > 0;
+	let matched = -1;
+	if (positioned) {
+		for (let index = events.length - 1; index >= 0; index--) {
+			const event = events[index]!;
+			if (
+				event.eventId === cursor.lastEventId ||
+				(event.journalEpoch === cursor.journalEpoch && event.seq <= cursor.seq)
+			) {
+				matched = index;
+				break;
+			}
+		}
+	}
+	const pending = positioned ? events.slice(matched + 1) : events;
+	const gap = pending.some(event => event.kind === "gap") || (positioned && matched === -1 && events.length > 0);
+	const seen = new Set<string>();
+	const replayed: CursorAgentStoreConflictEvent[] = [];
+	for (const event of pending) {
+		if (event.kind === "gap" || seen.has(event.eventId)) continue;
+		seen.add(event.eventId);
+		replayed.push(event);
+	}
+	const last = pending.at(-1);
+	return {
+		events: replayed,
+		nextCursor: last ? { journalEpoch: last.journalEpoch, seq: last.seq, lastEventId: last.eventId } : cursor,
+		gap,
+	};
+}
+
+async function readAgentStoreCursor(cursorPath: string): Promise<CursorAgentStoreCursor> {
+	let raw: unknown;
+	try {
+		raw = JSON.parse(await fs.promises.readFile(cursorPath, "utf8"));
+	} catch (error) {
+		// No cursor yet, or an unreadable one: replay from the start, as the reference does.
+		if (isEnoent(error) || error instanceof SyntaxError) return EMPTY_AGENT_STORE_CURSOR;
+		throw error;
+	}
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return EMPTY_AGENT_STORE_CURSOR;
+	const record = raw as Record<string, unknown>;
+	return {
+		// The reference reads either spelling and writes snake_case.
+		journalEpoch: journalString(record.journal_epoch) ?? journalString(record.journalEpoch) ?? "",
+		seq: journalCount(record.seq) ?? 0,
+		lastEventId: journalString(record.last_event_id) ?? journalString(record.lastEventId) ?? "",
+	};
+}
+
+async function writeAgentStoreCursor(cursorPath: string, cursor: CursorAgentStoreCursor): Promise<void> {
+	await fs.promises.mkdir(path.dirname(cursorPath), { recursive: true });
+	const tempPath = `${cursorPath}.${process.pid}.tmp`;
+	const payload = JSON.stringify({
+		journal_epoch: cursor.journalEpoch,
+		seq: cursor.seq,
+		last_event_id: cursor.lastEventId,
+	});
+	await fs.promises.writeFile(tempPath, payload, { mode: 0o600 });
+	await replaceFileAtomically(tempPath, cursorPath);
+}
+
+/**
+ * Per-bridge quota-notice state, as the reference drainer keeps it: whether
+ * the session wants `quota_exceeded` notices (sticky; last value a frame
+ * sent, initially off), and the quota events an implicit-cursor drain passed
+ * while it was off, by event id, held for replay once it turns on.
+ */
+interface AgentStoreQuotaNotices {
+	include: boolean;
+	readonly deferred: Map<string, CursorAgentStoreConflictEvent>;
+}
+
+/**
+ * One drain: events after the given cursor (or the persisted one), persisting
+ * the new position when `advance` is set and it moved. No journal file means
+ * no agent store on this host, answered as no events at the unchanged cursor.
+ *
+ * Every event in the slice is returned, quota ones included, as the reference
+ * does; `include_quota_notices` decides only the hold-back. An implicit-cursor
+ * advancing drain (the session's own position) with notices off remembers the
+ * quota events it passes; with notices on, held events not already in the
+ * slice lead it, and an implicit advancing drain then forgets them.
+ */
+async function drainAgentStoreJournal(
+	journal: AgentStoreJournalPaths,
+	quota: AgentStoreQuotaNotices,
+	{ cursor: requested, advance, includeQuotaNotices }: CursorAgentStoreConflictRequest,
+): Promise<CursorAgentStoreConflictResponse> {
+	if (includeQuotaNotices !== undefined) quota.include = includeQuotaNotices;
+	const implicit = advance && requested === undefined;
+	const cursor = requested ?? (await readAgentStoreCursor(journal.cursorPath));
+	let text: string;
+	try {
+		text = await fs.promises.readFile(journal.eventsPath, "utf8");
+	} catch (error) {
+		if (isEnoent(error)) return { events: [], nextCursor: cursor, gap: false };
+		throw error;
+	}
+	const events: CursorAgentStoreConflictEvent[] = [];
+	for (const line of text.split("\n")) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		const event = parseAgentStoreEvent(trimmed);
+		if (event) events.push(event);
+	}
+	const drained = sliceAgentStoreJournal(events, cursor);
+	if (implicit && !quota.include) {
+		for (const event of drained.events) {
+			if (event.kind === "quota_exceeded") quota.deferred.set(event.eventId, event);
+		}
+	}
+	let flushDeferred = false;
+	if (quota.include && quota.deferred.size > 0) {
+		const sliced = new Set(drained.events.map(event => event.eventId));
+		const held = [...quota.deferred.values()].filter(event => !sliced.has(event.eventId));
+		flushDeferred = implicit;
+		if (held.length > 0) drained.events = [...held, ...drained.events];
+	}
+	const moved =
+		drained.nextCursor.journalEpoch !== cursor.journalEpoch ||
+		drained.nextCursor.seq !== cursor.seq ||
+		drained.nextCursor.lastEventId !== cursor.lastEventId;
+	if (advance && moved) await writeAgentStoreCursor(journal.cursorPath, drained.nextCursor);
+	if (flushDeferred) quota.deferred.clear();
+	return drained;
 }
 
 /**
@@ -302,6 +699,28 @@ function buildToolErrorResult(message: string): AgentToolResult<unknown> {
 }
 
 /**
+ * Hand `steeringSignal` to the tool the way the agent loop does. Tools that
+ * background on steering (bash's foreground wait) read it from here.
+ */
+function attachSteeringSignal(
+	context: AgentToolContext | undefined,
+	toolCallId: string,
+	toolName: string,
+	steeringSignal: AbortSignal,
+): void {
+	if (!context) return;
+	context.toolCall = {
+		...(context.toolCall ?? {
+			batchId: toolCallId,
+			index: 0,
+			total: 1,
+			toolCalls: [{ id: toolCallId, name: toolName }],
+		}),
+		steeringSignal,
+	};
+}
+
+/**
  * Validate `toolArgs` and run `tool` under the bridge context. A thrown error becomes an error result, and a result
  * flagged `isError` counts as one.
  */
@@ -358,6 +777,7 @@ async function executeTool(
 	toolCallId: string,
 	args: Record<string, unknown>,
 	overrideTool?: CursorBridgeTool,
+	execution?: CursorMcpExecution,
 ): Promise<ToolResultMessage> {
 	const tool = overrideTool ?? options.getExecutableTool?.(toolName) ?? options.tools.get(toolName);
 	if (!tool) {
@@ -370,25 +790,83 @@ async function executeTool(
 
 	options.emitEvent?.({ type: "tool_execution_start", toolCallId, toolName, args: toolArgs });
 
-	const onUpdate: AgentToolUpdateCallback<unknown> | undefined = options.emitEvent
-		? partialResult => {
-				const sanitizedResult: AgentToolResult<unknown> = {
-					content: sanitizedContent(partialResult.content),
-					details: partialResult.details,
-				};
-				options.emitEvent?.({
-					type: "tool_execution_update",
-					toolCallId,
-					toolName,
-					args: toolArgs,
-					partialResult: sanitizedResult,
-				});
-			}
-		: undefined;
+	let result: AgentToolResult<unknown>;
+	let isError = false;
+
+	const onUpdate: AgentToolUpdateCallback<unknown> | undefined =
+		options.emitEvent || execution?.onUpdate
+			? partialResult => {
+					execution?.onUpdate?.(partialResult);
+					if (!options.emitEvent) return;
+					const sanitizedResult: AgentToolResult<unknown> = {
+						content: sanitizedContent(partialResult.content),
+						details: partialResult.details,
+					};
+					options.emitEvent({
+						type: "tool_execution_update",
+						toolCallId,
+						toolName,
+						args: toolArgs,
+						partialResult: sanitizedResult,
+					});
+				}
+			: undefined;
 
 	const bridgeContext = createBridgeToolContext(options, toolCallId, toolName, tool.name);
-	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
-	const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
+	const externalSignal = execution?.signal;
+	const steeringSignal = execution?.steeringSignal;
+	let signal = externalSignal;
+	let onExternalAbort: (() => void) | undefined;
+	let onSteeringAbort: (() => void) | undefined;
+	try {
+		const validatedArgs = validateAgentToolArguments(tool, {
+			type: "toolCall",
+			id: toolCallId,
+			name: toolName,
+			arguments: toolArgs,
+		});
+		if (steeringSignal) {
+			let interruptible = tool.interruptible === true;
+			if (typeof tool.interruptible === "function") {
+				try {
+					interruptible = tool.interruptible(validatedArgs);
+				} catch {
+					// Match the agent loop: a failed policy must not interrupt side effects.
+					interruptible = false;
+				}
+			}
+			attachSteeringSignal(bridgeContext.context, toolCallId, toolName, steeringSignal);
+			if (interruptible) {
+				const controller = new AbortController();
+				signal = controller.signal;
+				if (externalSignal) {
+					onExternalAbort = () => controller.abort(externalSignal.reason);
+					if (externalSignal.aborted) onExternalAbort();
+					else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+				}
+				onSteeringAbort = () => controller.abort(TOOL_INTERRUPT_ABORT_REASON);
+				if (steeringSignal.aborted) onSteeringAbort();
+				else steeringSignal.addEventListener("abort", onSteeringAbort, { once: true });
+			}
+		}
+		// Cancellation must not launch a fresh side effect, even if it ignores its signal.
+		externalSignal?.throwIfAborted();
+		result = await tool.execute(
+			toolCallId,
+			validatedArgs,
+			signal,
+			onUpdate,
+			execution?.forceForeground ? foregroundTaskContext(bridgeContext.context) : bridgeContext.context,
+		);
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		result = buildToolErrorResult(message);
+		isError = true;
+	} finally {
+		if (onExternalAbort) externalSignal?.removeEventListener("abort", onExternalAbort);
+		if (onSteeringAbort) steeringSignal?.removeEventListener("abort", onSteeringAbort);
+	}
+	isError ||= result.isError === true;
 
 	const sanitizedFinalResult: AgentToolResult<unknown> = {
 		content: sanitizedContent(result.content),
@@ -729,7 +1207,88 @@ function buildTodoSyncResult(
 }
 
 export class CursorExecHandlers implements ICursorExecHandlers {
-	constructor(private options: CursorExecBridgeOptions) {}
+	readonly subagent: NonNullable<ICursorExecHandlers["subagent"]>;
+	askQuestion?: ICursorExecHandlers["askQuestion"];
+	switchMode?: ICursorExecHandlers["switchMode"];
+	createPlan?: ICursorExecHandlers["createPlan"];
+	subagentAwait?: ICursorExecHandlers["subagentAwait"];
+	forceBackgroundSubagent?: ICursorExecHandlers["forceBackgroundSubagent"];
+	backgroundShellSpawn?: ICursorExecHandlers["backgroundShellSpawn"];
+	writeShellStdin?: ICursorExecHandlers["writeShellStdin"];
+	forceBackgroundShell?: ICursorExecHandlers["forceBackgroundShell"];
+	backgroundedShell?: ICursorExecHandlers["backgroundedShell"];
+	/** Running foreground shell calls force-background can target, by tool call id. */
+	readonly #foregroundShells = new Map<string, { steer: AbortController; settled: Promise<ToolResultMessage> }>();
+	/** Shells this session spawned or backgrounded, by Cursor's numeric shell id. */
+	readonly #shells = new Map<number, CursorShellEntry>();
+	#nextShellId = 1;
+	/** Running foreground subagents force-background can target, by tool call id. */
+	readonly #foregroundSubagents = new Map<string, { jobId: string; forced: boolean; background: () => void }>();
+	/** Subagents moved to the background, by the job id their await addresses. */
+	readonly #backgroundSubagents = new Map<string, Promise<CursorSubagentFinal>>();
+	#fallbackTerminalsFolder: string | undefined;
+	/** Whether the temp fallback folder was created and its removal registered. */
+	#fallbackTerminalsCreated = false;
+	/** Tail of the serialized agent-store journal drains. */
+	#agentStoreDrain: Promise<void> = Promise.resolve();
+	/** Quota-notice preference and held quota events, across this bridge's drains. */
+	readonly #agentStoreQuota: AgentStoreQuotaNotices = { include: false, deferred: new Map() };
+
+	constructor(private options: CursorExecBridgeOptions) {
+		this.subagent = request => this.#runSubagent(request);
+		if (options.canPromptUser) {
+			this.askQuestion = request => this.#askQuestion(request);
+			this.switchMode = request => this.#switchMode(request);
+			this.createPlan = request => this.#createPlan(request);
+		}
+		// Lifecycle frames act on session-owned jobs and services; a bridge
+		// without its session (advisors) keeps the provider's refusals.
+		if (options.toolSession) {
+			this.subagentAwait = request => this.#awaitSubagent(request);
+			this.forceBackgroundSubagent = async toolCallId => this.#forceBackgroundSubagent(toolCallId);
+			this.backgroundShellSpawn = request => this.#spawnBackgroundShell(request);
+			this.writeShellStdin = request => this.#writeShellStdin(request);
+			this.forceBackgroundShell = toolCallId => this.#forceBackgroundShell(toolCallId);
+			this.backgroundedShell = toolCallId => this.#backgroundedShell(toolCallId);
+		}
+	}
+
+	/**
+	 * Where background shells' `<shellId>.txt` output files live: the
+	 * session's artifacts folder, else a per-bridge temp folder. Unset without
+	 * a session, which spawns no background shells.
+	 */
+	get terminalsFolder(): string | undefined {
+		const session = this.options.toolSession;
+		if (!session) return undefined;
+		const artifactsDir = session.getArtifactsDir?.();
+		if (artifactsDir) return path.join(artifactsDir, "cursor-terminals");
+		this.#fallbackTerminalsFolder ??= path.join(os.tmpdir(), `omp-cursor-terminals-${randomUUID()}`);
+		return this.#fallbackTerminalsFolder;
+	}
+
+	/**
+	 * Create {@link terminalsFolder} and move {@link #nextShellId} past every
+	 * `<id>.txt` already in it — a resumed session's folder holds an earlier
+	 * process's shells, whose files must never be taken over by a new shell.
+	 * The temp fallback is removed when the session is disposed.
+	 */
+	async #prepareTerminalsFolder(): Promise<string> {
+		const folder = this.terminalsFolder;
+		if (!folder) throw new Error("Background shells are not available in this session");
+		await fs.promises.mkdir(folder, { recursive: true });
+		if (folder === this.#fallbackTerminalsFolder && !this.#fallbackTerminalsCreated) {
+			this.#fallbackTerminalsCreated = true;
+			this.options.toolSession?.registerDisposeCallback?.(() => {
+				void fs.promises.rm(folder, { recursive: true, force: true }).catch(() => undefined);
+			});
+		}
+		for (const entry of await fs.promises.readdir(folder)) {
+			const match = /^(\d+)\.txt$/.exec(entry);
+			if (match) this.#nextShellId = Math.max(this.#nextShellId, Number(match[1]) + 1);
+		}
+		return folder;
+	}
 
 	/**
 	 * Modern Cursor builds paginate the legacy `read` frame with
@@ -819,12 +1378,20 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	async shell(args: Parameters<NonNullable<ICursorExecHandlers["shell"]>>[0]) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const timeoutSeconds = shellDeadlineSeconds(args);
-		const toolResultMessage = await executeTool(this.options, "bash", toolCallId, {
-			command: args.command,
-			cwd: args.workingDirectory || undefined,
-			timeout: timeoutSeconds,
-		});
-		return toolResultMessage;
+		return await this.#runForegroundShell(toolCallId, steeringSignal =>
+			executeTool(
+				this.options,
+				"bash",
+				toolCallId,
+				{
+					command: args.command,
+					cwd: args.workingDirectory || undefined,
+					timeout: timeoutSeconds,
+				},
+				undefined,
+				{ steeringSignal },
+			),
+		);
 	}
 
 	async shellStream(
@@ -832,6 +1399,17 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		callbacks: CursorShellStreamCallbacks,
 	) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
+		return await this.#runForegroundShell(toolCallId, steeringSignal =>
+			this.#streamShell(toolCallId, args, callbacks, steeringSignal),
+		);
+	}
+
+	async #streamShell(
+		toolCallId: string,
+		args: Parameters<NonNullable<ICursorExecHandlers["shellStream"]>>[0],
+		callbacks: CursorShellStreamCallbacks,
+		steeringSignal: AbortSignal | undefined,
+	): Promise<ToolResultMessage> {
 		const toolName = "bash";
 		const tool = this.options.tools.get(toolName);
 		if (!tool) {
@@ -887,6 +1465,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		};
 
 		const bridgeContext = createBridgeToolContext(this.options, toolCallId, toolName, tool.name);
+		if (steeringSignal) attachSteeringSignal(bridgeContext.context, toolCallId, toolName, steeringSignal);
 		const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 		const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
@@ -917,6 +1496,199 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			isError,
 		});
 		return bridgeContext.attach(createToolResultMessage(toolCallId, toolName, result, isError));
+	}
+
+	/**
+	 * Run one foreground shell call where {@link forceBackgroundShell} can
+	 * reach it. Bash's foreground wait already backgrounds on its steering
+	 * signal; firing it is the force. Only a session whose bash runs foreground
+	 * calls as jobs (a job manager with room, auto-background on) exposes the
+	 * call to force at all. A call that returns as a running job — forced, or
+	 * by bash's own wait limit — is adopted under a numeric shell id once its
+	 * terminal file exists.
+	 */
+	async #runForegroundShell(
+		toolCallId: string,
+		run: (steeringSignal: AbortSignal | undefined) => Promise<ToolResultMessage>,
+	): Promise<ToolResultMessage> {
+		const session = this.options.toolSession;
+		if (!session) return await run(undefined);
+		const manager = session.asyncJobManager;
+		const steer = manager && !manager.atCapacity ? new AbortController() : undefined;
+		const settled = run(steer?.signal).then(async message => {
+			const job = (message.details as { async?: { state?: string; jobId?: string } } | undefined)?.async;
+			if (!message.isError && job?.state === "running" && job.jobId) {
+				await this.#adoptBackgroundedJob(toolCallId, job.jobId, steer?.signal.aborted ? "user" : "timeout");
+			}
+			return message;
+		});
+		if (!steer) return await settled;
+		this.#foregroundShells.set(toolCallId, { steer, settled });
+		try {
+			return await settled;
+		} finally {
+			this.#foregroundShells.delete(toolCallId);
+		}
+	}
+
+	/**
+	 * Give a foreground call bash moved into job `jobId` its shell id and
+	 * terminal file. Jobs keep no log file, so `<shellId>.txt` mirrors the
+	 * job's live output tail while it runs and its final output once it
+	 * settles. Not adopted when that file cannot be written: the call then
+	 * answers as the plain result it is (naming `proc://<jobId>`), never as a
+	 * shell whose promised output file does not exist.
+	 */
+	async #adoptBackgroundedJob(toolCallId: string, jobId: string, reason: "user" | "timeout"): Promise<void> {
+		const job = this.options.toolSession?.asyncJobManager?.getJob(jobId);
+		if (!job) return;
+		// Final text once settled, else the live tail bash reports per chunk.
+		const currentOutput = (): string => {
+			const live = job.latestDetails?.output;
+			return job.resultText ?? job.errorText ?? (typeof live === "string" ? live : "");
+		};
+		let written = currentOutput();
+		let target: { shellId: number; file: string };
+		try {
+			const folder = await this.#prepareTerminalsFolder();
+			const id = this.#nextShellId++;
+			target = { shellId: id, file: path.join(folder, `${id}.txt`) };
+			await Bun.write(target.file, written);
+		} catch (error) {
+			logger.warn("Cursor backgrounded shell output file failed", { toolCallId, jobId, error: String(error) });
+			return;
+		}
+		const { shellId, file } = target;
+		// Writes are chained so the final output always lands last.
+		let writes = Promise.resolve();
+		const refresh = (): void => {
+			const next = currentOutput();
+			if (next === written) return;
+			written = next;
+			writes = writes.then(() =>
+				Bun.write(file, next).then(
+					() => undefined,
+					error => logger.warn("Cursor shell output refresh failed", { shellId, error: String(error) }),
+				),
+			);
+		};
+		const timer = setInterval(refresh, JOB_TERMINAL_REFRESH_MS);
+		timer.unref?.();
+		void job.promise.finally(() => {
+			clearInterval(timer);
+			refresh();
+		});
+		this.#shells.set(shellId, { kind: "job", toolCallId, shell: { shellId, output: written, reason } });
+	}
+
+	#backgroundedShell(toolCallId: string): CursorBackgroundedShell | undefined {
+		for (const entry of this.#shells.values()) {
+			if (entry.kind === "job" && entry.toolCallId === toolCallId) return entry.shell;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Force a running foreground shell into the background. `null` at once
+	 * when the call is unknown or not backgroundable (no job manager, cap
+	 * reached at its start, auto-background off), and after a short grace when
+	 * bash did not answer the steer with a background job — a command that
+	 * cannot move keeps running in the foreground instead of this waiting for
+	 * it to finish.
+	 */
+	async #forceBackgroundShell(toolCallId: string): Promise<CursorBackgroundedShell | null> {
+		const running = this.#foregroundShells.get(toolCallId);
+		if (!running) return null;
+		running.steer.abort();
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			const returned = await Promise.race([
+				running.settled.then(() => true),
+				new Promise<false>(resolve => {
+					timer = setTimeout(() => resolve(false), FORCE_BACKGROUND_SHELL_GRACE_MS);
+				}),
+			]);
+			// Returned but not adopted: it finished before bash could background it.
+			return returned ? (this.#backgroundedShell(toolCallId) ?? null) : null;
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	/**
+	 * Start the command as a supervised service through the session's own
+	 * `bash` tool, so approval and the service owner match any other launch.
+	 * Its log is linked as `<terminalsFolder>/<shellId>.txt`, where the server
+	 * sends the model to read background output. A shell whose output file
+	 * cannot be linked is stopped and reported as a failed spawn.
+	 */
+	async #spawnBackgroundShell(
+		request: CursorBackgroundShellSpawnRequest,
+	): Promise<CursorBackgroundShellSpawnResponse> {
+		const session = this.options.toolSession;
+		if (!session) return { error: "Background shells are not available in this session" };
+		let folder: string;
+		try {
+			folder = await this.#prepareTerminalsFolder();
+		} catch (error) {
+			return { error: `Background shell output folder unavailable: ${String(error)}` };
+		}
+		const shellId = this.#nextShellId++;
+		// Services share one project broker and a start replaces a same-named
+		// service, so the name must not collide with another session's shell.
+		const name = `cursor-${shellId}-${randomUUID().slice(0, 8)}`;
+		const message = await executeTool(this.options, "bash", request.toolCallId, {
+			command: request.command,
+			cwd: request.workingDirectory || undefined,
+			name,
+		});
+		const service = (message.details as { service?: { name?: string; pid?: number } } | undefined)?.service;
+		if (message.isError || service?.name !== name) {
+			return { error: toolResultText(message) || "Background shell did not start" };
+		}
+		try {
+			const logPath = await serviceLogPath(session, name);
+			if (!logPath) throw new Error(`service ${name} is not known to the daemon`);
+			await fs.promises.symlink(logPath, path.join(folder, `${shellId}.txt`));
+		} catch (error) {
+			await stopService(session, name).catch(stopError =>
+				logger.warn("Cursor background shell stop failed", { shellId, name, error: String(stopError) }),
+			);
+			return { error: `Background shell output file could not be created: ${String(error)}` };
+		}
+		this.#shells.set(shellId, { kind: "service", name });
+		return { shellId, pid: service.pid };
+	}
+
+	/**
+	 * Send `chars` exactly — no Enter appended — through `write
+	 * proc://<service>/raw`, the session's own stdin route, so it passes the
+	 * same approval as any other process input. A shell backgrounded from a
+	 * foreground call is a bash job whose pipes were never exposed, so it has
+	 * no stdin to write.
+	 */
+	async #writeShellStdin(request: { shellId: number; chars: string }): Promise<CursorWriteShellStdinResponse> {
+		const session = this.options.toolSession;
+		const shell = this.#shells.get(request.shellId);
+		if (!session || !shell) return { error: `Unknown shell ${request.shellId}` };
+		if (shell.kind === "job") {
+			return {
+				error: `Shell ${request.shellId} was backgrounded from a foreground command and has no stdin`,
+			};
+		}
+		const logPath = await serviceLogPath(session, shell.name);
+		const lengthBefore = logPath
+			? await fs.promises.stat(logPath).then(
+					stat => stat.size,
+					() => 0,
+				)
+			: 0;
+		const message = await executeTool(this.options, "write", randomUUID(), {
+			path: `proc://${shell.name}/raw`,
+			content: request.chars,
+		});
+		if (message.isError) return { error: toolResultText(message) || `Could not write to shell ${request.shellId}` };
+		return { shellId: request.shellId, terminalFileLengthBeforeInputWritten: lengthBefore };
 	}
 
 	async diagnostics(args: Parameters<NonNullable<ICursorExecHandlers["diagnostics"]>>[0]) {
@@ -1253,7 +2025,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		return result;
 	}
 
-	async mcp(call: CursorMcpCall) {
+	async mcp(call: CursorMcpCall, execution?: CursorMcpExecution) {
 		const toolName = call.toolName || call.name;
 		const toolCallId = decodeToolCallId(call.toolCallId);
 		const args = mcpCallArgs(call);
@@ -1264,7 +2036,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 				const message = formatMcpToolErrorMessage(toolName, availableTools);
 				return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(message), true);
 			}
-			return await executeTool(this.options, "edit", toolCallId, normalizeCursorReplaceArgs(args), tool);
+			return await executeTool(this.options, "edit", toolCallId, normalizeCursorReplaceArgs(args), tool, execution);
 		}
 		if (!tool) {
 			const availableTools = Array.from(this.options.tools.keys()).filter(name => name.startsWith("mcp__"));
@@ -1273,7 +2045,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			return createToolResultMessage(toolCallId, toolName, result, true);
 		}
 
-		const toolResultMessage = await executeTool(this.options, toolName, toolCallId, args);
+		const toolResultMessage = await executeTool(this.options, toolName, toolCallId, args, undefined, execution);
 		return toolResultMessage;
 	}
 
@@ -1303,27 +2075,16 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 */
 	async mcpApprovalPreflight(call: CursorMcpCall) {
 		const toolName = call.toolName || call.name;
-		const args = mcpCallArgs(call);
-		const { tool, preferReplace } = resolveMcpTool(this.options, toolName, args);
-		if (!tool) return false;
+		const resolved = this.#resolveCallApproval(toolName, mcpCallArgs(call));
+		if (resolved?.approval.policy !== "allow") return false;
+		const { tool, args, approval } = resolved;
 		const context = this.options.getToolContext?.();
-		const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
-		const normalizedArgs = preferReplace ? normalizeCursorReplaceArgs(args) : args;
-		const approval = resolveApproval(
-			tool,
-			normalizedArgs,
-			approvalMode,
-			userPolicies,
-			getApprovalGrants(context?.settings?.getAgentDir(), context?.sessionManager?.getSessionId()),
-			approvalRestrictions(context?.settings, this.options.getCwd?.() ?? this.options.cwd),
-		);
-		if (approval.policy !== "allow") return false;
 		const settings = context?.settings;
 		if (settings && cfgToolInterceptorEnabled.get(settings)) {
 			const aliases = [approval.policyKey, tool.customWireName].filter(
 				(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== tool.name,
 			);
-			const interception = await checkToolInterception(tool.name, normalizedArgs, {
+			const interception = await checkToolInterception(tool.name, args, {
 				availableTools: context?.toolNames ?? [],
 				toolAliases: aliases,
 				policy: "allow",
@@ -1336,4 +2097,412 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		}
 		return true;
 	}
+
+	/**
+	 * The approval policy a call to `toolName` would meet, resolved the way the
+	 * execution-time wrapper resolves it, with the tool and the arguments it
+	 * would run with. `undefined` when this session has no such tool to run.
+	 */
+	#resolveCallApproval(
+		toolName: string,
+		rawArgs: Record<string, unknown>,
+	): { tool: CursorBridgeTool; args: Record<string, unknown>; approval: ResolvedApproval } | undefined {
+		const { tool, preferReplace } = resolveMcpTool(this.options, toolName, rawArgs);
+		if (!tool) return undefined;
+		const context = this.options.getToolContext?.();
+		const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
+		const args = preferReplace ? normalizeCursorReplaceArgs(rawArgs) : rawArgs;
+		const approval = resolveApproval(
+			tool,
+			args,
+			approvalMode,
+			userPolicies,
+			getApprovalGrants(context?.settings?.getAgentDir(), context?.sessionManager?.getSessionId()),
+			approvalRestrictions(context?.settings, this.options.getCwd?.() ?? this.options.cwd),
+		);
+		return { tool, args, approval };
+	}
+
+	/**
+	 * Cursor's `fetch` frame, served by the session's `read` tool in raw URL
+	 * mode: the same approval, fetch-enabled setting and URL handling as a
+	 * model-issued read. Raw reads report the HTTP status and keep an error
+	 * page's body, so any status is a response; a read that got no HTTP response
+	 * at all (refused, disabled, network failure) is the frame's error.
+	 */
+	async fetch({ url, toolCallId }: CursorFetchRequest) {
+		const toolResult = await executeTool(this.options, "read", toolCallId, { path: cursorFetchReadPath(url) });
+		return { response: fetchResponseFromRead(url, toolResult), toolResult };
+	}
+
+	/**
+	 * Smart-mode classification against the approval policy the call itself
+	 * will meet, resolved like {@link mcpApprovalPreflight}. Only a definite
+	 * allow auto-runs: a prompt cannot be asked through this frame, so it blocks,
+	 * and an action naming no tool this session can run cannot be classified.
+	 */
+	async smartModeClassify({
+		action,
+		arguments: args = {},
+	}: CursorSmartModeClassifyRequest): Promise<CursorSmartModeClassifyResponse> {
+		const approval = this.#resolveCallApproval(action, args)?.approval;
+		if (!approval) return { error: `Cannot classify "${action}": this session has no such tool` };
+		switch (approval.policy) {
+			case "allow":
+				return { decision: "allow" };
+			case "deny":
+				return { decision: "block", reason: denyError(approval, action).message };
+			default:
+				return { decision: "block", reason: `Tool "${action}" requires user approval` };
+		}
+	}
+
+	/**
+	 * Canvas diagnostics through the session's `lsp` tool, the call the
+	 * `diagnostics` frame makes. Only a single-file request some server
+	 * answered carries diagnostics; anything else (no such file, no server,
+	 * every server failed, refused) reports the tool's own message as the error.
+	 */
+	async canvasDiagnostics({ path: canvasPath, toolCallId }: CursorCanvasDiagnosticsRequest) {
+		const toolResult = await executeTool(this.options, "lsp", toolCallId, {
+			action: "diagnostics",
+			file: canvasPath,
+		});
+		const details = toolResult.details as LspToolDetails | undefined;
+		const response: CursorCanvasDiagnosticsResponse =
+			!toolResult.isError && details?.diagnostics
+				? { diagnostics: details.diagnostics }
+				: { error: toolResultText(toolResult) || "Diagnostics unavailable" };
+		return { response, toolResult };
+	}
+
+	/**
+	 * Conversation search is live only for a session kept in a persistent
+	 * store (file or SQL); an in-memory session has no sibling conversations.
+	 */
+	get searchConversationsEnabled(): boolean {
+		return !!this.options.getToolContext?.()?.sessionManager?.getSessionDir();
+	}
+
+	/**
+	 * Cursor's conversation search, answered from this client's own sessions in
+	 * the current workspace: the resume picker's listing over the session's own
+	 * storage backend, ranked by its search. The live session is left out — it
+	 * is the conversation asking.
+	 */
+	async searchConversations({
+		query,
+		limit,
+	}: CursorConversationSearchRequest): Promise<CursorConversationSearchResponse> {
+		if (!query.trim()) return { error: "Conversation search requires a query" };
+		const sessionManager = this.options.getToolContext?.()?.sessionManager;
+		if (!sessionManager) return { error: "Conversation search requires a session" };
+		if (!sessionManager.getSessionDir()) return { error: "Conversation search requires a persistent session store" };
+		const currentFile = sessionManager.getSessionFile();
+		const sessions = await sessionManager.listProjectSessionsForPicker();
+		const search = new SessionSearch(
+			sessions.filter(session => session.path !== currentFile),
+			query,
+		);
+		// Cursor's search is a one-shot request: drain the cooperative fuzzy scan synchronously.
+		const scan = search.fuzzyMatches();
+		let step = scan.next();
+		while (!step.done) step = scan.next();
+		const matches = search.rank([], step.value);
+		const cap = limit !== undefined && limit > 0 ? Math.floor(limit) : CONVERSATION_SEARCH_DEFAULT_LIMIT;
+		return { hits: matches.slice(0, cap).map(toConversationSearchHit), truncated: matches.length > cap };
+	}
+
+	/**
+	 * Replay Cursor's agent-store conflict journal after a cursor, with the
+	 * reference client's semantics. Drains are serialized: each one may persist
+	 * the cursor the next one starts from.
+	 */
+	agentStoreConflicts(request: CursorAgentStoreConflictRequest): Promise<CursorAgentStoreConflictResponse> {
+		const drain = this.#agentStoreDrain.then(() =>
+			drainAgentStoreJournal(this.options.agentStoreJournal ?? AGENT_STORE_JOURNAL, this.#agentStoreQuota, request),
+		);
+		this.#agentStoreDrain = drain.then(
+			() => undefined,
+			() => undefined,
+		);
+		return drain;
+	}
+
+	async #runSubagent(request: CursorSubagentRequest): Promise<CursorSubagentResponse> {
+		if (request.readonly) {
+			const name = request.subagentType.trim();
+			if (!name) return { error: "A read-only subagent requires a read-only agent type" };
+			try {
+				const cwd = this.options.getCwd?.() ?? this.options.cwd;
+				const { agents } = await discoverAgents(cwd);
+				const agent = agents.find(item => item.name === name);
+				if (!agent || !isReadOnlyAgent(agent)) return { error: `Subagent "${name}" is not read-only` };
+			} catch (error) {
+				return { error: error instanceof Error ? error.message : "Could not resolve subagent" };
+			}
+		}
+		const toolCallId = request.toolCallId || randomUUID();
+		const args = {
+			agent: request.subagentType.trim() || undefined,
+			task: request.prompt,
+			solutionSpace: "one requested task; solution approach is delegated",
+		};
+		const session = this.options.toolSession;
+		const manager = session?.asyncJobManager;
+		if (!manager || manager.atCapacity) {
+			// A background request is answered at once: it never waits on a run.
+			if (request.runInBackground) {
+				return {
+					error: manager
+						? "Background subagent limit reached; await or cancel a running one first"
+						: "Background subagents are not available in this session",
+				};
+			}
+			// With nowhere to go but the foreground, force-background finds nothing to move.
+			return subagentOutcome(
+				await executeTool(this.options, "task", toolCallId, args, undefined, { forceForeground: true }),
+			);
+		}
+		const outcome = Promise.withResolvers<CursorSubagentFinal>();
+		const backgrounded = Promise.withResolvers<void>();
+		let toolCallCount = 0;
+		// A foreground run is a foreground-backed job, as bash uses for its
+		// foreground wait: hidden and delivery-suppressed until force-background
+		// promotes it, released when the run finishes in the foreground. A
+		// requested background run is an ordinary job from the start. Either
+		// way the job owns cancellation and the eventual delivery.
+		const jobId = manager.register(
+			"task",
+			request.prompt.length > 120 ? `${request.prompt.slice(0, 117)}...` : request.prompt,
+			async ({ signal, reportProgress }) => {
+				// A cancelled job answers at once, even if the run is slow to honour it.
+				signal.addEventListener("abort", () => outcome.resolve({ error: "Subagent was cancelled" }), {
+					once: true,
+				});
+				let result: CursorSubagentFinal;
+				try {
+					result = subagentOutcome(
+						await executeTool(this.options, "task", toolCallId, args, undefined, {
+							signal,
+							forceForeground: true,
+							onUpdate: update => {
+								const count = (update.details as { progress?: { toolCount?: number }[] } | undefined)
+									?.progress?.[0]?.toolCount;
+								if (typeof count === "number") toolCallCount = count;
+								void reportProgress(
+									update.content.map(block => (block.type === "text" ? block.text : "")).join(""),
+									update.details as AsyncJobDetails | undefined,
+								);
+							},
+						}),
+					);
+				} catch (error) {
+					result = { error: error instanceof Error ? error.message : String(error) };
+				}
+				outcome.resolve(result);
+				if ("error" in result) throw new Error(result.error);
+				return result.finalMessage;
+			},
+			{ ownerId: session?.getAgentId?.() ?? undefined, foreground: !request.runInBackground },
+		);
+		if (request.runInBackground) {
+			this.#backgroundSubagents.set(jobId, outcome.promise);
+			return { agentId: jobId, toolCallCount: 0, backgrounded: true, reason: "agent" };
+		}
+		const running = { jobId, forced: false, background: () => backgrounded.resolve() };
+		this.#foregroundSubagents.set(toolCallId, running);
+		try {
+			await Promise.race([outcome.promise, backgrounded.promise]);
+		} finally {
+			this.#foregroundSubagents.delete(toolCallId);
+		}
+		if (!running.forced) {
+			manager.releaseForegroundJob(jobId);
+			return await outcome.promise;
+		}
+		this.#backgroundSubagents.set(jobId, outcome.promise);
+		return { agentId: jobId, toolCallCount, backgrounded: true, reason: "user" };
+	}
+
+	/**
+	 * Promote a running foreground subagent's job. Its pending `subagent` call
+	 * then answers as backgrounded, and the job delivers its result to this
+	 * session when it finishes, unless an await reports it first.
+	 */
+	#forceBackgroundSubagent(toolCallId: string): boolean {
+		const running = this.#foregroundSubagents.get(toolCallId);
+		const manager = this.options.toolSession?.asyncJobManager;
+		if (!running || !manager) return false;
+		running.forced = true;
+		manager.backgroundJob(running.jobId);
+		running.background();
+		return true;
+	}
+
+	async #awaitSubagent(request: { agentId: string; timeoutMs: number }): Promise<CursorSubagentAwaitResponse> {
+		const outcome = this.#backgroundSubagents.get(request.agentId);
+		const manager = this.options.toolSession?.asyncJobManager;
+		if (!outcome || !manager) return { status: "notFound" };
+		// Watching holds back the job's own delivery while this await may report
+		// the result instead; a result it reports is consumed, not delivered twice.
+		manager.watchJobs([request.agentId]);
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			const settled = await Promise.race([
+				outcome,
+				new Promise<undefined>(resolve => {
+					timer = setTimeout(() => resolve(undefined), request.timeoutMs);
+				}),
+			]);
+			if (!settled) return { status: "running" };
+			// The run answers just before its job row settles; consume the settled
+			// row. A cancelled row delivers nothing and may still be winding down.
+			const job = manager.getJob(request.agentId);
+			if (job && job.status !== "cancelled") await job.promise;
+			manager.consumeJobResults([request.agentId]);
+			if ("error" in settled) return { status: "error", error: settled.error };
+			return { status: "complete", finalMessage: settled.finalMessage, toolCallCount: settled.toolCallCount };
+		} finally {
+			clearTimeout(timer);
+			manager.unwatchJobs([request.agentId]);
+		}
+	}
+
+	async #askQuestion(
+		args: Parameters<NonNullable<ICursorExecHandlers["askQuestion"]>>[0],
+	): Promise<Awaited<ReturnType<NonNullable<ICursorExecHandlers["askQuestion"]>>>> {
+		const questions = args.questions ?? [];
+		if (questions.length === 0) return { rejected: "Interactive questions are not implemented by this client" };
+		const message = await executeTool(this.options, "ask", randomUUID(), { html: askQuestionsForm(questions) });
+		const text = toolResultText(message);
+		if (message.isError) {
+			return /cancel/i.test(text) ? { rejected: text || "Ask was cancelled" } : { error: text || "Ask failed" };
+		}
+		const formAnswers = (message.details as AskToolDetails | undefined)?.answers ?? [];
+		const data = formAnswers.length > 0 ? askFormData(text) : undefined;
+		if (!data) return { error: text || "Ask returned no answers" };
+		const answers = answersFromAsk(questions, data);
+		// Cursor answers carry option IDs only. Preserve an "Other" reply in the
+		// rejection channel instead of inventing an option ID for it.
+		if (!answers) {
+			const lines = formAnswers.map(answer => `${answer.question}: ${answer.answer}`);
+			return { rejected: `User answered in their own words:\n${lines.join("\n")}` };
+		}
+		return { answers };
+	}
+
+	async #switchMode(
+		request: Parameters<NonNullable<ICursorExecHandlers["switchMode"]>>[0],
+	): Promise<Awaited<ReturnType<NonNullable<ICursorExecHandlers["switchMode"]>>>> {
+		const host = this.options.getCursorInteractive?.();
+		if (!host) return { rejected: "Mode switches are not implemented by this client" };
+		const target = request.targetModeId === "plan" ? "plan" : "agent";
+		return host.switchMode(target);
+	}
+
+	async #createPlan(
+		args: Parameters<NonNullable<ICursorExecHandlers["createPlan"]>>[0],
+	): Promise<Awaited<ReturnType<NonNullable<ICursorExecHandlers["createPlan"]>>>> {
+		const host = this.options.getCursorInteractive?.();
+		if (!host) return { error: "Plan files are not implemented by this client" };
+		const plan: CursorInteractivePlan = {
+			name: args.name,
+			overview: args.overview,
+			plan: args.plan,
+			todos: (args.todos ?? []).map(todo => ({ content: todo.content, status: todo.status })),
+		};
+		return host.createPlan(plan);
+	}
+}
+
+function toolResultText(message: ToolResultMessage): string {
+	return message.content.map(block => (block.type === "text" ? block.text : "")).join("");
+}
+
+/** What one foreground `task` run means to Cursor: the child's final answer, or why there is none. */
+function subagentOutcome(message: ToolResultMessage): CursorSubagentFinal {
+	const text = toolResultText(message);
+	if (message.isError) return { error: text || "Subagent failed" };
+	const details = message.details as
+		| {
+				results?: {
+					id?: string;
+					output?: string;
+					error?: string;
+					exitCode?: number;
+					aborted?: boolean;
+					abortReason?: string;
+				}[];
+				progress?: { id?: string; status?: string; toolCount?: number }[];
+				async?: { state?: string };
+		  }
+		| undefined;
+	if (details?.async?.state === "running") return { error: "Subagent did not complete in the foreground" };
+	const first = details?.results?.[0];
+	if (!first?.id || typeof first.output !== "string")
+		return { error: text || "Subagent completed without an identified result" };
+	if (first.aborted) return { error: first.abortReason || "Subagent was aborted" };
+	if (first.error || first.exitCode !== 0) return { error: first.error || text || "Subagent failed" };
+	const progress = details?.progress?.find(item => item.id === first.id);
+	if (!progress || progress.status !== "completed" || typeof progress.toolCount !== "number") {
+		return { error: "Subagent result is missing completed progress" };
+	}
+	return {
+		agentId: first.id,
+		finalMessage: first.output,
+		toolCallCount: progress.toolCount,
+	};
+}
+
+type CursorAskQuestion = Parameters<NonNullable<ICursorExecHandlers["askQuestion"]>>[0]["questions"][number];
+
+/** Form field name of the question at `index`; Cursor IDs stay out of the markup. */
+function askFieldName(index: number): string {
+	return `q${index}`;
+}
+
+/** One radio group (checkbox group when several answers are allowed) per question, valued by option ID. */
+function askQuestionsForm(questions: readonly CursorAskQuestion[]): string {
+	const fieldsets = questions.map((question, index) => {
+		const type = question.allowMultiple ? "checkbox" : "radio";
+		const options = question.options.map(
+			option =>
+				`<label><input type="${type}" name="${askFieldName(index)}" value="${escapeXmlAttribute(option.id)}"> ${escapeXmlText(option.label)}</label>`,
+		);
+		return `<fieldset><legend>${escapeXmlText(question.prompt)}</legend>${options.join("")}</fieldset>`;
+	});
+	return `<form>${fieldsets.join("")}</form>`;
+}
+
+/** Submitted form data of an `ask` result: the JSON its text carries after the first line. */
+function askFormData(text: string): Record<string, unknown> | undefined {
+	const newline = text.indexOf("\n");
+	if (newline === -1) return undefined;
+	try {
+		const data: unknown = JSON.parse(text.slice(newline + 1));
+		return isRecord(data) ? data : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Option IDs chosen per question; undefined when a value is no option ID, which is the user's own "Other" text. */
+function answersFromAsk(
+	questions: readonly CursorAskQuestion[],
+	data: Record<string, unknown>,
+): { questionId: string; selectedOptionIds: string[] }[] | undefined {
+	const answers: { questionId: string; selectedOptionIds: string[] }[] = [];
+	for (const [index, question] of questions.entries()) {
+		const value = data[askFieldName(index)];
+		const selected: unknown[] = value === undefined ? [] : Array.isArray(value) ? value : [value];
+		const selectedOptionIds: string[] = [];
+		for (const raw of selected) {
+			const option = question.options.find(option => option.id === raw);
+			if (!option) return undefined;
+			selectedOptionIds.push(option.id);
+		}
+		answers.push({ questionId: question.id, selectedOptionIds });
+	}
+	return answers;
 }

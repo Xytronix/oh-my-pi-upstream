@@ -86,6 +86,32 @@ it.each([
 	});
 });
 
+it("does not send after cancellation while preparing current auth", async () => {
+	const controller = new AbortController();
+	const entered = Promise.withResolvers<void>();
+	const prepared = Promise.withResolvers<RequestInit>();
+	let sends = 0;
+	const request = runFetch(
+		async () => {
+			sends++;
+			return new Response("ok");
+		},
+		{
+			signal: controller.signal,
+			prepareInit: () => {
+				entered.resolve();
+				return prepared.promise;
+			},
+		},
+	);
+	await entered.promise;
+	controller.abort();
+	prepared.resolve({ headers: { Authorization: "Bearer current-token" } });
+
+	await expect(request).rejects.toThrow("Request was aborted");
+	expect(sends).toBe(0);
+});
+
 it("preserves the underlying network cause and flattens its direct message", async () => {
 	const errno = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:8080"), { code: "ECONNREFUSED" });
 	const dns = new Error("getaddrinfo ENOTFOUND api.openai.com");
@@ -170,6 +196,13 @@ it("ignores elapsed absolute account reset timestamps", () => {
 	const past = new Date(Date.now() - minute).toISOString();
 	expect(extractRetryHint(undefined, `Your limit will reset at ${past}`)).toBeUndefined();
 	expect(extractRetryHint(undefined, `429 rests until ${past} (quota)`)).toBeUndefined();
+});
+
+it("honors quotaResetTimeStamp so an exhausted Cloud Code credential is not retried early", () => {
+	const future = new Date(Date.now() + hour).toISOString();
+	const hint = extractRetryHint(undefined, `{"metadata":{"quotaResetTimeStamp":"${future}"}}`);
+	expect(hint).toBeGreaterThan(3_500_000);
+	expect(hint).toBeLessThanOrEqual(hour);
 });
 
 it.each([

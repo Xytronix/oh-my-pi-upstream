@@ -1,16 +1,15 @@
 /**
  * Regression test: MCP tool ownership must be tracked via `mcpServerName`,
- * not a `mcp__${serverName}_` tool-name prefix.
+ * never a `mcp__${serverName}__` tool-name prefix.
  *
  * Tool names are sanitized (server "atlassian:atlassian" mints
- * `mcp__atlassian_atlassian_*`), which breaks prefix matching two ways:
+ * `mcp__atlassian_atlassian__*`), which breaks prefix matching two ways:
  *
- * 1. Collision: server "atlassian"'s prefix `mcp__atlassian_` also matches
- *    every `mcp__atlassian_atlassian_*` tool, so each reconnect/refresh of
- *    "atlassian" evicted the sibling server's tools and fired
- *    `onToolsChanged` with them missing — the session then steered paired
- *    unmount/mount notices into the conversation on every transport flap.
- * 2. Never-match: the raw prefix `mcp__atlassian:atlassian_` matches no
+ * 1. Collision: server "atlassian"'s prefix `mcp__atlassian__` would also
+ *    prefix-match `mcp__atlassian_atlassian__*` if the separator were a
+ *    single underscore, so reconnect/refresh of "atlassian" evicted the
+ *    sibling server's tools and fired `onToolsChanged` with them missing.
+ * 2. Never-match: the raw prefix `mcp__atlassian:atlassian__` matches no
  *    sanitized tool name, so disconnecting "atlassian:atlassian" left its
  *    tools registered (and callable through a dead connection) and never
  *    notified consumers.
@@ -32,8 +31,8 @@ const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "many-tools-mcp.ts")
 const SHORT_SERVER = "atlassian";
 const COLON_SERVER = "atlassian:atlassian";
 /** Sanitized names minted by `createMCPToolName` for the first fixture tool. */
-const SHORT_TOOL = `mcp__atlassian_${manyToolName(0)}`;
-const COLON_TOOL = `mcp__atlassian_atlassian_${manyToolName(0)}`;
+const SHORT_TOOL = `mcp__atlassian__${manyToolName(0)}`;
+const COLON_TOOL = `mcp__atlassian_atlassian__${manyToolName(0)}`;
 
 function fixtureConfig(): MCPStdioServerConfig {
 	return { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] };

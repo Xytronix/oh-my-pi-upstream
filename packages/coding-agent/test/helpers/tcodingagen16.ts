@@ -74,6 +74,8 @@ export interface PromptOptionsLike {
 	richText?: readonly RichTextPart[];
 	streamingBehavior?: "steer" | "followUp";
 	images?: ImageContent[];
+	queuedInputId?: string;
+	humanTyped?: boolean;
 }
 
 type SubmissionInput = {
@@ -83,10 +85,19 @@ type SubmissionInput = {
 	imageLinks?: (string | undefined)[];
 };
 
-function stubSession() {
+function stubSession(sessionManager: Record<string, unknown>) {
 	const listeners: Array<(event: { type: string }) => void> = [];
-	return {
+	const session = {
 		listeners,
+		sessionManager,
+		// The agent loop streams exactly when the (overridable) session does.
+		agent: {
+			state: {
+				get isStreaming() {
+					return session.isStreaming;
+				},
+			},
+		},
 		isStreaming: false,
 		isCompacting: false,
 		isBackgroundCompacting: false,
@@ -104,9 +115,18 @@ function stubSession() {
 		followUp: vi.fn(
 			async (_text: string, _images?: ImageContent[], _options?: Pick<PromptOptionsLike, "richText">) => {},
 		),
-		steer: vi.fn(async (_text: string, _images?: ImageContent[]) => {}),
+		steer: vi.fn(async (_text: string, _images?: ImageContent[], _options?: unknown) => {}),
 		abort: vi.fn(async (_options?: unknown) => {}),
 		retry: vi.fn(async () => true),
+		stagePendingInput: vi.fn(
+			async (_text: string, _mode?: string, _images?: ImageContent[], _options?: unknown) => "queued-input-id",
+		),
+		updatePendingInputDispatch: vi.fn(async (_id: string, _text: string, _images?: ImageContent[]) => {}),
+		releasePendingInput: vi.fn((_id: string) => {}),
+		markPendingInputInFlight: vi.fn(async (_id: string) => {}),
+		completePendingInput: vi.fn(async (_id: string) => {}),
+		cancelPendingInputs: vi.fn(async (_ids?: readonly string[]) => {}),
+		peekLastQueuedInputId: vi.fn((): string | undefined => undefined),
 		requests: new RequestMonitor(),
 		abortBash: vi.fn(),
 		abortEval: vi.fn(),
@@ -123,6 +143,7 @@ function stubSession() {
 			return () => listeners.splice(listeners.indexOf(listener), 1);
 		}),
 	};
+	return session;
 }
 
 /** `B`'s members replace `A`'s. */
@@ -143,7 +164,16 @@ export function createInputContext<C extends object = object, S extends object =
 	const keybindings = KeybindingsManager.inMemory(options.keys ? { ...options.keys } : undefined);
 	let focused: UiNode | null = editor.field;
 	let overlayVisible = false;
-	const stub = stubSession();
+	// One manager behind both `ctx.sessionManager` and the (view) session's, as in the app.
+	const sessionManager: Record<string, unknown> = {
+		getSessionName: () => "existing session",
+		getSessionId: () => "session",
+		getLeafId: () => null,
+		getCwd: () => process.cwd(),
+		flushSync: vi.fn(),
+		putBlob: async () => ({ hash: "h", path: "/tmp/h.png", displayPath: "/tmp/h.png" }),
+	};
+	const stub = stubSession(sessionManager);
 	const session = Object.assign(stub, options.session) as Merge<typeof stub, S>;
 	const fn = {
 		composer: editor,
@@ -165,14 +195,7 @@ export function createInputContext<C extends object = object, S extends object =
 			isAwaitingAsyncWork: vi.fn(() => false),
 			stopAwaitingAsyncWork: vi.fn(async () => {}),
 		},
-		sessionManager: {
-			getSessionName: () => "existing session",
-			getSessionId: () => "session",
-			getLeafId: () => null,
-			getCwd: () => process.cwd(),
-			flushSync: vi.fn(),
-			putBlob: async () => ({ hash: "h", path: "/tmp/h.png", displayPath: "/tmp/h.png" }),
-		} as Record<string, unknown>,
+		sessionManager,
 		keybindings,
 		settings: Settings.isolated(),
 		locallySubmittedUserSignatures: new Set<string>(),
@@ -200,12 +223,17 @@ export function createInputContext<C extends object = object, S extends object =
 		ensureWorkingRow: vi.fn(() => {
 			fn.working = "turn";
 		}),
+		clearWorking: vi.fn((_kind?: string) => {
+			const was = fn.working !== undefined;
+			fn.working = undefined;
+			return was;
+		}),
 		cancelPendingSubmission: vi.fn(() => false),
 		restoreUnstartedTurn: vi.fn(() => false),
 		finishPendingSubmission: vi.fn(),
 		markPendingSubmissionStarted: vi.fn(() => true),
 		flushPendingExecRuns: vi.fn(),
-		compactionQueuedMessages: [] as { text: string; mode: string; images?: ImageContent[] }[],
+		compactionQueuedMessages: [] as { queuedInputId?: string; text: string; mode: string; images?: ImageContent[] }[],
 		skillCommands: new Map<string, unknown>(),
 		fileSlashCommands: new Set<string>(),
 		mcpTestEscapeHandlers: new Set<() => void>(),

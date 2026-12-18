@@ -84,6 +84,65 @@ function createFixture(
 describe("EventController mixed assistant text/tool rendering", () => {
 	useEventControllerEnv();
 
+	it("keeps a recovered tool execution above the next assistant turn", async () => {
+		const { controller, ctx } = createFixture();
+		const intro = "INTRO TEXT BEFORE FIRST TOOL";
+		const toolOutput = "TOOL RESULT FROM FIRST TOOL";
+		const finalText = "FINAL ANSWER AFTER SECOND TOOL";
+		const first = assistant([{ type: "text", text: intro }]);
+		await controller.handleEvent({ type: "message_start", message: assistant() });
+
+		// Inline tool recovery can add a call after the stream has ended, without
+		// a preceding toolcall message_update to create its transcript card.
+		const call: ToolCall = {
+			type: "toolCall",
+			id: "recovered-after-stream",
+			name: "bash",
+			arguments: { command: "printf recovered-command" },
+		};
+		first.content.push(call);
+		await controller.handleEvent({ type: "message_end", message: first });
+		const result: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			content: [{ type: "text", text: toolOutput }],
+			isError: false,
+			timestamp: 2,
+		};
+		await controller.handleEvent({
+			type: "tool_execution_start",
+			toolCallId: call.id,
+			toolName: call.name,
+			args: call.arguments,
+		});
+		await controller.handleEvent({
+			type: "tool_execution_end",
+			toolCallId: call.id,
+			toolName: call.name,
+			result,
+			isError: false,
+		});
+		await controller.handleEvent({ type: "turn_end", message: first, toolResults: [result] });
+
+		const next = assistant([{ type: "text", text: finalText }]);
+		await controller.handleEvent({ type: "message_start", message: assistant() });
+		await controller.handleEvent({
+			type: "message_update",
+			message: next,
+			assistantMessageEvent: {
+				type: "text_delta",
+				contentIndex: 0,
+				delta: finalText,
+				partial: next,
+			},
+		});
+		const lines = transcriptText(ctx.shell, 120).split("\n");
+		expect(lineOf(lines, intro)).toBeLessThan(lineOf(lines, toolOutput));
+		expect(lineOf(lines, toolOutput)).toBeLessThan(lineOf(lines, finalText));
+		expect(entries(ctx).filter(entry => entry?.kind === "tool" && entry.tool.call)).toHaveLength(1);
+	});
+
 	it("finalizes and removes an orphaned streaming component on the next message_start", async () => {
 		// A stream that died between message_start and message_end left its component live; one unfinalized
 		// block at the retirement frontier blocks history commits for everything after it.

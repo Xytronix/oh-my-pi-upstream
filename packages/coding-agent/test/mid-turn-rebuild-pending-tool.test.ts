@@ -60,9 +60,11 @@ function toolResult(tool: ToolCall, text: string, details?: unknown): ToolResult
 
 const danglingAssistant = toolUseTurn([call("bash", { command: "sleep 60" })]);
 
-function createFixture(opts: { isStreaming: boolean }) {
+function createFixture(opts: { isStreaming: boolean; detachedWorker?: boolean }) {
 	const ctx = createInteractiveModeContext({
 		session: { isStreaming: opts.isStreaming },
+		focusedAgentId: opts.detachedWorker ? "remote-worker" : undefined,
+		focusedWorker: opts.detachedWorker ? { backend: "supervisor", isStreaming: opts.isStreaming } : undefined,
 	});
 	const helpers = new UiHelpers(ctx);
 	ctx.addMessageToChat = helpers.addMessageToChat.bind(helpers);
@@ -190,6 +192,107 @@ describe("mid-turn transcript rebuild keeps in-flight tool calls", () => {
 			}
 		});
 	}
+
+	it("retires abandoned detached-snapshot calls without compressing the current turn", async () => {
+		const { ctx, helpers, controller } = createFixture({ isStreaming: true, detachedWorker: true });
+		const messages: AgentMessage[] = [danglingAssistant];
+		for (let index = 0; index < 40; index++) {
+			messages.push({
+				...(danglingAssistant as AssistantMessage),
+				content: [{ type: "text", text: `Completed step ${index}.\n\nIts explanation remains in history.` }],
+				stopReason: "stop",
+			});
+		}
+		messages.push({
+			...(danglingAssistant as AssistantMessage),
+			content: [
+				{ type: "text", text: "Current work.\n\nThe current explanation remains readable." },
+				{ type: "toolCall", id: "current-call", name: "bash", arguments: { command: "sleep 60" } },
+			],
+		});
+		helpers.renderSessionContext({ messages } as SessionContext);
+		created.push(...ctx.pendingTools.values());
+		const current = ctx.pendingTools.get("current-call")!;
+		expect(current).toBeDefined();
+		expect(ctx.pendingTools.has("call-1")).toBe(false);
+		expect(isSettled(current.block.node)).toBe(false);
+		const rebuilt = renderTranscript(ctx).join("\n");
+		expect(rebuilt).toContain("Completed step 0.");
+		expect(rebuilt).toContain("The current explanation remains readable.");
+
+		await controller.handleEvent({
+			type: "tool_execution_end",
+			toolCallId: "current-call",
+			toolName: "bash",
+			result: { content: [{ type: "text", text: "Current command completed." }] },
+			isError: false,
+		});
+		expect(isSettled(current.block.node)).toBe(true);
+		expect(ctx.pendingTools.size).toBe(0);
+		expect(renderTranscript(ctx).join("\n")).toContain("Current command completed.");
+	});
+
+	it("preserves an older call with an active execution snapshot and routes its result", async () => {
+		const { ctx, helpers, controller } = createFixture({ isStreaming: true });
+		ctx.viewSession.activeToolExecutionUpdates = () => [
+			{
+				type: "tool_execution_update",
+				toolCallId: "call-1",
+				toolName: "bash",
+				args: { command: "sleep 60" },
+				partialResult: { content: [{ type: "text", text: "Still executing." }] },
+			},
+		];
+		helpers.renderSessionContext({
+			messages: [
+				danglingAssistant,
+				{ ...(danglingAssistant as AssistantMessage), content: [{ type: "text", text: "Continuing." }] },
+			],
+		} as SessionContext);
+		const component = ctx.pendingTools.get("call-1")!;
+		expect(component).toBeDefined();
+		created.push(component);
+		expect(isSettled(component.block.node)).toBe(false);
+		await controller.handleEvent({
+			type: "tool_execution_end",
+			toolCallId: "call-1",
+			toolName: "bash",
+			result: { content: [{ type: "text", text: "Finished active execution." }] },
+			isError: false,
+		});
+		expect(isSettled(component.block.node)).toBe(true);
+		expect(ctx.pendingTools.size).toBe(0);
+	});
+
+	it("keeps a closed read group live until its current read result arrives", async () => {
+		const { ctx, helpers, controller } = createFixture({ isStreaming: true });
+		helpers.renderSessionContext({
+			messages: [
+				{
+					...(danglingAssistant as AssistantMessage),
+					content: [
+						{ type: "toolCall", id: "current-read", name: "read", arguments: { path: "result.txt" } },
+						{ type: "text", text: "Checking a second operation while the read finishes." },
+						{ type: "toolCall", id: "current-bash", name: "bash", arguments: { command: "sleep 60" } },
+					],
+				},
+			],
+		} as SessionContext);
+		created.push(...ctx.pendingTools.values());
+		const group = ctx.pendingTools.get("current-read")!;
+		expect(group).toBeDefined();
+		expect(isSettled(group.block.node)).toBe(false);
+		await controller.handleEvent({
+			type: "tool_execution_end",
+			toolCallId: "current-read",
+			toolName: "read",
+			result: { content: [{ type: "text", text: "Readable file contents." }] },
+			isError: false,
+		});
+		expect(isSettled(group.block.node)).toBe(true);
+		expect(ctx.pendingTools.has("current-read")).toBe(false);
+		expect(ctx.pendingTools.has("current-bash")).toBe(true);
+	});
 
 	it("seals dangling toolCalls on idle rebuilds instead of leaving a live spinner", async () => {
 		const { ctx, helpers } = createFixture({ isStreaming: false });

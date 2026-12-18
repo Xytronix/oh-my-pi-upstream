@@ -2,6 +2,12 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import packageJson from "../package.json" with { type: "json" };
 import {
+	EXPECTED_NATIVE_CAPABILITIES,
+	formatMissingCapabilities,
+	missingNativeCapabilities,
+	readCapabilityManifest,
+} from "../native/capability-manifest.js";
+import {
 	containsLegacyVersionSentinel,
 	containsVersionStamp,
 	VERSION_STAMP_MAGIC,
@@ -28,6 +34,8 @@ export interface EmbedOptions extends NativeEmbedTarget {
 	readonly nativeDir?: string;
 	/** Release the embedded addon must be stamped with; defaults to this package's version. */
 	readonly version?: string;
+	/** Report an addon lacking fork capabilities; defaults to `console.warn`. */
+	readonly warn?: (message: string) => void;
 }
 
 /**
@@ -41,14 +49,19 @@ export interface EmbedOptions extends NativeEmbedTarget {
  * and never re-reads it on a miss, so a process that imported omp-natives before
  * writing the frame cannot resolve it; in-memory files bypass that lookup.
  *
- * @throws when the target's addon is missing, or when it lacks the
- * `@oh-my-pi/pi-natives@<version>` version stamp and legacy sentinel.
+ * @throws when the target's addon is missing, when it lacks the
+ * `@oh-my-pi/pi-natives@<version>` version stamp and legacy sentinel, or when it
+ * lacks expected fork capabilities. The npm prebuilts are upstream builds with
+ * the same stamp, so a missing manifest is a hard failure by default: embedding
+ * one would silently lose fork natives. Builders intentionally targeting upstream
+ * natives opt into the old warning behavior with `PI_NATIVES_ALLOW_UPSTREAM=1`.
  */
 export async function embeddedAddonFiles({
 	platform,
 	arch,
 	nativeDir = defaultNativeDir,
 	version = packageJson.version,
+	warn = message => console.warn(message),
 }: EmbedOptions): Promise<Record<string, string | Uint8Array>> {
 	const platformTag = `${platform}-${arch}`;
 	const filename = `pi_natives.${platformTag}.node`;
@@ -71,6 +84,24 @@ export async function embeddedAddonFiles({
 				`\`${VERSION_STAMP_MAGIC}${version}\`. Rebuild it (installs stamp automatically), run ` +
 				`\`bun scripts/stamp-native-version.ts ${addonPath}\`, or fetch @oh-my-pi/pi-natives-${platformTag}@${version} before embedding.`,
 		);
+	}
+	// Cross-target addons cannot be dlopened here, so only the embedded manifest counts.
+	const missing = missingNativeCapabilities(readCapabilityManifest(bytes), null, EXPECTED_NATIVE_CAPABILITIES);
+	if (missing.length > 0) {
+		const message =
+			`${formatMissingCapabilities(missing, addonPath)} Set PI_NATIVES_FORK_ADDONS_DIR to the ` +
+			"fork-built addons (farm natives build addons/ dir) before building. The npm prebuilts are upstream builds " +
+			"with the same version stamp, so version-matching alone cannot tell them apart; embedding them silently " +
+			"drops fork natives (e.g. shellReservedCommandNames) and breaks tool construction at runtime.";
+		// Fail loud by default: a production binary must never silently embed upstream
+		// natives. Builders intentionally targeting upstream npm prebuilts opt in with
+		// PI_NATIVES_ALLOW_UPSTREAM=1. PI_NATIVES_REQUIRE_FORK=1 is kept as a backward-compatible
+		// alias but is now redundant.
+		if (Bun.env.PI_NATIVES_ALLOW_UPSTREAM === "1") {
+			warn(`WARNING: embedding upstream native despite missing fork capabilities: ${message}`);
+		} else {
+			throw new Error(`Refusing to embed native without fork capabilities: ${message}`);
+		}
 	}
 
 	const frame = await Bun.zstdCompress(bytes, { level: EMBEDDED_ADDON_ZSTD_LEVEL });

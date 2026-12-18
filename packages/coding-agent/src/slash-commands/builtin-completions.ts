@@ -1,9 +1,13 @@
 import * as fs from "node:fs/promises";
+import { createModelMentionSource, type ModelMentionCandidateSource } from "../autocomplete/model-mention";
+import { createModelBrowserSource } from "../modes/model-browser-source";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import { getMCPConfigPath, getProjectDir, logger, sanitizeText } from "@oh-my-pi/pi-utils";
+import { BEST_MODEL_ROLE, resolveBestModelRole } from "../config/model-resolver";
 import { formatModelRoleAlias, getKnownRoleIds } from "../config/model-roles";
+import { cfgTaskRoutingProfiles } from "../config/fork-settings";
 import { cfgCycleOrder } from "../config/model-settings";
 import { readMCPConfigFile } from "../mcp/config-writer";
 import { collectMcpServerNames } from "../modes/controllers/mcp-command-controller";
@@ -250,6 +254,58 @@ export function buildStaticInlineHint(hint: string): (argumentText: string) => s
 }
 
 /**
+ * Build getArgumentCompletions for `/switch <model>`, ordered like the alt+p
+ * picker for the same query: a leading `@` lists configured role aliases
+ * (ctrl+p cycle roles first, in cycle order); anything else lists the
+ * session's cycle scope (or every authenticated model) as `provider/id`,
+ * fuzzy-ranked with the picker's role/MRU/provider affinity. Any `:level`
+ * suffix already typed is kept out of the match and re-appended. Returning
+ * role matches also keeps `@smol` from falling through to `@`-file mention
+ * completion.
+ */
+export function buildModelSelectorCompletions(
+	runtime: TuiSlashCommandRuntime,
+	options: { ignoreScope?: boolean } = {},
+): (argumentPrefix: string) => AutocompleteItem[] | null {
+	let rankModels: ModelMentionCandidateSource | undefined;
+	return (argumentPrefix: string) => {
+		if (argumentPrefix.includes(" ")) return null;
+		const suffixIndex = argumentPrefix.indexOf(":");
+		const suffix = suffixIndex === -1 ? "" : argumentPrefix.slice(suffixIndex);
+		const query = suffixIndex === -1 ? argumentPrefix : argumentPrefix.slice(0, suffixIndex);
+		const matches: AutocompleteItem[] = [];
+		if (query.startsWith("@")) {
+			const { settings } = runtime.ctx;
+			const lower = query.toLowerCase();
+			const roles = new Set([...cfgCycleOrder.get(settings), ...getKnownRoleIds(settings)]);
+			const bestRole = resolveBestModelRole(settings);
+			if (bestRole) roles.add(BEST_MODEL_ROLE);
+			for (const role of roles) {
+				const configured = settings.getModelRole(role === BEST_MODEL_ROLE && bestRole ? bestRole : role);
+				if (!configured) continue;
+				const alias = formatModelRoleAlias(role);
+				if (!alias.toLowerCase().includes(lower)) continue;
+				matches.push({ value: `${alias}${suffix} `, label: alias, description: configured });
+			}
+		} else {
+			rankModels ??= createModelMentionSource({
+				source: createModelBrowserSource(runtime.ctx.settings, undefined, model =>
+					runtime.ctx.session.effectiveServiceTier(model),
+				),
+				registry: runtime.ctx.session.modelRegistry,
+				scopedModels: () => (options.ignoreScope ? [] : runtime.ctx.session.scopedModels.map(entry => entry.model)),
+			});
+			// Later keystrokes list whatever a retry of failed provider discovery recovers.
+			void rankModels.retryDiscovery?.();
+			for (const { selector, model } of rankModels(query)) {
+				matches.push({ value: `${selector}${suffix} `, label: selector, description: model.name });
+			}
+		}
+		return matches.length > 0 ? matches : null;
+	};
+}
+
+/**
  * getArgumentCompletions for a model-selector argument (`/model`, `/switch`) that starts with `@`:
  * configured role aliases, ctrl+p cycle roles first in cycle order, keeping any typed `:suffix`.
  * Other arguments are completed by the model mention palette; listing roles here also keeps `@smol`
@@ -265,14 +321,41 @@ export function buildModelRoleCompletions(
 		const lower = (suffixIndex === -1 ? argumentPrefix : argumentPrefix.slice(0, suffixIndex)).toLowerCase();
 		const { settings } = runtime.ctx;
 		const matches: AutocompleteItem[] = [];
-		for (const role of new Set([...cfgCycleOrder.get(settings), ...getKnownRoleIds(settings)])) {
-			const configured = settings.getModelRole(role);
+		const roles = new Set([...cfgCycleOrder.get(settings), ...getKnownRoleIds(settings)]);
+		const bestRole = resolveBestModelRole(settings);
+		if (bestRole) roles.add(BEST_MODEL_ROLE);
+		for (const role of roles) {
+			const configured = settings.getModelRole(role === BEST_MODEL_ROLE && bestRole ? bestRole : role);
 			if (!configured) continue;
 			const alias = formatModelRoleAlias(role);
 			if (!alias.toLowerCase().includes(lower)) continue;
 			matches.push({ value: `${alias}${suffix} `, label: alias, description: configured });
 		}
 		return matches.length > 0 ? matches : null;
+	};
+}
+
+/** Complete the target role, then use the same model selector as /switch. */
+export function buildAgentModelCompletions(
+	runtime: TuiSlashCommandRuntime,
+): (prefix: string) => AutocompleteItem[] | null {
+	const models = buildModelSelectorCompletions(runtime, { ignoreScope: true });
+	return prefix => {
+		const match = /^model\s+(\S*)$/.exec(prefix);
+		if (match) {
+			const roles = [
+				...new Set([...Object.values(cfgTaskRoutingProfiles.get(runtime.ctx.settings)), "@best", "all"]),
+			];
+			const items = roles
+				.filter(role => role.startsWith(match[1]))
+				.map(role => ({ value: `model ${role} `, label: role }));
+			return items.length ? items : null;
+		}
+		const selector = /^(model\s+\S+\s+)(\S*)$/.exec(prefix);
+		if (selector) return models(selector[2])?.map(item => ({ ...item, value: selector[1] + item.value })) ?? null;
+		return "model".startsWith(prefix)
+			? [{ value: "model ", label: "model", description: "Set a task role model for this session" }]
+			: null;
 	};
 }
 

@@ -2,7 +2,15 @@ import type { ApiKey } from "../../auth-retry";
 import { ValidationError } from "../../error/validation";
 import type { Api, FetchImpl, Model, Usage } from "../../types";
 import { type AuthGatewayRouteOptions, buildGatewayApiKeyResolver, recordGatewayUsage } from "../dispatch";
-import { codedErrorResponse, gatewayResponseHeaders, json, mirrorRequestAbort, resolveClientIdentity } from "../http";
+import {
+	codedErrorResponse,
+	type GatewayInferenceContext,
+	gatewayResponseHeaders,
+	json,
+	mirrorRequestAbort,
+	resolveClientIdentity,
+	resolveGatewayInferenceContext,
+} from "../http";
 import { abortedResponse, gatewayFailureResponse, logGatewayRequest, resolveRouteCredential } from "./gateway-request";
 
 /** What one request/response gateway route supplies to {@link handleUnaryGatewayRoute}. */
@@ -19,7 +27,7 @@ export interface UnaryGatewayRoute<Parsed extends { modelId: string }, Result ex
 	call(
 		model: Model<Api>,
 		parsed: Parsed,
-		options: { apiKey: ApiKey; fetch?: FetchImpl; signal: AbortSignal },
+		options: { apiKey: ApiKey; fetch?: FetchImpl; signal: AbortSignal } & GatewayInferenceContext,
 	): Promise<Result>;
 	encode(result: Result, parsed: Parsed): unknown;
 }
@@ -74,6 +82,7 @@ export async function handleUnaryGatewayRoute<Parsed extends { modelId: string }
 			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, route.format, peer),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
+			...resolveGatewayInferenceContext(req.headers),
 		});
 		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
 		return json(

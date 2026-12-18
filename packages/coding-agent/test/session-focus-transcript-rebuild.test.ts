@@ -10,6 +10,7 @@
  * delivered through the newly installed subscription.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -24,6 +25,7 @@ import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace"
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { AgentProgress, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 import { nativeShell } from "./helpers/native-shell";
 import { testModel } from "./helpers/t-model-3";
@@ -195,7 +197,7 @@ function makeSession(
 		modelMentions: [],
 		agent: {
 			get state() {
-				return { streamMessage: liveMessage };
+				return { streamMessage: liveMessage, isStreaming: streaming };
 			},
 			getPendingToolResults: () => bufferedResults,
 		},
@@ -297,7 +299,7 @@ function createFixture(
 		ctx.eventController.dispose();
 		for (const component of ctx.pendingTools.values()) component.seal();
 	});
-	return { ctx, focus, main, worker, helpers };
+	return { ctx, focus, main, worker, helpers, registry };
 }
 
 const rendered = (ctx: InteractiveModeContext) => renderTranscript(ctx).join("\n");
@@ -1259,5 +1261,125 @@ describe("a focused subagent's shared context", () => {
 
 		await focus.unfocus();
 		expect(rendered(ctx)).not.toContain("shared context");
+	});
+});
+
+// Fork: an agent without a live session is drawn as a snapshot over the main session (it has no
+// view session of its own), which replaces main's blocks without parking them.
+describe("a sessionless agent's snapshot between main and a live agent", () => {
+	it("returns to main's own transcript, never the snapshot in its place", async () => {
+		using temp = TempDir.createSync("@omp-focus-snapshot-");
+		const file = path.join(temp.path(), "parked.jsonl");
+		const entry = {
+			type: "message",
+			id: "aaaaaaa1",
+			parentId: null,
+			timestamp: new Date(10).toISOString(),
+			message: user("PARKED_PROMPT", 10),
+		};
+		await Bun.write(file, `${JSON.stringify(entry)}\n`);
+		const { ctx, focus, registry } = createFixture(
+			makeSession([user("MAIN_PROMPT", 1)], false),
+			makeSession([user("WORKER_PROMPT", 2)], false),
+		);
+		Object.defineProperty(ctx, "focusedWorker", { configurable: true, get: () => focus.worker });
+		registry.register({
+			id: "Parked",
+			displayName: "Parked",
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			session: null,
+			sessionFile: file,
+			status: "parked",
+		});
+		await ctx.renderInitialMessages();
+
+		// Snapshot first: it replaced main's view, so the live agent has none of it to park.
+		await focus.focusAgent("Parked");
+		expect(rendered(ctx)).toContain("PARKED_PROMPT");
+		await focus.focusAgent("Worker");
+		await focus.unfocus();
+		expect(count(ctx, "MAIN_PROMPT")).toBe(1);
+		expect(rendered(ctx)).not.toContain("PARKED_PROMPT");
+
+		// Live agent first: main is parked under it and outlasts the snapshot shown in between.
+		const mounted = ctx.shell.transcript.blocks()[0]!;
+		await focus.focusAgent("Worker");
+		await focus.focusAgent("Parked");
+		expect(rendered(ctx)).toContain("PARKED_PROMPT");
+		await focus.unfocus();
+		expect(ctx.shell.transcript.blocks()[0]).toBe(mounted);
+		expect(count(ctx, "MAIN_PROMPT")).toBe(1);
+		expect(rendered(ctx)).not.toContain("PARKED_PROMPT");
+	});
+});
+
+// Fork: a fold group stows its members out of the transcript's list, and only the shown (or
+// staged) list is ever folded, so a view holding groups is rebuilt on return instead of parked.
+describe("fold groups across a focus change", () => {
+	const grepResult = (id: string, body: string, timestamp: number) =>
+		({
+			role: "toolResult",
+			toolCallId: id,
+			toolName: "grep",
+			content: [text(body)],
+			details: {},
+			isError: false,
+			timestamp,
+		}) as ToolResultMessage;
+	const reply = (body: string, timestamp: number) =>
+		({
+			role: "assistant",
+			content: [text(body)],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			stopReason: "stop",
+			usage,
+			timestamp,
+		}) as AgentMessage;
+	/** Two turns: the first holds a `grep` card, which collapse-older folds under a group row. */
+	const history = (tag: string): AgentMessage[] => [
+		user(`${tag}_PROMPT_1`, 1),
+		{ ...toolCallMessage(`${tag}-grep`, "grep", { pattern: `${tag}_PATTERN` }), timestamp: 2 } as AgentMessage,
+		grepResult(`${tag}-grep`, `${tag}_OUTPUT`, 3),
+		reply(`${tag}_REPLY_1`, 4),
+		user(`${tag}_PROMPT_2`, 5),
+		reply(`${tag}_REPLY_2`, 6),
+	];
+	const fixture = () => createFixture(makeSession(history("MAIN"), false), makeSession(history("WORKER"), false));
+
+	it("keeps main's folded cards out of an agent's view when everything is expanded there", async () => {
+		const { ctx, focus } = fixture();
+		await ctx.renderInitialMessages();
+		expect(ctx.collapseOlderToolActivity()).toBeGreaterThan(0);
+		expect(rendered(ctx)).not.toContain("MAIN_PATTERN");
+
+		await focus.focusAgent("Worker");
+		ctx.toolOutputExpanded = true;
+		expect(rendered(ctx)).not.toContain("MAIN_");
+		ctx.toolOutputExpanded = false;
+
+		await focus.unfocus();
+		expect(rendered(ctx)).not.toContain("WORKER_");
+		expect(count(ctx, "MAIN_PROMPT_1")).toBe(1);
+		expect(count(ctx, "MAIN_PATTERN")).toBe(1);
+	});
+
+	it("drops an agent view's folded cards with it, so main never draws them", async () => {
+		const { ctx, focus } = fixture();
+		await ctx.renderInitialMessages();
+		const mounted = ctx.shell.transcript.blocks()[0]!;
+
+		await focus.focusAgent("Worker");
+		expect(ctx.collapseOlderToolActivity()).toBeGreaterThan(0);
+		expect(rendered(ctx)).not.toContain("WORKER_PATTERN");
+
+		await focus.unfocus();
+		// Main held no group: its parked view came back as it was.
+		expect(ctx.shell.transcript.blocks()[0]).toBe(mounted);
+		ctx.toolOutputExpanded = true;
+		expect(rendered(ctx)).not.toContain("WORKER_");
+		expect(count(ctx, "MAIN_PATTERN")).toBe(1);
 	});
 });

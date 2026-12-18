@@ -7,11 +7,14 @@ import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
-import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { getSelectableEfforts, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { hasTokenPrice } from "@oh-my-pi/pi-catalog/pricing";
+import { formatModelPrice } from "@oh-my-pi/pi-catalog/utils";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { formatNumber, getProjectDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { ConfigError } from "../config/config-file";
+import { buildPolicyMenu, type PolicyMenu } from "../config/model-policy";
 import { ModelRegistry } from "../config/model-registry";
 import { SKIPPED_MODELS_CONFIG_ENTRIES_STAGE } from "../config/models-config";
 import { setCommandConfigValuesEnabled } from "../config/resolve-config-value";
@@ -20,6 +23,7 @@ import { discoverAndLoadExtensions, ExtensionRunner, emitSessionShutdownEvent } 
 import { cfgDisabledExtensions, cfgExtensions } from "../extensibility/settings";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
 import { SessionManager } from "../session/session-manager";
+import { cfgRetryFallbackChains } from "../session/settings";
 import { EventBus } from "../utils/event-bus";
 
 export type ModelsAction = "ls" | "find" | "refresh";
@@ -30,6 +34,8 @@ export interface ModelsCommandArgs {
 	pattern?: string;
 	flags: {
 		json?: boolean;
+		/** Print this host's model policy menu instead of the catalog. */
+		policy?: boolean;
 		/** Catalog kind to list; defaults to chat models. */
 		kind?: ModelKind | "all";
 		/** CLI `-e <path>` extension paths to load before listing (issue #905). */
@@ -68,7 +74,9 @@ function byProviderThenId(left: Model<Api>, right: Model<Api>): number {
 /** One `--json` row; `compat` holds sparse overrides in force with `extraBody` values redacted, null when none. */
 function toModelJson(model: Model<Api>) {
 	// Scalar legs report the card in force now, not the one current when the row was built.
-	const { input, output, cacheRead, cacheWrite } = getEffectiveTokenCost(model.cost);
+	const { input, output, cacheRead, cacheWrite, unknown, unknownLegs, longContext } = getEffectiveTokenCost(
+		model.cost,
+	);
 	return {
 		provider: model.provider,
 		kind: modelKind(model),
@@ -77,10 +85,14 @@ function toModelJson(model: Model<Api>) {
 		name: model.name,
 		contextWindow: model.contextWindow,
 		maxTokens: model.maxTokens,
-		reasoning: model.reasoning,
-		thinking: model.thinking ? getSupportedEfforts(model) : null,
+		...(model.reasoningEffortSupport !== "unknown" || model.reasoning ? { reasoning: model.reasoning } : {}),
+		reasoningEffortSupport: model.reasoningEffortSupport,
+		thinking: model.reasoningEffortSupport !== "unknown" && model.thinking ? getSupportedEfforts(model) : null,
+		selectableEfforts: getSelectableEfforts(model),
 		input: model.input,
-		cost: { ...model.cost, input, output, cacheRead, cacheWrite },
+		cost: { ...model.cost, input, output, cacheRead, cacheWrite, unknown, unknownLegs, longContext },
+		...(model.int != null ? { int: model.int } : {}),
+		...(model.tps != null ? { tps: model.tps } : {}),
 		pricingStatus: getModelPricingStatus(model),
 		compat: compatOverridesJson(model.compatConfig),
 	};
@@ -104,8 +116,10 @@ function redactCompatBody(config: object): Record<string, unknown> {
 
 const MODEL_COLUMNS: readonly { header: string; right?: boolean }[] = [
 	{ header: "model" },
+	{ header: "iq", right: true },
 	{ header: "context", right: true },
 	{ header: "max-out", right: true },
+	{ header: "price", right: true },
 	{ header: "thinking" },
 	{ header: "images" },
 ];
@@ -144,6 +158,8 @@ export interface ModelsListingSource {
 	/** Return models available for the selected catalog kind, or every kind for `all`. */
 	getAvailable(kind?: ModelKind | "all"): Model<Api>[];
 	getError(): ConfigError | undefined;
+	/** Optional so a bare two-method stub still satisfies the renderer. */
+	isUsingOAuth?(model: Model<Api>): boolean;
 }
 
 /** Render `omp models ls`/`find` as one box table per provider, for chat models by default or the requested kind. */
@@ -201,8 +217,13 @@ export function renderProviderModels(
 		writeLine(`${chalk.bold.cyan(providerDisplayName(provider))} ${chalk.dim(`(${models.length})`)}`);
 		const rows = models.map(model => [
 			model.id,
+			model.int == null ? "-" : String(Math.round(model.int)),
 			formatLimit(model.contextWindow),
 			formatLimit(model.maxTokens),
+			formatModelPrice(
+				getEffectiveTokenCost(model.cost),
+				(source.isUsingOAuth?.(model) ?? false) && !(model.cost && hasTokenPrice(model.cost)),
+			),
 			model.thinking ? getSupportedEfforts(model).join(",") : model.reasoning ? "yes" : "-",
 			// Wire truth, not the declared `input`: the transport drops image parts for
 			// models the catalog marks text-only (`compat.stripImageInput`, #9697).
@@ -233,6 +254,8 @@ export interface RunModelsListingOptions {
 	disabledExtensionIds?: string[];
 	/** When true, exclude ambient factories and resolve only `additionalExtensionPaths`. */
 	disableExtensionDiscovery?: boolean;
+	/** Render this host's model policy menu for these settings instead of the catalog. */
+	policySettings?: Settings;
 }
 
 export async function runModelsListing(options: RunModelsListingOptions): Promise<void> {
@@ -278,7 +301,18 @@ export async function runModelsListing(options: RunModelsListingOptions): Promis
 				`${chalk.yellow(`Warning: ${provider} model discovery failed (${status}): ${detail}`)}\n`,
 			);
 		}
-		renderProviderModels(modelRegistry, action, options.pattern, options.json ?? false, options.kind ?? "chat");
+		if (options.policySettings) {
+			renderPolicyMenu(
+				buildPolicyMenu(
+					options.policySettings,
+					modelRegistry,
+					cfgRetryFallbackChains.get(options.policySettings.grantAuthority()),
+				),
+				options.json ?? false,
+			);
+		} else {
+			renderProviderModels(modelRegistry, action, options.pattern, options.json ?? false, options.kind ?? "chat");
+		}
 	} finally {
 		await emitSessionShutdownEvent(extensionRunner);
 	}
@@ -322,9 +356,38 @@ export async function runModelsCommand({ action, pattern, flags }: ModelsCommand
 			settingsExtensions: cfgExtensions.get(settings),
 			disabledExtensionIds: cfgDisabledExtensions.get(settings),
 			disableExtensionDiscovery: Boolean(flags.noExtensions),
+			...(flags.policy ? { policySettings: settings } : {}),
 		});
 	} finally {
 		setCommandConfigValuesEnabled(true);
 		authStorage.close();
 	}
+}
+
+/** `omp models --policy`: JSON for Supervisor and scripts, a short listing for people. */
+function renderPolicyMenu(menu: PolicyMenu, json: boolean): void {
+	if (json) {
+		writeLine(JSON.stringify(menu, null, 2));
+		return;
+	}
+	if (!menu.configured) {
+		writeLine("modelPolicy.models is empty: per-call selection grants the configured chat role values.");
+	} else {
+		writeLine(`modelPolicy: mode ${menu.mode}, select ${menu.select}, fallback ${menu.fallback}, cli ${menu.cli}`);
+	}
+	writeLine();
+	for (const role of menu.roles) {
+		const value = `${role.route ?? role.model ?? "?"}${role.effort ? `:${role.effort}` : ""}`;
+		const mark = role.inPolicy ? "" : chalk.red(" (outside policy)");
+		writeLine(`@${role.role}  ${value}${mark}${role.guide ? chalk.dim(`  ${role.guide}`) : ""}`);
+	}
+	writeLine();
+	for (const model of menu.models) {
+		const efforts = model.efforts.length > 0 ? model.efforts.join("|") : "default effort";
+		const route = model.route === model.id ? "" : chalk.dim(` via ${model.route}`);
+		const state = model.available ? "" : chalk.yellow(" (not available here)");
+		const chainOnly = model.chainOnly ? chalk.dim(" (chain-only: roles and fallbacks, never a per-call pick)") : "";
+		writeLine(`${model.id}  ${efforts}${route}${state}${chainOnly}`);
+	}
+	for (const warning of menu.warnings) process.stderr.write(`${chalk.yellow(`Warning: modelPolicy ${warning}`)}\n`);
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { judgeQuestions } from "@oh-my-pi/pi-ai";
+import { judgeQuestions, renderQuestion } from "@oh-my-pi/pi-ai";
 
 describe("judgeQuestions", () => {
 	it("derives each question's kind from the shape of its criteria", () => {
@@ -13,7 +13,11 @@ describe("judgeQuestions", () => {
 		expect(questions).toEqual({
 			severity: { type: "score", instructions: "How bad?", criteria: ["calm", "angry"] },
 			urgent: { type: "noul", instructions: "Urgent?" },
-			stopped: { type: "noul", instructions: "Stopped?", criteria: { true: "Says it will act, then ends." } },
+			stopped: {
+				type: "noul",
+				instructions: "Stopped?",
+				criteria: { true: "Says it will act, then ends.", false: null },
+			},
 			tier: { type: "choice", instructions: "Which tier?", criteria: { low: "trivial", high: null } },
 			row: { type: "choice", instructions: "Which row?", criteria: {} },
 		});
@@ -31,5 +35,23 @@ describe("judgeQuestions", () => {
 		expect(() => judgeQuestions({ severity: { instructions: "How bad?", criteria: ["calm"] } })).toThrow(
 			'score question "severity" needs at least two levels',
 		);
+	});
+
+	it("renders structured instructions without coercing their JSON values", () => {
+		const questions = judgeQuestions({
+			urgent: {
+				instructions: {
+					question: "{{subject}}?",
+					context: ["{{subject}}", { count: 2, enabled: true }],
+					absent: null,
+				},
+				criteria: { true: { reason: ["Urgent", null] }, false: null },
+			},
+		});
+		expect(renderQuestion(questions.urgent, { subject: "Urgent" })).toEqual({
+			type: "noul",
+			instructions: { question: "Urgent?", context: ["Urgent", { count: 2, enabled: true }], absent: null },
+			criteria: { true: { reason: ["Urgent", null] }, false: null },
+		});
 	});
 });

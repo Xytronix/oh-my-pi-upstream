@@ -25,6 +25,9 @@ export default class Models extends Command {
 
 	static flags = {
 		json: Flags.boolean({ description: "Output JSON" }),
+		policy: Flags.boolean({
+			description: "Show this host's model policy menu: granted models, efforts and roles",
+		}),
 		kind: Flags.string({
 			description: "Catalog kind to list",
 			options: MODEL_KIND_OPTIONS,
@@ -51,6 +54,7 @@ export default class Models extends Command {
 		`# Find models by substring\n  ${APP_NAME} models find minimax`,
 		`# Force a fresh catalog fetch (replaces rm -rf ~/.omp/models.db)\n  ${APP_NAME} models refresh`,
 		`# Machine-readable output\n  ${APP_NAME} models --json`,
+		`# This host's model policy menu, as Supervisor reads it\n  ${APP_NAME} models --policy --json`,
 	];
 
 	async run(): Promise<void> {
@@ -62,6 +66,7 @@ export default class Models extends Command {
 			pattern,
 			flags: {
 				json: flags.json,
+				policy: flags.policy,
 				kind,
 				extensions: flags.extension,
 				noExtensions: flags["no-extensions"],

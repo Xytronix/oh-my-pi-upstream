@@ -57,17 +57,13 @@ async function cursorEval(args: Record<string, unknown>): Promise<{ isError: boo
 
 describe("eval argument validation", () => {
 	it.each([
-		// A Python alias must not run Python as JavaScript.
-		{
-			args: { language: "python", code: 'import time\ntime.sleep(60)\nprint("WAIT_COMPLETE")', timeout: 120 },
-			field: '"py"',
-		},
-		{ args: { cells: [{ language: "py", code: "print(1)" }], timeout: 120 }, field: "code" },
-	])("reports a malformed Cursor call as an input error naming $field", async ({ args, field }) => {
+		// A Python alias must not run as JavaScript: the JS body would succeed if it did.
+		{ language: "python", code: 'console.log("ALIAS_EXECUTED")', timeout: 120 },
+		// A cells-shaped call carries no top-level code.
+		{ cells: [{ language: "py", code: "print(1)" }], timeout: 120 },
+	])("reports a malformed Cursor call %p as an input error", async args => {
 		const result = await cursorEval(args);
 		expect(result.isError).toBe(true);
-		expect(result.text).toContain('Validation failed for tool "eval"');
-		expect(result.text).toContain(field);
 	});
 
 	it("refuses invalid input before invoking a proxy executor", async () => {

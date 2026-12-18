@@ -16,11 +16,24 @@ import {
 	type DatedCostCard,
 	dueEffectiveRate,
 	EARLIEST_EFFECTIVE_FROM,
+	hasTokenPrice,
 	materializeTimeBasedCost,
+	normalizeUnpricedCost,
 	NO_RECURRING_TARIFF,
 	parseDatedCostCards,
 } from "./pricing";
-import { type Api, type EffectiveTokenCost, MODEL_KINDS, type Model, type ModelCost, type ModelSpec } from "./types";
+import {
+	type AntigravityModelWireProfile,
+	type Api,
+	type EffectiveTokenCost,
+	MODEL_KINDS,
+	type Model,
+	type ModelAccountAccess,
+	type ModelCost,
+	type ModelSpec,
+	type TokenCostLeg,
+	WEB_SEARCH_GROUNDINGS,
+} from "./types";
 import { cleanModelName } from "./utils";
 
 function numberField(source: object, key: string): number | undefined {
@@ -44,7 +57,7 @@ function isInputModalities(value: unknown): value is ("text" | "image" | "audio"
  * `context-window-floor`) overwrite upstream values; selection metadata
  * (`priority`, `apply-patch-tool-type`, `service-tier-cost`,
  * `requires-cursor-tool-schema-projection`, `replays-cursor-thinking-from-content`, `requires-tool-result-image-hoisting`,
- * `supports-assistant-prefill`) is rule-owned; `context-promotion-target` fills
+ * `supports-assistant-prefill`, `agentic-video-input`) is rule-owned; `context-promotion-target` fills
  * only when the spec left it unset.
  */
 function applyCatalogAssignments<TApi extends Api>(model: Model<TApi>, catalog: Record<string, unknown>): void {
@@ -60,17 +73,8 @@ function applyCatalogAssignments<TApi extends Api>(model: Model<TApi>, catalog: 
 	} else {
 		delete model.longContextWindowUncapped;
 	}
-	const webSearch = catalog.webSearch;
-	if (
-		webSearch === "gemini" ||
-		webSearch === "anthropic" ||
-		webSearch === "codex" ||
-		webSearch === "xai" ||
-		webSearch === "openrouter" ||
-		webSearch === "openai"
-	) {
-		model.webSearch = webSearch;
-	}
+	const webSearch = WEB_SEARCH_GROUNDINGS.find(value => value === catalog.webSearch);
+	if (webSearch !== undefined) model.webSearch = webSearch;
 	if (typeof catalog.webSearchModel === "string") model.webSearchModel = catalog.webSearchModel;
 	if (catalog.hostedImage === true) model.hostedImage = true;
 	else if (catalog.hostedImage === false) delete model.hostedImage;
@@ -106,6 +110,14 @@ function applyCatalogAssignments<TApi extends Api>(model: Model<TApi>, catalog: 
 	if (editPromptVariant === "full" || editPromptVariant === "compact") {
 		model.editPromptVariant = editPromptVariant;
 	}
+	const reasoningEffortSupport = catalog.reasoningEffortSupport;
+	if (
+		reasoningEffortSupport === "unknown" ||
+		reasoningEffortSupport === "supported" ||
+		reasoningEffortSupport === "unsupported"
+	) {
+		model.reasoningEffortSupport = reasoningEffortSupport;
+	}
 	const pricingStatus = catalog.pricingStatus;
 	if (
 		pricingStatus === "free" ||
@@ -132,6 +144,11 @@ function applyCatalogAssignments<TApi extends Api>(model: Model<TApi>, catalog: 
 		model.supportsAssistantPrefill = true;
 	} else {
 		delete model.supportsAssistantPrefill;
+	}
+	if (catalog.agenticVideoInput === true) {
+		model.agenticVideoInput = true;
+	} else {
+		delete model.agenticVideoInput;
 	}
 	// The same KDL output-cap contract gates host options and the Responses
 	// transport. Materialize it because the transport consumes the model field.
@@ -182,36 +199,39 @@ function correctedCost(
 		// history, so the scalar legs only ever held the card due at the first
 		// build; start from the card due now instead.
 		const { effectiveFrom: _effectiveFrom, ...card } = upstreamCard;
-		const { longContext: _longContext, ...base } = cost;
+		const { longContext: _longContext, unknownLegs: _unknownLegs, ...base } = cost;
 		cost = { ...base, ...card };
 	}
 	const patch = objectPayload(catalog.costPatch);
 	if (patch !== undefined) {
-		const input = numberField(patch, "input");
-		if (input !== undefined) cost.input = input;
-		const output = numberField(patch, "output");
-		if (output !== undefined) cost.output = output;
-		const cacheRead = numberField(patch, "cacheRead");
-		if (cacheRead !== undefined) cost.cacheRead = cacheRead;
-		const cacheWrite = numberField(patch, "cacheWrite");
-		if (cacheWrite !== undefined) cost.cacheWrite = cacheWrite;
+		// Reviewed rates are an authoritative card, never an unknown placeholder.
+		const { unknown: _unknown, ...reviewed } = cost;
+		cost = reviewed;
+		const patched: TokenCostLeg[] = [];
+		for (const leg of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+			const value = numberField(patch, leg);
+			if (value === undefined) continue;
+			cost[leg] = value;
+			patched.push(leg);
+		}
+		// A leg the patch leaves out stays as unknown as the card had it.
+		const stillUnknown = (cost.unknownLegs ?? []).filter(leg => !patched.includes(leg));
+		if (stillUnknown.length > 0) cost.unknownLegs = stillUnknown;
+		else delete cost.unknownLegs;
 		applyDueDatedCostCard(cost, cards.patch, now);
 	}
 	const fallback = objectPayload(catalog.costFallback);
 	if (fallback !== undefined) {
-		const hasTokenPrice = cost.input !== 0 || cost.output !== 0 || cost.cacheRead !== 0 || cost.cacheWrite !== 0;
-		if (!hasTokenPrice) {
+		if (!hasTokenPrice(cost)) {
 			// Upstream reported no token price (plan-included or promo-free
 			// rows): seed the reviewed list price instead of overwriting real
 			// discovery data the way `cost-patch` would.
-			const input = numberField(fallback, "input");
-			if (input !== undefined) cost.input = input;
-			const output = numberField(fallback, "output");
-			if (output !== undefined) cost.output = output;
-			const cacheRead = numberField(fallback, "cacheRead");
-			if (cacheRead !== undefined) cost.cacheRead = cacheRead;
-			const cacheWrite = numberField(fallback, "cacheWrite");
-			if (cacheWrite !== undefined) cost.cacheWrite = cacheWrite;
+			const { unknown: _unknown, unknownLegs: _unknownLegs, ...seeded } = cost;
+			cost = seeded;
+			for (const leg of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+				const value = numberField(fallback, leg);
+				if (value !== undefined) cost[leg] = value;
+			}
 			applyDueDatedCostCard(cost, cards.fallback, now);
 		}
 	}
@@ -224,20 +244,23 @@ function correctedCost(
 		const output = numberField(longContext, "output");
 		const cacheRead = numberField(longContext, "cacheRead");
 		const cacheWrite = numberField(longContext, "cacheWrite");
-		const hasTokenPrice = cost.input !== 0 || cost.output !== 0 || cost.cacheRead !== 0 || cost.cacheWrite !== 0;
-		if (inputThreshold !== undefined && multiplier !== undefined && hasTokenPrice) {
+		const base = cost;
+		if (inputThreshold !== undefined && multiplier !== undefined && hasTokenPrice(base)) {
 			// Multiplier form: tier rates derive from the row's final base card,
 			// after `cost-patch`/`cost-fallback` corrected the live list price.
 			cost = {
-				...cost,
-				longContext: {
-					inputThreshold,
-					...(inclusive && { inputThresholdInclusive: true }),
-					input: cost.input * multiplier,
-					output: cost.output * (numberField(longContext, "outputMultiplier") ?? multiplier),
-					cacheRead: cost.cacheRead * multiplier,
-					cacheWrite: cost.cacheWrite * multiplier,
-				},
+				...base,
+				longContext: [
+					{
+						inputThreshold,
+						...(inclusive && { inputThresholdInclusive: true }),
+						input: base.input * multiplier,
+						output: base.output * (numberField(longContext, "outputMultiplier") ?? multiplier),
+						cacheRead: base.cacheRead * multiplier,
+						cacheWrite: base.cacheWrite * multiplier,
+						...(base.unknownLegs && base.unknownLegs.length > 0 && { unknownLegs: base.unknownLegs }),
+					},
+				],
 			};
 		} else if (
 			inputThreshold !== undefined &&
@@ -246,7 +269,19 @@ function correctedCost(
 			cacheRead !== undefined &&
 			cacheWrite !== undefined
 		) {
-			cost = { ...cost, longContext: { inputThreshold, input, output, cacheRead, cacheWrite } };
+			cost = {
+				...cost,
+				longContext: [
+					{
+						inputThreshold,
+						...(inclusive && { inputThresholdInclusive: true }),
+						input,
+						output,
+						cacheRead,
+						cacheWrite,
+					},
+				],
+			};
 		}
 	}
 	if (catalog.cacheReadAtInputRate === true) {
@@ -254,7 +289,7 @@ function correctedCost(
 		cost = {
 			...cost,
 			cacheRead: cost.input,
-			...(longContext && { longContext: { ...longContext, cacheRead: longContext.input } }),
+			...(longContext && { longContext: longContext.map(tier => ({ ...tier, cacheRead: tier.input })) }),
 		};
 	}
 	const cacheWriteRate = catalog.cacheWriteRate;
@@ -263,7 +298,9 @@ function correctedCost(
 		cost = {
 			...cost,
 			cacheWrite: cost.input * cacheWriteRate,
-			...(longContext && { longContext: { ...longContext, cacheWrite: longContext.input * cacheWriteRate } }),
+			...(longContext && {
+				longContext: longContext.map(tier => ({ ...tier, cacheWrite: tier.input * cacheWriteRate })),
+			}),
 		};
 	}
 	return cost;
@@ -286,13 +323,20 @@ function scheduledRates(
 	const periods: EffectiveTokenCost[] = [];
 	let previousPrice: string | undefined;
 	for (const effectiveFrom of [EARLIEST_EFFECTIVE_FROM, ...dates]) {
-		const { input, output, cacheRead, cacheWrite, longContext } = correctedCost(
+		const { input, output, cacheRead, cacheWrite, longContext, unknownLegs } = correctedCost(
 			upstream,
 			catalog,
 			cards,
 			effectiveFrom,
 		);
-		const price = { input, output, cacheRead, cacheWrite, ...(longContext && { longContext }) };
+		const price = {
+			input,
+			output,
+			cacheRead,
+			cacheWrite,
+			...(longContext && { longContext }),
+			...(unknownLegs && { unknownLegs }),
+		};
 		const key = JSON.stringify(price);
 		if (key === previousPrice) continue;
 		previousPrice = key;
@@ -311,7 +355,7 @@ function scheduledRates(
  * limits and pricing still win.
  */
 export function applyCatalogCorrections(
-	model: Pick<ModelSpec<Api>, "cost" | "contextWindow" | "maxTokens" | "input">,
+	model: Pick<ModelSpec<Api>, "cost" | "contextWindow" | "maxTokens" | "input" | "cursorRequestedModels">,
 	catalog: Record<string, unknown>,
 ): void {
 	const upstream = model.cost;
@@ -335,10 +379,11 @@ export function applyCatalogCorrections(
 	} else if (recurring !== undefined) {
 		model.cost = { ...model.cost, timeBased: recurring };
 	}
+	const authoritativeCursor = model.cursorRequestedModels !== undefined;
 	const limitsPatch = objectPayload(catalog.limitsPatch);
 	if (limitsPatch !== undefined) {
 		const contextWindow = numberField(limitsPatch, "contextWindow");
-		if (contextWindow !== undefined) model.contextWindow = contextWindow;
+		if (contextWindow !== undefined && !authoritativeCursor) model.contextWindow = contextWindow;
 		const maxTokens = numberField(limitsPatch, "maxTokens");
 		if (maxTokens !== undefined) model.maxTokens = maxTokens;
 	}
@@ -351,13 +396,49 @@ export function applyCatalogCorrections(
 		model.maxTokens = maxTokensCeiling;
 	}
 	const contextWindowFloor = catalog.contextWindowFloor;
-	if (typeof contextWindowFloor === "number") {
+	if (typeof contextWindowFloor === "number" && !authoritativeCursor) {
 		model.contextWindow = Math.max(model.contextWindow ?? 0, contextWindowFloor);
 	}
 	const inputModalities = catalog.inputModalities;
-	if (isInputModalities(inputModalities)) {
+	if (isInputModalities(inputModalities) && !authoritativeCursor) {
 		model.input = inputModalities;
 	}
+}
+
+/**
+ * Lower discovered Antigravity per-SKU output caps to the host's
+ * `max-tokens-ceiling`. The transport sends a profile's `maxOutputTokens`
+ * verbatim, so a roster value above the ceiling (Claude 4.x advertises 65,536;
+ * Cloud Code Assist 400s past 64,000, #3067) must be corrected here as the
+ * row's `maxTokens` is.
+ */
+function capAntigravityWireProfiles(
+	model: Pick<Model<Api>, "antigravityWireProfiles" | "accountAccess">,
+	ceiling: unknown,
+): void {
+	if (typeof ceiling !== "number") return;
+	const cap = (
+		profiles: Readonly<Record<string, AntigravityModelWireProfile>> | undefined,
+	): Readonly<Record<string, AntigravityModelWireProfile>> | undefined => {
+		if (profiles === undefined) return undefined;
+		let capped: Record<string, AntigravityModelWireProfile> | undefined;
+		for (const [wireId, profile] of Object.entries(profiles)) {
+			if (profile.maxOutputTokens === undefined || profile.maxOutputTokens <= ceiling) continue;
+			capped ??= { ...profiles };
+			capped[wireId] = { ...profile, maxOutputTokens: ceiling };
+		}
+		return capped ?? profiles;
+	};
+	model.antigravityWireProfiles = cap(model.antigravityWireProfiles);
+	if (model.accountAccess === undefined) return;
+	let accountAccess: Record<string, ModelAccountAccess> | undefined;
+	for (const [accountKey, access] of Object.entries(model.accountAccess)) {
+		const profiles = cap(access.antigravityWireProfiles);
+		if (profiles === access.antigravityWireProfiles) continue;
+		accountAccess ??= { ...model.accountAccess };
+		accountAccess[accountKey] = { ...access, antigravityWireProfiles: profiles };
+	}
+	if (accountAccess !== undefined) model.accountAccess = accountAccess;
 }
 
 /**
@@ -457,8 +538,11 @@ export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi>
 	const model: Model<TApi> = {
 		...spec,
 		// Missing evidence may produce a provisional ladder; reviewed neutral
-		// upgrades may repair stale capability data.
-		reasoning: spec.reasoning === true || policy.thinking !== undefined,
+		// upgrades may repair stale capability data, unless Cursor owns the controls.
+		reasoning:
+			spec.cursorRequestedModels !== undefined
+				? spec.reasoning === true
+				: spec.reasoning === true || policy.thinking !== undefined,
 		name: cleanModelName(spec.name),
 		identity: policy.identity,
 		requiresGlyphTokenization: policy.identity.class === "anthropic",
@@ -469,16 +553,21 @@ export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi>
 		compat: policy.compat,
 		compatConfig: spec.compat,
 	};
+	if (spec.cursorRequestedModels !== undefined) delete model.maxContextWindow;
 	applyCatalogAssignments(model, policy.catalog);
 	applyCatalogCorrections(model, policy.catalog);
+	capAntigravityWireProfiles(model, policy.catalog.maxTokensCeiling);
 	if (spec.priorityLane !== undefined) {
 		// The lane bills under its own listed id's rules (cache-write rate,
 		// long-context tier, dated cards), as its standalone row did.
 		const { priorityLane: lane, requestModelId: _, ...standard } = spec;
 		model.priorityLane = { ...lane, cost: buildModel({ ...standard, id: lane.id, cost: lane.cost }).cost };
 	}
-	// Configured kinds and lifetimes replace catalog values rather than merging with them.
 	if (spec.kindConfig !== undefined) model.kind = spec.kindConfig;
+	// After reviewed corrections, so an authored rate or explicit free card wins
+	// and only a card still quoting no valid price becomes unknown.
+	model.cost = normalizeUnpricedCost(model.cost);
+	// Configured lifetimes replace catalog lifetimes rather than merging with them.
 	if (spec.promptCacheConfig !== undefined) model.promptCache = { ...spec.promptCacheConfig };
 	return model;
 }

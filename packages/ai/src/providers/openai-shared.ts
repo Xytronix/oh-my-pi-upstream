@@ -2,6 +2,7 @@ import { toClinePassWireModelId } from "@oh-my-pi/pi-catalog/cline-pass-model-id
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { toFirepassWireModelId, toFireworksWireModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
+import { manualReasoningCompat, normalizeManualReasoningModel } from "../reasoning-selection";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type {
 	CatalogPolicyInputs,
@@ -24,6 +25,7 @@ import {
 	removeBlankCoreWeaveProjectHeaders,
 } from "@oh-my-pi/pi-catalog/wire/coreweave";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { isZaiZcodePlanUrl, parseZaiApiKey } from "@oh-my-pi/pi-catalog/wire/zai";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
@@ -36,7 +38,6 @@ import {
 	parseImageMetadata,
 	type ServerSentEvent,
 	stringifyJson,
-	USER_AGENT,
 } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import * as AIError from "../error";
@@ -156,6 +157,7 @@ import {
 	applyInferenceHeaders,
 	applySessionHeader,
 	resolveOpenCodeGoCacheAffinity,
+	setHeader,
 	setHeaderIfAbsent,
 } from "./inference-headers";
 import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
@@ -222,6 +224,7 @@ export interface OpenAIRequestSetupOptions {
 		deploymentName: string;
 	};
 	sessionId?: string;
+	inferenceSession?: StreamOptions["inferenceSession"];
 	promptCacheSessionId?: string;
 	/** Session routing headers carry (`resolveCacheAffinitySessionId`; see `applyInferenceHeaders`). */
 	affinitySessionId?: string;
@@ -298,7 +301,10 @@ export function resolveOpenAIRequestSetup(
 		applyCoreWeaveProjectHeader(headers);
 	}
 	if (options.prependHeaders) {
-		headers = { ...options.prependHeaders(), ...headers };
+		// Provider defaults may be cached or frozen; overlays must remain request-local.
+		const defaults = { ...options.prependHeaders() };
+		for (const name in headers) setHeader(defaults, name, headers[name]);
+		headers = defaults;
 	}
 
 	let copilotPremiumRequests: number | undefined;
@@ -381,6 +387,15 @@ export function resolveOpenAIRequestSetup(
 			// Not JSON — use raw apiKey and catalog baseUrl.
 		}
 	}
+	if (model.provider === "zai") {
+		const credential = parseZaiApiKey(rawApiKey);
+		if (isZaiZcodePlanUrl(credential.apiEndpoint)) {
+			throw new AIError.ConfigurationError(
+				"ZCode Coding Plan credentials require a Z.AI Anthropic-route model; use a Z.AI API key for OpenAI-compatible models",
+			);
+		}
+		apiKey = credential.token;
+	}
 
 	let query: Record<string, string> | undefined;
 	if (options.azureChatCompletions && baseUrl?.includes(".openai.azure.com")) {
@@ -390,20 +405,20 @@ export function resolveOpenAIRequestSetup(
 		query = { "api-version": options.azureChatCompletions.apiVersion };
 	}
 
-	// The conversation id stays authoritative for identity headers; routing
+	// Prompt-cache identities never become conversation provenance; routing
 	// headers carry the resolved affinity session (a side request's parent).
-	// On Go lanes opted into KDL `shared-prompt-cache`, `x-opencode-session`
-	// carries the explicit shared cache key instead (see
-	// resolveOpenCodeGoCacheAffinity).
-	const sessionId = options.sessionId ?? options.promptCacheSessionId;
+	// Explicit shared keys can separately drive opted-in Go cache affinity.
+	const sessionId = options.sessionId;
 	applyInferenceHeaders(headers, {
 		provider: model.provider,
+		baseUrl,
 		providerType: model.providerType,
 		protocol: "openai",
+		compat: model.compat,
 		sessionId,
+		inferenceSession: options.inferenceSession,
 		affinitySessionId: options.affinitySessionId,
 		cacheAffinity: resolveOpenCodeGoCacheAffinity(model, options.promptCacheAffinityKey),
-		compat: model.compat,
 	});
 	if (options.promptCacheSessionId && model.compat?.promptCacheSessionHeader) {
 		setHeaderIfAbsent(headers, model.compat.promptCacheSessionHeader, options.promptCacheSessionId);
@@ -413,10 +428,6 @@ export function resolveOpenAIRequestSetup(
 	if (options.defaultBaseUrl !== undefined) {
 		baseUrl = baseUrl ?? ($env.OPENAI_BASE_URL?.trim() || options.defaultBaseUrl);
 	}
-	// Attribute xAI traffic as omp unless a User-Agent is already set.
-	if (model.provider === "xai" || model.provider === "xai-oauth") {
-		setHeaderIfAbsent(headers, "User-Agent", USER_AGENT);
-	}
 	const requestHeaders = { ...headers };
 	// A keyless provider (`auth: none` in models.yml) resolves to the `N/A`
 	// sentinel rather than a real key. Injecting `Authorization: Bearer N/A`
@@ -425,7 +436,7 @@ export function resolveOpenAIRequestSetup(
 	// guards in google-vertex / amazon-bedrock and send no Authorization here
 	// (#6188). A caller-supplied Authorization in `model.headers` still wins.
 	if (apiKey !== NO_AUTH_SENTINEL) {
-		headers.Authorization ??= `Bearer ${apiKey}`;
+		setHeaderIfAbsent(headers, "Authorization", `Bearer ${apiKey}`);
 	}
 	return { copilotPremiumRequests, baseUrl, headers, query, requestHeaders, copilotCacheKey, copilotCacheSnapshot };
 }
@@ -505,20 +516,32 @@ export function applyOpenAIResponsesServiceTierCost(
 }
 
 /**
- * Reconcile token-price estimates with a gateway's authoritative account charge.
- * BYOK turns (`is_byok: true`) price from the provider spend in
- * `cost_details.upstream_inference_cost` plus whatever credits charge
- * OpenRouter reports in `cost` (its BYOK fee is plan-dependent and can be $0),
- * so both are covered.
+ * Reconcile token-price estimates with a gateway's authoritative account
+ * charge: OpenRouter / ClinePass, and any route whose model declares
+ * `reportsUsageCost` (Bifrost forwarding the serving provider's report). The
+ * charge is `usage.cost` as a USD number or Bifrost's `{ total_cost }`
+ * object; a finite non-negative value, `0` included, replaces the estimate,
+ * while an absent or invalid one leaves it untouched.
+ * BYOK turns (`is_byok: true`) add the provider spend from
+ * `cost_details.upstream_inference_cost` to OpenRouter's reported credits
+ * charge, whose plan-dependent BYOK fee can be $0.
  */
-export function applyProviderReportedCost(model: Pick<Model, "provider">, usage: Usage, rawUsage: unknown): void {
+export function applyProviderReportedCost(
+	model: Pick<Model, "provider" | "reportsUsageCost">,
+	usage: Usage,
+	rawUsage: unknown,
+): void {
 	if (
-		(model.provider !== "openrouter" && model.provider !== "cline-pass") ||
+		(model.provider !== "openrouter" && model.provider !== "cline-pass" && model.reportsUsageCost !== true) ||
 		typeof rawUsage !== "object" ||
 		rawUsage === null
 	)
 		return;
-	let reportedCost = Reflect.get(rawUsage, "cost");
+	const rawCost = Reflect.get(rawUsage, "cost");
+	let reportedCost =
+		typeof rawCost === "object" && rawCost !== null && model.reportsUsageCost === true
+			? Reflect.get(rawCost, "total_cost")
+			: rawCost;
 	// BYOK turns run on the account's own provider key: `cost` carries only the
 	// credits charge OpenRouter bills the turn (its BYOK fee, plan-dependent and
 	// $0 inside the free allowance) while `cost_details.upstream_inference_cost`
@@ -1015,7 +1038,7 @@ export type OpenAICompletionsParams = Omit<ChatCompletionCreateParamsStreaming, 
 		preserve_thinking?: boolean;
 		reasoning_effort?: string;
 	};
-	reasoning?: { effort?: string; enabled?: boolean; max_tokens?: number };
+	reasoning?: { effort?: string; enabled?: boolean; max_tokens?: number; mode?: Model["reasoningMode"] };
 	venice_parameters?: { disable_thinking?: boolean; [key: string]: unknown };
 	reasoning_effort?: string | null;
 	service_tier?: ServiceTier;
@@ -1142,7 +1165,23 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 	model: Model<TApi>,
 	options: ResolveOpenAICompatPolicyOptions,
 ): OpenAICompatPolicy {
-	const baseCompat = (options.compat ?? model.compat) as OpenAICompatPolicyCompat;
+	const explicitUnknown =
+		model.reasoningEffortSupport === "unknown" && options.reasoning !== undefined && !options.disableReasoning;
+	if (
+		explicitUnknown &&
+		options.compat &&
+		options.compat !== model.compat &&
+		(options.compat.supportsReasoningEffort === false ||
+			options.compat.supportsReasoningParams === false ||
+			options.compat.omitReasoningEffort === true)
+	) {
+		throw new AIError.ConfigurationError(
+			`Cannot represent unverified thinking effort ${options.reasoning} for ${model.provider}/${model.id}: explicit transport compatibility veto`,
+		);
+	}
+	model = normalizeManualReasoningModel(model, options.reasoning, options.disableReasoning);
+	const resolvedCompat = (options.compat ?? model.compat) as OpenAICompatPolicyCompat;
+	const baseCompat = explicitUnknown ? manualReasoningCompat(resolvedCompat) : resolvedCompat;
 	const requestedEffort = options.reasoning;
 	if (requestedEffort === "persistent") {
 		throw new Error(`Thinking effort persistent is not supported by ${model.provider}/${model.id}`);
@@ -1189,6 +1228,11 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 	const disableMode = compat.reasoningDisableMode;
 	let wireEffort =
 		enabled && requestedEffort !== undefined ? mapOpenAIReasoningEffort(model, compat, requestedEffort) : undefined;
+	if (explicitUnknown && (omitReasoningEffort || conflictDisableReason !== undefined)) {
+		throw new AIError.ConfigurationError(
+			`Cannot represent unverified thinking effort ${requestedEffort} for ${model.provider}/${model.id}: ${conflictDisableReason ?? "transport omits reasoning effort"}`,
+		);
+	}
 	const disabledWithoutRequest =
 		modelSupported &&
 		requestedEffort === undefined &&

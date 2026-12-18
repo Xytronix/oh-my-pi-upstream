@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveModelRoleValue, resolveRoleChain } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { roleCandidatePool } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { getSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
+import { SEARCH_PROVIDER_ORDER } from "@oh-my-pi/pi-coding-agent/web/search/types";
+import { webSearchSchema } from "@oh-my-pi/pi-coding-agent/web/search/index";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 const savedEnv = {
@@ -80,5 +83,26 @@ describe("web model candidate availability", () => {
 		const [candidate] = resolveRoleChain("web", configured.settings, configured.pool);
 		expect(candidate?.explicit).toBe(true);
 		expect(await provider.isExplicitlyAvailable(configured.authStorage, candidate!.model)).toBe(true);
+	});
+});
+
+describe("web_search provider parameter", () => {
+	it("accepts every selectable provider and rejects anything else", () => {
+		for (const provider of ["auto", ...SEARCH_PROVIDER_ORDER]) {
+			const parsed = webSearchSchema({ query: "who won", provider });
+			expect(parsed).toMatchObject({ provider });
+		}
+
+		expect(webSearchSchema({ query: "who won", provider: "not-a-provider" })).toBeInstanceOf(type.errors);
+		// Omitting it stays valid: the agent opts into a provider, it is never forced to pick one.
+		expect(webSearchSchema({ query: "who won" })).toMatchObject({ query: "who won" });
+	});
+
+	it("resolves an instance for every selectable provider", async () => {
+		for (const id of SEARCH_PROVIDER_ORDER) {
+			const provider = await getSearchProvider(id);
+			expect(provider.id).toBe(id);
+			expect(provider.label.length).toBeGreaterThan(0);
+		}
 	});
 });

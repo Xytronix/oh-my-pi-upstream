@@ -9,10 +9,12 @@ import {
 	type Api,
 	type AssistantMessage,
 	completeSimple,
+	type InferenceSessionContext,
 	type Message,
 	type Model,
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
+import { setHeaderIfAbsent } from "@oh-my-pi/pi-ai/providers/inference-headers";
 import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
@@ -269,6 +271,7 @@ export function unmeteredMessage(model: Model<Api>, text: string): AssistantMess
  * @param signal Session-lifecycle cancellation for background title requests
  * @param credentialSourceSessionId Optional foreground session whose selected
  *   OAuth credential should seed an isolated title-request session.
+ * @param inferenceSession Actual requester attribution, independent of the provider's title side-session.
  * @param onUsage Optional reporter for every title attempt the provider billed
  *   and for a local model's title, so the caller can journal the request on
  *   the session's cost ledger.
@@ -283,6 +286,7 @@ export async function generateSessionTitle(
 	customSystemPrompt?: string,
 	signal?: AbortSignal,
 	credentialSourceSessionId?: string,
+	inferenceSession?: InferenceSessionContext,
 	onUsage?: TitleUsageReporter,
 ): Promise<string | null> {
 	// Defer titling for greetings / acknowledgements / empty input. The default
@@ -312,6 +316,7 @@ export async function generateSessionTitle(
 			signal,
 			titleSystemPrompt,
 			credentialSourceSessionId,
+			inferenceSession,
 			onUsage,
 		);
 	}
@@ -380,6 +385,7 @@ async function generateTitleOnlineWithModels(
 	signal?: AbortSignal,
 	customSystemPrompt?: string,
 	credentialSourceSessionId?: string,
+	inferenceSession?: InferenceSessionContext,
 	onUsage?: TitleUsageReporter,
 ): Promise<string | null> {
 	const titleSystemPrompt = customSystemPrompt?.trim() || undefined;
@@ -434,6 +440,13 @@ async function generateTitleOnlineWithModels(
 			// request is already recorded; metadataResolver can then return the correct
 			// account_uuid rather than the snapshot-at-call-site value.
 			const metadata = metadataResolver?.(model.provider);
+			const headers = { ...model.headers };
+			if (inferenceSession && sessionId) {
+				// Correlate the real requester without changing the title side-session's routing.
+				for (const name of ["x-opencode-session-id", "x-opencode-session", "x-session-affinity", "X-Session-Id"]) {
+					setHeaderIfAbsent(headers, name, sessionId);
+				}
+			}
 
 			// Title generation is a 3-7 word task, but the ceiling has to survive
 			// backends that ignore `disableReasoning` (see TITLE_MAX_TOKENS above).
@@ -458,6 +471,9 @@ async function generateTitleOnlineWithModels(
 						{
 							apiKey: registry.resolver(model, sessionId),
 							sessionId,
+							inferenceSession: inferenceSession && { ...inferenceSession, purpose: "title" },
+							requestPurpose: "title",
+							headers,
 							maxTokens,
 							disableReasoning: true,
 							// Greedy decode: titling is extraction, not generation. Backends that

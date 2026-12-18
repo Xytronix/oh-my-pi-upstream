@@ -8,7 +8,7 @@ Model catalog for [omp](https://github.com/can1357/oh-my-pi): bundled model data
 | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `models.json` + `models`        | Bundled model database (pricing, context windows, modalities, thinking support)                                                                                                                                                              |
 | `provider-models`               | Provider catalog descriptors (`CATALOG_PROVIDERS`), per-provider model resolution rules                                                                                                                                                      |
-| `discovery`                     | Runtime model discovery for OpenAI-compatible endpoints, Gemini, Codex, Cursor, Ollama                                                                                                                                                       |
+| `discovery`                     | Runtime model discovery for OpenAI-compatible endpoints, Gemini, Codex, Cursor, Antigravity, Ollama                                                                                                                                          |
 | `compat/rules`                  | Checked-in KDL policy tree: taxonomy (classes/families/revisions), class/provider cascade rules, runtime behavior vocabulary; compiled by `bun run gen:compat` into the committed `rules.json`                                               |
 | `compat`                        | The rule engine: `classifyModel` (taxonomy), `resolveModelPolicy` (cascade), behavior accessors (`api-routes`, `model-limits`, `exclude-models`, `pricing-peer`), collapse, and OpenAI/Anthropic wire builders that consume resolved records |
 | `identity`                      | Mechanical id utilities: reference resolution against the bundled index, dialects, selection priority, tokenizer families                                                                                                                    |
@@ -19,14 +19,21 @@ Model catalog for [omp](https://github.com/can1357/oh-my-pi): bundled model data
 
 Import from subpaths (`@oh-my-pi/pi-catalog/<module>`) or the root barrel.
 
+The bundled registry repairs stale thinking metadata on dated snapshots only when a sibling has the same classified family, revision and thinking variant, with matching context window and input price. An incomplete identity never upgrades a non-reasoning chat or instruct model from another SKU's thinking policy.
+
 ## models.json and rules.json are generated
 
-Never edit `src/models.json` or `src/compat/rules.json` by hand. `models.json` is a compact generated catalog; use `getBundledProviders()` and `getBundledModels()` instead of reading its internal format. It is produced from upstream sources (stencil.so, provider catalog discovery, OpenCode docs) by `scripts/generate-models.ts`; `rules.json` is compiled from the KDL tree in `src/compat/rules/`. Regenerate with:
+Never edit `src/models.json` or `src/compat/rules.json` by hand. `models.json` is a compact generated catalog; use `getBundledProviders()` and `getBundledModels()` instead of reading its private internal format. It is produced from models.dev, provider catalog discovery, authored KDL seeds, and the previous snapshot by `scripts/generate-models.ts`; `rules.json` is compiled from the KDL tree in `src/compat/rules/`. Regenerate in this order:
 
 ```sh
+bun --cwd=../natives run build
 bun run gen:compat   # src/compat/rules/**/*.kdl -> src/compat/rules.json
 bun run gen:models   # upstream sources + rules -> src/models.json
 ```
+
+`gen:compat` also regenerates `src/compat/auth-ids.ts` and `src/compat/provider-ids.ts`. It needs only the local taxonomy, class, provider, runtime, and auth KDL sources and the workspace's `@bgotink/kdl` dependency. `gen:models` imports those compiled rules and the existing valid `models.json` as fallback, then requests `https://models.dev/api.json` and eligible provider catalogs. Credentials come from provider environment variables or the active profile's auth storage; OAuth discovery can refresh credentials and model managers can write local caches. Use an isolated build agent directory when regeneration must not change live auth or cache state. Missing credentials retain reviewed seeds and eligible previous-snapshot rows. `gen:models --provider <id>` updates only that provider and is not a substitute for a full rules rebake.
+
+Kimi Code discovery is authoritative and its cache is scoped to the credential's account and endpoint: a successful probe replaces the bundled roster, while offline or failed discovery keeps fallback rows. Regenerating with Kimi credentials reflects that account's plan, not a universal model allowlist.
 
 Model- or provider-conditional policy (identity, effort ladders, wire quirks, modality/limit/pricing corrections, API routing, roster exclusions) lives in the KDL tree — see `src/compat/rules/README.md` for the grammar and axis vocabulary. TypeScript changes are only for transport mechanics: provider entries in `provider-models/descriptors.ts`, discovery/request plumbing in `provider-models/openai-compat.ts`, and generator wiring in `scripts/generate-models.ts`. Commit `rules.json` (and a rebaked `models.json` when values change) alongside the `.kdl` edit.
 

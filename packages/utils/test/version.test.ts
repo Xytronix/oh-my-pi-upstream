@@ -1,7 +1,18 @@
 import { expect, it } from "bun:test";
-import { compareVersions } from "../src/version";
+import { compareVersions, resolveBuildVersion } from "../src/version";
+
+it("uses the package version unless an explicit build version is supplied", () => {
+	expect(resolveBuildVersion(undefined, "19.7.1")).toBe("19.7.1");
+	expect(resolveBuildVersion("19.7.1-xy.10", "19.7.1")).toBe("19.7.1-xy.10");
+});
+
+it.each(["", "v1.2.3", "1.2", "1.2.3-xy..1", "1.2.3+meta", "1.2.3-xy.1+meta"])("rejects build version %j", value => {
+	expect(() => resolveBuildVersion(value, "19.7.1")).toThrow("OMP_BUILD_VERSION");
+});
 
 it.each([
+	["19.7.1-xy.9", "19.7.1-xy.10", -1],
+	["19.7.1-xy.999", "19.7.2-xy.1", -1],
 	[" v1.2.3 ", "1.2.3", 0],
 	["V1.2.3", "1.2.3", 0],
 	["1.2", "1.2.0", 0],

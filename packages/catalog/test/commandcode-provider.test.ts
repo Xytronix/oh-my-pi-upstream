@@ -515,7 +515,7 @@ describe("Command Code provider support", () => {
 			cacheRead: number,
 			cacheWrite: number,
 		) => ({
-			longContext: { inputThreshold, input, output, cacheRead, cacheWrite },
+			longContext: [{ inputThreshold, input, output, cacheRead, cacheWrite }],
 		});
 		expect(Object.fromEntries(models.map(model => [model.id, model.cost]))).toMatchObject({
 			// Qwen 3.7 Flash has two upstream tiers (>32K at 0.10/0.40, >256K at 0.20/0.80); the single slot

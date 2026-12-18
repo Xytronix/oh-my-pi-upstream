@@ -4,6 +4,7 @@ import * as AIError from "../error";
 import type { Context, Model, StreamFunction } from "../types";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
 import { getVertexAccessToken } from "./google-auth";
+import { applyInferenceHeaders, setHeader } from "./inference-headers";
 import {
 	buildGoogleGenerateContentParams,
 	type GoogleGenAIRequestPlan,
@@ -59,6 +60,16 @@ export const streamGoogleVertex: StreamFunction<"google-vertex"> = (
 				...model.headers,
 				...options?.headers,
 			};
+			if (options?.headers) {
+				for (const name in options.headers) setHeader(baseHeaders, name, options.headers[name]);
+			}
+			applyInferenceHeaders(baseHeaders, {
+				provider: model.provider,
+				baseUrl: model.baseUrl,
+				protocol: "google",
+				sessionId: options?.sessionId,
+				inferenceSession: options?.inferenceSession,
+			});
 			// Vertex AI ignores a `serviceTier` request-body field (unlike the direct
 			// Gemini API); priority must travel as a request header. Only `priority`
 			// has a documented Vertex request control — `flex` has none, so it's a no-op.

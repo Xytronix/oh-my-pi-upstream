@@ -94,33 +94,18 @@ export interface ImageContext {
 }
 
 /**
- * What `TERM` alone says of a terminal whose profile knows no protocol: Kitty
- * graphics under `screen`/`ghostty` names; nothing inside tmux, whose `TERM`
- * names the pane and not the client (the SIXEL probe may still find one).
- */
-function imageProtocolFromTerm(id: TerminalId, env: Env): TerminalCapabilities["images"] {
-	if (id === "vscode" || id === "alacritty") return null;
-	const term = env.TERM?.toLowerCase() ?? "";
-	if (env.TMUX || term.includes("tmux")) return null;
-	return term.includes("screen") || term.includes("ghostty") ? "kitty" : null;
-}
-
-/**
  * The image protocol to use without probing: the terminal's own (Warp's only
- * off Windows), else what `TERM` says; none for hosts that draw no graphics
- * (Paseo, Herdr) and for Kitty graphics behind a tmux that drops passthrough
- * or a client without Unicode placeholders.
- * Null means "none known" (the startup probe may still find SIXEL).
+ * off Windows); none for hosts that draw no graphics (Paseo, Herdr) and for
+ * Kitty graphics behind a tmux that drops passthrough or a client without
+ * Unicode placeholders. A multiplexer `TERM` (`tmux*`, `screen*`) names the
+ * transport, not the outer terminal's graphics support, so an unknown terminal
+ * gets nothing here. Null means "none known" (the startup probe may still find SIXEL).
  */
 export function imageProtocolFromEnv(id: TerminalId, env: Env, context: ImageContext): TerminalCapabilities["images"] {
 	const forced = forcedImageProtocol(env);
 	if (forced !== undefined) return forced;
 	const images =
-		id === "warp"
-			? context.platform === "win32" || context.wsl
-				? null
-				: "iterm"
-			: (TERMINAL_PROFILES[id].images ?? imageProtocolFromTerm(id, env));
+		id === "warp" ? (context.platform === "win32" || context.wsl ? null : "iterm") : TERMINAL_PROFILES[id].images;
 	if (images === null || env.PASEO_TERMINAL_ID || hasMultiplexerSession("herdr", env)) return null;
 	// Through tmux a direct Kitty placement lands at tmux's outer cursor, not the pane's;
 	// only Unicode placeholders stay in place. Without them, leave SIXEL to the probe.

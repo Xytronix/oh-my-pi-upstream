@@ -23,6 +23,7 @@ import {
 } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+import { getCursorClientVersion } from "@oh-my-pi/pi-catalog/wire/cursor";
 import {
 	$env,
 	asRecord,
@@ -45,13 +46,24 @@ import type {
 	Api,
 	AssistantMessage,
 	Context,
+	CursorAgentStoreConflictEvent,
+	CursorAgentStoreConflictResponse,
+	CursorBackgroundedShell,
+	CursorCanvasDiagnosticsResponse,
+	CursorConversationSearchHit,
+	CursorConversationSearchResponse,
+	CursorDiagnostic,
 	CursorExecFrameContext,
 	CursorExecHandlerResult,
 	CursorExecHandlers,
+	CursorFetchRequest,
+	CursorFetchResponse,
+	CursorSmartModeClassifyResponse,
 	CursorExecPairing,
 	CursorHistoryPayload,
 	CursorMcpCall,
 	CursorShellStreamCallbacks,
+	CursorSubagentAwaitResponse,
 	CursorTodoSnapshot,
 	CursorTodoSnapshotItem,
 	CursorTodoSyncHandler,
@@ -92,7 +104,6 @@ import { applyFinalizeResult } from "./assistant-stream";
 import { formatConnectEndStreamError, hasRetryableCursorErrorDetail } from "./connect-error-detail";
 import cursorDynamicToolsRuleHeader from "./cursor-dynamic-tools-rule.md" with { type: "text" };
 import { CONNECT_END_STREAM_FLAG, ConnectFrameDecoder, frameConnectMessage } from "./connect-frame";
-import mcpExternalHandoffMessage from "./cursor-external-tool-handoff.md" with { type: "text" };
 import {
 	buildMcpStateResult,
 	buildNeutralHookResult,
@@ -113,6 +124,7 @@ import {
 	buildPiWriteRejected,
 	buildPiWriteResult,
 	cursorExecReadPath,
+	cursorFetchReadPath,
 	cursorRawReadPath,
 	omitUndefinedArgs,
 	piEscapeRegexLiteral,
@@ -127,10 +139,17 @@ import {
 } from "./cursor/exec-modern";
 import type { ToolEffect } from "../tool-effects";
 import { CursorExecOrder } from "./cursor/exec-order";
+import { computeGitDiff, GitDiffError } from "./cursor/git-diff";
 import { handleInteractionQuery, protoUnknownFields } from "./cursor/interaction-query";
+import { buildCursorWorkspaceContext } from "./cursor/request-context";
 
 export const CURSOR_API_URL = CURSOR_DEFAULT_BASE_URL;
-export { CURSOR_CLIENT_VERSION };
+/**
+ * Re-exported so existing importers keep one name for the CLI build omp claims
+ * to be. The value now tracks Cursor's published install script at runtime;
+ * `wire/cursor` owns the pinned fallback.
+ */
+export { getCursorClientVersion, CURSOR_CLIENT_VERSION };
 
 /**
  * Caller headers this HTTP/2 request cannot carry: HTTP/1 connection headers HTTP/2 forbids, and the fields the request
@@ -349,6 +368,8 @@ interface CursorRetryContext {
 	blobStore: Map<string, Uint8Array>;
 	turnRecords: CursorTurnRecordState;
 	firstTokenTime?: number;
+	/** Reuse an already-hooked logical payload when only the transport is replayed. */
+	request?: CursorTransportRequest;
 	/** Output tokens a relayed run's earlier responses reported (`CursorRelayState.reportedOutput`). */
 	relayReportedOutput?: number;
 }
@@ -641,10 +662,12 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 		const timeoutMs =
 			CURSOR_HTTP1_APPEND_BASE_TIMEOUT_MS +
 			Math.ceil(append.data.byteLength / CURSOR_HTTP1_APPEND_BYTES_PER_SECOND) * 1_000;
+		const encoded = toBinary(proto.BidiAppendRequestSchema, body);
+		if (closed || signal.aborted) return;
 		const response = await fetchImpl(new URL(CURSOR_BIDI_APPEND_PATH, options.baseUrl), {
 			method: "POST",
 			headers: { ...options.headers, "content-type": "application/proto" },
-			body: toBinary(proto.BidiAppendRequestSchema, body),
+			body: encoded,
 			signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
 		});
 		if (response.ok) {
@@ -885,9 +908,18 @@ function streamCursorWithWireMode(
 		let heartbeatTimer: NodeJS.Timeout | null = null;
 		let debugResponseLogPromise: Promise<RequestDebugResponseLog | undefined> | undefined;
 		const h2Completion = Promise.withResolvers<void>();
+		// Startup can fail before the transport completion is awaited.
+		void h2Completion.promise.catch(() => {});
 		let h2Settled = false;
 		let sawTurnEnded = false;
-		// After the final step's `stepCompleted`, only a repeat checkpoint and the `turnEnded` usage frame follow.
+		let clientToolHandoff = false;
+		let steeringHandoff = false;
+		let atSteeringBoundary = false;
+		const steeringSource = options?.liveSteering;
+		const steeringWatch = steeringSource?.hasPending ? new AbortController() : undefined;
+		const steeringExecution = steeringWatch ? new AbortController() : undefined;
+		// After the final step's `stepCompleted`, only a repeat checkpoint and the
+		// `turnEnded` usage frame follow.
 		let stepCompletedIsLatest = false;
 		let endStreamError: Error | null = null;
 		let progressVersion = 0;
@@ -914,8 +946,11 @@ function streamCursorWithWireMode(
 				}
 				return;
 			}
-			if (!sawTurnEnded) {
-				// A stream cut after the final step lost only usage and a repeat checkpoint, so the turn is complete.
+			if (!sawTurnEnded && !clientToolHandoff && !steeringHandoff) {
+				// A stream cut after the final step lost only usage and a repeat
+				// checkpoint, so the turn is complete. The final step ends on answer
+				// text; a step that ended on tool calls, or left one open, may be
+				// followed by another step and is still treated as truncated.
 				if (
 					stepCompletedIsLatest &&
 					output.content.at(-1)?.type === "text" &&
@@ -944,8 +979,9 @@ function streamCursorWithWireMode(
 		let serializedFallbackWireModelId: string | undefined;
 		let activeBlobStore: Map<string, Uint8Array> | undefined;
 		let originalRequestId: string | undefined;
-		// Every request id this turn has sent: the server stamps its user record with whichever request opened the run a
-		// checkpoint continues.
+		let activeRequest: CursorTransportRequest | undefined;
+		// Every request id this turn has sent: the server stamps its user record
+		// with whichever request opened the run a checkpoint continues.
 		let turnRequestIds = retryContext?.requestIds ?? [];
 		// Removed in `finally`: the request signal outlives this stream, and a listener left on it would retain this
 		// request's scope (request bytes, output, blob store) until the caller's whole prompt ends.
@@ -1051,18 +1087,21 @@ function streamCursorWithWireMode(
 			const conversationEntry: CursorConversationEntry = { state: cachedConversation?.state, blobs: blobStore };
 			cursorConversations.set(conversationId, conversationEntry);
 			const cachedState = retryContext?.checkpoint ?? (rotatedFresh ? undefined : cachedConversation?.state);
-			const builtRequest = await buildGrpcRequestForWireMode(
-				model,
-				context,
-				options,
-				{
-					conversationId,
-					blobStore,
-					conversationState: cachedState,
-					resume: retryContext?.checkpoint !== undefined,
-				},
-				wireMode,
-			);
+			const builtRequest =
+				retryContext?.request ??
+				(await buildGrpcRequestForWireMode(
+					model,
+					context,
+					options,
+					{
+						conversationId,
+						blobStore,
+						conversationState: cachedState,
+						resume: retryContext?.checkpoint !== undefined,
+					},
+					wireMode,
+				));
+			activeRequest = builtRequest;
 			const { requestBytes, conversationState } = builtRequest;
 			serializedFallbackWireModelId = builtRequest.fallbackWireModelId;
 			// A retry resumes the checkpoint its earlier requests wrote, so every request of the turn must share the first
@@ -1100,7 +1139,7 @@ function streamCursorWithWireMode(
 			const sharedRequestHeaders = {
 				...callerHeaders,
 				...cursorClientHeaders(apiKey, {
-					clientVersion: CURSOR_CLIENT_VERSION,
+					clientVersion: getCursorClientVersion(),
 					contentType: "application/connect+proto",
 				}),
 				"connect-protocol-version": "1",
@@ -1162,7 +1201,12 @@ function streamCursorWithWireMode(
 			const previousState = retryContext?.blockState;
 			const handedOffToolCallIds = previousState?.handedOffToolCallIds ?? new Set<string>();
 			usageState = retryContext?.usageState ?? { sawTokenDelta: false };
-
+			// Set by the `mcpArgs` exec branch when a caller-declared tool needs
+			// executing: nothing here can run it, so the turn ends on
+			// `tool_calls` and the caller resumes with the result. Closing the
+			// transport is the cancel — the socket cannot answer the frame,
+			// and `settleH2` is called explicitly because a locally closed
+			// stream may never emit `end`.
 			const state: BlockState = {
 				currentTextBlock: previousState?.currentTextBlock ?? null,
 				currentThinkingBlock: previousState?.currentThinkingBlock ?? null,
@@ -1193,6 +1237,30 @@ function streamCursorWithWireMode(
 				onTodoSnapshot: options?.execHandlers?.todoSync?.bind(options.execHandlers),
 				onEditSettled: options?.execHandlers?.editSettled?.bind(options.execHandlers),
 				onToolResult,
+				toolExecution: { signal: options?.signal, steeringSignal: steeringExecution?.signal },
+				// Installed only when the caller declared that it executes tool
+				// calls itself. `execHandlers === undefined` is NOT that signal: a
+				// bare SDK host also passes no handlers while running its own
+				// agent loop, and ending its turn here would filter the call out
+				// of `agent-loop.ts`'s dispatch, so the tool would never run.
+				...(options?.clientExecutesTools === true && !relay
+					? {
+							requestClientToolHandoff: () => {
+								if (clientToolHandoff) return;
+								clientToolHandoff = true;
+								log("exec", "clientToolHandoff", {
+									reason: "caller executes tools; ending turn on tool_calls",
+								});
+								// This is a client tool boundary, not a server turnEnded
+								// or a successful tool result.
+								runTransport?.close();
+								void (async () => {
+									const debugLog = await debugResponseLogPromise;
+									await debugLog?.close();
+								})().finally(() => settleH2());
+							},
+						}
+					: {}),
 				execOrder: new CursorExecOrder(),
 				holdExternalCall: relay
 					? (execMsg, mcpCall) => {
@@ -1208,9 +1276,61 @@ function streamCursorWithWireMode(
 				cursorConversations.set(conversationId!, conversationEntry);
 			};
 
-			// Client replies that carry a local result (exec output, exec control, interaction-query answers) advance the
-			// turn past any checkpoint the server sent before them: resuming from that checkpoint re-issues the call and
-			// runs the handler twice.
+			// Cursor owns its inner tool loop. It does not implement the live-input
+			// claim/ack contract: leave steering in the host queue and yield only
+			// after local execution settles or a server step completes. The next
+			// ordinary Run request carries that input through userMessageAction.
+			const yieldForSteering = async (): Promise<void> => {
+				if (
+					!atSteeringBoundary ||
+					inFlightDispatches.size > 0 ||
+					h2Settled ||
+					sawTurnEnded ||
+					clientToolHandoff ||
+					steeringHandoff ||
+					options?.signal?.aborted ||
+					!steeringExecution?.signal.aborted ||
+					!(await steeringSource?.hasPending?.())
+				) {
+					return;
+				}
+				// The non-consuming check may await a host hook; another frame can
+				// have started work meanwhile. Never cut off an executing tool.
+				if (!atSteeringBoundary || inFlightDispatches.size > 0 || h2Settled || sawTurnEnded) return;
+				if (options?.signal?.aborted) return;
+				steeringHandoff = true;
+				// A checkpoint can still list the just-completed exec as pending.
+				// Its result is in the host transcript, which owns the continuation.
+				const checkpoint = conversationEntry.state;
+				if (checkpoint) checkpoint.pendingToolCalls = [];
+				runTransport?.close();
+				settleH2();
+			};
+			if (steeringWatch && steeringSource && steeringExecution) {
+				const watchSignal = options?.signal
+					? AbortSignal.any([steeringWatch.signal, options.signal])
+					: steeringWatch.signal;
+				void (async () => {
+					while (!watchSignal.aborted) {
+						await steeringSource.wait(watchSignal);
+						if (watchSignal.aborted) return;
+						if (!(await steeringSource.hasPending?.())) continue;
+						if (watchSignal.aborted) return;
+						steeringExecution.abort();
+						await yieldForSteering();
+						return;
+					}
+				})().catch(error => {
+					log("error", "steeringBoundary", { error: String(error) });
+				});
+			}
+
+			// Client replies that carry a local result (exec output, exec control,
+			// interaction-query answers) advance the turn past any checkpoint the
+			// server sent before them: resuming from that checkpoint re-issues the
+			// call and runs the handler twice. KV blob replies bypass this writer —
+			// they are idempotent and the server re-requests them on resume.
+			// Heartbeats and the run request write the transport directly.
 			const resultTransport = runTransport;
 			const resultWriter: CursorMessageWriter = {
 				write(frame) {
@@ -1228,6 +1348,14 @@ function streamCursorWithWireMode(
 				// or when the run resumes for a frame that arrived while it was parked.
 				const interaction =
 					serverMessage.message.case === "interactionUpdate" ? serverMessage.message.value : undefined;
+				const interactionCase = interaction?.message.case;
+				const isExecBoundary =
+					serverMessage.message.case === "execServerMessage" &&
+					serverMessage.message.value.message.case !== "requestContextArgs";
+				const isStepBoundary = interactionCase === "stepCompleted";
+				if (isExecBoundary || (interactionCase && interactionCase !== "heartbeat")) {
+					atSteeringBoundary = false;
+				}
 				if (relay && interaction) {
 					if (interaction.message.case === "toolRequestsListed") {
 						relay.listed = interaction.message.value.callCount;
@@ -1260,12 +1388,25 @@ function streamCursorWithWireMode(
 					requestContextRules,
 					onConversationCheckpoint,
 					options?.externalToolExecutor,
+					options?.cwd,
 					options?.signal,
 				).catch(error => {
 					log("error", "handleServerMessage", { error: String(error) });
 				});
 				inFlightDispatches.add(dispatch);
-				void dispatch.finally(() => inFlightDispatches.delete(dispatch));
+				void dispatch.finally(() => {
+					inFlightDispatches.delete(dispatch);
+					if (isExecBoundary || isStepBoundary) atSteeringBoundary = true;
+					if (sawTurnEnded && inFlightDispatches.size === 0) {
+						// Finish the request half only; the response must still end
+						// cleanly so a rejecting trailer is not hidden as success.
+						if (runTransport && !runTransport.closed) runTransport.end();
+					} else if (atSteeringBoundary && steeringExecution?.signal.aborted) {
+						void yieldForSteering().catch(error => {
+							log("error", "steeringBoundary", { error: String(error) });
+						});
+					}
+				});
 			};
 
 			const handleFrame = (messageBytes: Uint8Array): void => {
@@ -1320,6 +1461,7 @@ function streamCursorWithWireMode(
 				data: chunk => {
 					void debugResponseLogPromise?.then(log => log?.write(chunk));
 					for (const { flags, payload } of frameDecoder.decode(chunk)) {
+						if (steeringHandoff) break;
 						if (flags & CONNECT_END_STREAM_FLAG) {
 							// The end frame is the server's last message.
 							const endError = parseConnectEndStream(payload);
@@ -1361,6 +1503,8 @@ function streamCursorWithWireMode(
 			});
 
 			const sendHeartbeat = () => {
+				// After `turnEnded` the request half is ended while the response awaits its trailer. `write` drops frames
+				// once `end()` has run; `closed` covers a dead transport.
 				if (runTransport && !runTransport.closed) {
 					writeClientMessage(runTransport, {
 						case: "clientHeartbeat",
@@ -1595,10 +1739,19 @@ function streamCursorWithWireMode(
 		} catch (caughtError) {
 			if (relay) clearTimeout(relay.quietTimer);
 			let error = caughtError;
+			const errorId = AIError.classify(error);
+			const localRejection =
+				AIError.is(errorId, AIError.Flag.Abort) || AIError.is(errorId, AIError.Flag.UserInterrupt);
 			const retryFrom = (
 				fields: Pick<
 					CursorRetryContext,
-					"attempt" | "checkpoint" | "checkpointHash" | "noProgressResumes" | "blockState" | "usageState"
+					| "attempt"
+					| "checkpoint"
+					| "checkpointHash"
+					| "noProgressResumes"
+					| "blockState"
+					| "usageState"
+					| "request"
 				> & { relayReportedOutput?: number },
 			): CursorRetryContext | undefined =>
 				baseConversationId !== undefined &&
@@ -1633,7 +1786,7 @@ function streamCursorWithWireMode(
 				}
 			};
 			const baseUrl = model.baseUrl || CURSOR_API_URL;
-			const h2Unavailable = transportMode === "http2" && isHttp2Unavailable(error);
+			const h2Unavailable = !localRejection && transportMode === "http2" && isHttp2Unavailable(error);
 			if (h2Unavailable && isHttp2AlpnRejected(error)) http2Unavailable.set(baseUrl, true);
 			const http1Retry =
 				h2Unavailable && options?.transport !== "http2" && !sawProgressOrSideEffect && !options?.signal?.aborted
@@ -1644,6 +1797,7 @@ function streamCursorWithWireMode(
 							noProgressResumes: retryContext?.noProgressResumes ?? 0,
 							blockState: openBlockState ?? retryContext?.blockState,
 							usageState: usageState ?? retryContext?.usageState,
+							request: activeRequest,
 						})
 					: undefined;
 			if (http1Retry) {
@@ -1692,6 +1846,7 @@ function streamCursorWithWireMode(
 			const repeatedCheckpoint = checkpointHash !== undefined && checkpointHash === retryContext?.checkpointHash;
 			const noProgressResumes = repeatedCheckpoint ? (retryContext?.noProgressResumes ?? 0) + 1 : 0;
 			const checkpointRetry =
+				!localRejection &&
 				(hasFreshCheckpoint || !sawProgressOrSideEffect) &&
 				!options?.signal?.aborted &&
 				retryAttempt < CURSOR_MAX_STREAM_RETRIES &&
@@ -1707,6 +1862,7 @@ function streamCursorWithWireMode(
 							noProgressResumes,
 							blockState: openBlockState,
 							usageState,
+							request: hasFreshCheckpoint && !repeatedCheckpoint ? undefined : activeRequest,
 							relayReportedOutput: relay?.reportedOutput,
 						})
 					: undefined;
@@ -1746,6 +1902,8 @@ function streamCursorWithWireMode(
 				endTextBlocks(output, stream, openBlockState);
 				flushOpenToolCalls(output, stream, openBlockState);
 			}
+			// Tokens reported before the failure were consumed; price them like the success path.
+			calculateCost(model, output.usage, output.timestamp);
 			const result = await AIError.finalize(error, { api: model.api, signal: options?.signal });
 			// #8345/#15830: a server-side per-conversation rejection (a bare resource_exhausted, or PROVIDER_ERROR after a
 			// mid-turn cut) with zero tokens means the conversation is poisoned, not the account.
@@ -1754,6 +1912,7 @@ function streamCursorWithWireMode(
 			const canRotate = currentRotated === undefined || successfulRotatedConversationIds.has(currentRotated);
 			let rotatedRejection = false;
 			if (
+				!localRejection &&
 				conversationId !== undefined &&
 				baseConversationId !== undefined &&
 				usageState !== undefined &&
@@ -1786,6 +1945,7 @@ function streamCursorWithWireMode(
 			stream.push({ type: "error", reason: result.stopReason, error: output });
 			stream.end();
 		} finally {
+			steeringWatch?.abort();
 			await (await debugResponseLogPromise)?.close();
 			stopTransport();
 			if (onTransportAbort) options?.signal?.removeEventListener("abort", onTransportAbort);
@@ -1941,8 +2101,19 @@ export interface BlockState {
 	/** Persist a paired `toolResult` for a server-resolved call. */
 	onToolResult?: CursorToolResultHandler;
 	/**
-	 * Keep an external executor's MCP exec frame open instead of handing the call off: a relayed run answers it in-band
-	 * once the client's next request brings the result (`CursorParkedRun`).
+	 * Set when an MCP exec frame arrived for a tool this process cannot run —
+	 * the caller declared it (auth-gateway, SDK, any OpenAI-compatible client),
+	 * so only the caller can execute it. The stream loop reads this to end the
+	 * turn on `tool_calls` instead of answering the frame; see the `mcpArgs`
+	 * branch of `dispatchExecServerMessage`.
+	 */
+	requestClientToolHandoff?: () => void;
+	/** Local-only execution signals; never encoded in Cursor's tool arguments. */
+	toolExecution?: Parameters<NonNullable<CursorExecHandlers["mcp"]>>[1];
+	/**
+	 * Keep an external executor's MCP exec frame open instead of handing the
+	 * call off: a relayed run answers it in-band once the client's next request
+	 * brings the result (`CursorParkedRun`).
 	 */
 	holdExternalCall?: (execMsg: proto.ExecServerMessage, call: CursorMcpCall) => void;
 }
@@ -1970,6 +2141,7 @@ export async function handleServerMessage(
 	requestContextRules: proto.CursorRule[] = [],
 	onConversationCheckpoint?: (checkpoint: proto.ConversationStateStructure) => void,
 	externalToolExecutor = false,
+	requestContextCwd?: string,
 	signal?: AbortSignal,
 ): Promise<void> {
 	const msgCase = msg.message.case;
@@ -1994,12 +2166,17 @@ export async function handleServerMessage(
 				stream,
 				state,
 				externalToolExecutor,
+				requestContextCwd,
 				signal,
 			}),
 		);
 	} else if (msgCase === "interactionQuery") {
 		// Cursor asks the client to approve native web search / Exa fetch / etc. before it will continue the turn.
-		handleInteractionQuery(msg.message.value, runTransport);
+		// Dropping the frame leaves the server waiting on a reply that never comes; the lazy idle watchdog then aborts a
+		// live stream with "Provider stream stalled while waiting for the next event" (cursor-grok-4.6-xhigh after a
+		// WebFetch/WebSearch permission prompt). Ask and plan prompts wait on the user, so this is local work, not a
+		// stalled stream.
+		await stream.trackLocalWork(handleInteractionQuery(msg.message.value, runTransport, execHandlers));
 	} else if (msgCase === "conversationCheckpointUpdate") {
 		handleConversationCheckpointUpdate(msg.message.value, output, onConversationCheckpoint);
 	}
@@ -2122,9 +2299,37 @@ async function handleShellStreamArgs(
 		error => buildShellFailureResult(normalizedArgs.command, normalizedArgs.workingDirectory, error),
 		{ toolCallId: args.toolCallId, toolName: "bash" },
 	);
-	const sanitizedExecResult = sanitizeShellExecResult(execResult);
 	stdout.flush();
 	stderr.flush();
+
+	// A call moved to the background has not exited: the stream ends with `backgrounded` naming the shell it became,
+	// never an `exit`.
+	const backgrounded = execHandlers?.backgroundedShell?.(args.toolCallId);
+	if (backgrounded) {
+		const backgroundResult = sanitizeShellExecResult(
+			buildBackgroundedShellResult(normalizedArgs.command, normalizedArgs.workingDirectory, backgrounded),
+		);
+		if (!streamHandler && backgrounded.output)
+			sendEvent(shellOutputEvent("stdout", sanitizeText(backgrounded.output)));
+		sendEvent({
+			case: "backgrounded",
+			value: create(proto.ShellStreamBackgroundedSchema, {
+				shellId: backgrounded.shellId,
+				command: normalizedArgs.command,
+				workingDirectory: normalizedArgs.workingDirectory,
+				reason:
+					backgrounded.reason === "user"
+						? proto.ShellBackgroundReason.USER_REQUEST
+						: proto.ShellBackgroundReason.TIMEOUT,
+			}),
+		});
+		sendExecClientMessage(runTransport, execMsg, "shellResult", backgroundResult);
+		sendExecClientStreamClose(runTransport, execMsg);
+		log("shellStream", "backgrounded", { shellId: backgrounded.shellId, elapsed: performance.now() - startTs });
+		return;
+	}
+
+	const sanitizedExecResult = sanitizeShellExecResult(execResult);
 	// The batch handler's output goes out only now; a streaming handler already sent it.
 	const result = sanitizedExecResult.result;
 	let exit: Partial<proto.ShellStreamExit> | undefined;
@@ -2230,6 +2435,8 @@ interface CursorExecContext {
 	stream: AssistantMessageEventStream;
 	state: BlockState;
 	externalToolExecutor: boolean;
+	/** Session cwd the workspace context (`requestContextArgs`) and `gitDiffRequest` resolve against. */
+	requestContextCwd?: string;
 	/** Caller's cancellation signal for the streaming Cursor turn. */
 	signal?: AbortSignal;
 }
@@ -2264,32 +2471,6 @@ async function handleExecServerMessage(execMsg: proto.ExecServerMessage, ctx: Cu
 const STATIC_EXEC_REPLIES: {
 	[C in ExecCase]?: (args: Extract<proto.ExecServerMessage["message"], { case: C }>["value"]) => ExecReply;
 } = {
-	backgroundShellSpawnArgs: args => ({
-		case: "backgroundShellSpawnResult",
-		value: create(proto.BackgroundShellSpawnResultSchema, {
-			result: {
-				case: "rejected",
-				value: create(proto.ShellRejectedSchema, {
-					command: args.command,
-					workingDirectory: args.workingDirectory,
-					reason: "Not implemented",
-					isReadonly: false,
-				}),
-			},
-		}),
-	}),
-	writeShellStdinArgs: () => ({
-		case: "writeShellStdinResult",
-		value: create(proto.WriteShellStdinResultSchema, {
-			result: { case: "error", value: create(proto.WriteShellStdinErrorSchema, { error: "Not implemented" }) },
-		}),
-	}),
-	fetchArgs: args => ({
-		case: "fetchResult",
-		value: create(proto.FetchResultSchema, {
-			result: { case: "error", value: create(proto.FetchErrorSchema, { url: args.url, error: "Not implemented" }) },
-		}),
-	}),
 	recordScreenArgs: () => ({
 		case: "recordScreenResult",
 		value: create(proto.RecordScreenResultSchema, {
@@ -2307,60 +2488,6 @@ const STATIC_EXEC_REPLIES: {
 		case: "redactedReadResult",
 		value: buildReadErrorResult(args.path, "Secret redaction is not implemented by this client"),
 	}),
-	subagentArgs: args => {
-		log("exec", "subagentRejected", { subagentType: args.subagentType });
-		return {
-			case: "subagentResult",
-			value: create(proto.SubagentResultSchema, {
-				result: {
-					case: "error",
-					value: create(proto.SubagentErrorSchema, { error: `Subagents are ${NOT_IMPLEMENTED_SUFFIX}` }),
-				},
-			}),
-		};
-	},
-	// No subagent was ever spawned, so every awaited id is unknown.
-	subagentAwaitArgs: args => ({
-		case: "subagentAwaitResult",
-		value: create(proto.SubagentAwaitResultSchema, {
-			result: { case: "notFound", value: create(proto.SubagentAwaitNotFoundSchema, { agentId: args.agentId }) },
-		}),
-	}),
-	// Every shell runs to completion in band, so there is never a running one to background.
-	forceBackgroundShellArgs: () => ({
-		case: "forceBackgroundShellResult",
-		value: create(proto.ForceBackgroundShellResultSchema, { status: proto.ForceBackgroundShellStatus.NOT_FOUND }),
-	}),
-	forceBackgroundSubagentArgs: () => ({
-		case: "forceBackgroundSubagentResult",
-		value: create(proto.ForceBackgroundSubagentResultSchema, {
-			status: proto.ForceBackgroundSubagentStatus.NOT_FOUND,
-		}),
-	}),
-	// Answering `ALLOW` would wave through actions the server asked us to judge.
-	smartModeClassifierArgs: () => ({
-		case: "smartModeClassifierResult",
-		value: create(proto.SmartModeClassifierResultSchema, {
-			result: {
-				case: "error",
-				value: create(proto.SmartModeClassifierErrorSchema, {
-					error: `Smart-mode classification is ${NOT_IMPLEMENTED_SUFFIX}`,
-				}),
-			},
-		}),
-	}),
-	canvasDiagnosticsArgs: args => ({
-		case: "canvasDiagnosticsResult",
-		value: create(proto.CanvasDiagnosticsResultSchema, {
-			result: {
-				case: "error",
-				value: create(proto.CanvasDiagnosticsErrorSchema, {
-					path: args.path,
-					error: `Canvas diagnostics are ${NOT_IMPLEMENTED_SUFFIX}`,
-				}),
-			},
-		}),
-	}),
 	// No allowlist is kept: `false` costs an approval round-trip, `true` would grant one never configured.
 	shellAllowlistPrecheckArgs: () => ({
 		case: "shellAllowlistPrecheckResult",
@@ -2373,18 +2500,6 @@ const STATIC_EXEC_REPLIES: {
 	webFetchAllowlistPrecheckArgs: () => ({
 		case: "webFetchAllowlistPrecheckResult",
 		value: create(proto.WebFetchAllowlistPrecheckResultSchema, { allowlisted: false }),
-	}),
-	// The agent store is Cursor's own on-disk journal, which this client never writes.
-	agentStoreConflictArgs: () => ({
-		case: "agentStoreConflictResult",
-		value: create(proto.AgentStoreConflictResultSchema, {
-			result: {
-				case: "error",
-				value: create(proto.AgentStoreConflictErrorSchema, {
-					error: `Agent store conflicts are ${NOT_IMPLEMENTED_SUFFIX}`,
-				}),
-			},
-		}),
 	}),
 };
 
@@ -2439,6 +2554,7 @@ async function runExecServerMessage(
 		resultCase: "shellResult" | "miniSweAgentBashResult",
 		args: proto.ShellArgs,
 		handlerGetsCwd: boolean,
+		backgroundedShell?: CursorExecHandlers["backgroundedShell"],
 	): Promise<void> => {
 		const toolCallId = (args.toolCallId ||= crypto.randomUUID());
 		const normalizedArgs: proto.ShellArgs = { ...args, workingDirectory: args.workingDirectory || process.cwd() };
@@ -2457,7 +2573,15 @@ async function runExecServerMessage(
 			toolResult => buildShellResultFromToolResult(normalizedArgs, toolResult),
 			reason => buildShellRejectedResult(normalizedArgs.command, normalizedArgs.workingDirectory, reason),
 			error => buildShellFailureResult(normalizedArgs.command, normalizedArgs.workingDirectory, error),
-			sanitizeShellExecResult,
+			result => {
+				// A call moved to the background has not exited: the answer names the shell it became.
+				const backgrounded = backgroundedShell?.(toolCallId);
+				return sanitizeShellExecResult(
+					backgrounded
+						? buildBackgroundedShellResult(normalizedArgs.command, normalizedArgs.workingDirectory, backgrounded)
+						: result,
+				);
+			},
 		);
 	};
 
@@ -2467,9 +2591,29 @@ async function runExecServerMessage(
 			log("warn", "unknownExecVariant", { id: execMsg.id, execId: execMsg.execId });
 			return sendExecClientThrow(runTransport, execMsg, "Unknown exec message variant", "unknown_exec_variant");
 		case "requestContextArgs": {
+			let workspace: Awaited<ReturnType<typeof buildCursorWorkspaceContext>> | undefined;
+			try {
+				workspace = await buildCursorWorkspaceContext(ctx.requestContextCwd);
+			} catch (error) {
+				log("warn", "requestContextWorkspace", { error: String(error) });
+			}
+			// Background shells write `<shellId>.txt` here; the server points the model at it to read their output.
+			if (workspace?.env && execHandlers?.terminalsFolder)
+				workspace.env.terminalsFolder = execHandlers.terminalsFolder;
 			const requestContext = create(proto.RequestContextSchema, {
 				rules: ctx.requestContextRules,
+				env: workspace?.env,
+				repositoryInfo: [],
 				tools: ctx.requestContextTools,
+				gitRepos: workspace?.gitRepos ?? [],
+				projectLayouts: workspace?.projectLayouts ?? [],
+				mcpInstructions: [],
+				fileContents: {},
+				skillOptions: workspace?.skillOptions,
+				customSubagents: workspace?.customSubagents ?? [],
+				// Only a host whose conversation search is live claims the tool.
+				searchConversationsEnabled:
+					execHandlers?.searchConversations && execHandlers.searchConversationsEnabled ? true : undefined,
 			});
 			send(
 				"requestContextResult",
@@ -2607,7 +2751,7 @@ async function runExecServerMessage(
 			);
 		}
 		case "shellArgs":
-			return runShell("shellResult", message.value, false);
+			return runShell("shellResult", message.value, false, execHandlers?.backgroundedShell?.bind(execHandlers));
 		// Same `ShellArgs`/`ShellResult` pair as `shellArgs` under its own frame number; the handler gets the cwd.
 		case "miniSweAgentBashArgs":
 			return runShell("miniSweAgentBashResult", message.value, true);
@@ -2619,6 +2763,120 @@ async function runExecServerMessage(
 				timeout: shellDeadlineSeconds(args),
 			});
 			return handleShellStreamArgs(args, execMsg, ctx);
+		}
+		case "backgroundShellSpawnArgs": {
+			const args = message.value;
+			const spawnError = (error: string) =>
+				create(proto.BackgroundShellSpawnResultSchema, {
+					result: {
+						case: "error",
+						value: create(proto.BackgroundShellSpawnErrorSchema, {
+							command: args.command,
+							workingDirectory: args.workingDirectory,
+							error,
+						}),
+					},
+				});
+			const handler = execHandlers?.backgroundShellSpawn;
+			if (!handler) {
+				return send(
+					"backgroundShellSpawnResult",
+					create(proto.BackgroundShellSpawnResultSchema, {
+						result: {
+							case: "rejected",
+							value: create(proto.ShellRejectedSchema, {
+								command: args.command,
+								workingDirectory: args.workingDirectory,
+								reason: `Background shells are ${NOT_IMPLEMENTED_SUFFIX}`,
+								isReadonly: false,
+							}),
+						},
+					}),
+				);
+			}
+			let execResult: proto.BackgroundShellSpawnResult;
+			try {
+				const outcome = await handler({
+					toolCallId: args.toolCallId || crypto.randomUUID(),
+					command: args.command,
+					workingDirectory: args.workingDirectory,
+				});
+				execResult =
+					"error" in outcome
+						? spawnError(outcome.error)
+						: create(proto.BackgroundShellSpawnResultSchema, {
+								result: {
+									case: "success",
+									value: create(proto.BackgroundShellSpawnSuccessSchema, {
+										shellId: outcome.shellId,
+										command: args.command,
+										workingDirectory: args.workingDirectory,
+										pid: outcome.pid,
+									}),
+								},
+							});
+			} catch (error) {
+				execResult = spawnError(errorMessage(error));
+			}
+			return send("backgroundShellSpawnResult", execResult);
+		}
+		case "writeShellStdinArgs": {
+			const args = message.value;
+			const stdinError = (error: string) =>
+				create(proto.WriteShellStdinResultSchema, {
+					result: { case: "error", value: create(proto.WriteShellStdinErrorSchema, { error }) },
+				});
+			const handler = execHandlers?.writeShellStdin;
+			let execResult: proto.WriteShellStdinResult;
+			if (!handler) {
+				execResult = stdinError(`Background shells are ${NOT_IMPLEMENTED_SUFFIX}`);
+			} else {
+				try {
+					const outcome = await handler({ shellId: args.shellId, chars: args.chars });
+					execResult =
+						"error" in outcome
+							? stdinError(outcome.error)
+							: create(proto.WriteShellStdinResultSchema, {
+									result: {
+										case: "success",
+										value: create(proto.WriteShellStdinSuccessSchema, {
+											shellId: outcome.shellId,
+											terminalFileLengthBeforeInputWritten: outcome.terminalFileLengthBeforeInputWritten,
+										}),
+									},
+								});
+				} catch (error) {
+					execResult = stdinError(errorMessage(error));
+				}
+			}
+			return send("writeShellStdinResult", execResult);
+		}
+		case "fetchArgs": {
+			const args = message.value;
+			const fetchUrl = execHandlers?.fetch?.bind(execHandlers);
+			if (!fetchUrl) {
+				return send(
+					"fetchResult",
+					buildFetchResult({ url: args.url, error: `Fetch is ${NOT_IMPLEMENTED_SUFFIX}` }),
+				);
+			}
+			const request: CursorFetchRequest = { url: args.url, toolCallId: args.toolCallId || crypto.randomUUID() };
+			// The host answers through its `read` tool's verbatim URL mode, so the block names that same call and the
+			// paired result is the read's own.
+			return runTool(
+				"fetchResult",
+				request.toolCallId,
+				"read",
+				{ path: cursorFetchReadPath(request.url) },
+				request,
+				async call => {
+					const { response, toolResult } = await fetchUrl(call);
+					return { result: buildFetchResult(response), toolResult };
+				},
+				toolResult => buildFetchResult({ url: request.url, error: toolResultToText(toolResult) || "Fetch failed" }),
+				reason => buildFetchResult({ url: request.url, error: reason }),
+				error => buildFetchResult({ url: request.url, error }),
+			);
 		}
 		case "diagnosticsArgs": {
 			const args = message.value;
@@ -2884,29 +3142,254 @@ async function runExecServerMessage(
 				"unknown_hook_request",
 			);
 		}
-		case "conversationSearchArgs": {
-			// History lives server-side and this client keeps no index of it. The streamed announcement builds no
-			// block, so the block and its paired result are synthesized here, under the frame's own call id.
+		case "subagentArgs": {
 			const args = message.value;
-			const toolCallId = args.toolCallId || crypto.randomUUID();
-			const error = `Conversation search is ${NOT_IMPLEMENTED_SUFFIX}`;
-			synthesize(toolCallId, "search_conversations", { query: args.query, limit: args.limit });
-			await pairSynthesizedExecResult(state, onToolResult, toolCallId, "search_conversations", error);
+			const handler = execHandlers?.subagent;
+			if (!handler) {
+				log("exec", "subagentRejected", { subagentType: args.subagentType });
+				return send(
+					"subagentResult",
+					create(proto.SubagentResultSchema, {
+						result: {
+							case: "error",
+							value: create(proto.SubagentErrorSchema, { error: `Subagents are ${NOT_IMPLEMENTED_SUFFIX}` }),
+						},
+					}),
+				);
+			}
+			let execResult: proto.SubagentResult;
+			try {
+				const outcome = await handler({
+					toolCallId: args.toolCallId,
+					subagentType: args.subagentType,
+					prompt: args.prompt,
+					readonly: args.readonly === true,
+					runInBackground: args.runInBackground === true,
+				});
+				execResult =
+					"error" in outcome
+						? create(proto.SubagentResultSchema, {
+								result: { case: "error", value: create(proto.SubagentErrorSchema, { error: outcome.error }) },
+							})
+						: create(proto.SubagentResultSchema, {
+								result: {
+									case: "success",
+									value: create(proto.SubagentSuccessSchema, {
+										agentId: outcome.agentId,
+										finalMessage: "backgrounded" in outcome ? undefined : outcome.finalMessage,
+										toolCallCount: outcome.toolCallCount,
+										backgroundReason: !("backgrounded" in outcome)
+											? proto.SubagentBackgroundReason.UNSPECIFIED
+											: outcome.reason === "agent"
+												? proto.SubagentBackgroundReason.AGENT_REQUEST
+												: proto.SubagentBackgroundReason.USER_REQUEST,
+									}),
+								},
+							});
+			} catch (error) {
+				execResult = create(proto.SubagentResultSchema, {
+					result: { case: "error", value: create(proto.SubagentErrorSchema, { error: errorMessage(error) }) },
+				});
+			}
+			return send("subagentResult", execResult);
+		}
+		case "subagentAwaitArgs": {
+			const args = message.value;
+			const handler = execHandlers?.subagentAwait;
+			const awaitResult = (result: proto.SubagentAwaitResult["result"]) =>
+				create(proto.SubagentAwaitResultSchema, { result });
+			let execResult: proto.SubagentAwaitResult;
+			try {
+				// Unset, this client never backgrounds a subagent, so every awaited id is unknown.
+				const outcome: CursorSubagentAwaitResponse = handler
+					? await handler({ agentId: args.agentId, timeoutMs: args.timeoutMs })
+					: { status: "notFound" };
+				switch (outcome.status) {
+					case "complete":
+						execResult = awaitResult({
+							case: "complete",
+							value: create(proto.SubagentAwaitCompleteSchema, {
+								agentId: args.agentId,
+								toolCallCount: outcome.toolCallCount,
+								finalMessage: outcome.finalMessage,
+							}),
+						});
+						break;
+					case "running":
+						execResult = awaitResult({
+							case: "stillRunning",
+							value: create(proto.SubagentAwaitStillRunningSchema, { agentId: args.agentId }),
+						});
+						break;
+					case "notFound":
+						execResult = awaitResult({
+							case: "notFound",
+							value: create(proto.SubagentAwaitNotFoundSchema, { agentId: args.agentId }),
+						});
+						break;
+					case "error":
+						execResult = awaitResult({
+							case: "error",
+							value: create(proto.SubagentAwaitErrorSchema, { agentId: args.agentId, error: outcome.error }),
+						});
+						break;
+				}
+			} catch (error) {
+				execResult = awaitResult({
+					case: "error",
+					value: create(proto.SubagentAwaitErrorSchema, { agentId: args.agentId, error: errorMessage(error) }),
+				});
+			}
+			return send("subagentAwaitResult", execResult);
+		}
+		case "forceBackgroundShellArgs": {
+			// Accepted only once the running call actually moved: its own pending `shellResult`/`shellStream` answer
+			// names the shell it became.
+			const args = message.value;
+			let accepted = false;
+			try {
+				accepted = (await execHandlers?.forceBackgroundShell?.(args.toolCallId)) != null;
+			} catch (error) {
+				log("warn", "forceBackgroundShell", { toolCallId: args.toolCallId, error: String(error) });
+			}
 			return send(
-				"conversationSearchResult",
-				create(proto.ConversationSearchResultSchema, {
-					result: { case: "error", value: create(proto.ConversationSearchErrorSchema, { error }) },
+				"forceBackgroundShellResult",
+				create(proto.ForceBackgroundShellResultSchema, {
+					status: accepted
+						? proto.ForceBackgroundShellStatus.ACCEPTED
+						: proto.ForceBackgroundShellStatus.NOT_FOUND,
 				}),
 			);
 		}
-		case "gitDiffRequest":
-			// `GetDiffResponse` has no error variant: any in-band answer claims a diff was computed.
-			return sendExecClientThrow(
-				runTransport,
-				execMsg,
-				`Git diff is ${NOT_IMPLEMENTED_SUFFIX}`,
-				"exec_variant_unsupported",
+		case "forceBackgroundSubagentArgs": {
+			const args = message.value;
+			let accepted = false;
+			try {
+				accepted = (await execHandlers?.forceBackgroundSubagent?.(args.toolCallId)) === true;
+			} catch (error) {
+				log("warn", "forceBackgroundSubagent", { toolCallId: args.toolCallId, error: String(error) });
+			}
+			return send(
+				"forceBackgroundSubagentResult",
+				create(proto.ForceBackgroundSubagentResultSchema, {
+					status: accepted
+						? proto.ForceBackgroundSubagentStatus.ACCEPTED
+						: proto.ForceBackgroundSubagentStatus.NOT_FOUND,
+				}),
 			);
+		}
+		case "smartModeClassifierArgs": {
+			// Answers "may this action auto-run?". Only the host's approval policy can say, and only a definite allow may
+			// come back as `ALLOW`: without a handler, a target, or decodable arguments the frame is refused rather than
+			// waved through.
+			const args = message.value;
+			const classify = execHandlers?.smartModeClassify?.bind(execHandlers);
+			let verdict: CursorSmartModeClassifyResponse;
+			if (!classify) {
+				verdict = { error: `Smart-mode classification is ${NOT_IMPLEMENTED_SUFFIX}` };
+			} else if (!args.target?.action) {
+				verdict = { error: "Smart-mode classification requires a target action" };
+			} else {
+				try {
+					verdict = await classify({
+						toolCallId: args.toolCallId,
+						action: args.target.action,
+						arguments: decodeSmartModeRiskArguments(args.target),
+					});
+				} catch (error) {
+					verdict = { error: errorMessage(error) };
+				}
+			}
+			return send("smartModeClassifierResult", buildSmartModeClassifierResult(verdict));
+		}
+		case "canvasDiagnosticsArgs": {
+			const args = message.value;
+			const canvasDiagnostics = execHandlers?.canvasDiagnostics?.bind(execHandlers);
+			if (!canvasDiagnostics) {
+				return send(
+					"canvasDiagnosticsResult",
+					buildCanvasDiagnosticsResult(args.path, { error: `Canvas diagnostics are ${NOT_IMPLEMENTED_SUFFIX}` }),
+				);
+			}
+			const toolCallId = args.toolCallId || crypto.randomUUID();
+			// Same `lsp` diagnostics call the `diagnosticsArgs` frame maps onto.
+			return runTool(
+				"canvasDiagnosticsResult",
+				toolCallId,
+				"lsp",
+				{ action: "diagnostics", file: args.path },
+				{ path: args.path, toolCallId },
+				async request => {
+					const { response, toolResult } = await canvasDiagnostics(request);
+					return { result: buildCanvasDiagnosticsResult(request.path, response), toolResult };
+				},
+				toolResult =>
+					buildCanvasDiagnosticsResult(args.path, { error: toolResultToText(toolResult) || "Diagnostics failed" }),
+				reason => buildCanvasDiagnosticsResult(args.path, { error: reason }),
+				error => buildCanvasDiagnosticsResult(args.path, { error }),
+			);
+		}
+		case "conversationSearchArgs": {
+			// The streamed `search_conversations_tool_call` envelope announces this call but the interaction decoder
+			// builds no block for it, so the block and its paired result are synthesized here, under the frame's own
+			// call id. Without the pair, `buildSessionContext` strips the whole interaction on replay.
+			const args = message.value;
+			const toolCallId = args.toolCallId || crypto.randomUUID();
+			synthesize(toolCallId, "search_conversations", { query: args.query, limit: args.limit });
+			const search = execHandlers?.searchConversations?.bind(execHandlers);
+			let response: CursorConversationSearchResponse;
+			if (!search) {
+				response = { error: `Conversation search is ${NOT_IMPLEMENTED_SUFFIX}` };
+			} else {
+				try {
+					response = await search({ query: args.query, toolCallId, limit: args.limit });
+				} catch (error) {
+					response = { error: errorMessage(error) };
+				}
+			}
+			await pairSynthesizedExecResult(
+				state,
+				onToolResult,
+				toolCallId,
+				"search_conversations",
+				"error" in response ? response.error : formatConversationSearchHits(response.hits, response.truncated),
+				"error" in response,
+			);
+			return send("conversationSearchResult", buildConversationSearchResult(response));
+		}
+		case "agentStoreConflictArgs": {
+			const args = message.value;
+			const replay = execHandlers?.agentStoreConflicts?.bind(execHandlers);
+			let outcome: CursorAgentStoreConflictResponse | { error: string };
+			if (!replay) {
+				outcome = { error: `Agent store conflicts are ${NOT_IMPLEMENTED_SUFFIX}` };
+			} else {
+				try {
+					outcome = await replay({
+						cursor: args.cursor && {
+							journalEpoch: args.cursor.journalEpoch,
+							seq: Number(args.cursor.seq),
+							lastEventId: args.cursor.lastEventId,
+						},
+						// Wire default: an unset `advance` persists the cursor.
+						advance: args.advance !== false,
+						includeQuotaNotices: args.includeQuotaNotices,
+					});
+				} catch (error) {
+					outcome = { error: errorMessage(error) };
+				}
+			}
+			return send("agentStoreConflictResult", buildAgentStoreConflictResult(outcome));
+		}
+		case "gitDiffRequest":
+			// `GetDiffResponse` has no error variant: a computed diff, including an empty one, is the success reply. Git
+			// failure still uses the throw channel because there is nowhere else to put it.
+			try {
+				return send("gitDiffResponse", await computeGitDiff(message.value, ctx.requestContextCwd));
+			} catch (error) {
+				const errorCode = error instanceof GitDiffError ? "git_diff_failed" : "exec_variant_unsupported";
+				return sendExecClientThrow(runTransport, execMsg, errorMessage(error), errorCode);
+			}
 	}
 	const staticReply = STATIC_EXEC_REPLIES[message.case] as ((args: typeof message.value) => ExecReply) | undefined;
 	if (staticReply) {
@@ -2976,6 +3459,44 @@ async function runMcpExec(
 					},
 		});
 	}
+	// The caller declared (`clientExecutesTools`) that it runs tool calls itself, and no local `mcp` handler can run this
+	// one: the tool came from the caller's request. Answering `toolNotFound` told the model its own tool does not exist —
+	// it narrated that into the reply, retried, then improvised with Cursor's native grep/bash, whose calls leaked into
+	// the client's `tool_calls`. Surface the call with its arguments and end the turn on `tool_calls` instead.
+	//
+	// Absence of handlers is deliberately NOT the trigger: a bare SDK host passes none while running its own agent loop,
+	// and the in-process loop installs shell/read/grep but no `mcp`; both pair their own result on the old path.
+	if (!execHandlers?.mcp && state.requestClientToolHandoff) {
+		// Unresolved on purpose: kCursorExecResolved means this process already ran the tool, and gateway encoders drop
+		// those blocks. An exec-only custom tool must reach the caller once, with its arguments.
+		const existing = output.content.find(
+			(block): block is ToolCallState => block.type === "toolCall" && block.id === mcpCall.toolCallId,
+		);
+		if (!existing) {
+			synthesizeClientOwnedToolCall(
+				output,
+				stream,
+				state,
+				mcpCall.toolCallId,
+				mcpCall.toolName || mcpCall.name,
+				mcpCall.args,
+			);
+		} else {
+			existing.arguments = mergeCursorMcpToolCallArgs(existing.arguments, mcpCall.args);
+			// Complete any argument prefix already streamed; the exec map owns the final args, not the provisional
+			// partial-JSON buffer.
+			const suffix = argumentJsonSuffix(existing[kStreamingPartialJson] ?? "", existing.arguments);
+			const idx = output.content.indexOf(existing);
+			if (suffix) stream.push({ type: "toolcall_delta", contentIndex: idx, delta: suffix, partial: output });
+			clearStreamingPartialJson(existing);
+			stream.push({ type: "toolcall_end", contentIndex: idx, toolCall: existing, partial: output });
+			releaseStreamedCall(state, existing);
+		}
+		state.resolvedMcpToolCallIds.add(mcpCall.toolCallId);
+		output.stopReason = "toolUse";
+		state.requestClientToolHandoff();
+		return undefined;
+	}
 	const externalHandoff = ctx.externalToolExecutor && !execHandlers?.mcp;
 	if (execHandlers?.mcp || externalHandoff) {
 		const unheld = state.unheldExternalCalls?.get(mcpCall.toolCallId);
@@ -3003,7 +3524,7 @@ async function runMcpExec(
 	}
 	const { execResult } = await resolveExecHandler(
 		mcpCall,
-		execHandlers?.mcp?.bind(execHandlers),
+		execHandlers?.mcp ? call => execHandlers.mcp!(call, state.toolExecution) : undefined,
 		ctx.onToolResult,
 		toolResult => buildMcpResultFromToolResult(mcpCall, toolResult),
 		() => (externalHandoff ? buildMcpExternalHandoffResult() : buildMcpToolNotFoundResult(mcpCall)),
@@ -3353,6 +3874,32 @@ function buildShellRejectedResult(command: string, workingDirectory: string, rea
 	});
 }
 
+/**
+ * A foreground shell call that now runs in the background. Cursor's own
+ * executor answers it with `ShellSuccess` carrying the shell id and why; the
+ * process has not exited, so the exit code is not a real one.
+ */
+function buildBackgroundedShellResult(command: string, workingDirectory: string, shell: CursorBackgroundedShell) {
+	return create(proto.ShellResultSchema, {
+		isBackground: true,
+		result: {
+			case: "success",
+			value: create(proto.ShellSuccessSchema, {
+				command,
+				workingDirectory,
+				exitCode: 0,
+				signal: "",
+				stdout: shell.output,
+				stderr: "",
+				executionTime: 0,
+				shellId: shell.shellId,
+				backgroundReason:
+					shell.reason === "user" ? proto.ShellBackgroundReason.USER_REQUEST : proto.ShellBackgroundReason.TIMEOUT,
+			}),
+		},
+	});
+}
+
 function buildLsResultFromToolResult(path: string, toolResult: ToolResultMessage) {
 	const text = toolResultToText(toolResult);
 	if (toolResult.isError) return buildLsErrorResult(path, text || "Ls failed");
@@ -3543,6 +4090,188 @@ function buildDiagnosticsErrorResult(error: string) {
 function buildDiagnosticsRejectedResult(path: string, reason: string) {
 	return create(proto.DiagnosticsResultSchema, {
 		result: { case: "rejected", value: create(proto.DiagnosticsRejectedSchema, { path, reason }) },
+	});
+}
+
+function buildFetchResult(response: CursorFetchResponse) {
+	if ("error" in response) {
+		return create(proto.FetchResultSchema, {
+			result: { case: "error", value: create(proto.FetchErrorSchema, { url: response.url, error: response.error }) },
+		});
+	}
+	return create(proto.FetchResultSchema, {
+		result: {
+			case: "success",
+			value: create(proto.FetchSuccessSchema, {
+				url: response.url,
+				content: response.content,
+				statusCode: response.statusCode,
+				contentType: response.contentType,
+			}),
+		},
+	});
+}
+
+/** Tag of `google.protobuf.Value.struct_value` (field 5, length-delimited). */
+const PROTO_VALUE_STRUCT_TAG = 0x2a;
+
+/**
+ * `proto.SmartModeRiskTarget.arguments` (field 2, a `google.protobuf.Struct`) is
+ * outside the generated subset, so it arrives as an unknown field. Its bytes,
+ * length prefix included, are re-framed as a `Value.struct_value` for the shared
+ * JSON decoder. Absent means the target carried no arguments. Bytes that do not
+ * decode throw: a policy judged without the real arguments could allow a call
+ * those arguments would not.
+ */
+function decodeSmartModeRiskArguments(target: proto.SmartModeRiskTarget): Record<string, unknown> | undefined {
+	const field = protoUnknownFields(target).findLast(unknown => unknown.no === 2);
+	if (!field) return undefined;
+	if (field.wireType !== 2) throw new Error("Smart-mode target arguments are malformed");
+	const framed = new Uint8Array(field.data.length + 1);
+	framed[0] = PROTO_VALUE_STRUCT_TAG;
+	framed.set(field.data, 1);
+	const decoded = decodeJsonValue(framed);
+	if (!isRecord(decoded)) throw new Error("Smart-mode target arguments are not an object");
+	return decoded;
+}
+
+function buildSmartModeClassifierResult(verdict: CursorSmartModeClassifyResponse) {
+	if ("error" in verdict) {
+		return create(proto.SmartModeClassifierResultSchema, {
+			result: { case: "error", value: create(proto.SmartModeClassifierErrorSchema, { error: verdict.error }) },
+		});
+	}
+	return create(proto.SmartModeClassifierResultSchema, {
+		result: {
+			case: "success",
+			value: create(
+				proto.SmartModeClassifierSuccessSchema,
+				verdict.decision === "allow"
+					? { decision: proto.SmartModeClassifierDecision.ALLOW }
+					: { decision: proto.SmartModeClassifierDecision.BLOCK, blockReason: verdict.reason },
+			),
+		},
+	});
+}
+
+/**
+ * LSP diagnostic to the wire's: positions become 1-based, as the reference
+ * canvas executor maps them, and severities outside LSP's 1-4 are unspecified.
+ */
+function toProtoDiagnostic(diagnostic: CursorDiagnostic) {
+	const { start, end } = diagnostic.range;
+	const severity =
+		diagnostic.severity !== undefined &&
+		diagnostic.severity >= proto.DiagnosticSeverity.ERROR &&
+		diagnostic.severity <= proto.DiagnosticSeverity.HINT
+			? diagnostic.severity
+			: proto.DiagnosticSeverity.UNSPECIFIED;
+	return create(proto.DiagnosticSchema, {
+		severity,
+		range: create(proto.RangeSchema, {
+			start: create(proto.PositionSchema, { line: start.line + 1, column: start.character + 1 }),
+			end: create(proto.PositionSchema, { line: end.line + 1, column: end.character + 1 }),
+		}),
+		message: diagnostic.message,
+		source: diagnostic.source ?? "",
+		code: diagnostic.code === undefined ? "" : String(diagnostic.code),
+	});
+}
+
+function buildCanvasDiagnosticsResult(path: string, response: CursorCanvasDiagnosticsResponse) {
+	if ("error" in response) {
+		return create(proto.CanvasDiagnosticsResultSchema, {
+			result: { case: "error", value: create(proto.CanvasDiagnosticsErrorSchema, { path, error: response.error }) },
+		});
+	}
+	return create(proto.CanvasDiagnosticsResultSchema, {
+		result: {
+			case: "success",
+			value: create(proto.CanvasDiagnosticsSuccessSchema, {
+				path,
+				diagnostics: response.diagnostics.map(toProtoDiagnostic),
+			}),
+		},
+	});
+}
+
+/** Hits come from this client's own session store, which the wire calls `LOCAL`. */
+function buildConversationSearchResult(response: CursorConversationSearchResponse) {
+	if ("error" in response) {
+		return create(proto.ConversationSearchResultSchema, {
+			result: { case: "error", value: create(proto.ConversationSearchErrorSchema, { error: response.error }) },
+		});
+	}
+	return create(proto.ConversationSearchResultSchema, {
+		result: {
+			case: "success",
+			value: create(proto.ConversationSearchSuccessSchema, {
+				hits: response.hits.map(hit =>
+					create(proto.ConversationSearchHitSchema, {
+						conversationId: hit.conversationId,
+						title: hit.title,
+						source: proto.ConversationSearchSource.LOCAL,
+						updatedAtMs: BigInt(Math.trunc(hit.updatedAtMs)),
+						snippet: hit.snippet,
+					}),
+				),
+				truncated: response.truncated,
+				partial: false,
+			}),
+		},
+	});
+}
+
+/** Transcript body for a conversation search: one hit per entry, as the wire carries them. */
+function formatConversationSearchHits(hits: readonly CursorConversationSearchHit[], truncated: boolean): string {
+	if (hits.length === 0) return "No matching conversations";
+	const lines = hits.map(hit => {
+		const head = `${hit.title} (${hit.conversationId}, updated ${new Date(hit.updatedAtMs).toISOString()})`;
+		return hit.snippet ? `${head}\n  ${hit.snippet}` : head;
+	});
+	if (truncated) lines.push("More conversations matched than were returned");
+	return lines.join("\n");
+}
+
+function toProtoAgentStoreConflictEvent(event: CursorAgentStoreConflictEvent) {
+	return create(proto.AgentStoreConflictEventSchema, {
+		v: event.v,
+		eventId: event.eventId,
+		journalEpoch: event.journalEpoch,
+		seq: BigInt(event.seq),
+		tsMs: BigInt(event.tsMs),
+		kind: event.kind,
+		storeId: event.storeId,
+		originalRelPath: event.originalRelPath,
+		conflictRelPath: event.conflictRelPath,
+		originalAbsPath: event.originalAbsPath,
+		conflictAbsPath: event.conflictAbsPath,
+		preservedBytes: event.preservedBytes === undefined ? undefined : BigInt(event.preservedBytes),
+		scopeKind: event.scopeKind,
+		limitBytes: event.limitBytes === undefined ? undefined : BigInt(event.limitBytes),
+		usageBytes: event.usageBytes === undefined ? undefined : BigInt(event.usageBytes),
+	});
+}
+
+function buildAgentStoreConflictResult(outcome: CursorAgentStoreConflictResponse | { error: string }) {
+	if ("error" in outcome) {
+		return create(proto.AgentStoreConflictResultSchema, {
+			result: { case: "error", value: create(proto.AgentStoreConflictErrorSchema, { error: outcome.error }) },
+		});
+	}
+	return create(proto.AgentStoreConflictResultSchema, {
+		result: {
+			case: "success",
+			value: create(proto.AgentStoreConflictSuccessSchema, {
+				events: outcome.events.map(toProtoAgentStoreConflictEvent),
+				nextCursor: create(proto.AgentStoreConflictCursorSchema, {
+					journalEpoch: outcome.nextCursor.journalEpoch,
+					seq: BigInt(outcome.nextCursor.seq),
+					lastEventId: outcome.nextCursor.lastEventId,
+				}),
+				gap: outcome.gap,
+			}),
+		},
 	});
 }
 
@@ -3864,6 +4593,32 @@ function releaseStreamedCall(state: BlockState, block: ToolCallState): void {
 	if (state.currentToolCall === block) state.setToolCall(null);
 }
 
+/**
+ * Bytes that complete an argument prefix already sent to the caller. JSON
+ * whitespace outside strings is insignificant, so a pretty-printed prefix can
+ * still be completed by the compact serialization of the final arguments.
+ */
+export function argumentJsonSuffix(streamed: string, args: Record<string, unknown>): string {
+	const complete = JSON.stringify(args);
+	let compact = "";
+	let inString = false;
+	let escaped = false;
+	for (const char of streamed) {
+		if (inString) {
+			compact += char;
+			if (escaped) escaped = false;
+			else if (char === "\\") escaped = true;
+			else if (char === '"') inString = false;
+		} else if (char === '"') {
+			compact += char;
+			inString = true;
+		} else if (!/\s/.test(char)) {
+			compact += char;
+		}
+	}
+	return complete.startsWith(compact) ? complete.slice(compact.length) : "";
+}
+
 interface CursorConnectScmCall {
 	args?: {
 		toolCallId?: string;
@@ -4007,7 +4762,8 @@ function buildMcpResultFromToolResult(_mcpCall: CursorMcpCall, toolResult: ToolR
 	return create(proto.McpResultSchema, { result: { case: "success", value: buildMcpSuccess(toolResult.content) } });
 }
 
-const MCP_EXTERNAL_HANDOFF_MESSAGE = mcpExternalHandoffMessage.trim();
+const MCP_EXTERNAL_HANDOFF_MESSAGE =
+	"Tool call received and handed off to the external client for execution. Do not retry or call it again; end the turn. The result will be provided in the next request.";
 
 function buildMcpExternalHandoffResult() {
 	const value = buildMcpSuccess([{ type: "text", text: MCP_EXTERNAL_HANDOFF_MESSAGE }]);
@@ -4072,6 +4828,43 @@ function endCurrentThinkingBlock(
 function endTextBlocks(output: AssistantMessage, stream: AssistantMessageEventStream, state: BlockState): void {
 	endCurrentTextBlock(output, stream, state);
 	endCurrentThinkingBlock(output, stream, state);
+}
+
+/**
+ * One unresolved tool call for a caller that executes tools itself.
+ *
+ * Unlike {@link synthesizeCursorExecToolCall}, this is not stamped resolved:
+ * that mark means this process already ran the tool, and gateway encoders then
+ * omit it. The argument JSON is one delta so streaming clients receive the
+ * exec-frame args; non-streaming encoders read `arguments` on the block.
+ */
+function synthesizeClientOwnedToolCall(
+	output: AssistantMessage,
+	stream: AssistantMessageEventStream,
+	state: BlockState,
+	toolCallId: string,
+	toolName: string,
+	args: Record<string, unknown>,
+): void {
+	endCurrentTextBlock(output, stream, state);
+	endCurrentThinkingBlock(output, stream, state);
+	const arguments_ = omitUndefinedArgs(args);
+	const block: ToolCallState = {
+		type: "toolCall",
+		id: toolCallId,
+		name: toolName,
+		arguments: arguments_,
+		[kStreamingBlockIndex]: output.content.length,
+		[kStreamingBlockKind]: "mcp",
+	};
+	output.content.push(block);
+	const idx = output.content.length - 1;
+	stream.push({ type: "toolcall_start", contentIndex: idx, partial: output });
+	const argJson = JSON.stringify(arguments_);
+	if (argJson.length > 0) {
+		stream.push({ type: "toolcall_delta", contentIndex: idx, delta: argJson, partial: output });
+	}
+	stream.push({ type: "toolcall_end", contentIndex: idx, toolCall: block, partial: output });
 }
 
 /**
@@ -4244,7 +5037,9 @@ export function processInteractionUpdate(
 		});
 		releaseStreamedCall(state, settled);
 	} else if (updateCase === "turnEnded") {
-		output.stopReason = "stop";
+		// A caller handoff already ended this turn on toolUse. A later turnEnded in the same buffer must not turn that
+		// back into a plain stop.
+		if (output.stopReason !== "toolUse") output.stopReason = "stop";
 		applyTurnEndedUsage(output.usage, value);
 		if (
 			classifyModel("cursor", output.model).family === "k3" &&
@@ -4302,6 +5097,8 @@ function processToolCallStarted(
 			id,
 			// Same precedence as `decodeMcpCall`, which names the result the exec channel pairs.
 			name: args.toolName || args.name || "",
+			// The announce frame already carries the complete argument map: a caller without exec handlers (the
+			// auth-gateway's chat-completions path) would otherwise surface every cursor tool call with `arguments: {}`.
 			arguments: decodeMcpArgsMap(args.args),
 			[kStreamingBlockIndex]: output.content.length,
 			[kStreamingBlockKind]: "mcp",
@@ -4364,6 +5161,8 @@ function settleStreamedCall(
 		if (state.unheldExternalCalls?.has(settled.id)) streamUnheldExternalCall(output, stream, state, settled);
 		// Authoritative full parse; the delta path throttles, so `arguments` may lag the buffer.
 		const partial = settled[kStreamingPartialJson];
+		// An EMPTY buffer is not authoritative: cursor announces mcp calls with their complete argument map and then
+		// streams no `args_text_delta` at all, so parsing "" would discard the args seeded from the announce frame.
 		if (partial) settled.arguments = parseToolCallArguments(partial);
 		const decodedArgs = decodeMcpArgsMap(selectMcpCall(toolCall)?.args?.args);
 		if (!isRecord(settled.arguments) || !("__parseError" in settled.arguments)) {
@@ -4418,19 +5217,39 @@ function settleStreamedCall(
 	}
 }
 
-/** Adopt the authoritative per-turn counters Cursor sends on `TurnEndedUpdate`. */
+/**
+ * Adopt the authoritative per-turn counters Cursor sends on `TurnEndedUpdate`.
+ *
+ * `tokenDelta` frames carry a running output estimate only — a captured turn
+ * summed 22 against a final 36 — and never report input, cache, or reasoning
+ * tokens, so every bucket the final frame reports replaces the streamed
+ * estimate. Unreported counters decode as `undefined`; a frame that reports
+ * nothing at all leaves the streamed totals untouched. `inputTokens` counts the
+ * whole prompt, cache hits and writes included, so fresh input is what remains
+ * after both are taken out.
+ */
 function applyTurnEndedUsage(usage: Usage, update: proto.TurnEndedUpdate): void {
-	const input = Number(update.inputTokens ?? 0n);
-	const output = Number(update.outputTokens ?? 0n);
-	const cacheRead = Number(update.cacheReadTokens ?? 0n);
-	const cacheWrite = Number(update.cacheWriteTokens ?? 0n);
-	const reasoning = Number(update.reasoningTokens ?? 0n);
-	if (input <= 0 && output <= 0 && cacheRead <= 0 && cacheWrite <= 0) return;
-	if (input > 0) usage.input = Math.max(input - cacheRead - cacheWrite, 0);
-	if (output > 0) usage.output = output;
-	if (cacheRead > 0) usage.cacheRead = cacheRead;
-	if (cacheWrite > 0) usage.cacheWrite = cacheWrite;
-	if (reasoning > 0) usage.reasoningTokens = reasoning;
+	const input = update.inputTokens;
+	const output = update.outputTokens;
+	const cacheRead = update.cacheReadTokens;
+	const cacheWrite = update.cacheWriteTokens;
+	const reasoning = update.reasoningTokens;
+	if (
+		input === undefined &&
+		output === undefined &&
+		cacheRead === undefined &&
+		cacheWrite === undefined &&
+		reasoning === undefined
+	) {
+		return;
+	}
+	if (input !== undefined) {
+		usage.input = Math.max(Number(input) - Number(cacheRead ?? 0n) - Number(cacheWrite ?? 0n), 0);
+	}
+	if (output !== undefined) usage.output = Number(output);
+	if (cacheRead !== undefined) usage.cacheRead = Number(cacheRead);
+	if (cacheWrite !== undefined) usage.cacheWrite = Number(cacheWrite);
+	if (reasoning !== undefined) usage.reasoningTokens = Number(reasoning);
 	usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 }
 
@@ -5274,9 +6093,16 @@ function resolveCursorMaxMode(model: Model<"cursor-agent">, wireModelId: string)
 }
 
 /**
- * Resolve Cursor's paired model identities: `modelDetails.modelId` keeps the account-usable sibling slug while
- * `requestedModel` carries the rich base id plus parameters. Rich discovery supplies the exact pair; legacy OpenAI
- * slugs strip a trailing effort into `reasoning`, and other legacy ids pass through with their catalog parameters.
+ * Resolve Cursor's paired model identities and rich parameter list.
+ *
+ * Declared `cursorRequestedModels` routes are authoritative. The official CLI sends only `requestedModel` for those
+ * tuples: base `modelId`, `maxMode`, and the exact parameter pairs (`context`, `reasoning_effort` / `effort` /
+ * `reasoning`, `fast`). It does not send `modelDetails`. Effort is selected upstream by resolveWireModelId and is never
+ * edited in that tuple.
+ *
+ * Everywhere else `modelDetails.modelId` keeps the account-usable sibling slug while `requestedModel` carries the rich
+ * base id plus parameters. Rich discovery supplies the exact pair; legacy OpenAI slugs strip a trailing effort into
+ * `reasoning`, and other legacy ids pass through with their catalog parameters.
  */
 function resolveCursorWireModel(
 	model: Model<"cursor-agent">,
@@ -5284,20 +6110,45 @@ function resolveCursorWireModel(
 	wireMode: CursorWireMode = "normalized",
 ): {
 	modelId: string;
-	modelDetailsId: string;
+	/** Absent for fork-declared requestedModel routes, which omit modelDetails. */
+	modelDetailsId?: string;
 	parameters: proto.RequestedModel_ModelParameterbytes[];
 	maxMode: boolean;
+	/** True only for the OpenAI sibling split, which may fall back to the discovered id. */
+	effortNormalized: boolean;
 	/** The pair came verbatim from a server-declared discovery route. */
 	discoveredRoute: boolean;
+	/** Fork catalog route: requestedModel only, no discovered-id retry. */
+	declaredRoute: boolean;
 } {
 	const wireModelId = requestModelId ?? model.requestModelId ?? model.id;
+	const declared = model.cursorRequestedModels?.[wireModelId];
+	if (declared) {
+		return {
+			modelId: declared.modelId,
+			parameters: declared.parameters.map(parameter =>
+				create(proto.RequestedModel_ModelParameterbytesSchema, parameter),
+			),
+			maxMode: declared.maxMode,
+			effortNormalized: false,
+			discoveredRoute: false,
+			declaredRoute: true,
+		};
+	}
+	if (model.cursorRequestedModels !== undefined || wireModelId.includes("[")) {
+		throw new Error(
+			`Cursor has no declared requested-model route for "${wireModelId}". Refresh the Cursor model catalog before retrying.`,
+		);
+	}
 	const maxMode = resolveCursorMaxMode(model, wireModelId);
 	const route = (modelId: string, parameters: readonly { id: string; value: string }[] = []) => ({
 		modelId,
 		modelDetailsId: wireModelId,
 		parameters: parameters.map(parameter => create(proto.RequestedModel_ModelParameterbytesSchema, parameter)),
 		maxMode,
+		effortNormalized: false,
 		discoveredRoute: false,
+		declaredRoute: false,
 	});
 	const discoveredRoute = model.cursorModelRoutes?.[wireModelId];
 	if (discoveredRoute) {
@@ -5312,7 +6163,7 @@ function resolveCursorWireModel(
 	if (effort !== undefined && base && classifyModel("cursor", base).class === "openai") {
 		if (effort === "off") return route(base);
 		if ((STANDARD_EFFORTS as readonly string[]).includes(effort)) {
-			return route(base, [{ id: "reasoning", value: effort }]);
+			return { ...route(base, [{ id: "reasoning", value: effort }]), effortNormalized: true };
 		}
 	}
 	// Fixed per-model parameters come from catalog KDL; e.g. a bare `composer-2.5` pins `fast=false` (#9012).
@@ -5359,14 +6210,21 @@ async function buildGrpcRequestForWireMode(
 		modelDetailsId: wireModelDetailsId,
 		parameters: wireParameters,
 		maxMode: cursorMaxMode,
+		effortNormalized,
 		discoveredRoute,
+		declaredRoute,
 	} = resolveCursorWireModel(model, options?.wireModelId, wireMode);
-	const modelDetails = create(proto.ModelDetailsSchema, {
-		modelId: wireModelDetailsId,
-		displayModelId: model.id,
-		displayName: model.name,
-		...(cursorMaxMode ? { maxMode: true } : undefined),
-	});
+	// Declared requested-model routes omit modelDetails. Every other route keeps the legacy sibling id so Cursor can
+	// validate the two fields independently.
+	const modelDetails =
+		wireModelDetailsId === undefined
+			? undefined
+			: create(proto.ModelDetailsSchema, {
+					modelId: wireModelDetailsId,
+					displayModelId: model.id,
+					displayName: model.name,
+					...(cursorMaxMode ? { maxMode: true } : undefined),
+				});
 	const requestedModel = create(proto.RequestedModelSchema, {
 		modelId: wireModelId,
 		maxMode: cursorMaxMode,
@@ -5396,7 +6254,7 @@ async function buildGrpcRequestForWireMode(
 	let runRequest = create(proto.AgentRunRequestSchema, {
 		conversationState,
 		action,
-		modelDetails,
+		...(modelDetails ? { modelDetails } : {}),
 		requestedModel,
 		conversationId: state.conversationId,
 	});
@@ -5426,10 +6284,11 @@ async function buildGrpcRequestForWireMode(
 	const normalizedEffortPayloadSerialized =
 		wireMode === "normalized" &&
 		!discoveredRoute &&
-		wireParameters.length > 0 &&
+		!declaredRoute &&
+		(effortNormalized || wireParameters.length > 0) &&
 		wireModelId !== discoveredWireModelId &&
 		runRequest.requestedModel?.modelId === wireModelId &&
-		runRequest.modelDetails?.modelId === wireModelDetailsId &&
+		(wireModelDetailsId === undefined || runRequest.modelDetails?.modelId === wireModelDetailsId) &&
 		serializedParameters?.length === wireParameters.length &&
 		serializedParameters.every((parameter, index) => {
 			const expected = wireParameters[index];

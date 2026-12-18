@@ -10,8 +10,10 @@ import {
 	linkOpenAIPromotionTargets,
 } from "../scripts/generated-policies";
 import { buildModel } from "../src/build";
+import { applyDiscoveryCatalogMetadata } from "../src/discovery/openai-compatible";
 import { carriesReasoning, portableReasoningIdentity } from "../src/compat/reasoning-carry";
 import { resolveProviderModels } from "../src/model-manager";
+import { toModelSpec } from "../src/provider-models/bundled-references";
 import { cursorModelManagerOptions } from "../src/provider-models/special";
 import { card, modelSpec } from "./helpers/tcatalog2";
 
@@ -24,8 +26,12 @@ const [Minimal, Low, Medium, High, XHigh, Max] = [
 	Effort.Max,
 ];
 
-const spec = (id: string, api: Api, provider: Provider, overrides: Partial<ModelSpec<Api>> = {}) =>
-	modelSpec(id, api, provider, { contextWindow: 200_000, maxTokens: 32_000, ...overrides });
+const spec = <TApi extends Api>(
+	id: string,
+	api: TApi,
+	provider: Provider,
+	overrides: Partial<ModelSpec<TApi>> = {},
+): ModelSpec<TApi> => modelSpec(id, api, provider, { contextWindow: 200_000, maxTokens: 32_000, ...overrides });
 
 const tier = (inputThreshold: number, input: number, output: number, cacheRead: number, cacheWrite = 0) => ({
 	inputThreshold,
@@ -36,10 +42,10 @@ const codex = (id: string, overrides?: Partial<ModelSpec<Api>>) =>
 	spec(id, "openai-codex-responses", "openai-codex", overrides);
 
 /** Production generation seam: apply the generated policies, then build. */
-function buildGenerated(model: ModelSpec<Api>): Model<Api> {
-	const specs = [model];
+function buildGenerated<TApi extends Api>(model: ModelSpec<TApi>): Model<TApi> {
+	const specs: ModelSpec<Api>[] = [model];
 	applyGeneratedModelPolicies(specs);
-	return buildModel(specs[0]);
+	return buildModel(specs[0] as ModelSpec<TApi>);
 }
 
 /** Asserts each dotted field path of `value` equals its expected value. */
@@ -69,9 +75,9 @@ const glm53Ladder = {
 	"thinking.defaultLevel": Max,
 };
 const longTier = (input: number, output: number) => ({
-	"cost.longContext.inputThreshold": 272_000,
-	"cost.longContext.input": input,
-	"cost.longContext.output": output,
+	"cost.longContext.0.inputThreshold": 272_000,
+	"cost.longContext.0.input": input,
+	"cost.longContext.0.output": output,
 });
 const xaiLadder = { thinking: { mode: "effort", efforts: [Minimal, Low, Medium, High] } } as const;
 
@@ -137,14 +143,14 @@ describe("generated model policies", () => {
 			spec("gpt-5.6", "openai-responses", "openrouter"),
 			{ "compat.reasoningDisableMode": "openrouter-enabled-false", "cost.longContext": undefined },
 		],
-		// GPT-5.6 Codex-transport windows floor at 1M (openai/codex#38917); the registry's 272K Daybreak alias and the API entry stay.
+		// GPT-5.6 Codex-transport windows keep the verified ceiling Codex discovery reports; the Daybreak alias and the API entry stay.
 		...["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra"].map(
 			id =>
-				[`floors Codex ${id} at 1M`, codex(id, { contextWindow: 272_000 }), { contextWindow: 1_000_000 }] as [
-					string,
-					ModelSpec<Api>,
-					Record<string, unknown>,
-				],
+				[
+					`preserves the Codex ${id} ceiling`,
+					codex(id, { contextWindow: 872_000 }),
+					{ contextWindow: 872_000 },
+				] as [string, ModelSpec<Api>, Record<string, unknown>],
 		),
 		[
 			"keeps the first-party GPT-5.6 Sol window",
@@ -157,7 +163,7 @@ describe("generated model policies", () => {
 			{ contextWindow: 272_000 },
 		],
 		// GPT-5.6 long-context pricing on Codex-transport SKUs (openai/codex#32486): Sol's $4/$20 card at 2x input/cache, 1.5x output (#16742).
-		["Codex GPT-5.6 Sol long tier", codex("gpt-5.6-sol"), { "cost.longContext": tier(272_000, 8, 30, 0.8, 10) }],
+		["Codex GPT-5.6 Sol long tier", codex("gpt-5.6-sol"), { "cost.longContext": [tier(272_000, 8, 30, 0.8, 10)] }],
 		["Codex GPT-5.6 Luna long tier", codex("gpt-5.6-luna"), longTier(0.4, 1.8)],
 		[
 			"no tier for third-party GPT-5.6 Sol",
@@ -168,19 +174,19 @@ describe("generated model policies", () => {
 		[
 			"Astra API long tier",
 			spec("gpt-6-astra", "openai-responses", "openai"),
-			{ "cost.longContext": tier(272_000, 20, 75, 2, 25) },
+			{ "cost.longContext": [tier(272_000, 20, 75, 2, 25)] },
 		],
 		["Astra Codex exempt", codex("gpt-6-astra"), { "cost.longContext": undefined, "cost.cacheWrite": 0 }],
 		// Healthcare configurations bill 2x input/cache and 1.5x output above 272K, derived from their own card.
 		[
 			"Sol Healthcare API long tier",
 			spec("gpt-6.2-sol-healthcare", "openai-responses", "openai", { cost: card(2, 10, 0.1, 2.5) }),
-			{ "cost.longContext": tier(272_000, 4, 15, 0.2, 5) },
+			{ "cost.longContext": [tier(272_000, 4, 15, 0.2, 5)] },
 		],
 		[
 			"Astra Healthcare keeps its card's missing cache-write rate above 272K",
 			spec("gpt-6-astra-healthcare", "openai-responses", "openai", { cost: card(10, 50, 1) }),
-			{ "cost.longContext": tier(272_000, 20, 75, 2, 0) },
+			{ "cost.longContext": [tier(272_000, 20, 75, 2, 0)] },
 		],
 		[
 			"no tier for third-party Astra",
@@ -204,7 +210,7 @@ describe("generated model policies", () => {
 				contextWindow: 1_000_000,
 				cost: card(0.2, 1, 0.02, 0.25),
 			}),
-			{ "cost.longContext": tier(100_000, 1, 5, 0.1, 1.25) },
+			{ "cost.longContext": [tier(100_000, 1, 5, 0.1, 1.25)] },
 		],
 		// Zero-priced subscription rows have no band, so no 100K window cap.
 		[
@@ -425,6 +431,113 @@ describe("generated model policies", () => {
 		expect(models[0].thinking).toEqual(thinking);
 	});
 
+	it("preserves verified native efforts through discovery, spec projection, policy baking, and rebuilding", () => {
+		for (const id of ["deepseek/deepseek-v4-pro", "z-ai/glm-5.2", "vendor/native-model"]) {
+			const nativeSpec = applyDiscoveryCatalogMetadata(spec(id, "openrouter", "openrouter"), {
+				efforts: [High, XHigh],
+				defaultEffort: High,
+				mandatory: false,
+				publishedMetadata: {
+					// Explicit discovery thinking wins even when a copied reference has a different ladder.
+					reasoning: { supportedEfforts: [Low, Max] },
+				},
+			});
+			const projected = toModelSpec(buildModel(nativeSpec));
+			expect(projected.compat?.trustExplicitThinkingOnly).toBe(true);
+			const generated = buildGenerated(projected);
+			expect(generated.thinking).toEqual({
+				mode: "effort",
+				efforts: [High, XHigh],
+				defaultLevel: High,
+				requiresEffort: false,
+			});
+			expect(generated.reasoningEffortSupport).toBe("supported");
+			expect(generated.compatConfig?.trustExplicitThinkingOnly).toBe(true);
+		}
+	});
+
+	it("restores lost supported snapshot thinking from published native metadata, not identity rules", () => {
+		for (const id of ["deepseek/deepseek-v4-pro", "z-ai/glm-5.2"]) {
+			const nativeSpec = applyDiscoveryCatalogMetadata(spec(id, "openrouter", "openrouter"), {
+				publishedMetadata: {
+					reasoning: {
+						supportedEfforts: [High, XHigh],
+						defaultEffort: High,
+						mandatory: false,
+					},
+				},
+			});
+			const snapshot = JSON.parse(JSON.stringify(buildModel(nativeSpec))) as Model<Api>;
+			delete snapshot.thinking;
+			const generated = buildGenerated(toModelSpec(snapshot));
+			expect(generated.thinking).toEqual({
+				mode: "effort",
+				efforts: [High, XHigh],
+				defaultLevel: High,
+				requiresEffort: false,
+			});
+			expect(generated.reasoningEffortSupport).toBe("supported");
+			expect(generated.compatConfig).toEqual(snapshot.compatConfig);
+		}
+	});
+
+	it("keeps unknown, unsupported, and explicitly vetoed discovery effort controls absent", () => {
+		const base = spec("z-ai/glm-5.2", "openrouter", "openrouter");
+		const publishedMetadata = {
+			reasoning: { supportedEfforts: [High, XHigh], defaultEffort: High },
+		};
+		for (const support of ["unknown", "unsupported"] as const) {
+			const row: ModelSpec<Api> = {
+				...base,
+				reasoningEffortSupport: support,
+				compat: { trustExplicitThinkingOnly: true },
+				thinking: { mode: "effort", efforts: [High], requiresEffort: true },
+				publishedMetadata,
+			};
+			const generated = buildGenerated(row);
+			expect(row.thinking).toBeUndefined();
+			expect(generated.thinking).toBeUndefined();
+			expect(generated.reasoningEffortSupport).toBe(support);
+		}
+		for (const metadata of [
+			{ reasoning: true },
+			{ reasoning: true, efforts: [] },
+			{ reasoning: false, efforts: [High] },
+		]) {
+			expect(buildGenerated(applyDiscoveryCatalogMetadata(base, metadata)).thinking).toBeUndefined();
+		}
+		for (const compat of [
+			{ supportsReasoningEffort: false },
+			{ omitReasoningEffort: true },
+			{ supportsReasoningParams: false },
+		]) {
+			const nativeSpec = applyDiscoveryCatalogMetadata({ ...base, compat }, { publishedMetadata });
+			expect(buildGenerated(nativeSpec).thinking).toBeUndefined();
+		}
+		const missingLadder = buildGenerated({
+			...base,
+			reasoningEffortSupport: "supported",
+			compat: { trustExplicitThinkingOnly: true },
+		});
+		expect(missingLadder.thinking).toBeUndefined();
+		const responsesVeto = buildGenerated({
+			...spec("gpt-5.5", "openai-responses", "openai"),
+			reasoningEffortSupport: "supported",
+			compat: { trustExplicitThinkingOnly: true, supportsReasoningEffort: false },
+			thinking: { mode: "effort", efforts: [High] },
+		});
+		expect(responsesVeto.thinking).toBeUndefined();
+	});
+
+	it("preserves explicit-only provider ladders without inventing missing metadata", () => {
+		const base = spec("vendor/native-model", "openrouter", "openrouter", {
+			compat: { trustExplicitThinkingOnly: true },
+		});
+		const thinking = { mode: "effort" as const, efforts: [Low, XHigh] };
+		expect(buildGenerated({ ...base, thinking }).thinking?.efforts).toEqual(thinking.efforts);
+		expect(buildGenerated(base).thinking).toBeUndefined();
+	});
+
 	it("projects Cursor tool schemas only for Anthropic Fable variants", () => {
 		const fable = ["high", "low", "max", "medium", "xhigh"].map(effort =>
 			buildGenerated(cursor(`claude-fable-5-${effort}`)),
@@ -495,7 +608,7 @@ describe("generated model policies", () => {
 			expect(over.input).toBeCloseTo((longInput * 72_001) / 1e6);
 			expect(over.output).toBeCloseTo((longOutput * 10_000) / 1e6);
 			expect(over.cacheRead).toBeCloseTo((longRead * 200_000) / 1e6);
-			expect(api.cost.longContext?.cacheWrite).toBe(shortInput * 2.5);
+			expect(api.cost.longContext?.[0]?.cacheWrite).toBe(shortInput * 2.5);
 			expect(pricedUsage(buildGenerated(codex(id)), 72_001, 200_000).input).toBeCloseTo((shortInput * 72_001) / 1e6);
 		}
 	});
@@ -621,9 +734,59 @@ describe("applyPricingPeerFallback", () => {
 			m4Cost,
 			m4CnCost,
 			m27Cost,
-			card(0, 0, 0),
+			{ ...card(0, 0, 0), unknown: true },
 			flashCost,
 		]);
+	});
+
+	it("prices Gemini ids at Google API peers and Claude ids at Vertex, falling back to Anthropic", () => {
+		const googleCost = { input: 1.5, output: 9, cacheRead: 0.15, cacheWrite: 0 };
+		const previewCost = { input: 2, output: 12, cacheRead: 0.2, cacheWrite: 0 };
+		const vertexCost = { input: 6, output: 30, cacheRead: 0.6, cacheWrite: 7.5 };
+		const anthropicCost = { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 };
+		const models: ModelSpec<Api>[] = [
+			spec("gemini-3.5-flash", "google-generative-ai", "google", { cost: googleCost }),
+			spec("gemini-3.1-pro-preview", "google-generative-ai", "google", { cost: previewCost }),
+			spec("claude-opus-4-6@default", "anthropic-messages", "google-vertex", { cost: vertexCost }),
+			spec("claude-opus-4-6", "anthropic-messages", "anthropic", { cost: anthropicCost }),
+			spec("claude-sonnet-4-6", "anthropic-messages", "anthropic", { cost: anthropicCost }),
+			spec("gemini-3.5-flash", "google-gemini-cli", "google-antigravity"),
+			spec("gemini-3.1-pro", "google-gemini-cli", "google-antigravity"),
+			spec("claude-opus-4-6", "google-gemini-cli", "google-antigravity"),
+			spec("claude-sonnet-4-6", "google-gemini-cli", "google-antigravity"),
+		];
+
+		const result = applyPricingPeerFallback(models);
+
+		expect(result[5]?.cost).toEqual(googleCost);
+		expect(result[6]?.cost).toEqual(previewCost);
+		// Vertex list price wins over Anthropic for aliased Claude ids.
+		expect(result[7]?.cost).toEqual(vertexCost);
+		// Dangling Vertex alias (no google-vertex row) falls back to Anthropic.
+		expect(result[8]?.cost).toEqual(anthropicCost);
+	});
+
+	it("leaves seat ids without a priced peer unpriced and never overwrites billable antigravity cost", () => {
+		const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+		const pricedCost = { input: 0.5, output: 3, cacheRead: 0.05, cacheWrite: 0 };
+		const models: ModelSpec<Api>[] = [
+			spec("gemini-3-flash-preview", "google-generative-ai", "google", { cost: zeroCost }),
+			spec("tab_flash_lite_preview", "google-gemini-cli", "google-antigravity"),
+			spec("gemini-3-flash", "google-gemini-cli", "google-antigravity"),
+			spec("gemini-3.6-flash", "google-gemini-cli", "google-antigravity", { cost: pricedCost }),
+			spec("gemini-3.6-flash", "google-generative-ai", "google", {
+				cost: { input: 9, output: 9, cacheRead: 9, cacheWrite: 9 },
+			}),
+		];
+
+		const result = applyPricingPeerFallback(models);
+
+		// No billable google peer (zero-cost peer is not a pricing source): the
+		// seat row is unpriced, never free.
+		expect(result[1]?.cost).toEqual({ ...zeroCost, unknown: true });
+		expect(result[2]?.cost).toEqual({ ...zeroCost, unknown: true });
+		// Already-billable antigravity rows keep their own pricing.
+		expect(result[3]?.cost).toEqual(pricedCost);
 	});
 
 	it("prices Antigravity CLI rows at the list price of the API serving each model", () => {

@@ -49,7 +49,7 @@ import {
 	type AdvisorPreviewLine,
 	type AdvisorScreenLook,
 } from "../../styles/advisor-config/look";
-import { providerMark } from "../../../modes/view-model/overlays/model-browser";
+import { modelMark } from "../../../modes/view-model/overlays/model-browser";
 import { closeAction, pickerAction } from "../pickers/select-sheet";
 import { editLine, type LineState } from "../settings/line-edit";
 import {
@@ -1474,7 +1474,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				id: entry.selector,
 				label,
 				mono: true,
-				mark: providerMark(entry.provider),
+				mark: modelMark(entry.model),
 				facts: { ctx: entry.model.contextWindow ?? 0, price: modelPrice(entry.model, "·") },
 			};
 		});

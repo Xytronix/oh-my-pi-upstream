@@ -2,12 +2,14 @@ import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "bun:
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Effort } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
@@ -52,6 +54,25 @@ describe("--model role override thinking suffix", () => {
 		return settings.getModelRole("default");
 	}
 
+	function startSession(options: CreateAgentSessionOptions, settings: Settings) {
+		return createAgentSession({
+			...options,
+			cwd: tempDir,
+			agentDir: tempDir,
+			authStorage,
+			modelRegistry,
+			settings,
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+		});
+	}
+
 	const opus = "anthropic/claude-opus-4-5";
 	test.each([
 		["suffix only", `${opus}:low`, [], `${opus}:low`],
@@ -75,6 +96,67 @@ describe("--model role override thinking suffix", () => {
 		);
 		expect(options.model?.id).toBe("claude-opus-4-5");
 		expect(options.prewalk?.target.id).toBe("claude-sonnet-4-6");
+	});
+
+	test.each(["--continue", "--resume", "--fork"])(
+		"%s keeps the selected session model and effort instead of scoped startup defaults",
+		async flag => {
+			const defaultModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+			const selectedModel = getBundledModel("anthropic", "claude-opus-4-5");
+			if (!defaultModel || !selectedModel) throw new Error("Expected bundled Anthropic models");
+			authStorage.keys.setRuntime("anthropic", "test-key");
+			const manager = SessionManager.inMemory(tempDir);
+			manager.appendModelChange(`${defaultModel.provider}/${defaultModel.id}`);
+			manager.appendModelChange(`${selectedModel.provider}/${selectedModel.id}`, "slow");
+			manager.appendThinkingLevelChange(Effort.High, Effort.High);
+			manager.appendModelChange(`${selectedModel.provider}/${selectedModel.id}`, EPHEMERAL_MODEL_CHANGE_ROLE);
+			const settings = Settings.isolated({
+				modelRoles: {
+					default: `${defaultModel.provider}/${defaultModel.id}:low`,
+					slow: `${defaultModel.provider}/${defaultModel.id}:low`,
+				},
+			});
+			const args = ["--cwd", tempDir, "--no-prewalk", flag, ...(flag === "--continue" ? [] : ["saved-session"])];
+			const options = await buildSessionOptions(
+				parseArgs(args),
+				[{ model: defaultModel, thinkingLevel: Effort.Low, explicitThinkingLevel: true }],
+				manager,
+				modelRegistry,
+				settings,
+			);
+			const { session } = await startSession(options, settings);
+			try {
+				expect(session.model?.id).toBe(selectedModel.id);
+				expect(session.configuredThinkingLevel()).toBe(Effort.High);
+				expect(session.sessionManager.getActiveModelRole()).toBe("slow");
+			} finally {
+				await session.dispose();
+			}
+		},
+	);
+
+	test("starts on an explicitly selected role and effort even when its concrete model also serves default", async () => {
+		const model = getBundledModel("anthropic", "claude-opus-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic model");
+		authStorage.keys.setRuntime(model.provider, "test-key");
+		const settings = Settings.isolated({
+			modelRoles: { default: `${model.provider}/${model.id}:low`, customrole: `${model.provider}/${model.id}:high` },
+		});
+		const options = await buildSessionOptions(
+			parseArgs(["--cwd", tempDir, "--no-prewalk", "--model", "@customrole", "--thinking", "high"]),
+			[],
+			SessionManager.inMemory(tempDir),
+			modelRegistry,
+			settings,
+		);
+		const { session } = await startSession(options, settings);
+		try {
+			expect(session.model?.id).toBe(model.id);
+			expect(session.configuredThinkingLevel()).toBe(Effort.High);
+			expect(session.sessionManager.getActiveModelRole()).toBe("customrole");
+		} finally {
+			await session.dispose();
+		}
 	});
 
 	// Regression (#18389): `--model pi/<role>` recorded the session under `default`, so a
@@ -135,17 +217,15 @@ describe("--model role override thinking suffix", () => {
 			expect(await retryChainOf({ ...options, settings })).toEqual([leadFallback]);
 		});
 
-		test("resuming with an explicit model but no role keeps the recorded role", async () => {
-			// Subagent revival passes its model explicitly; it must not demote the run's role to
-			// `default`, which shares the model here and would claim the retry.
+		test("resuming without an explicit model keeps the recorded role", async () => {
+			// Subagent revival restores the journal's own selection instead of passing its model. It must
+			// not demote the run's role to `default`, which shares the model here and would claim the retry.
 			const settings = roleSettings();
 			settings.setModelRole("default", lead);
 			const sessionManager = SessionManager.inMemory();
 			sessionManager.appendModelChange(lead);
 			sessionManager.appendModelChange(lead, "lead");
-			expect(
-				await retryChainOf({ model: getBundledModel("anthropic", "claude-opus-4-5"), sessionManager, settings }),
-			).toEqual([leadFallback]);
+			expect(await retryChainOf({ sessionManager, settings })).toEqual([leadFallback]);
 		});
 	});
 });

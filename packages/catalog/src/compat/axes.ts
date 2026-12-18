@@ -11,7 +11,7 @@
  */
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { STANDARD_EFFORTS, type StandardEffort, THINKING_EFFORTS } from "../effort";
-import { MODEL_KINDS, SAMPLING_PARAMETER_NAMES, type ThinkingControlMode } from "../types";
+import { MODEL_KINDS, SAMPLING_PARAMETER_NAMES, type ThinkingControlMode, WEB_SEARCH_GROUNDINGS } from "../types";
 import { FACTORY_DROID_UPSTREAMS } from "../wire/factory-droid";
 
 /** Value shape a directive accepts (see `rules/README.md`). */
@@ -316,6 +316,12 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"trust-explicit-thinking-only": wire("trustExplicitThinkingOnly", [...OAI, "devin"]),
 
 	// ── wire: google APIs ──
+	"antigravity-claude-tool-mode": wire("antigravityClaudeToolMode", ["google"]),
+	"antigravity-usage-label": wire("antigravityUsageLabel", ["google"]),
+	"cca-legacy-parameters-schema": wire("ccaLegacyParametersSchema", ["google"]),
+	"claude-thinking-beta-header": wire("claudeThinkingBetaHeader", ["google"]),
+	"drop-unsigned-thinking": wire("dropUnsignedThinking", ["google"]),
+	"flash-stream-leak-workaround": wire("flashStreamLeakWorkaround", ["google"]),
 	"multimodal-function-response": wire("multimodalFunctionResponse", ["google"]),
 	"requires-skip-thought-signature": wire("requiresSkipThoughtSignature", ["google"]),
 	"requires-skip-thought-signature-on-first-function-call": wire("requiresSkipThoughtSignatureOnFirstFunctionCall", [
@@ -531,7 +537,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		key: "webSearch",
 		set: "catalog",
 		shape: "scalar",
-		values: ["gemini", "anthropic", "codex", "xai", "openrouter", "openai"],
+		values: WEB_SEARCH_GROUNDINGS,
 	},
 	"web-search-model": { key: "webSearchModel", set: "catalog", shape: "scalar" },
 	/**
@@ -645,6 +651,17 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"judgment-questions-max": { key: "judgmentQuestionsMax", set: "catalog", shape: "scalar" },
 	/**
+	 * Most state tokens one System One judgment request may carry before the
+	 * judge truncates or rejects it. Unassigned: callers assume 65,536.
+	 */
+	"judgment-state-tokens": { key: "judgmentStateTokens", set: "catalog", shape: "scalar" },
+	/**
+	 * Items per request at which the judge's answers stay sharp (absolute, not
+	 * flattened toward its prior): a quality budget, below the hard question cap.
+	 * Unassigned: callers assume 32.
+	 */
+	"judgment-batch-sharp": { key: "judgmentBatchSharp", set: "catalog", shape: "scalar" },
+	/**
 	 * Path a deployment serves a native judgment API under, between the request
 	 * base URL (after provider overrides and per-credential hosts) and the wire's
 	 * own route. Unassigned: the wire's route sits directly under the base URL.
@@ -653,7 +670,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"limits-patch": { key: "limitsPatch", set: "catalog", shape: "object" },
 	/** Seeds `maxTokens` only when the row reports none; applied after `limits-patch`. */
 	"max-tokens-fallback": { key: "maxTokensFallback", set: "catalog", shape: "scalar" },
-	/** Most output tokens the host serves: a larger reported `maxTokens` is lowered to it; an unknown one stays unknown. */
+	/** Most output tokens the host serves: a larger reported `maxTokens` (and Antigravity per-SKU `maxOutputTokens`) is lowered to it; an unknown one stays unknown. */
 	"max-tokens-ceiling": { key: "maxTokensCeiling", set: "catalog", shape: "scalar" },
 	"long-context-cost": { key: "longContext", set: "catalog", shape: "object" },
 	"prompt-cache": { key: "promptCache", set: "catalog", shape: "object" },
@@ -726,6 +743,12 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		shape: "scalar",
 		values: ["free", "included", "variable", "unknown"],
 	},
+	"reasoning-effort-support": {
+		key: "reasoningEffortSupport",
+		set: "catalog",
+		shape: "scalar",
+		values: ["unknown", "supported", "unsupported"],
+	},
 	/**
 	 * Cursor turns of this model rebuild their reasoning from the stored thinking blocks, so `hideThinkingSummary`
 	 * must keep that thinking. Read by the Cursor provider for both decisions.
@@ -746,6 +769,11 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		shape: "scalar",
 	},
 	"supports-assistant-prefill": { key: "supportsAssistantPrefill", set: "catalog", shape: "scalar" },
+	/**
+	 * The model takes `"processing": "agentic"` video parts on the Gemini
+	 * Interactions API. Declared per SKU in `classes/gemini.kdl`.
+	 */
+	"agentic-video-input": { key: "agenticVideoInput", set: "catalog", shape: "scalar" },
 	/**
 	 * Ordered Anthropic model ids forwarded as the server-side `fallbacks`
 	 * chain when the user opts in. Each must appear in the requested model's
@@ -840,6 +868,7 @@ export const API_COMPAT_RECORDS: Readonly<Record<string, readonly CompatRecordNa
 	"devin-agent": ["devin"],
 	"google-generative-ai": ["google"],
 	"google-vertex": ["google"],
+	"google-gemini-cli": ["google"],
 	"google-interactions": ["google-interactions"],
 };
 

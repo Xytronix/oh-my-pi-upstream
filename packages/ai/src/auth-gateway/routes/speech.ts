@@ -8,6 +8,7 @@ import {
 	mirrorRequestAbort,
 	readGatewayJsonBody,
 	resolveClientIdentity,
+	resolveGatewayInferenceContext,
 } from "../http";
 import { gatewayFailureResponse, logGatewayRequest, resolveRouteCredential } from "./gateway-request";
 
@@ -62,6 +63,7 @@ export async function handleSpeech(bootOpts: AuthGatewayRouteOptions, req: Reque
 			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "speech", peer),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
+			...resolveGatewayInferenceContext(req.headers),
 		});
 		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
 		const response = speechWire.encodeResponse(result, parsed.modelId);

@@ -7,7 +7,7 @@
  * {@link NativeJudge} — pi-ai's client for every judgment API, which
  * translates to the resolved model's own wire (OpenAI Decisions, Workers AI)
  * — so 401 rotation and 429/529 backoff match omp's own judgments. A judgment
- * is one JSON round-trip: no stream, no provider session state. Most judgment
+ * is one JSON or multipart round-trip: no stream or provider session state. Most judgment
  * APIs report tokens only, so the cost is priced from the catalog model for the
  * response header and the broker's observed-usage ledger.
  */
@@ -27,11 +27,13 @@ import {
 	resolveGatewayApiKey,
 } from "../dispatch";
 import {
-	beginGatewayJsonRequest,
+	captureRequestHeaders,
 	gatewayResponseHeaders,
 	json,
+	mirrorRequestAbort,
 	noStoreErrorResponse,
 	resolveClientIdentity,
+	withGatewayRetryVerdict,
 } from "../http";
 
 export async function handleSystemOne(
@@ -39,13 +41,25 @@ export async function handleSystemOne(
 	req: Request,
 	peer: string,
 ): Promise<Response> {
-	const begun = await beginGatewayJsonRequest(req, noStoreErrorResponse);
-	if (begun instanceof Response) return begun;
-	const { startedAt, requestId, controller, aborted } = begun;
+	const startedAt = performance.now();
+	const requestId = crypto.randomUUID();
+	const controller = mirrorRequestAbort(req);
+	const aborted = (): Response => noStoreErrorResponse(499, "request_aborted", "client closed request");
+	if (controller.signal.aborted) return aborted();
+
+	let body: unknown;
+	try {
+		body = await systemOne.readRequestBody(req);
+	} catch (error) {
+		if (controller.signal.aborted) return aborted();
+		const message = error instanceof Error ? error.message : String(error);
+		return noStoreErrorResponse(400, "invalid_request_error", `Invalid System One body: ${message}`);
+	}
+	if (controller.signal.aborted) return aborted();
 
 	let parsed: systemOne.SystemOneParsedRequest;
 	try {
-		parsed = systemOne.parseRequest(begun.body);
+		parsed = systemOne.parseRequest(body);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		// TypeSafe answers body validation failures with 422.
@@ -65,7 +79,7 @@ export async function handleSystemOne(
 	}
 	// Model capability and dialect caps are known locally: reject before credential lookup or refresh.
 	try {
-		checkNativeJudgmentImages(model, parsed.request, parsed.imageAssets);
+		checkNativeJudgmentImages(model, parsed.request);
 	} catch (error) {
 		return noStoreErrorResponse(422, "invalid_request_error", error instanceof Error ? error.message : String(error));
 	}
@@ -101,7 +115,7 @@ export async function handleSystemOne(
 		});
 		const result = await judge.judge(parsed.request, {
 			signal: controller.signal,
-			imageAssets: parsed.imageAssets,
+			headers: captureRequestHeaders(req.headers),
 			// A split judgment that fails still billed the chunks that succeeded.
 			onPartialUsage: usage => {
 				if (usage.cost.total === 0) calculateCost(model, usage);
@@ -112,7 +126,7 @@ export async function handleSystemOne(
 		// (OpenRouter), while the header and ledger carry the catalog estimate
 		// when the upstream reported tokens only (TypeSafe).
 		const body = systemOne.encodeResponse(result);
-		if (result.usage.cost.total === 0) calculateCost(model, result.usage);
+		if (result.billedCostUsd === undefined && result.usage.cost.total === 0) calculateCost(model, result.usage);
 		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
 		return json(200, body, gatewayResponseHeaders(model, { requestId, costUsd: result.usage.cost.total, startedAt }));
 	} catch (error) {
@@ -123,6 +137,9 @@ export async function handleSystemOne(
 				? { status: 422, type: "invalid_request_error", message }
 				: classifyGatewayError(error);
 		logger.warn("auth-gateway judgment failed", { format: "systemone", error: classified.message, peer });
-		return noStoreErrorResponse(classified.status, classified.type, classified.message);
+		return withGatewayRetryVerdict(
+			noStoreErrorResponse(classified.status, classified.type, classified.message),
+			classified,
+		);
 	}
 }

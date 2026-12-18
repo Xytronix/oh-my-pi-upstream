@@ -108,7 +108,9 @@ describe("Helmcode provider support", () => {
 		const model = (await resolveRoster(["deepseek-v4-pro"])).get("deepseek-v4-pro");
 		expect(model?.cost).toMatchObject({ input: 0, output: 0 });
 		expect(model?.contextWindow ?? null).toBeNull();
-		// No reviewed ladder applies: the only dial is the provisional one a probe verifies.
-		expect(model?.thinking?.unverified).toBe(true);
+		// No reviewed ladder applies, and discovery leaves the effort controls unknown:
+		// no provisional dial is synthesized for automatic requests.
+		expect(model?.thinking).toBeUndefined();
+		expect(model?.reasoningEffortSupport).toBe("unknown");
 	});
 });

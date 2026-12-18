@@ -25,8 +25,9 @@ provider "devin" {
 			// (see DEVIN_IMAGE_BLIND_UIDS in ../discovery/devin.ts).
 			input "text"
 			supports-tools #true
-			// Included in the Coding Plan: upstream reports no cost dimensions.
-			cost input=0 output=0 cache-read=0 cache-write=0
+			// https://docs.devin.ai/desktop/models (retrieved 2026-10-27):
+			// public modelCostData list rates, before plan entitlements.
+			cost input=0.5 output=2.5 cache-read=0.2 cache-write=0
 			limits context=200000 max-tokens=128000
 			supports-parallel-tool-calls #true
 		}
@@ -59,6 +60,18 @@ provider "devin" {
 	// Desktop/CLI through 2026-11-30, SWE-2.1 through 2026-12-08 (Pacific).
 	// Account-specific token rates stay intact.
 
+	// https://docs.devin.ai/desktop/models (retrieved 2026-10-27):
+	// SWE-1.6 public list rates; keep account-specific discovery prices when
+	// present. The unpublished swe-1-6-slow id must not inherit this card.
+	models "swe-1-6" {
+		cost-fallback {
+			input 0.5
+			output 2.5
+			cache-read 0.2
+			cache-write 0
+		}
+	}
+
 	// SWE-2 promo ends at 2027-01-01 08:00 UTC (midnight Pacific after 2026-12-31).
 	// residue: the family's logical id plus its raw effort uids, which stay
 	// standalone when a row arrives without `modelFamilyMetadata`.
@@ -80,7 +93,25 @@ provider "devin" {
 		}
 	}
 
-	// SWE-2.1 promo ends at 2027-01-31 08:00 UTC (midnight Pacific after 2027-01-30).
+	// SWE-2 Fast (wire uids `swe-2-<effort>-lightning`): the docs publish no
+	// price, but GetCliModelConfigs reports $1 input / $0.10 cached input /
+	// $5 output (2026-11-06), twice SWE-2's promo rate. No end date or list
+	// price is published for it.
+	// residue: the logical fast lane plus its raw uids, as for SWE-2 above.
+	models "swe-2-fast" "swe-2-medium-lightning" "swe-2-high-lightning" "swe-2-max-lightning" {
+		cost-fallback {
+			input 1
+			output 5
+			cache-read 0.1
+			cache-write 0
+		}
+	}
+
+	// SWE-2.1: free in self-serve Desktop/CLI through 2026-12-08 Pacific,
+	// then discounted $0.50/$2.50/$0.05 through 2027-01-30 Pacific; list
+	// $2/$10/$0.20 applies afterward (https://docs.devin.ai/desktop/models,
+	// retrieved 2026-11-29). Ultrafast is excluded from the offer and bills
+	// at its own rate from day one.
 	// residue: the logical id plus its raw effort uids, as for SWE-2 above.
 	models "swe-2-1" "swe-2-1-low" "swe-2-1-medium" "swe-2-1-high" "swe-2-1-xhigh" "swe-2-1-max" {
 		cost-fallback {
@@ -100,16 +131,13 @@ provider "devin" {
 		}
 	}
 
-	// SWE-2 Fast (wire uids `swe-2-<effort>-lightning`): the docs publish no
-	// price, but GetCliModelConfigs reports $1 input / $0.10 cached input /
-	// $5 output (2026-11-06), twice SWE-2's promo rate. No end date or list
-	// price is published for it.
-	// residue: the logical fast lane plus its raw uids, as for SWE-2 above.
-	models "swe-2-fast" "swe-2-medium-lightning" "swe-2-high-lightning" "swe-2-max-lightning" {
+	// SWE-2.1 Ultrafast (wire uids `swe-2-1-<effort>-ultrafast`): same model
+	// at higher speed, published at $5/$25/$0.50 with no promotional window.
+	models "swe-2-1-ultrafast" "swe-2-1-low-ultrafast" "swe-2-1-medium-ultrafast" "swe-2-1-high-ultrafast" "swe-2-1-xhigh-ultrafast" "swe-2-1-max-ultrafast" {
 		cost-fallback {
-			input 1
-			output 5
-			cache-read 0.1
+			input 5
+			output 25
+			cache-read 0.5
 			cache-write 0
 		}
 	}

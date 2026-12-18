@@ -1,3 +1,4 @@
+import { createTaskToolForFixture } from "../helpers/task-role-fixture";
 /**
  * Per-agent prewalk resolution in `runSubprocess`: the agent definition's
  * `prewalk` frontmatter and the `task.agentPrewalk` settings override decide
@@ -13,7 +14,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -237,7 +237,7 @@ describe("task tool plan-mode prewalk guard", () => {
 				requests: 1,
 			};
 		});
-		const tool = await TaskTool.create({
+		const tool = await createTaskToolForFixture({
 			cwd: "/tmp",
 			hasUI: false,
 			settings: Settings.isolated({ "task.isolation.enabled": false }),
@@ -298,8 +298,10 @@ describe("runSubprocess task.agentPrewalkAuto", () => {
 				if ("route" in body.questions) routeStates.push(body.state);
 				const reply = replies.shift() ?? DIRECT;
 				if (reply === "http-400") return new Response("bad request", { status: 400 });
+				// The native judge verifies the served model against the requested judge.
+				const model = url.endsWith("/decisions") ? "typesafe/jev-1.14.0" : "jev-1.14.0";
 				return Response.json({
-					model: "jev",
+					model,
 					answers: { route: reply },
 					usage: { input_tokens: 8, output_tokens: 2 },
 				});

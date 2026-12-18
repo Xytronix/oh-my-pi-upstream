@@ -38,21 +38,17 @@ export function formatAiCredits(nano: number | null | undefined): string {
 
 /**
  * Whether one request's zero cost means unknown spend rather than free usage.
- * Mirrors the server's `unpricedRequestSql`: `xai-oauth` is billed through a
- * subscription, and `costUnpriced` marks a row the ingest path could not price
- * (a scheduled card with no recoverable request timestamp).
+ * Mirrors the server's `unpricedRequestSql`: storage marks every request it
+ * could not price with `costUnpriced` (provenance `unpriced`), whatever its
+ * provider, so a recorded or catalog-free zero is never mistaken for one.
  */
-export function isUnpricedMessage(message: Pick<MessageStats, "provider" | "usage" | "costUnpriced">): boolean {
-	return (
-		message.usage.totalTokens > 0 &&
-		message.usage.cost.total === 0 &&
-		(message.provider === "xai-oauth" || message.costUnpriced === true)
-	);
+export function isUnpricedMessage(message: Pick<MessageStats, "costUnpriced" | "costProvenance">): boolean {
+	return message.costUnpriced === true || message.costProvenance === "unpriced";
 }
 
 /** Format one request's cost, distinguishing unpriced usage from free usage. */
 export function formatMessageCost(
-	message: Pick<MessageStats, "provider" | "usage" | "costUnpriced">,
+	message: Pick<MessageStats, "usage" | "costUnpriced" | "costProvenance">,
 	digits?: number,
 ): string {
 	return formatEstimatedCost(message.usage.cost.total, isUnpricedMessage(message) ? 1 : 0, digits);
@@ -91,6 +87,16 @@ export function formatTokensPerSecond(value: number | null): string {
 
 export function formatRelativeTime(timestamp: number): string {
 	return formatDistanceToNow(new Date(timestamp), { addSuffix: true });
+}
+
+/** Compact past offset for dense tables ("now", "12m ago", "4h ago", "3d ago"), then the date ("Sep 28"). */
+export function formatAgo(timestamp: number, now = Date.now()): string {
+	const elapsed = Math.max(0, now - timestamp);
+	if (elapsed < 60_000) return "now";
+	if (elapsed < 3_600_000) return `${Math.floor(elapsed / 60_000)}m ago`;
+	if (elapsed < 86_400_000) return `${Math.floor(elapsed / 3_600_000)}h ago`;
+	if (elapsed < 30 * 86_400_000) return `${Math.floor(elapsed / 86_400_000)}d ago`;
+	return format(new Date(timestamp), "MMM d");
 }
 
 /** Absolute local date and time to the second ("Sep 28, 14:03:22"). */

@@ -41,7 +41,12 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "prompt",
 		doc: "Submit a prompt; acknowledged once admitted, completed by its `prompt_result`.",
-		params: { message: "string", "images?": IMAGES, "streamingBehavior?": "StreamingBehavior" },
+		params: {
+			message: "string",
+			"images?": IMAGES,
+			"streamingBehavior?": "PromptStreamingBehavior",
+			"source?": "PromptSource",
+		},
 		result: "PromptAck",
 		completion: "prompt_result",
 	},
@@ -58,6 +63,24 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		doc: "Move one queued follow-up to the end of the steering queue.",
 		params: { message: "string" },
 		result: "PromoteQueuedMessageResult",
+	},
+	{
+		name: "get_pending_input_recovery",
+		doc: "List durable human input awaiting explicit confirmation, without replaying it.",
+		result: { inputs: "PendingInputRecovery[]" },
+		unwrap: "inputs",
+	},
+	{
+		name: "confirm_pending_inputs",
+		doc: "Explicitly admit selected recovered inputs; in-flight input may already have reached the provider.",
+		params: { ids: "string[]" },
+		result: { confirmed: "string[]" },
+	},
+	{
+		name: "discard_pending_inputs",
+		doc: "Durably discard selected recovered inputs without delivering them.",
+		params: { ids: "string[]" },
+		result: { discarded: "string[]" },
 	},
 	{ name: "abort", doc: "Abort the current run." },
 	{

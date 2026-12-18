@@ -1,7 +1,8 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, AgentBusyError } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, ImageContent } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -11,9 +12,17 @@ import { GoalTool } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
+import { createRatchetPrelude } from "@oh-my-pi/pi-coding-agent/ratchet/prelude-definition";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { normalizeCustomMessagePayload, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	convertToLlm,
+	normalizeCustomMessagePayload,
+	SKILL_PROMPT_MESSAGE_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { QueuedInputJournalEvent } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
+import { QUEUED_INPUT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { BUILTIN_MODE_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-modes";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
@@ -900,5 +909,529 @@ describe("InteractiveMode goal mode integration", () => {
 
 			expect(mode.isGuidedGoalInterviewActive()).toBe(false);
 		});
+	});
+});
+
+/** Durable queued-input recovery runs on a reopenable session, so it keeps its own harness. */
+type GoalHarness = {
+	tempDir: TempDir;
+	session: AgentSession;
+	mode: InteractiveMode;
+	toolSession: ToolSession;
+	toolRegistry: Map<string, Tool>;
+	cleanup: () => Promise<void>;
+};
+
+async function createGoalHarness(
+	modelRegistry: ModelRegistry,
+	resumed?: { tempDir: TempDir; sessionManager: SessionManager },
+): Promise<GoalHarness> {
+	resetSettingsForTest();
+	const tempDir = resumed?.tempDir ?? TempDir.createSync("@pi-goal-mode-");
+	const cwd = tempDir.path();
+	await Settings.init({ inMemory: true, cwd });
+	const settings = Settings.isolated({ "compaction.enabled": false, "goal.enabled": true, "plan.enabled": true });
+	const baseToolSession: ToolSession = {
+		cwd,
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings,
+	};
+	const tools = await createTools(baseToolSession, ["read"]);
+	const toolRegistry = new Map<string, Tool>(tools.map(tool => [tool.name, tool] as const));
+	const model = getTestModel("anthropic", candidate => candidate.id === "claude-sonnet-4-5");
+	const sessionManager = resumed?.sessionManager ?? SessionManager.create(cwd, cwd);
+	const session = new AgentSession({
+		agent: new Agent({
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools,
+				messages: sessionManager.buildSessionContext().messages,
+			},
+			convertToLlm,
+		}),
+		sessionManager,
+		settings,
+		modelRegistry,
+		toolRegistry,
+		rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),
+	});
+	const mode = new InteractiveMode(
+		session,
+		"test",
+		undefined,
+		undefined,
+		undefined,
+		undefined,
+		createModeTerminal().frame,
+	);
+	const toolSession: ToolSession = {
+		...baseToolSession,
+		getGoalModeState: () => session.getGoalModeState(),
+		getGoalRuntime: () => session.goalRuntime,
+		getTodoPhases: () => session.getTodoPhases(),
+		setTodoPhases: phases => session.setTodoPhases(phases),
+	};
+	for (const tool of await createTools(toolSession, ["todo"])) toolRegistry.set(tool.name, tool);
+	toolRegistry.set("goal", new GoalTool(toolSession) as unknown as Tool);
+	return {
+		tempDir,
+		session,
+		mode,
+		toolSession,
+		toolRegistry,
+		cleanup: async () => {
+			mode.stop();
+			await session.dispose();
+			tempDir.removeSync();
+			resetSettingsForTest();
+		},
+	};
+}
+
+async function armModeInputWaiter(mode: InteractiveMode): Promise<{
+	inputPromise: Promise<void>;
+	getResolvedInput: () => SubmittedUserInput | undefined;
+}> {
+	let resolvedInput: SubmittedUserInput | undefined;
+	const inputPromise = mode.getUserInput().then(input => {
+		resolvedInput = input;
+	});
+	await waitForMicrotasks();
+	return { inputPromise, getResolvedInput: () => resolvedInput };
+}
+
+async function reopenGoalHarness(modelRegistry: ModelRegistry, original: GoalHarness): Promise<GoalHarness> {
+	const file = original.session.sessionManager.getSessionFile();
+	if (!file) throw new Error("Expected a durable session");
+	await original.session.sessionManager.flush();
+	original.mode.stop();
+	await original.session.dispose();
+	const sessionManager = await SessionManager.open(file, original.tempDir.path(), undefined, {
+		initialCwd: original.tempDir.path(),
+		suppressBreadcrumb: true,
+	});
+	return createGoalHarness(modelRegistry, { tempDir: original.tempDir, sessionManager });
+}
+
+function captureProvider(session: AgentSession, holdFirstResponse = false) {
+	const requests: Context[] = [];
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const mock = createMockModel({ responses: Array.from({ length: 8 }, () => ({ content: ["done"] })) });
+	if (!holdFirstResponse) release.resolve();
+	session.agent.streamFn = async (model, context, options) => {
+		// Tool specs retain executable host metadata; snapshot payloads without cloning callbacks.
+		requests.push({
+			...context,
+			systemPrompt: [...(context.systemPrompt ?? [])],
+			messages: structuredClone(context.messages),
+			tools: context.tools ? [...context.tools] : undefined,
+		});
+		if (requests.length === 1) {
+			started.resolve();
+			await release.promise;
+		}
+		return mock.stream(model, context, options);
+	};
+	return { requests, firstRequest: started.promise, releaseFirstResponse: release.resolve };
+}
+
+function pendingJournal(session: AgentSession): QueuedInputJournalEvent[] {
+	return session.sessionManager
+		.getEntries()
+		.flatMap(entry =>
+			entry.type === "custom" && entry.customType === QUEUED_INPUT_CUSTOM_TYPE
+				? [entry.data as QueuedInputJournalEvent]
+				: [],
+		);
+}
+
+function preparedPrimaryContent(session: AgentSession, id: string) {
+	const prepared = pendingJournal(session)
+		.filter(event => event.op === "prepared")
+		.findLast(event => event.id === id);
+	const primary = prepared?.messages.at(-1);
+	if (!primary || (primary.role !== "user" && primary.role !== "developer"))
+		throw new Error("Expected an accepted prepared user or developer primary");
+	return structuredClone(primary.content);
+}
+
+describe("InteractiveMode goal mode durable queued-input recovery", () => {
+	let authStorage: AuthStorage;
+	let modelRegistry: ModelRegistry;
+	let harness: GoalHarness;
+
+	beforeAll(() => {
+		initTheme();
+		authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		modelRegistry = new ModelRegistry(authStorage);
+	});
+
+	afterAll(() => {
+		authStorage.close();
+	});
+
+	beforeEach(async () => {
+		harness = await createGoalHarness(modelRegistry);
+	});
+
+	afterEach(async () => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+		await harness.cleanup();
+	});
+
+	it("does not continue a goal whose durable human kickoff has no provider receipt", async () => {
+		const queuedInputId = await harness.session.stagePendingInput("/goal Ship the release", "followUp", undefined, {
+			source: "compaction",
+		});
+		const prompt = vi.spyOn(harness.session, "prompt").mockResolvedValue(true);
+		await harness.mode.handleGoalModeCommand("Ship the release", { queuedInputId });
+		harness.session.releasePendingInput(queuedInputId);
+		const state = harness.session.getGoalModeState();
+		expect(state?.pendingInputId).toBe(queuedInputId);
+		expect(harness.session.hasUnconfirmedGoalActivation(state!.goal.id)).toBe(true);
+
+		vi.useFakeTimers();
+		const waiter = await armModeInputWaiter(harness.mode);
+		vi.advanceTimersByTime(10_000);
+		await waitForMicrotasks();
+		expect(waiter.getResolvedInput()).toBeUndefined();
+		expect(prompt).toHaveBeenCalledTimes(1);
+		harness.mode.onInputCallback?.(harness.mode.startPendingSubmission({ text: "cleanup" }));
+		await waiter.inputPromise;
+	});
+
+	it("carries queue-only intent through a constructed main-loop submission", () => {
+		const submission = harness.mode.startPendingSubmission({
+			text: "Recovered kickoff",
+			queuedInputId: "handoff-uuid",
+			streamingBehavior: "steer",
+			queueOnly: true,
+		});
+		expect(submission).toMatchObject({
+			text: "Recovered kickoff",
+			queuedInputId: "handoff-uuid",
+			streamingBehavior: "steer",
+			queueOnly: true,
+		});
+		harness.mode.finishPendingSubmission(submission);
+	});
+
+	it("redispatches an active goal's exact bound UUID without replacing its accepted objective", async () => {
+		vi.spyOn(vcs, "repo").mockReturnValue(null);
+		vi.spyOn(vcs, "git").mockReturnValue(null);
+		await harness.mode.init({ suppressWelcomeIntro: true });
+		const objective = "Ship the accepted release";
+		const queuedInputId = await harness.session.stagePendingInput(`/goal ${objective}`, "followUp", undefined, {
+			source: "compaction",
+		});
+		const accepted = await harness.session.goalRuntime.createGoal({ objective, queuedInputId });
+		expect(harness.mode.goalModeEnabled).toBe(true);
+		harness.session.releasePendingInput(queuedInputId);
+		const provider = captureProvider(harness.session);
+		expect(
+			await harness.session.confirmPendingInputs([queuedInputId], {
+				dispatch: input => harness.mode.dispatchPendingInput(input),
+			}),
+		).toEqual({ confirmed: [queuedInputId] });
+		await harness.session.waitForIdle();
+		await harness.session.settleInFlightMessagePersistence();
+		expect(provider.requests).toHaveLength(1);
+		expect(harness.session.getGoalModeState()).toMatchObject({
+			pendingInputId: queuedInputId,
+			goal: { id: accepted.goal.id, objective },
+		});
+		expect(harness.session.getPendingInputRecovery()).toEqual([]);
+	});
+
+	for (const command of ["/goal", "/goal set"]) {
+		it(`delivers a raw bound ${command} once after reopening before kickoff preparation`, async () => {
+			const objective = "[Image #1] Ship the release";
+			const images: ImageContent[] = [
+				{
+					type: "image",
+					mimeType: "image/png",
+					data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+				},
+			];
+			if (command === "/goal set") await harness.mode.handleGoalModeCommand("Previous approved objective");
+			const queuedInputId = await harness.session.stagePendingInput(`${command} ${objective}`, "followUp", images, {
+				source: "compaction",
+			});
+			const accepted =
+				command === "/goal set"
+					? await harness.session.goalRuntime.replaceGoal({ objective, queuedInputId })
+					: await harness.session.goalRuntime.createGoal({ objective, queuedInputId });
+			harness = await reopenGoalHarness(modelRegistry, harness);
+			vi.spyOn(vcs, "repo").mockReturnValue(null);
+			vi.spyOn(vcs, "git").mockReturnValue(null);
+			const provider = captureProvider(harness.session);
+			await harness.mode.init({ suppressWelcomeIntro: true });
+			expect(harness.session.getPendingInputRecovery()).toMatchObject([
+				{ id: queuedInputId, requiresDispatch: true, images },
+			]);
+			expect(harness.session.getGoalModeState()).toMatchObject({
+				enabled: false,
+				pendingInputId: queuedInputId,
+				goal: { id: accepted.goal.id, objective, status: "paused" },
+			});
+			expect(provider.requests).toEqual([]);
+			const waiter = await armModeInputWaiter(harness.mode);
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const removeGate = harness.session.agent.addBeforeQueuedMessageDequeueHook(async () => {
+				reached.resolve();
+				await release.promise;
+			});
+			const complete = vi.spyOn(harness.session, "completePendingInput");
+			try {
+				const confirmed = harness.session.confirmPendingInputs([queuedInputId], {
+					dispatch: input => harness.mode.dispatchPendingInput(input),
+				});
+				await reached.promise;
+				expect(await confirmed).toEqual({ confirmed: [queuedInputId] });
+				expect(waiter.getResolvedInput()).toBeUndefined();
+				expect(complete).not.toHaveBeenCalled();
+				expect(provider.requests).toEqual([]);
+				expect(
+					pendingJournal(harness.session).some(event => event.op === "prepared" && event.id === queuedInputId),
+				).toBe(true);
+				expect(harness.session.hasUnconfirmedGoalActivation(accepted.goal.id)).toBe(true);
+				expect(harness.session.getGoalModeState()).toMatchObject({
+					enabled: true,
+					pendingInputId: queuedInputId,
+					goal: { id: accepted.goal.id, objective },
+				});
+			} finally {
+				release.resolve();
+				removeGate();
+			}
+			await harness.session.waitForIdle();
+			await harness.session.settleInFlightMessagePersistence();
+			expect(provider.requests).toHaveLength(1);
+			const receipts = harness.session.sessionManager
+				.getEntries()
+				.flatMap(entry =>
+					entry.type === "message" && entry.queuedInputId === queuedInputId && entry.message.role === "user"
+						? [entry.message]
+						: [],
+				);
+			expect(receipts).toHaveLength(1);
+			expect(receipts[0]?.content).toEqual(preparedPrimaryContent(harness.session, queuedInputId));
+			expect(complete).toHaveBeenCalledTimes(1);
+			expect(harness.session.getGoalModeState()?.goal.id).toBe(accepted.goal.id);
+			expect(harness.session.hasUnconfirmedGoalActivation(accepted.goal.id)).toBe(false);
+			expect(harness.session.getPendingInputRecovery()).toEqual([]);
+			await expect(harness.session.confirmPendingInputs([queuedInputId])).rejects.toThrow("no longer available");
+			harness.mode.onInputCallback?.(harness.mode.startPendingSubmission({ text: "cleanup" }));
+			await waiter.inputPromise;
+		});
+	}
+
+	for (const branch of ["idle", "busy", "busy-race"] as const) {
+		it(`keeps the ratchet UUID until its developer receipt in the ${branch} branch`, async () => {
+			for (const tool of await createTools(harness.toolSession, ["eval", "task"])) {
+				harness.toolRegistry.set(tool.name, tool);
+			}
+			await harness.session.setActiveToolsByName(["read", "eval", "task"]);
+			vi.spyOn(harness.session, "getEvalPreludes").mockReturnValue([createRatchetPrelude(harness.toolSession)]);
+			const provider = captureProvider(harness.session, branch !== "idle");
+			const running = branch === "idle" ? undefined : harness.session.prompt("Prior live turn");
+			if (running) await provider.firstRequest;
+			if (branch === "busy-race") {
+				const getStreaming = Object.getOwnPropertyDescriptor(AgentSession.prototype, "isStreaming")?.get;
+				if (!getStreaming) throw new Error("Expected the session streaming accessor");
+				let hideBusyOnce = true;
+				Object.defineProperty(harness.session, "isStreaming", {
+					configurable: true,
+					get() {
+						if (hideBusyOnce) {
+							hideBusyOnce = false;
+							return false;
+						}
+						return getStreaming.call(this);
+					},
+				});
+			}
+			const images: ImageContent[] = [
+				{
+					type: "image",
+					mimeType: "image/png",
+					data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+				},
+			];
+			const text = "/ratchet Improve the inbox router";
+			const queuedInputId = await harness.session.stagePendingInput(text, "followUp", images, {
+				source: "compaction",
+			});
+			harness.mode.compactionQueuedMessages.push({ queuedInputId, text, mode: "followUp", images });
+			const complete = vi.spyOn(harness.session, "completePendingInput");
+			try {
+				await new UiHelpers(harness.mode).flushCompactionQueue({ willRetry: false });
+				if (branch !== "idle") {
+					expect(complete).not.toHaveBeenCalled();
+					expect(provider.requests).toHaveLength(1);
+				}
+			} finally {
+				provider.releaseFirstResponse();
+			}
+			await running;
+			await harness.session.waitForIdle();
+			await harness.session.settleInFlightMessagePersistence();
+			const receipts = harness.session.sessionManager
+				.getEntries()
+				.flatMap(entry =>
+					entry.type === "message" && entry.queuedInputId === queuedInputId && entry.message.role === "developer"
+						? [entry.message]
+						: [],
+				);
+			expect(receipts).toHaveLength(1);
+			expect(JSON.stringify(receipts[0])).toContain("Improve the inbox router");
+			expect(receipts[0]?.content).toEqual(preparedPrimaryContent(harness.session, queuedInputId));
+			expect(complete).toHaveBeenCalledTimes(1);
+			expect(harness.session.getPendingInputRecovery()).toEqual([]);
+			expect(provider.requests).toHaveLength(branch === "idle" ? 1 : 2);
+		});
+	}
+
+	for (const busy of [false, true]) {
+		it(`admits recovered ratchet durably as a developer prompt while ${busy ? "busy" : "idle"}`, async () => {
+			for (const tool of await createTools(harness.toolSession, ["eval", "task"])) {
+				harness.toolRegistry.set(tool.name, tool);
+			}
+			await harness.session.setActiveToolsByName(["read", "eval", "task"]);
+			vi.spyOn(harness.session, "getEvalPreludes").mockReturnValue([createRatchetPrelude(harness.toolSession)]);
+			const provider = captureProvider(harness.session, busy);
+			const running = busy ? harness.session.prompt("Prior live turn") : undefined;
+			if (running) await provider.firstRequest;
+			const text = "/ratchet Improve the inbox router";
+			const queuedInputId = await harness.session.stagePendingInput(text, "steer", undefined, {
+				source: "compaction",
+			});
+			harness.session.releasePendingInput(queuedInputId);
+			const complete = vi.spyOn(harness.session, "completePendingInput");
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const removeGate = harness.session.agent.addBeforeQueuedMessageDequeueHook(async () => {
+				reached.resolve();
+				await release.promise;
+			});
+			try {
+				expect(
+					await harness.session.confirmPendingInputs([queuedInputId], {
+						dispatch: input => harness.mode.dispatchPendingInput(input),
+					}),
+				).toEqual({ confirmed: [queuedInputId] });
+				if (!busy) await reached.promise;
+				expect(complete).not.toHaveBeenCalled();
+				expect(harness.session.getPendingInputRecovery()).toEqual([]);
+				expect(provider.requests).toHaveLength(busy ? 1 : 0);
+				const prepared = pendingJournal(harness.session).findLast(
+					event => event.op === "prepared" && event.id === queuedInputId,
+				);
+				expect(prepared?.op).toBe("prepared");
+				if (prepared?.op !== "prepared") throw new Error("Expected the durable ratchet preparation");
+				expect(prepared.id).toBe(queuedInputId);
+				expect(prepared.messages.map(message => message.role)).toEqual(["developer"]);
+			} finally {
+				release.resolve();
+				removeGate();
+				provider.releaseFirstResponse();
+			}
+			await running;
+			await harness.session.waitForIdle();
+			await harness.session.settleInFlightMessagePersistence();
+			expect(complete).toHaveBeenCalledTimes(1);
+			expect(harness.session.getPendingInputRecovery()).toEqual([]);
+			expect(provider.requests).toHaveLength(busy ? 2 : 1);
+		});
+	}
+
+	for (const mode of ["steer", "followUp"] as const) {
+		it(`recovers prepared A before raw TUI B in the same ${mode} queue`, async () => {
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const removeGate = harness.session.agent.addBeforeQueuedMessageDequeueHook(async () => {
+				reached.resolve();
+				await release.promise;
+			});
+			const first = await harness.session.stagePendingInput("Prepared A", mode, undefined, { source: "compaction" });
+			let second: string;
+			let consumer: Promise<PromiseSettledResult<void>[]> | undefined;
+			try {
+				await harness.session.prompt("Prepared A", {
+					queuedInputId: first,
+					streamingBehavior: mode,
+					queueOnly: true,
+				});
+				if (!harness.session.isStreaming) {
+					consumer = Promise.allSettled([harness.session.agent.continue()]);
+				}
+				await reached.promise;
+				second = await harness.session.stagePendingInput("Raw B", mode, undefined, { source: "compaction" });
+				const aborting = harness.session.abort({ goalReason: "internal" });
+				release.resolve();
+				await aborting;
+				await consumer;
+			} finally {
+				release.resolve();
+				removeGate();
+			}
+			harness = await reopenGoalHarness(modelRegistry, harness);
+			const provider = captureProvider(harness.session);
+			expect(harness.session.getPendingInputRecovery()).toMatchObject([
+				{ id: first, mode, requiresDispatch: false },
+				{ id: second, mode, requiresDispatch: true },
+			]);
+			expect(
+				await harness.session.confirmPendingInputs([second, first], {
+					dispatch: input => harness.mode.dispatchPendingInput(input),
+				}),
+			).toEqual({ confirmed: [first, second] });
+			await harness.session.waitForIdle();
+			await harness.session.settleInFlightMessagePersistence();
+			const delivered = harness.session.sessionManager
+				.getEntries()
+				.flatMap(entry =>
+					entry.type === "message" &&
+					entry.message.role === "user" &&
+					[first, second].includes(entry.queuedInputId ?? "")
+						? [entry.queuedInputId]
+						: [],
+				);
+			expect(delivered).toEqual([first, second]);
+			const providerTexts = provider.requests.flatMap(context =>
+				context.messages.flatMap(message =>
+					message.role === "user"
+						? typeof message.content === "string"
+							? [message.content]
+							: message.content.filter(part => part.type === "text").map(part => part.text)
+						: [],
+				),
+			);
+			expect(providerTexts.indexOf("Prepared A")).toBeGreaterThanOrEqual(0);
+			expect(providerTexts.indexOf("Raw B")).toBeGreaterThan(providerTexts.indexOf("Prepared A"));
+			expect(harness.session.getPendingInputRecovery()).toEqual([]);
+		});
+	}
+
+	it("keeps approved goal continuation independent of unrelated recovered human input", async () => {
+		await harness.mode.handleGoalModeCommand("Ship the release");
+		const queuedInputId = await harness.session.stagePendingInput("unrelated recovered follow-up", "followUp");
+		harness.session.releasePendingInput(queuedInputId);
+		vi.useFakeTimers();
+		const waiter = await armModeInputWaiter(harness.mode);
+		vi.advanceTimersByTime(800);
+		await waitForMicrotasks();
+		await waiter.inputPromise;
+		const continuation = waiter.getResolvedInput();
+		expect(continuation?.customType).toBe("goal-continuation");
+		expect(continuation?.text).not.toContain("unrelated recovered follow-up");
+		expect(harness.session.getPendingInputRecovery().map(input => input.id)).toContain(queuedInputId);
 	});
 });

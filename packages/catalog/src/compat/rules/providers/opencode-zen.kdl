@@ -129,6 +129,8 @@ provider "opencode-zen" {
 	}
 	// Zen serves its decision models over System One, not chat completions;
 	// prices from the `/v1/models` listing (GPT-6 Luna Decision's ≤272K tier).
+	// Paid Jev runs on Console System One. The free SKU is the documented Console
+	// inference model; the legacy Zen gateway rejects it outside the OpenCode client.
 	seed api="typesafe" bundle="always" base-url="https://opencode.ai/inference/systemone" {
 		model "jev-1.13" name="Jev 1.13" {
 			reasoning #false
@@ -137,7 +139,7 @@ provider "opencode-zen" {
 			limits
 			supports-tools #false
 		}
-		model "jev-1.13-free" name="Jev 1.13 Free" {
+		model "jev-1.13-free" name="Jev 1.13 Free" base-url="https://opencode.ai/inference" {
 			reasoning #false
 			input "text"
 			cost input=0 output=0 cache-read=0 cache-write=0

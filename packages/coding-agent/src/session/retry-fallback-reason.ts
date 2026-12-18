@@ -43,3 +43,24 @@ export function describeUsageFallback(health: ModelUsageHealth, reservePercent: 
 		: "";
 	return `Usage preflight: ${condition}.${reset} No request was sent to the source model for this attempt.`;
 }
+
+/** Describe a preflight switch decided from what the registry already knew, before any usage fetch. */
+export function describeKnownUsageBlock(block: { resetsAt?: number }): string {
+	const now = Date.now();
+	const reset =
+		block.resetsAt !== undefined && block.resetsAt > now
+			? ` Expected to serve again in ${formatDuration(block.resetsAt - now)}.`
+			: "";
+	return `Usage preflight: known to be quota-exhausted or cooling down after a rate limit.${reset} No request was sent to the source model for this attempt.`;
+}
+
+/**
+ * Describe why startup could not use a configured primary selector. `model`
+ * is `selector` without its thinking suffix; `known` says whether the catalog
+ * holds it at all (it may exist yet be unauthenticated, disabled or out of scope).
+ */
+export function describeUnresolvedPrimary(model: string, known: boolean): string {
+	return known
+		? `Model "${model}" is unavailable (no credentials, or not in enabledModels)`
+		: `Model "${model}" not found`;
+}

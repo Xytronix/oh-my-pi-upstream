@@ -6,6 +6,7 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { AudioContent, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
+import { takeNativeCapabilityWarning } from "@oh-my-pi/pi-natives/provenance";
 import { ensureSqliteLockShim, errorMessage, hasFsCode, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
 import {
@@ -67,6 +68,7 @@ import {
 	resolveConfiguredModelPatterns,
 	resolveModelRoleValue,
 	resolveModelScope,
+	resolveStartupDefaultStatus,
 	type ScopedModel,
 	scopeAllowList,
 	splitCliModelSpeed,
@@ -109,9 +111,11 @@ import { invokeSkillCommandFromText, isKnownSkillCommand, submitCliPrompt } from
 import {
 	applyStartupComposerPreferences,
 	type ComposerLease,
+	pendingStartupFrame,
 	stopPendingStartupComposer,
 	takeStartupComposerLease,
 } from "./modes/startup-frame";
+import type * as StartupComposer from "./modes/startup-composer";
 import type { SubmittedUserInput } from "./modes/types";
 import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
@@ -205,11 +209,19 @@ import {
 	cfgOmitThinking,
 	cfgPrewalkEnabled,
 	cfgPrewalkInto,
+	cfgRetryFallbackChains,
 	cfgSessionMaxCost,
 	cfgSessionWarnCost,
 	cfgSessionWorktreeScope,
 } from "./session/settings";
 import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder, cfgModelRoles } from "./config/model-settings";
+import {
+	applyModelPolicy,
+	cliModelPolicyApplies,
+	ModelPolicyError,
+	modelPolicyConfigWarnings,
+	resolvePolicySelection,
+} from "./config/model-policy";
 import { cfgTaskAgentIdleTtlMs, cfgTaskMaxRecursionDepth } from "./task/settings";
 import { canSpawnAtDepth } from "./task/types";
 import { cfgSkillsIncludeSkills } from "./extensibility/settings";
@@ -459,8 +471,11 @@ export async function submitInteractiveInput(
 
 	try {
 		// Always pass a queue intent: `isStreaming` is not atomic with `agent.prompt()`, so a background
-		// turn could otherwise turn this submit into an AgentBusyError. Idle sessions ignore it.
-		const streamingBehavior = input.streamingBehavior ?? ("followUp" as const);
+		// turn could otherwise turn this submit into an AgentBusyError. Idle sessions ignore it. Normal user
+		// Enter carries "steer"; a durably staged queue-only submit (it has a `queuedInputId`) keeps none.
+		const streamingBehavior =
+			input.streamingBehavior ?? (input.queueOnly && input.queuedInputId ? undefined : ("followUp" as const));
+		// Continue shortcuts arrive already started: they render no optimistic user message.
 		if (!input.started && !mode.markPendingSubmissionStarted(input)) return;
 		const skillHost = {
 			skillCommands: mode.skillCommands,
@@ -480,7 +495,11 @@ export async function submitInteractiveInput(
 				display: input.display ?? false,
 				attribution: "agent" as const,
 			};
-			input.dispatched = await session.promptCustomMessage(message, { streamingBehavior });
+			input.dispatched = await session.promptCustomMessage(message, {
+				streamingBehavior,
+				queuedInputId: input.queuedInputId,
+				...(input.queueOnly ? { queueOnly: true } : {}),
+			});
 		} else if (input.resume) {
 			// No queue intent: a continue shortcut interrupts a running turn instead.
 			await session.resume();
@@ -490,9 +509,12 @@ export async function submitInteractiveInput(
 				...(input.richText && { richText: input.richText }),
 				images: input.images,
 				imageLinks: input.imageLinks,
+				queuedInputId: input.queuedInputId,
+				queueOnly: input.queueOnly,
 				optimistic: true,
 				propagateErrors: true,
 				followUps: input.followUps,
+				followUpQueuedInputIds: input.followUpQueuedInputIds,
 			});
 		} else {
 			let forwarded = false;
@@ -503,7 +525,11 @@ export async function submitInteractiveInput(
 					images: input.images,
 					audios: input.audios,
 					streamingBehavior,
+					queuedInputId: input.queuedInputId,
+					...(input.queueOnly ? { queueOnly: true } : {}),
 					followUps: input.followUps,
+					followUpQueuedInputIds: input.followUpQueuedInputIds,
+					humanTyped: input.humanTyped,
 				});
 			} catch (error: unknown) {
 				mode.showError(unknownErrorMessage(error));
@@ -539,7 +565,14 @@ export interface AcpSessionFactoryOptions {
 	modelRegistry: ModelRegistry;
 	parsedArgs: Pick<
 		Args,
-		"apiKey" | "trustedExtensions" | "tools" | "invalidFlagValues" | "model" | "models" | "thinking"
+		| "apiKey"
+		| "trustedExtensions"
+		| "tools"
+		| "invalidFlagValues"
+		| "parentSessionId"
+		| "model"
+		| "models"
+		| "thinking"
 	>;
 	rawArgs: string[];
 	createSession: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>;
@@ -633,6 +666,8 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 		const nextSessionManager = SessionManager.create(
 			cwd,
 			args.sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd)),
+			undefined,
+			args.parsedArgs.parentSessionId ? { parentSession: args.parsedArgs.parentSessionId } : undefined,
 		);
 		// The launch-cwd title prompt does not apply: re-discover `TITLE_SYSTEM.md` for this workspace (PR #3736).
 		const titleSystemPrompt = await resolvePromptInput(discoverTitleSystemPromptFile(cwd), "title system prompt");
@@ -833,6 +868,7 @@ async function runInteractiveMode(
 		await logger.time("InteractiveMode.renderInitialMessages", () =>
 			mode.renderInitialMessages({ preserveExistingChat: true }),
 		);
+		mode.showPendingInputRecoveryNotice();
 		const notifyNewVersion = (newVersion: string): void => {
 			if (cfgStartupCheckUpdate.get(settings)) mode.showNewVersionNotification(newVersion);
 		};
@@ -930,8 +966,11 @@ async function runInteractiveMode(
 			}),
 		);
 	}
+	// CLI arguments are typed; the merged stdin/@file message above is not.
 	for (const message of initialMessages) {
-		await reportErrors(() => submitCliPrompt(cliPromptHost, message, { streamingBehavior: "steer" }));
+		await reportErrors(() =>
+			submitCliPrompt(cliPromptHost, message, { streamingBehavior: "steer", humanTyped: true }),
+		);
 	}
 	mode.settleStartupRun();
 
@@ -1213,8 +1252,12 @@ export function toSessionScopedModels(
 	const defaultThinkingLevel = concreteThinkingLevel(
 		parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(activeSettings)),
 	);
+	const hasConfiguredDefault = activeSettings.isConfigured(cfgDefaultThinkingLevel);
 	return scopedModels.map(({ model, thinkingLevel, explicitThinkingLevel }) => {
-		const fallback = automaticThinkingLevel(model, defaultThinkingLevel);
+		const fallback = automaticThinkingLevel(
+			model,
+			model.reasoningEffortSupport === "unknown" && !hasConfiguredDefault ? undefined : defaultThinkingLevel,
+		);
 		return { model, thinkingLevel: explicitThinkingLevel ? (thinkingLevel ?? fallback) : fallback };
 	});
 }
@@ -1416,7 +1459,7 @@ export async function createSessionManager(
 			cwd,
 			sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd)),
 			undefined,
-			{ sessionId },
+			{ sessionId, ...(parsed.parentSessionId ? { parentSession: parsed.parentSessionId } : {}) },
 		);
 	}
 	// Auto-resume behaves like --continue (marking it, so the session's model/thinking are restored);
@@ -1427,6 +1470,23 @@ export async function createSessionManager(
 		return manager;
 	}
 	return undefined;
+}
+
+/**
+ * The CLI model-policy guard: `--model`/`--thinking` (or `@default` when no model is given) against
+ * `modelPolicy`, when {@link cliModelPolicyApplies}. A model the CLI already resolved is checked by
+ * its identity. Returns a report-mode violation; throws {@link ModelPolicyError} under enforce.
+ */
+export function checkCliModelPolicy(
+	parsed: Pick<Args, "model" | "thinking">,
+	resolvedModel: Model | undefined,
+	settings: Settings,
+	env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+	if (!cliModelPolicyApplies(settings, env)) return undefined;
+	const selection = resolvePolicySelection(settings, "cli", parsed.model, parsed.thinking);
+	if (resolvedModel && !selection.problem) selection.model = formatModelStringWithRouting(resolvedModel);
+	return applyModelPolicy(settings, selection);
 }
 
 /**
@@ -1545,9 +1605,10 @@ export async function buildSessionOptions(
 		cwd: parsed.cwd ?? getProjectDir(),
 		autoApprove: parsed.autoApprove ?? false,
 		scopedModelsFromSettings: parsed.models === undefined,
+		seedRoleFast: true,
 		modelPreset: parsed.preset,
 	};
-	const restoringSession = Boolean(parsed.continue || parsed.resume || isForeignSessionImport(parsed));
+	const restoringSession = Boolean(parsed.continue || parsed.resume || parsed.fork || isForeignSessionImport(parsed));
 	if (parsed.serviceTier !== undefined) {
 		options.openAIServiceTier = serviceTierSettingToTier(parsed.serviceTier) ?? null;
 	}
@@ -1587,6 +1648,7 @@ export async function buildSessionOptions(
 	const agentName = parsed.agentName?.trim();
 	if (agentName) options.agentName = agentName;
 	if (parsed.providerSessionId) options.providerSessionId = parsed.providerSessionId;
+	if (parsed.parentSessionId) options.parentSessionId = parsed.parentSessionId;
 	if (parsed.providerPromptCacheKey) {
 		options.providerPromptCacheKey = parsed.providerPromptCacheKey;
 		options.providerPromptCacheKeySource = "explicit";
@@ -1631,6 +1693,7 @@ export async function buildSessionOptions(
 				settings: activeSettings,
 				preferences: modelMatchPreferences,
 			});
+		if (resolved.configuredRole !== undefined) options.modelRole = resolved.configuredRole;
 		if (resolved.warning) warn(resolved.warning);
 		// Deferring a disabled pin to post-extension resolution would let it through (#13079).
 		if (resolved.disabledProvider !== undefined) {
@@ -1745,6 +1808,25 @@ export async function buildSessionOptions(
 
 	applyStartupScopedModels(options, parsed, scopedModels, activeSettings, restoringSession);
 
+	// `omp -p` children of an agent (and every run under `cli: all` or OMP_MODEL_POLICY=enforce)
+	// obey the same model policy as the task tool: enforce exits 3 with the menu, report runs.
+	let cliPolicyViolation: string | undefined;
+	try {
+		cliPolicyViolation = checkCliModelPolicy(parsed, options.model, activeSettings);
+	} catch (error) {
+		if (!(error instanceof ModelPolicyError)) throw error;
+		process.stderr.write(`omp: model ${error.subject} refused by modelPolicy: ${error.reason}\n${error.menu}\n`);
+		process.exit(3);
+	}
+	const requestedEffort = parsed.model
+		? resolvePolicySelection(activeSettings, "cli", parsed.model, parsed.thinking).requestedEffort
+		: parsed.thinking;
+	options.modelRequest = {
+		...(parsed.model ? { requested: parsed.model } : {}),
+		...(requestedEffort ? { effortRequested: requestedEffort } : {}),
+		...(cliPolicyViolation ? { policyViolations: [cliPolicyViolation] } : {}),
+	};
+
 	// First-input titling and replan-driven title refresh both read this one field.
 	if (titleSystemPrompt) options.titleSystemPrompt = titleSystemPrompt;
 
@@ -1756,6 +1838,12 @@ export async function buildSessionOptions(
 		options.disableExtensionDiscovery = true;
 	} else if (parsed.tools) {
 		options.toolNames = parsed.tools;
+		// Supervisor's list is a ceiling, not the normal CLI's initial selection.
+		// Keep named extensions available without adding auto-learn, memory or MCP tools.
+		if ($env.OMP_SUPERVISOR_CHILD === "1") {
+			options.restrictToolNames = true;
+			options.allowRestrictedExtensionTools = true;
+		}
 	}
 	if (outputSchema !== undefined) {
 		options.outputSchema = outputSchema;
@@ -1926,6 +2014,12 @@ export async function runRootCommand(
 			exitWithError(`Error: ${message}`);
 		}
 
+		for (const warning of modelPolicyConfigWarnings(
+			settingsInstance,
+			cfgRetryFallbackChains.get(settingsInstance.grantAuthority()),
+		)) {
+			logger.warn(`modelPolicy: ${warning}`);
+		}
 		// Runtime overrides (not persisted). `--auto-approve`/`--yolo` without `--approval-mode` sets yolo so
 		// setup-time checks see it too.
 		const approvalMode = parsedArgs.approvalMode || (parsedArgs.autoApprove ? "yolo" : undefined);
@@ -2009,6 +2103,23 @@ export async function runRootCommand(
 			screen: cfgTuiScreen.get(settingsInstance),
 			theme: { symbolPreset, colorBlindMode, darkTheme, lightTheme },
 		});
+
+		// Shrink the stale-model window: the speculative status line still shows
+		// the previous launch's cached model; re-resolve the configured default
+		// role against the now-loaded settings/registry and repaint. Credential-scoped
+		// caches hydrate lazily and extensions register their providers later, so a
+		// default resolved only through them or a fallback pattern, like an
+		// unresolvable one, keeps the speculation until the session mounts.
+		// Only a live prepaint frame needs the composer; its module already loaded it, while
+		// a static import would pull the composer UI graph into every headless launch.
+		if (pendingStartupFrame()) {
+			const { updateStartupComposerStatus } = require("./modes/startup-composer") as typeof StartupComposer;
+			logger.time("updateStartupComposerStatus", () =>
+				updateStartupComposerStatus(() =>
+					resolveStartupDefaultStatus(settingsInstance, modelRegistry, { primaryOnly: true }),
+				),
+			);
+		}
 
 		let hydrateLaunchModelCaches = modelRegistry.createStartupModelCacheHydrator();
 		// ACP's settings-derived scope belongs to each session/new workspace.
@@ -2207,6 +2318,13 @@ export async function runRootCommand(
 				"SQLite lock protection is unavailable with this Bun build: reading omp's own databases from inside omp (e.g. `grep -r ~/.omp`, `cp ~/.omp/agent/agent.db`) can corrupt them. Avoid it, and report this with your Bun version (#15586).",
 			);
 		}
+		// A native addon without the fork capabilities this tree relies on (an upstream npm
+		// prebuilt carries the same release stamp) degrades features rather than failing.
+		const nativeCapabilityWarning = takeNativeCapabilityWarning();
+		if (nativeCapabilityWarning) {
+			logger.warn("Native addon lacks fork capabilities", { warning: nativeCapabilityWarning });
+			startupWarning(nativeCapabilityWarning);
+		}
 		const buildStartupSessionOptions = async (manager: SessionManager | undefined) => {
 			const preset = startupSessionModelPreset(settingsInstance, manager?.getModelPreset(), parsedArgs.preset);
 			if (!sameSessionModelPreset(preset, settingsInstance.sessionModelPreset)) {
@@ -2225,11 +2343,11 @@ export async function runRootCommand(
 				hydrateLaunchModelCaches,
 				outputSchema,
 			);
+			// No `allowSessionModelFallback`: a resumed session whose model is gone fails instead of substituting one.
 			return Object.assign(options, {
 				authStorage,
 				modelRegistry,
 				hasUI: isInteractive || mode === "rpc-ui",
-				allowSessionModelFallback: isInteractive,
 				settingsApproval: isInteractive,
 				tuiTranscript: isInteractive,
 				backgroundLifecycle: isInteractive ? "interactive" : "externalHost",

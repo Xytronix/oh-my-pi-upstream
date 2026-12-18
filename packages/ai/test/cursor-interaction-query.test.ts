@@ -1,17 +1,20 @@
 import { describe, expect, it } from "bun:test";
 import { type BlockState, handleServerMessage } from "@oh-my-pi/pi-ai/providers/cursor";
+import type { CursorExecHandlers } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import {
 	type AgentClientMessage,
 	AgentClientMessageSchema,
 	AgentServerMessageSchema,
 	AskQuestionInteractionQuerySchema,
+	CreatePlanArgsSchema,
 	CreatePlanRequestQuerySchema,
 	ExaFetchRequestQuerySchema,
 	ExaSearchRequestQuerySchema,
 	type InteractionQuery,
 	InteractionQuerySchema,
 	SetupVmEnvironmentArgsSchema,
+	SwitchModeArgsSchema,
 	SwitchModeRequestQuerySchema,
 	WebSearchRequestQuerySchema,
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
@@ -41,7 +44,7 @@ function decodeConnectFrame(frame: Buffer): AgentClientMessage {
 	return fromBinary(AgentClientMessageSchema, frame.subarray(5));
 }
 
-async function dispatchQuery(query: InteractionQuery): Promise<Buffer[]> {
+async function dispatchQuery(query: InteractionQuery, execHandlers?: CursorExecHandlers): Promise<Buffer[]> {
 	const frames: Buffer[] = [];
 	const h2Request = {
 		write(chunk: Buffer) {
@@ -59,7 +62,7 @@ async function dispatchQuery(query: InteractionQuery): Promise<Buffer[]> {
 		emptyBlockState(),
 		new Map(),
 		h2Request,
-		undefined,
+		execHandlers,
 		undefined,
 		{ sawTokenDelta: false },
 		[],
@@ -122,6 +125,116 @@ describe("cursor interaction query handshake", () => {
 
 	it("approves unnamed field-9 permissions with length-prefixed WebFetch framing", async () => {
 		await expectReply(webFetchQuery, "webFetchRequestResponse", { case: "approved" });
+	});
+
+	it("answers ask, plan, and agent/plan switches when a host is installed", async () => {
+		const handlers: CursorExecHandlers = {
+			askQuestion: async () => ({ answers: [{ questionId: "q1", selectedOptionIds: ["a"] }] }),
+			switchMode: async () => ({ approved: true }),
+			createPlan: async () => ({ planUri: "local://demo-plan.md" }),
+		};
+		const ask = decodeConnectFrame(
+			(
+				await dispatchQuery(
+					create(InteractionQuerySchema, {
+						id: 21,
+						query: { case: "askQuestionInteractionQuery", value: create(AskQuestionInteractionQuerySchema, {}) },
+					}),
+					handlers,
+				)
+			)[0]!,
+		);
+		const planMode = decodeConnectFrame(
+			(
+				await dispatchQuery(
+					create(InteractionQuerySchema, {
+						id: 22,
+						query: {
+							case: "switchModeRequestQuery",
+							value: create(SwitchModeRequestQuerySchema, {
+								args: create(SwitchModeArgsSchema, { targetModeId: "plan" }),
+							}),
+						},
+					}),
+					handlers,
+				)
+			)[0]!,
+		);
+		const plan = decodeConnectFrame(
+			(
+				await dispatchQuery(
+					create(InteractionQuerySchema, {
+						id: 23,
+						query: {
+							case: "createPlanRequestQuery",
+							value: create(CreatePlanRequestQuerySchema, {
+								args: create(CreatePlanArgsSchema, { name: "demo", plan: "ship it" }),
+							}),
+						},
+					}),
+					handlers,
+				)
+			)[0]!,
+		);
+		expect(ask.message.value).toMatchObject({
+			id: 21,
+			result: {
+				case: "askQuestionInteractionResponse",
+				value: {
+					result: {
+						result: { case: "success", value: { answers: [{ questionId: "q1", selectedOptionIds: ["a"] }] } },
+					},
+				},
+			},
+		});
+		expect(planMode.message.value).toMatchObject({
+			id: 22,
+			result: { case: "switchModeRequestResponse", value: { result: { case: "approved" } } },
+		});
+		expect(plan.message.value).toMatchObject({
+			id: 23,
+			result: {
+				case: "createPlanRequestResponse",
+				value: { result: { planUri: "local://demo-plan.md", result: { case: "success" } } },
+			},
+		});
+	});
+
+	it("rejects debug, ask, and triage even when a mode host is installed", async () => {
+		let called = false;
+		const handlers: CursorExecHandlers = {
+			switchMode: async () => {
+				called = true;
+				return { approved: true };
+			},
+		};
+		for (const targetModeId of ["debug", "ask", "triage"]) {
+			const frame = decodeConnectFrame(
+				(
+					await dispatchQuery(
+						create(InteractionQuerySchema, {
+							id: 30,
+							query: {
+								case: "switchModeRequestQuery",
+								value: create(SwitchModeRequestQuerySchema, {
+									args: create(SwitchModeArgsSchema, { targetModeId }),
+								}),
+							},
+						}),
+						handlers,
+					)
+				)[0]!,
+			);
+			expect(frame.message.value).toMatchObject({
+				result: { case: "switchModeRequestResponse", value: { result: { case: "rejected" } } },
+			});
+			if (frame.message.case !== "interactionResponse") throw new Error("expected interactionResponse");
+			const response = frame.message.value.result;
+			if (response.case !== "switchModeRequestResponse") throw new Error("expected switch response");
+			if (response.value.result.case !== "rejected") throw new Error("expected rejected");
+			expect(response.value.result.value.reason).toContain(targetModeId);
+		}
+		expect(called).toBe(false);
 	});
 
 	it.each<[string, InteractionQuery["query"]]>([

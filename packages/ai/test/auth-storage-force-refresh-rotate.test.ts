@@ -19,6 +19,8 @@ const DAYBREAK_MODEL = "gpt-daybreak-blue-latest";
 const ORG_DENIAL_BODY =
 	'403 {"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_code":"oauth_not_allowed_for_organization"}}}';
 const CYBER_POLICY_MESSAGE =
+	"Codex error event: This account requires Trusted Access for Cyber to use this model. (code=cyber_policy)";
+const CYBER_CONTENT_FLAG_MESSAGE =
 	"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)";
 const XAI_CREDITS_MESSAGE =
 	"403 You have run out of credits or need a Grok subscription. Add credits at https://grok.com/?_s=usage or upgrade at https://grok.com/supergrok. (type=personal-team-blocked:spending-limit)";
@@ -212,7 +214,7 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 		await seedApiKeys(["stored-key"]);
 		const [row] = store.listAuthCredentials(PROVIDER);
 		const resolved = await auth.keys.resolver(PROVIDER)({ lastChance: false, error: undefined });
-		expect(resolved).toEqual({ apiKey: "stored-key", credentialId: row?.id });
+		expect(resolved).toEqual({ apiKey: "stored-key", credentialId: row?.id, credentialType: "api_key" });
 	});
 
 	test("resolver rotates the credential matching previousKey instead of a stale sticky", async () => {
@@ -392,6 +394,7 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 		["usage_limit_reached payload", "usage", new Error("usage_limit_reached")],
 		["invalid request", "ignore", statusError("400 invalid_request_error: model unsupported", 400)],
 		["too many requests 429", "ignore", statusError("Google API error (429): Too many requests", 429)],
+		["Cloud Code Assist 429", "ignore", statusError("Cloud Code Assist API error (429): Too many requests", 429)],
 		["retry-hint 429", "ignore", statusError("Please retry in 5s", 429)],
 		["overload 429", "ignore", statusError("Service overloaded 529", 429)],
 	])("rotateSessionCredential(%s) takes the %s path", async (_name, outcome, error) => {
@@ -408,6 +411,28 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 			expect(rotated.switched).toBe(true);
 			expect(await auth.keys.get(PROVIDER, "sess")).not.toBe(first);
 		}
+	});
+
+	test.each([
+		["cyber content flag", new Error(CYBER_CONTENT_FLAG_MESSAGE)],
+		[
+			"gateway 403 usage-policy flag",
+			statusError(
+				"403 Codex error event: Invalid prompt: your prompt was flagged as potentially violating our usage policy.",
+				403,
+			),
+		],
+	])("rotateSessionCredential(%s) neither blocks nor switches the credential", async (_name, error) => {
+		registerProvider();
+		await seed(["acc-A", "acc-B"]);
+		const first = await auth.keys.get(PROVIDER, "sess");
+		const markReached = vi.spyOn(auth.limits, "markReached");
+
+		const rotated = await auth.limits.rotate(PROVIDER, "sess", { error });
+
+		expect(rotated).toEqual({ switched: false });
+		expect(markReached).not.toHaveBeenCalled();
+		expect(await auth.keys.get(PROVIDER, "sess")).toBe(first);
 	});
 
 	test.each(
@@ -431,7 +456,7 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 			expect(await auth.keys.get(PROVIDER, sessionId)).toBe("denied-B");
 
 			const rotation = await auth.limits.rotate(PROVIDER, sessionId, {
-				error: usageLimit ? usageLimitError() : "flagged for possible cybersecurity risk. (code=cyber_policy)",
+				error: usageLimit ? usageLimitError() : "Trusted Access for Cyber is required. (code=cyber_policy)",
 				waitForSibling,
 			});
 
@@ -481,11 +506,11 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 				const first = await auth.keys.get(provider, sessionId, { modelId });
 				expect(first).toBe("sk-ant-oat01-denied");
 				const rowIds = store.listAuthCredentials(provider).map(row => row.id);
-				// Cursor's plan denial names no model, so it is only model-scoped when the model is passed.
-				if (provider !== "cursor") {
-					// Without the denied model, or for another model, nothing is blocked or unpinned.
+				// Without the denied model, or for another model, nothing is blocked or unpinned. Cursor's plan
+				// denial names no model, so it is only model-scoped when the model is passed: skip the other model.
+				{
 					const sticky = store.getCache(stickyKey);
-					for (const rotateModelId of [undefined, otherModelId]) {
+					for (const rotateModelId of provider === "cursor" ? [undefined] : [undefined, otherModelId]) {
 						const rotated = await auth.limits.rotate(provider, sessionId, {
 							error,
 							modelId: rotateModelId,
@@ -513,6 +538,10 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 				const otherModelStorage = new AuthStorage(store, { usageProviderResolver: () => undefined });
 				await otherModelStorage.credentials.reload();
 				expect(await otherModelStorage.keys.get(provider, "other-model", { modelId: otherModelId })).toBe(first);
+				// The persisted model block also steers a fresh session for the denied model to the sibling.
+				expect(await otherModelStorage.keys.get(provider, "denied-model", { modelId })).toBe(
+					"sk-ant-oat01-sibling",
+				);
 				expect(await auth.credentials.listDisabled(provider)).toEqual([]);
 				expect(fetchSpy).not.toHaveBeenCalled();
 			} finally {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
+import { buildGrpcRequest, streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import type { AgentRunRequest } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -190,5 +190,65 @@ describe("Cursor requestedModel wire shape", () => {
 		]);
 		expect(payload.requestedModel?.maxMode).toBe(true);
 		expect(payload.modelDetails?.modelId).toBe("cursor-rich-low");
+	});
+});
+
+describe("Cursor declared requested-model routes", () => {
+	const low = "grok-4.7-low";
+	const medium = "grok-4.7[context=500k,reasoning_effort=medium,fast=false]";
+	const publicMaxLaneId = "grok-4.7-500k";
+	const routes = {
+		[low]: {
+			modelId: "grok-4.7",
+			maxMode: false,
+			parameters: [
+				{ id: "context", value: "256k" },
+				{ id: "reasoning_effort", value: "low" },
+				{ id: "fast", value: "false" },
+			],
+		},
+		[medium]: {
+			modelId: "grok-4.7",
+			maxMode: true,
+			parameters: [
+				{ id: "context", value: "500k" },
+				{ id: "reasoning_effort", value: "medium" },
+				{ id: "fast", value: "false" },
+			],
+		},
+	};
+
+	it.each([
+		{ wireModelId: "grok-4.7-high", cursorRequestedModels: routes, modelId: "grok-4.7" },
+		{ wireModelId: medium, cursorRequestedModels: undefined, modelId: publicMaxLaneId },
+	])("rejects an undeclared route instead of guessing a wire tuple ($wireModelId)", async input => {
+		await expect(
+			buildGrpcRequest(
+				cursorModel(input.modelId, { cursorRequestedModels: input.cursorRequestedModels }),
+				{ messages: [{ role: "user", content: "Hello", timestamp: 1 }] },
+				{ wireModelId: input.wireModelId },
+				{ conversationId: "missing-route", blobStore: new Map() },
+			),
+		).rejects.toBeInstanceOf(Error);
+	});
+
+	it("uses the legacy route tuple without changing its effort or max-mode marker", async () => {
+		const model = cursorModel("grok-4.7", {
+			requestModelId: low,
+			cursorRequestedModels: routes,
+			cursorMaxMode: true,
+			cursorMaxModeRoutes: { [low]: true },
+		});
+		const payload = await capture(model);
+		expect(payload.modelDetails).toBeUndefined();
+		expect(payload.requestedModel).toMatchObject(routes[low]);
+		expect(payload.requestedModel?.parameters).toHaveLength(3);
+	});
+
+	it("sends the exact context-explicit route instead of inferring parameters or maxMode", async () => {
+		const payload = await capture(cursorModel(publicMaxLaneId, { cursorRequestedModels: routes }), medium);
+		expect(payload.modelDetails).toBeUndefined();
+		expect(payload.requestedModel).toMatchObject(routes[medium]);
+		expect(payload.requestedModel?.parameters).toHaveLength(3);
 	});
 });

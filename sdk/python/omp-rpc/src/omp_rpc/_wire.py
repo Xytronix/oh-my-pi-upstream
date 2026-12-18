@@ -77,6 +77,11 @@ _STREAMING_BEHAVIOR_VALUES: Final[frozenset[str]] = frozenset({"steer", "followU
 _decode_streaming_behavior = cast("Decoder[StreamingBehavior]", literal(_STREAMING_BEHAVIOR_VALUES))
 
 
+PromptStreamingBehavior: TypeAlias = Literal["steer", "followUp", "aside"]
+_PROMPT_STREAMING_BEHAVIOR_VALUES: Final[frozenset[str]] = frozenset({"steer", "followUp", "aside"})
+_decode_prompt_streaming_behavior = cast("Decoder[PromptStreamingBehavior]", literal(_PROMPT_STREAMING_BEHAVIOR_VALUES))
+
+
 QueuedMessageQueue: TypeAlias = Literal["steering", "followUp"]
 _QUEUED_MESSAGE_QUEUE_VALUES: Final[frozenset[str]] = frozenset({"steering", "followUp"})
 _decode_queued_message_queue = cast("Decoder[QueuedMessageQueue]", literal(_QUEUED_MESSAGE_QUEUE_VALUES))
@@ -133,6 +138,12 @@ SlowModeScope: TypeAlias = Literal["session", "global"]
 """Where `/slow` lives: persisted config shared by every session, or this session's flex tier."""
 _SLOW_MODE_SCOPE_VALUES: Final[frozenset[str]] = frozenset({"session", "global"})
 _decode_slow_mode_scope = cast("Decoder[SlowModeScope]", literal(_SLOW_MODE_SCOPE_VALUES))
+
+
+ModelSwitchKind: TypeAlias = Literal["usage", "auth", "retry", "gateway"]
+"""Cause of a model hop: usage preflight, missing credentials, retry fallback chain, or a gateway reroute."""
+_MODEL_SWITCH_KIND_VALUES: Final[frozenset[str]] = frozenset({"usage", "auth", "retry", "gateway"})
+_decode_model_switch_kind = cast("Decoder[ModelSwitchKind]", literal(_MODEL_SWITCH_KIND_VALUES))
 
 
 BtwStatus: TypeAlias = Literal["running", "complete", "cancelled", "error", "interrupted"]
@@ -206,6 +217,18 @@ _TOOL_LOAD_MODE_VALUES: Final[frozenset[str]] = frozenset({"essential", "discove
 _decode_tool_load_mode = cast("Decoder[ToolLoadMode]", literal(_TOOL_LOAD_MODE_VALUES))
 
 
+class AgentPeerMetadata(TypedDict):
+    name: NotRequired[str]
+    title: NotRequired[str]
+    route: NotRequired[Literal["omp", "supervisor", "grok-webhook"]]
+
+
+AgentCommunication = TypedDict("AgentCommunication", {"kind": "Literal[\"irc\"]", "from": "str", "body": "str", "fromPeer": "NotRequired[AgentPeerMetadata]"})
+
+
+PromptSource = TypedDict("PromptSource", {"kind": "Literal[\"agent\"]", "from": "str", "name": "NotRequired[str]", "title": "NotRequired[str]", "route": "NotRequired[Literal[\"omp\", \"supervisor\", \"grok-webhook\"]]"})
+
+
 class TextContent(TypedDict):
     type: Literal["text"]
     text: str
@@ -261,6 +284,14 @@ class ToolCall(TypedDict):
     providerMetadata: NotRequired[JsonObject]
 
 
+class ToolCallMetadata(TypedDict):
+    """Tool-call identity on a delta toolcall_start or toolcall_delta, so a card can render without the accumulated partial snapshot."""
+    id: str
+    name: str
+    intent: NotRequired[str]
+    customWireName: NotRequired[str]
+
+
 FallbackContent = TypedDict("FallbackContent", {"type": "Literal[\"fallback\"]", "from": "JsonObject", "to": "JsonObject"})
 """Anthropic server-side fallback boundary marker; consumers other than Anthropic ignore it."""
 
@@ -313,6 +344,7 @@ class UserMessage(TypedDict):
     liveSteered: NotRequired[bool]
     historyRewriteAt: NotRequired[float]
     attribution: NotRequired[Attribution]
+    agentCommunication: NotRequired[AgentCommunication]
     providerPayload: NotRequired[JsonObject]
 
 
@@ -496,6 +528,7 @@ class AssistantToolCallStartEvent(TypedDict):
     type: Literal["toolcall_start"]
     contentIndex: int
     partial: AssistantMessage
+    toolCallMetadata: NotRequired[ToolCallMetadata]
 
 
 class AssistantToolCallDeltaEvent(TypedDict):
@@ -503,6 +536,7 @@ class AssistantToolCallDeltaEvent(TypedDict):
     contentIndex: int
     delta: str
     partial: AssistantMessage
+    toolCallMetadata: NotRequired[ToolCallMetadata]
 
 
 class AssistantToolCallEndEvent(TypedDict):
@@ -608,6 +642,23 @@ class QueuedMessagesState:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class PendingInputRecovery:
+    """Durable human input awaiting explicit confirmation. In-flight input may already have reached the provider; confirming it can duplicate delivery."""
+    id: str
+    """Unique submission id; identical text submissions have distinct ids."""
+    order: int
+    mode: StreamingBehavior
+    state: Literal["pending", "in-flight"]
+    source: Literal["queue", "compaction"]
+    requires_dispatch: bool
+    """Only unprepared raw host input requires command dispatch; prepared groups and saved custom snapshots are false."""
+    text: str
+    raw_text: str
+    submitted_at: int
+    images: tuple[ImageContent, ...] | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class ToolDescriptor:
     name: str
     description: str
@@ -665,6 +716,50 @@ class UsageLimitWrapUp:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class ModelSwitch:
+    """One hop away from the model that was running."""
+    from_model: str
+    """Selector (provider/id) the session left."""
+    to_model: str
+    """Selector (provider/id) the session moved to."""
+    reason: str
+    """Human-readable cause of the hop."""
+    kind: ModelSwitchKind
+    effort_from: str | None = None
+    """Effective effort before the hop."""
+    effort_to: str | None = None
+    """Effective effort after the hop."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ModelReport:
+    """Requested versus served model and effort for one session."""
+    switches: tuple[ModelSwitch, ...]
+    """Every hop, in order."""
+    requested: str | None = None
+    """Selector as asked, e.g. `@smol:low` or `anthropic/claude-opus-5-5`."""
+    ran: str | None = None
+    """Model (provider/id) that served the session last."""
+    effort: str | None = None
+    """Effective effort of `ran`."""
+    effort_requested: str | None = None
+    """Effort the caller asked for explicitly."""
+    policy_violations: tuple[str, ...] | None = None
+    """Model-policy findings for the request."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class RetryFallbackState:
+    """The configured model a retry fallback replaced."""
+    role: str
+    """Fallback chain role that owns the switch."""
+    original_selector: str
+    """Selector the fallback replaced, with its thinking level."""
+    reason: str | None = None
+    """Why startup could not use the configured primary, e.g. `Model "x/y" not found`; absent for runtime fallbacks."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SessionState:
     session_id: str
     model: ModelInfo | None = None
@@ -693,9 +788,15 @@ class SessionState:
     """Where the active model's `/slow` lives; absent when unsupported."""
     usage_limit: UsageLimitState | None = None
     """Usage-limit stage of the active model's account; absent outside wrap-up and low priority."""
+    retry_fallback: RetryFallbackState | None = None
+    """Set while a retry fallback (including one chosen at startup) owns the session model."""
+    model_report: ModelReport | None = None
+    """Requested versus served model and effort, with every hop; absent from servers that predate it."""
     tokens_per_second: float | None = None
     message_count: int = 0
     queued_message_count: int = 0
+    pending_input_recovery_count: int = 0
+    """Durable inputs awaiting explicit confirmation, excluding active runtime queues."""
     has_pending_async_work: bool = False
     """Background jobs, their deliveries, child agents or queued peer messages can still wake the session."""
     is_settled: bool = False
@@ -1010,6 +1111,28 @@ class SessionTree:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class ExternalAgentExecution:
+    """Confirmed execution metadata for an externally owned subagent."""
+    backend: str
+    job_id: str
+    machine: str | None = None
+    session_id: str | None = None
+    session_title: str | None = None
+    started_at: float | None = None
+    ended_at: float | None = None
+    model: str | None = None
+    thinking: str | None = None
+    fallback: bool | None = None
+    """Some turn ran on a model other than the one requested."""
+    fallback_from: str | None = None
+    """Selector, with its thinking level, that a retry fallback replaced."""
+    connection: Literal["connected", "disconnected"] | None = None
+    status: Literal["running", "done", "error", "canceled", "timed_out"] | None = None
+    duration_ms: float | None = None
+    name: str | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SubagentSnapshot:
     id: str
     index: int
@@ -1024,12 +1147,12 @@ class SubagentSnapshot:
     progress: JsonObject | None = None
     """Raw `AgentProgress` record."""
     parent_tool_call_id: str | None = None
+    execution: ExternalAgentExecution | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class SubagentMessages:
-    """Incremental subagent transcript read."""
-    session_file: str
+    """Incremental subagent transcript read; external transcripts use the owning session's backend capability."""
     from_byte: int
     next_byte: int
     """Pass as the next `fromByte` to read incrementally."""
@@ -1037,6 +1160,11 @@ class SubagentMessages:
     """`fromByte` exceeded the file size and reading restarted at zero."""
     entries: tuple[JsonObject, ...]
     messages: tuple[AgentMessage, ...]
+    session_file: str | None = None
+    """Local transcript path; absent for externally owned subagents."""
+    subagent_id: str | None = None
+    """Address of an externally owned subagent in this session."""
+    execution: ExternalAgentExecution | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1258,6 +1386,8 @@ class AutoRetryStartEvent:
     delay_ms: int
     error_message: str
     error_id: int | None = None
+    quota_reset_at_ms: int | None = None
+    """Provider quota reset in epoch milliseconds, or zero when not recoverable."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1266,6 +1396,8 @@ class AutoRetryEndEvent:
     success: bool
     attempt: int
     final_error: str | None = None
+    quota_reset_at_ms: int | None = None
+    """Provider quota reset in epoch milliseconds, or zero when not recoverable."""
     retry_errors: tuple[JsonObject, ...] = ()
     """Persisted retry errors whose presentation changed when the retry settled."""
 
@@ -1313,7 +1445,29 @@ class RetryFallbackSucceededEvent:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class ModelChangedEvent:
+    """The active model changed."""
     type: Literal["model_changed"] = "model_changed"
+    model: str | None = None
+    """Active model selector (provider/id with routing) after the change."""
+    thinking_level: ThinkingLevel | None = None
+    """Effective thinking level applied with it."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ModelSwitchEvent:
+    """One hop away from the running model (fallback, auth, usage or gateway); also persisted as a `model_switch` entry."""
+    type: Literal["model_switch"] = "model_switch"
+    from_model: str
+    """Selector (provider/id) the session left."""
+    to_model: str
+    """Selector (provider/id) the session moved to."""
+    reason: str
+    """Human-readable cause of the hop."""
+    kind: ModelSwitchKind
+    effort_from: str | None = None
+    """Effective effort before the hop."""
+    effort_to: str | None = None
+    """Effective effort after the hop."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1347,9 +1501,10 @@ class AdvisorCatchupEndEvent:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class TtsrTriggeredEvent:
-    """Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`."""
+    """Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`. With `overridden`, the rules matched while a `/ttsr` command suspended them: nothing was injected."""
     type: Literal["ttsr_triggered"] = "ttsr_triggered"
     rules: tuple[JsonObject, ...]
+    overridden: bool | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1475,6 +1630,7 @@ class SubagentLifecyclePayload:
     index: int
     description: str | None = None
     session_file: str | None = None
+    execution: ExternalAgentExecution | None = None
     parent_tool_call_id: str | None = None
     detached: bool | None = None
     """The subagent runs as a detached background job."""
@@ -1491,6 +1647,7 @@ class SubagentProgressPayload:
     parent_tool_call_id: str | None = None
     assignment: str | None = None
     session_file: str | None = None
+    execution: ExternalAgentExecution | None = None
     detached: bool | None = None
 
 
@@ -1862,6 +2019,16 @@ class NegotiateProtocolResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class ConfirmPendingInputsResult:
+    confirmed: tuple[str, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class DiscardPendingInputsResult:
+    discarded: tuple[str, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class AbortAndDeliverQueueResult:
     aborted: bool
 
@@ -1907,7 +2074,7 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
 
 
-RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ModelSwitchEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
@@ -1917,6 +2084,18 @@ RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEven
 
 MessageContent: TypeAlias = str | list[UserContent]
 """Message content: plain text or content blocks."""
+
+
+parse_agent_peer_metadata = cast("Decoder[AgentPeerMetadata]", open_record(None, None))
+"""Decodes a `AgentPeerMetadata` open record: checks the discriminator and keeps every key."""
+
+
+parse_agent_communication = cast("Decoder[AgentCommunication]", open_record(None, None))
+"""Decodes a `AgentCommunication` open record: checks the discriminator and keeps every key."""
+
+
+parse_prompt_source = cast("Decoder[PromptSource]", open_record(None, None))
+"""Decodes a `PromptSource` open record: checks the discriminator and keeps every key."""
 
 
 parse_text_content = cast("Decoder[TextContent]", open_record("type", frozenset({"text"})))
@@ -1941,6 +2120,10 @@ parse_audio_content = cast("Decoder[AudioContent]", open_record("type", frozense
 
 parse_tool_call = cast("Decoder[ToolCall]", open_record("type", frozenset({"toolCall"})))
 """Decodes a `ToolCall` open record: checks the discriminator and keeps every key."""
+
+
+parse_tool_call_metadata = cast("Decoder[ToolCallMetadata]", open_record(None, None))
+"""Decodes a `ToolCallMetadata` open record: checks the discriminator and keeps every key."""
 
 
 parse_fallback_content = cast("Decoder[FallbackContent]", open_record("type", frozenset({"fallback"})))
@@ -2168,6 +2351,22 @@ def parse_queued_messages_state(value: object, path: str = "QueuedMessagesState"
     )
 
 
+def parse_pending_input_recovery(value: object, path: str = "PendingInputRecovery") -> PendingInputRecovery:
+    payload = expect_object(value, path)
+    return PendingInputRecovery(
+        id=required(payload, "id", decode_str, path),
+        order=required(payload, "order", decode_int, path),
+        mode=required(payload, "mode", _decode_streaming_behavior, path),
+        state=required(payload, "state", cast('Decoder[Literal["pending", "in-flight"]]', literal(frozenset({"pending", "in-flight"}))), path),
+        source=required(payload, "source", cast('Decoder[Literal["queue", "compaction"]]', literal(frozenset({"queue", "compaction"}))), path),
+        requires_dispatch=required(payload, "requiresDispatch", decode_bool, path),
+        text=required(payload, "text", decode_str, path),
+        raw_text=required(payload, "rawText", decode_str, path),
+        submitted_at=required(payload, "submittedAt", decode_int, path),
+        images=optional(payload, "images", array(parse_image_content), path),
+    )
+
+
 def parse_tool_descriptor(value: object, path: str = "ToolDescriptor") -> ToolDescriptor:
     payload = expect_object(value, path)
     return ToolDescriptor(
@@ -2228,6 +2427,39 @@ def parse_usage_limit_wrap_up(value: object, path: str = "UsageLimitWrapUp") -> 
     )
 
 
+def parse_model_switch(value: object, path: str = "ModelSwitch") -> ModelSwitch:
+    payload = expect_object(value, path)
+    return ModelSwitch(
+        from_model=required(payload, "from", decode_str, path),
+        to_model=required(payload, "to", decode_str, path),
+        reason=required(payload, "reason", decode_str, path),
+        kind=required(payload, "kind", _decode_model_switch_kind, path),
+        effort_from=optional(payload, "effortFrom", decode_str, path),
+        effort_to=optional(payload, "effortTo", decode_str, path),
+    )
+
+
+def parse_model_report(value: object, path: str = "ModelReport") -> ModelReport:
+    payload = expect_object(value, path)
+    return ModelReport(
+        switches=required(payload, "switches", array(parse_model_switch), path),
+        requested=optional(payload, "requested", decode_str, path),
+        ran=optional(payload, "ran", decode_str, path),
+        effort=optional(payload, "effort", decode_str, path),
+        effort_requested=optional(payload, "effortRequested", decode_str, path),
+        policy_violations=optional(payload, "policyViolations", array(decode_str), path),
+    )
+
+
+def parse_retry_fallback_state(value: object, path: str = "RetryFallbackState") -> RetryFallbackState:
+    payload = expect_object(value, path)
+    return RetryFallbackState(
+        role=required(payload, "role", decode_str, path),
+        original_selector=required(payload, "originalSelector", decode_str, path),
+        reason=optional(payload, "reason", decode_str, path),
+    )
+
+
 def parse_session_state(value: object, path: str = "SessionState") -> SessionState:
     payload = expect_object(value, path)
     return SessionState(
@@ -2251,9 +2483,12 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         slow_mode_enabled=defaulted(payload, "slowModeEnabled", decode_bool, path, False),
         slow_mode_scope=optional(payload, "slowModeScope", _decode_slow_mode_scope, path),
         usage_limit=optional(payload, "usageLimit", parse_usage_limit_state, path),
+        retry_fallback=optional(payload, "retryFallback", parse_retry_fallback_state, path),
+        model_report=optional(payload, "modelReport", parse_model_report, path),
         tokens_per_second=defaulted(payload, "tokensPerSecond", nullable(decode_float), path, None),
         message_count=defaulted(payload, "messageCount", decode_int, path, 0),
         queued_message_count=defaulted(payload, "queuedMessageCount", decode_int, path, 0),
+        pending_input_recovery_count=defaulted(payload, "pendingInputRecoveryCount", decode_int, path, 0),
         has_pending_async_work=defaulted(payload, "hasPendingAsyncWork", decode_bool, path, False),
         is_settled=defaulted(payload, "isSettled", decode_bool, path, False),
         queued_messages=defaulted(payload, "queuedMessages", parse_queued_messages_state, path, parse_queued_messages_state({"steering": [], "followUp": [], "liveSteered": 0}, path)),
@@ -2580,6 +2815,27 @@ def parse_session_tree(value: object, path: str = "SessionTree") -> SessionTree:
     )
 
 
+def parse_external_agent_execution(value: object, path: str = "ExternalAgentExecution") -> ExternalAgentExecution:
+    payload = expect_object(value, path)
+    return ExternalAgentExecution(
+        backend=required(payload, "backend", decode_str, path),
+        job_id=required(payload, "jobId", decode_str, path),
+        machine=optional(payload, "machine", decode_str, path),
+        session_id=optional(payload, "sessionId", decode_str, path),
+        session_title=optional(payload, "sessionTitle", decode_str, path),
+        started_at=optional(payload, "startedAt", decode_float, path),
+        ended_at=optional(payload, "endedAt", decode_float, path),
+        model=optional(payload, "model", decode_str, path),
+        thinking=optional(payload, "thinking", decode_str, path),
+        fallback=optional(payload, "fallback", decode_bool, path),
+        fallback_from=optional(payload, "fallbackFrom", decode_str, path),
+        connection=optional(payload, "connection", cast('Decoder[Literal["connected", "disconnected"]]', literal(frozenset({"connected", "disconnected"}))), path),
+        status=optional(payload, "status", cast('Decoder[Literal["running", "done", "error", "canceled", "timed_out"]]', literal(frozenset({"running", "done", "error", "canceled", "timed_out"}))), path),
+        duration_ms=optional(payload, "durationMs", decode_float, path),
+        name=optional(payload, "name", decode_str, path),
+    )
+
+
 def parse_subagent_snapshot(value: object, path: str = "SubagentSnapshot") -> SubagentSnapshot:
     payload = expect_object(value, path)
     return SubagentSnapshot(
@@ -2595,18 +2851,21 @@ def parse_subagent_snapshot(value: object, path: str = "SubagentSnapshot") -> Su
         session_file=optional(payload, "sessionFile", decode_str, path),
         progress=optional(payload, "progress", decode_json_object, path),
         parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
+        execution=optional(payload, "execution", parse_external_agent_execution, path),
     )
 
 
 def parse_subagent_messages(value: object, path: str = "SubagentMessages") -> SubagentMessages:
     payload = expect_object(value, path)
     return SubagentMessages(
-        session_file=required(payload, "sessionFile", decode_str, path),
         from_byte=required(payload, "fromByte", decode_int, path),
         next_byte=required(payload, "nextByte", decode_int, path),
         reset=required(payload, "reset", decode_bool, path),
         entries=required(payload, "entries", array(decode_json_object), path),
         messages=required(payload, "messages", array(parse_agent_message), path),
+        session_file=optional(payload, "sessionFile", decode_str, path),
+        subagent_id=optional(payload, "subagentId", decode_str, path),
+        execution=optional(payload, "execution", parse_external_agent_execution, path),
     )
 
 
@@ -2851,6 +3110,7 @@ def parse_auto_retry_start_event(value: object, path: str = "AutoRetryStartEvent
         delay_ms=required(payload, "delayMs", decode_int, path),
         error_message=required(payload, "errorMessage", decode_str, path),
         error_id=optional(payload, "errorId", decode_int, path),
+        quota_reset_at_ms=optional(payload, "quotaResetAtMs", decode_int, path),
     )
 
 
@@ -2861,6 +3121,7 @@ def parse_auto_retry_end_event(value: object, path: str = "AutoRetryEndEvent") -
         success=required(payload, "success", decode_bool, path),
         attempt=required(payload, "attempt", decode_int, path),
         final_error=optional(payload, "finalError", decode_str, path),
+        quota_reset_at_ms=optional(payload, "quotaResetAtMs", decode_int, path),
         retry_errors=defaulted(payload, "retryErrors", array(decode_json_object), path, ()),
     )
 
@@ -2914,6 +3175,21 @@ def parse_model_changed_event(value: object, path: str = "ModelChangedEvent") ->
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["model_changed"]]', literal(frozenset({"model_changed"}))), path)
     return ModelChangedEvent(
+        model=optional(payload, "model", decode_str, path),
+        thinking_level=optional(payload, "thinkingLevel", _decode_thinking_level, path),
+    )
+
+
+def parse_model_switch_event(value: object, path: str = "ModelSwitchEvent") -> ModelSwitchEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["model_switch"]]', literal(frozenset({"model_switch"}))), path)
+    return ModelSwitchEvent(
+        from_model=required(payload, "from", decode_str, path),
+        to_model=required(payload, "to", decode_str, path),
+        reason=required(payload, "reason", decode_str, path),
+        kind=required(payload, "kind", _decode_model_switch_kind, path),
+        effort_from=optional(payload, "effortFrom", decode_str, path),
+        effort_to=optional(payload, "effortTo", decode_str, path),
     )
 
 
@@ -2958,6 +3234,7 @@ def parse_ttsr_triggered_event(value: object, path: str = "TtsrTriggeredEvent") 
     required(payload, "type", cast('Decoder[Literal["ttsr_triggered"]]', literal(frozenset({"ttsr_triggered"}))), path)
     return TtsrTriggeredEvent(
         rules=required(payload, "rules", array(decode_json_object), path),
+        overridden=optional(payload, "overridden", decode_bool, path),
     )
 
 
@@ -3096,6 +3373,7 @@ def parse_subagent_lifecycle_payload(value: object, path: str = "SubagentLifecyc
         index=required(payload, "index", decode_int, path),
         description=optional(payload, "description", decode_str, path),
         session_file=optional(payload, "sessionFile", decode_str, path),
+        execution=optional(payload, "execution", parse_external_agent_execution, path),
         parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
         detached=optional(payload, "detached", decode_bool, path),
     )
@@ -3112,6 +3390,7 @@ def parse_subagent_progress_payload(value: object, path: str = "SubagentProgress
         parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
         assignment=optional(payload, "assignment", decode_str, path),
         session_file=optional(payload, "sessionFile", decode_str, path),
+        execution=optional(payload, "execution", parse_external_agent_execution, path),
         detached=optional(payload, "detached", decode_bool, path),
     )
 
@@ -3518,6 +3797,20 @@ def parse_negotiate_protocol_result(value: object, path: str = "NegotiateProtoco
     )
 
 
+def parse_confirm_pending_inputs_result(value: object, path: str = "ConfirmPendingInputsResult") -> ConfirmPendingInputsResult:
+    payload = expect_object(value, path)
+    return ConfirmPendingInputsResult(
+        confirmed=required(payload, "confirmed", array(decode_str), path),
+    )
+
+
+def parse_discard_pending_inputs_result(value: object, path: str = "DiscardPendingInputsResult") -> DiscardPendingInputsResult:
+    payload = expect_object(value, path)
+    return DiscardPendingInputsResult(
+        discarded=required(payload, "discarded", array(decode_str), path),
+    )
+
+
 def parse_abort_and_deliver_queue_result(value: object, path: str = "AbortAndDeliverQueueResult") -> AbortAndDeliverQueueResult:
     payload = expect_object(value, path)
     return AbortAndDeliverQueueResult(
@@ -3602,6 +3895,7 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
         "retry_fallback_applied": parse_retry_fallback_applied_event,
         "retry_fallback_succeeded": parse_retry_fallback_succeeded_event,
         "model_changed": parse_model_changed_event,
+        "model_switch": parse_model_switch_event,
         "config_warnings_changed": parse_config_warnings_changed_event,
         "advisor_cost_changed": parse_advisor_cost_changed_event,
         "advisor_yielded": parse_advisor_yielded_event,
@@ -3663,6 +3957,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "retry_fallback_applied": parse_rpc_agent_event,
         "retry_fallback_succeeded": parse_rpc_agent_event,
         "model_changed": parse_rpc_agent_event,
+        "model_switch": parse_rpc_agent_event,
         "config_warnings_changed": parse_rpc_agent_event,
         "advisor_cost_changed": parse_rpc_agent_event,
         "advisor_yielded": parse_rpc_agent_event,
@@ -3718,6 +4013,23 @@ class WireClient:
         params: dict[str, object] = {}
         params["message"] = message
         return parse_promote_queued_message_result(self._command("promote_queued_message", params), "promote_queued_message")
+
+    def get_pending_input_recovery(self) -> tuple[PendingInputRecovery, ...]:
+        """List durable human input awaiting explicit confirmation, without replaying it."""
+        params: dict[str, object] = {}
+        return required(expect_object(self._command("get_pending_input_recovery", params), "get_pending_input_recovery"), "inputs", array(parse_pending_input_recovery), "get_pending_input_recovery")
+
+    def confirm_pending_inputs(self, ids: Sequence[str]) -> ConfirmPendingInputsResult:
+        """Explicitly admit selected recovered inputs; in-flight input may already have reached the provider."""
+        params: dict[str, object] = {}
+        params["ids"] = list(ids)
+        return parse_confirm_pending_inputs_result(self._command("confirm_pending_inputs", params), "confirm_pending_inputs")
+
+    def discard_pending_inputs(self, ids: Sequence[str]) -> DiscardPendingInputsResult:
+        """Durably discard selected recovered inputs without delivering them."""
+        params: dict[str, object] = {}
+        params["ids"] = list(ids)
+        return parse_discard_pending_inputs_result(self._command("discard_pending_inputs", params), "discard_pending_inputs")
 
     def abort(self) -> None:
         """Abort the current run."""
@@ -4343,8 +4655,12 @@ class WireClient:
         return self._listen("retry_fallback_succeeded", listener)
 
     def on_model_changed(self, listener: Callable[[ModelChangedEvent], None]) -> Callable[[], None]:
-        """Subscribe to `model_changed` frames."""
+        """Subscribe to `model_changed`: The active model changed."""
         return self._listen("model_changed", listener)
+
+    def on_model_switch(self, listener: Callable[[ModelSwitchEvent], None]) -> Callable[[], None]:
+        """Subscribe to `model_switch`: One hop away from the running model (fallback, auth, usage or gateway); also persisted as a `model_switch` entry."""
+        return self._listen("model_switch", listener)
 
     def on_config_warnings_changed(self, listener: Callable[[ConfigWarningsChangedEvent], None]) -> Callable[[], None]:
         """Subscribe to `config_warnings_changed` frames."""
@@ -4367,7 +4683,7 @@ class WireClient:
         return self._listen("advisor_catchup_end", listener)
 
     def on_ttsr_triggered(self, listener: Callable[[TtsrTriggeredEvent], None]) -> Callable[[], None]:
-        """Subscribe to `ttsr_triggered`: Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`."""
+        """Subscribe to `ttsr_triggered`: Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`. With `overridden`, the rules matched while a `/ttsr` command suspended them: nothing was injected."""
         return self._listen("ttsr_triggered", listener)
 
     def on_todo_reminder(self, listener: Callable[[TodoReminderEvent], None]) -> Callable[[], None]:
@@ -4406,8 +4722,10 @@ __all__ = [
     "AdvisorCatchupStartEvent",
     "AdvisorCostChangedEvent",
     "AdvisorYieldedEvent",
+    "AgentCommunication",
     "AgentEndEvent",
     "AgentMessage",
+    "AgentPeerMetadata",
     "AgentSource",
     "AgentStartEvent",
     "AnthropicServerToolContent",
@@ -4466,6 +4784,7 @@ __all__ = [
     "ConfigUpdateEvent",
     "ConfigWarningsChangedEvent",
     "ConfiguredThinkingLevel",
+    "ConfirmPendingInputsResult",
     "ConfirmUiRequest",
     "ContextUsage",
     "CustomMessage",
@@ -4473,11 +4792,13 @@ __all__ = [
     "DictationEndEvent",
     "DictationStateEvent",
     "DictationTranscriptEvent",
+    "DiscardPendingInputsResult",
     "EditorUiRequest",
     "Effort",
     "ExtensionError",
     "ExtensionUiMethod",
     "ExtensionUiRequest",
+    "ExternalAgentExecution",
     "FallbackContent",
     "FastModeResult",
     "FileMentionItem",
@@ -4526,6 +4847,10 @@ __all__ = [
     "ModelPickerResult",
     "ModelPickerRole",
     "ModelPickerRow",
+    "ModelReport",
+    "ModelSwitch",
+    "ModelSwitchEvent",
+    "ModelSwitchKind",
     "NavigateTreeResult",
     "NegotiateProtocolResult",
     "NoticeEvent",
@@ -4534,11 +4859,14 @@ __all__ = [
     "OpenSessionResult",
     "OpenUrlUiRequest",
     "ParentIrc",
+    "PendingInputRecovery",
     "PromoteQueuedMessageResult",
     "PromptAck",
     "PromptError",
     "PromptResultEvent",
+    "PromptSource",
     "PromptStatus",
+    "PromptStreamingBehavior",
     "PublishedShellJob",
     "PythonExecutionMessage",
     "QueueMode",
@@ -4550,6 +4878,7 @@ __all__ = [
     "RemoveQueuedMessageResult",
     "RestoredQueuedMessage",
     "RetryFallbackAppliedEvent",
+    "RetryFallbackState",
     "RetryFallbackSucceededEvent",
     "RpcAgentEvent",
     "RpcFrameErrorEvent",
@@ -4599,6 +4928,7 @@ __all__ = [
     "TodoStatus",
     "TokenUsage",
     "ToolCall",
+    "ToolCallMetadata",
     "ToolDescriptor",
     "ToolExecutionEndEvent",
     "ToolExecutionStartEvent",
@@ -4623,8 +4953,10 @@ __all__ = [
     "parse_advisor_catchup_start_event",
     "parse_advisor_cost_changed_event",
     "parse_advisor_yielded_event",
+    "parse_agent_communication",
     "parse_agent_end_event",
     "parse_agent_message",
+    "parse_agent_peer_metadata",
     "parse_agent_start_event",
     "parse_anthropic_server_tool_content",
     "parse_ask_answer",
@@ -4673,6 +5005,7 @@ __all__ = [
     "parse_compaction_summary_message",
     "parse_config_update_event",
     "parse_config_warnings_changed_event",
+    "parse_confirm_pending_inputs_result",
     "parse_confirm_ui_request",
     "parse_context_usage",
     "parse_custom_message",
@@ -4680,9 +5013,11 @@ __all__ = [
     "parse_dictation_end_event",
     "parse_dictation_state_event",
     "parse_dictation_transcript_event",
+    "parse_discard_pending_inputs_result",
     "parse_editor_ui_request",
     "parse_extension_error",
     "parse_extension_ui_request",
+    "parse_external_agent_execution",
     "parse_fallback_content",
     "parse_fast_mode_result",
     "parse_file_mention_item",
@@ -4724,6 +5059,9 @@ __all__ = [
     "parse_model_picker_result",
     "parse_model_picker_role",
     "parse_model_picker_row",
+    "parse_model_report",
+    "parse_model_switch",
+    "parse_model_switch_event",
     "parse_navigate_tree_result",
     "parse_negotiate_protocol_result",
     "parse_notice_event",
@@ -4732,10 +5070,12 @@ __all__ = [
     "parse_open_session_result",
     "parse_open_url_ui_request",
     "parse_parent_irc",
+    "parse_pending_input_recovery",
     "parse_promote_queued_message_result",
     "parse_prompt_ack",
     "parse_prompt_error",
     "parse_prompt_result_event",
+    "parse_prompt_source",
     "parse_published_shell_job",
     "parse_python_execution_message",
     "parse_queue_update_event",
@@ -4745,6 +5085,7 @@ __all__ = [
     "parse_remove_queued_message_result",
     "parse_restored_queued_message",
     "parse_retry_fallback_applied_event",
+    "parse_retry_fallback_state",
     "parse_retry_fallback_succeeded_event",
     "parse_rpc_agent_event",
     "parse_rpc_frame_error_event",
@@ -4784,6 +5125,7 @@ __all__ = [
     "parse_todo_reminder_event",
     "parse_token_usage",
     "parse_tool_call",
+    "parse_tool_call_metadata",
     "parse_tool_descriptor",
     "parse_tool_execution_end_event",
     "parse_tool_execution_start_event",

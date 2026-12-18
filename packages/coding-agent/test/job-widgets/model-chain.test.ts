@@ -100,6 +100,44 @@ describe("job widget model chain", () => {
 		expect(sent).toEqual([primary.id, backup.id]);
 	});
 
+	it("journals no usage for a caller-cancelled attempt that produced and billed nothing", async () => {
+		const settings = Settings.isolated({ modelRoles: { widget: "llama.cpp/widget-primary" } });
+		const modelRegistry = {
+			getAvailable: () => [primary],
+			getApiKey: async () => "test-key",
+			resolver: () => async () => "test-key",
+		} as unknown as ModelRegistry;
+		let controller = new AbortController();
+		let reply = createAssistantMessage("");
+		vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
+			controller.abort();
+			return reply;
+		});
+		const journaled: AssistantMessage[] = [];
+		const author = createModelJobWidgetAuthor({
+			settings,
+			modelRegistry,
+			sessionId: () => "sess",
+			onUsage: message => journaled.push(message),
+		});
+		const request = { jobId: "job-1", brief: { kind: "bash" as const, command: "make" }, sources: [] };
+
+		reply.content = [];
+		reply.stopReason = "aborted";
+		reply.errorMessage = "Request was aborted";
+		expect(await rejectionOf(author(request, controller.signal))).toBeInstanceOf(Error);
+		expect(journaled).toEqual([]);
+
+		// An abort that already billed tokens still reaches the cost journal.
+		controller = new AbortController();
+		reply = createAssistantMessage("");
+		reply.stopReason = "aborted";
+		reply.usage.output = 12;
+		reply.usage.cost.total = 0.01;
+		expect(await rejectionOf(author(request, controller.signal))).toBeInstanceOf(Error);
+		expect(journaled).toEqual([reply]);
+	});
+
 	it("offline mode writes nothing unless the chain is on the session model's provider", async () => {
 		const { options, sent } = setup(completion('{"rules":[]}'));
 		cfgOffline.set(options.settings, true);

@@ -35,7 +35,7 @@ import {
 import type { ResponseCreateParamsStreaming, ResponseStreamEvent } from "./openai-responses-wire";
 import {
 	applyCommonResponsesSamplingParams,
-	applyResponsesReasoningParams,
+	applyResponsesCompatPolicy,
 	buildResponsesInput,
 	getOpenAIPromptCacheKey,
 	hasResponsesVideoItems,
@@ -43,6 +43,8 @@ import {
 	processResponsesStream,
 	openAIRawSseObserver,
 	withStainlessTimeout,
+	resolveOpenAICompatPolicy,
+	resolveReasoningSummaryOption,
 } from "./openai-shared";
 import { assertStreamSucceeded, createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
 
@@ -115,9 +117,7 @@ const streamAzureOpenAIResponsesOnce = (
 			const requestModel = modelForAzureEndpoint(model, baseUrl);
 			let params = buildAzureResponsesParams(requestModel, context, options, deploymentName);
 			const replacementPayload = await options?.onPayload?.(params, requestModel);
-			if (replacementPayload !== undefined) {
-				params = replacementPayload as typeof params;
-			}
+			if (replacementPayload !== undefined) params = replacementPayload as typeof params;
 			const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs();
 			const firstEventTimeoutMs =
 				options?.streamFirstEventTimeoutMs ?? getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs);
@@ -424,7 +424,15 @@ export function buildAzureResponsesParams(
 		}
 	}
 
-	applyResponsesReasoningParams(params, model, options);
+	const reasoningPolicy = resolveOpenAICompatPolicy(model, {
+		endpoint: "responses",
+		reasoning: options?.reasoning,
+		disableReasoning: options?.disableReasoning,
+		toolChoice: options?.toolChoice,
+	});
+	applyResponsesCompatPolicy(params, reasoningPolicy, {
+		reasoningSummary: resolveReasoningSummaryOption(model, options),
+	});
 
 	return params;
 }

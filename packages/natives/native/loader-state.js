@@ -5,6 +5,12 @@ import * as path from "node:path";
 import packageJson from "../package.json" with { type: "json" };
 import { embeddedAddon } from "./embedded-addon.js";
 import { bindingsHaveReleaseIdentity, bindingsReleaseVersion, containsVersionStamp } from "./version-sentinel.js";
+import {
+	bindingsCapabilityManifest,
+	EXPECTED_NATIVE_CAPABILITIES,
+	formatMissingCapabilities,
+	missingNativeCapabilities,
+} from "./capability-manifest.js";
 
 /**
  * Native addon loader for `@oh-my-pi/pi-natives`.
@@ -597,30 +603,37 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 /**
  * Identity of the addon `loadNative()` returned, in the shape the
  * missing-export diagnostic reports. Null until a load succeeds.
- * @type {{ path: string; version: string | null; packageVersion: string; stale: boolean } | null}
+ * @type {import("./loader-state").NativeAddonStatus | null}
  */
 let loadedAddon = null;
 
 /**
  * Describe a loaded addon so a symbol it predates can name the file, the
- * release the file came from, and the release this tree expects.
+ * release the file came from, and the release this tree expects, and so
+ * diagnostics can report which fork capabilities it implements.
  * @param {Record<string, unknown>} bindings
  * @param {string} candidate
  * @param {{ packageVersion: string }} ctx
+ * @returns {import("./loader-state").NativeAddonStatus}
  */
-function describeLoadedAddon(bindings, candidate, ctx) {
+export function describeLoadedAddon(bindings, candidate, ctx) {
 	const version = bindingsReleaseVersion(bindings);
+	const capabilities = bindingsCapabilityManifest(bindings);
+	const missing = missingNativeCapabilities(capabilities, bindings, EXPECTED_NATIVE_CAPABILITIES);
 	return {
 		path: candidate,
 		version,
 		packageVersion: ctx.packageVersion,
 		stale: version !== ctx.packageVersion,
+		capabilities,
+		missingCapabilities: missing.map(capability => capability.id),
+		capabilityWarning: missing.length > 0 ? formatMissingCapabilities(missing, candidate) : null,
 	};
 }
 
 /**
  * The addon behind this process's `@oh-my-pi/pi-natives` exports.
- * @returns {{ path: string; version: string | null; packageVersion: string; stale: boolean } | null}
+ * @returns {import("./loader-state").NativeAddonStatus | null}
  */
 export function nativeAddonStatus() {
 	return loadedAddon;

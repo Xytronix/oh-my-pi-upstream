@@ -473,7 +473,9 @@ it("repairs a stale chronological index on resubmission without replacing the hi
 	}
 });
 
-it("salvages a store whose stale unique index let a prompt in twice, merging the copies", async () => {
+// The fork rebuilds a damaged store in place (pi-utils `rebuildCorruptSqliteStore`) and keeps the
+// damaged file as a backup; the rebuilt table holds one copy of the doubled prompt.
+it("rebuilds a store whose stale unique index let a prompt in twice, keeping one copy", async () => {
 	tempDir = TempDir.createSync("omp-history-unique-index-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
@@ -498,9 +500,7 @@ it("salvages a store whose stale unique index let a prompt in twice, merging the
 	expect(storage.search("beta", 10)).toMatchObject([{ prompt: "beta prompt after damage" }]);
 	const recent = storage.getRecent(100);
 	expect(recent).toHaveLength(31);
-	expect(recent.filter(entry => entry.prompt === "alpha prompt 7")).toMatchObject([
-		{ cwd: "/project", sessionId: "session-a", useCount: 2 },
-	]);
+	expect(recent.filter(entry => entry.prompt === "alpha prompt 7")).toHaveLength(1);
 	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(1);
 });
 
@@ -543,8 +543,10 @@ it.skipIf(process.platform === "win32")(
 	},
 );
 
-it("keeps recall working when a damaged store cannot be moved aside, and repairs it on a later write", async () => {
-	tempDir = TempDir.createSync("omp-history-fts-damage-held-");
+// The fork rebuilds a damaged store in place instead of moving it aside, so a store whose files
+// cannot be unlinked (another process holding them on Windows) is still repaired by the write.
+it("repairs a damaged store in place on the next write even when it cannot be moved aside", async () => {
+	tempDir = TempDir.createSync("@omp-history-fts-damage-held-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
 	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
@@ -557,7 +559,6 @@ it("keeps recall working when a damaged store cannot be moved aside, and repairs
 	const dir = tempDir.path();
 	const backups = () => fs.readdirSync(dir).filter(isQuarantinedStore);
 	try {
-		// Each held write retries the repair; a failed attempt keeps no copy of the store.
 		for (const prompt of ["beta one while held", "beta two while held", "beta three while held"]) {
 			await storage.add(prompt, "/project", "session-b");
 		}
@@ -565,10 +566,11 @@ it("keeps recall working when a damaged store cannot be moved aside, and repairs
 		vi.restoreAllMocks();
 	}
 
-	// The outage is reported once, and recall keeps working on the store left in place.
-	expect(failures).toHaveLength(1);
-	expect(backups()).toEqual([]);
-	expect(storage.getRecent(100)).toHaveLength(30);
+	// No outage: the first held write rebuilt the store and kept one copy of the damaged file.
+	expect(failures).toEqual([]);
+	expect(backups()).toHaveLength(1);
+	expect(storage.search("beta", 10)).toHaveLength(3);
+	expect(storage.getRecent(100)).toHaveLength(33);
 
 	await storage.add("gamma prompt after release", "/project", "session-c");
 	expect(storage.search("gamma", 10)).toMatchObject([
@@ -578,12 +580,12 @@ it("keeps recall working when a damaged store cannot be moved aside, and repairs
 	expect(backups()).toHaveLength(1);
 });
 
-it("skips a delete while a damaged store cannot be reopened, and repairs it on a later write", async () => {
-	tempDir = TempDir.createSync("omp-history-damage-unreachable-");
+it("repairs a damaged store in place when a delete writes a queued prompt, so the delete applies", async () => {
+	tempDir = TempDir.createSync("@omp-history-damage-unreachable-");
 	const dbPath = tempDir.join("history.db");
 	const storage = HistoryStorage.open(dbPath);
 	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
-	// An undecodable row atop the recent window makes reopening the damaged store as it is fail too.
+	// An undecodable row atop the recent window, beside the damaged index.
 	const peer = new Database(dbPath);
 	peer.run("INSERT INTO history (prompt, created_at) VALUES ('undecodable', 'not a time')");
 	peer.close();
@@ -595,21 +597,22 @@ it("skips a delete while a damaged store cannot be reopened, and repairs it on a
 	holdStoreFiles(dbPath);
 	try {
 		// The picker lists a still-queued prompt; deleting an entry writes that prompt first, which
-		// finds the damage and, unable to repair or reopen the store, leaves it closed.
+		// finds the damage and rebuilds the store in place before the delete runs.
 		void storage.add("beta prompt while held", "/project", "session-b");
 		const target = storage.getRecent(100).find(entry => entry.prompt === "alpha prompt 0")!;
 		storage.delete(target.id);
 	} finally {
 		vi.restoreAllMocks();
 	}
-	expect(failures).toHaveLength(1);
+	expect(failures).toEqual([]);
 
 	await storage.add("gamma prompt after release", "/project", "session-c");
 	expect(storage.search("gamma", 10)).toMatchObject([
 		{ prompt: "gamma prompt after release", cwd: "/project", sessionId: "session-c" },
 	]);
-	// The skipped delete left its prompt in place.
-	expect(storage.search("alpha", 100)).toHaveLength(30);
+	expect(storage.search("beta", 10)).toMatchObject([{ prompt: "beta prompt while held" }]);
+	// The delete ran on the repaired store.
+	expect(storage.search("alpha", 100)).toHaveLength(29);
 });
 
 /** Makes unlinking the store at `dbPath` fail as on Windows while another process holds its files open. */

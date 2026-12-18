@@ -1,17 +1,15 @@
 /**
  * `login "custom" hook="devin-cli"`: adopts the Windsurf seat key the official
- * Devin CLI persists in `credentials.toml` as a stored `devin` API key. Never
- * prompts and never touches the network.
+ * Devin CLI persists in `credentials.toml`, with the hosts the CLI resolved for
+ * it, as a stored `devin` credential. Never prompts and never touches the
+ * network.
  */
 import * as os from "node:os";
 import * as path from "node:path";
+import { DEVIN_OWNED_DOMAINS, formatDevinCredential, parseDevinHostUrl } from "@oh-my-pi/pi-catalog/wire/devin";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import * as AIError from "../../error";
 import { isRecord } from "../../utils";
-
-// Hosts verified to accept the same raw seat key (#13116). The key is sent to
-// the provider's default host, so a CLI bound elsewhere must not be adopted.
-const KNOWN_API_HOSTS = ["server.codeium.com", "server.enterprise.windsurf.com"];
 
 /** Candidate credential files in probe order: Windows APPDATA, XDG, `~/.local/share`, then the macOS Library. */
 export function devinCliCredentialPaths(
@@ -31,7 +29,7 @@ export function devinCliCredentialPaths(
 	return [...new Set(files)];
 }
 
-/** Returns the seat key from the first existing candidate; missing files are skipped, any other failure surfaces. */
+/** Returns the stored seat credential from the first existing candidate; missing files are skipped, any other failure surfaces. */
 export async function readDevinCliCredentials(candidates: readonly string[]): Promise<string> {
 	for (const file of candidates) {
 		let text: string;
@@ -61,20 +59,28 @@ function parseCredentials(text: string, file: string): string {
 		throw invalid(`Devin CLI credentials at ${file} are not valid TOML`, error);
 	}
 	const record: Record<string, unknown> = isRecord(parsed) ? parsed : {};
-	const key = typeof record.windsurf_api_key === "string" ? record.windsurf_api_key.trim() : "";
+	const field = (name: string): string => {
+		const value = record[name];
+		return typeof value === "string" ? value.trim() : "";
+	};
+	const key = field("windsurf_api_key");
 	if (!key) {
 		throw invalid(`Devin CLI credentials at ${file} have no windsurf_api_key. Run \`devin auth login\`, then retry.`);
 	}
-	const serverUrl = record.api_server_url;
-	if (typeof serverUrl === "string" && serverUrl) {
-		const host = URL.parse(serverUrl)?.host;
-		if (!host || !KNOWN_API_HOSTS.includes(host)) {
-			throw invalid(
-				`Devin CLI credentials at ${file} point at unsupported API server "${serverUrl}" (supported: ${KNOWN_API_HOSTS.join(", ")}).`,
-			);
-		}
+	// The key goes to `api_server_url`, so a host outside the Codeium/Windsurf/
+	// Devin domains (or not https) refuses adoption rather than redirecting it.
+	const serverUrl = field("api_server_url");
+	const apiServerUrl = parseDevinHostUrl(serverUrl);
+	if (serverUrl && !apiServerUrl) {
+		throw invalid(
+			`Devin CLI credentials at ${file} point at unsupported API server "${serverUrl}" (supported: https on ${DEVIN_OWNED_DOMAINS.join(", ")}).`,
+		);
 	}
-	return key;
+	return formatDevinCredential(key, {
+		apiServerUrl,
+		webappUrl: parseDevinHostUrl(field("devin_webapp_host")),
+		devinApiUrl: parseDevinHostUrl(field("devin_api_url")),
+	});
 }
 
 function invalid(message: string, cause?: unknown): AIError.OAuthError {

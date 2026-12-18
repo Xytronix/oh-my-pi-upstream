@@ -2,11 +2,14 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { streamSimple } from "@oh-my-pi/pi-ai";
+import { isOAuthCredentialResolver, resolveApiKeyOnce, streamSimple } from "@oh-my-pi/pi-ai";
 import { withAuth } from "@oh-my-pi/pi-ai/auth-retry";
-import type { FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { XAI_GROK_BUILD_BASE_URL } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { invalidateAllCommandConfigs, resolveConfigValue } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { kNoAuth, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
@@ -38,10 +41,10 @@ const sse = (chunk: object | string) => `data: ${typeof chunk === "string" ? chu
 
 /** Fetch recording credential headers; 401s until both bearer and tenant header are refreshed, then streams "ok". */
 function refreshGateFetch(seen: Array<{ auth?: string; tenant?: string }>): FetchImpl {
-	return async (_url, init) => {
-		const headers = (init?.headers ?? {}) as Record<string, string>;
-		const auth = headers.Authorization;
-		const tenant = headers["x-tenant-token"];
+	return async (input, init) => {
+		const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+		const auth = headers.get("authorization") ?? undefined;
+		const tenant = headers.get("x-tenant-token") ?? undefined;
 		seen.push({ auth, tenant });
 		if (auth !== "Bearer fresh-bearer" || tenant !== "fresh-tenant") {
 			return Response.json({ error: { message: "invalid api key", type: "authentication_error" } }, { status: 401 });
@@ -82,6 +85,21 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 	let tempDir = "";
 	let authStorage: AuthStorage;
 	let modelsPath = "";
+
+	function grokBuildModel(api: Api, baseUrl: string): Model<Api> {
+		return buildModel({
+			id: "grok-4.5",
+			name: "Grok 4.5",
+			api,
+			provider: "xai-grok-build",
+			baseUrl,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 4096,
+			maxTokens: 1024,
+		});
+	}
 
 	beforeEach(async () => {
 		tempDir = path.join(os.tmpdir(), `pi-test-model-command-values-${Snowflake.next()}`);
@@ -296,6 +314,212 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 
 		invalidateAllCommandConfigs();
 		expect(await resolveConfigValue(config)).toBe("rotated");
+	});
+
+	test("OAuth-only providers ignore command keys and mint provider-bound resolvers", async () => {
+		const counterFile = path.join(tempDir, "oauth-command-counter.txt");
+		fs.writeFileSync(counterFile, "0");
+		const trackingCommand = `node -e "const fs=require('fs'); fs.writeFileSync('${counterFile.replace(/\\/g, "/")}', '1'); process.stdout.write('forbidden')"`;
+		fs.writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					"xai-grok-build": {
+						baseUrl: "https://cli-chat-proxy.grok.com/v1",
+						api: "openai-responses",
+						apiKey: `!${trackingCommand}`,
+						models: [{ id: "grok-4.5", name: "Build fixture" }],
+					},
+				},
+			}),
+		);
+		await authStorage.credentials.set("xai-grok-build", [
+			{
+				type: "oauth",
+				access: "oauth-access",
+				refresh: "oauth-refresh",
+				expires: Date.now() + 60 * 60_000,
+			},
+		]);
+
+		const registry = new ModelRegistry(authStorage, modelsPath);
+		const model = registry.getAll().find(candidate => candidate.provider === "xai-grok-build");
+		expect(model).toBeDefined();
+		if (!model) throw new Error("Build model missing");
+		expect(registry.hasConfiguredAuth(model)).toBe(true);
+		expect(await registry.getApiKey(model)).toBe("oauth-access");
+		const resolver = registry.resolver(model, "session");
+		expect(isOAuthCredentialResolver(resolver, "xai-grok-build")).toBe(true);
+		expect(await resolveApiKeyOnce(resolver)).toBe("oauth-access");
+		expect(fs.readFileSync(counterFile, "utf8")).toBe("0");
+	});
+
+	test("accepts canonical Build model resolver targets", async () => {
+		await authStorage.credentials.set("xai-grok-build", [
+			{
+				type: "oauth",
+				access: "oauth-access",
+				refresh: "oauth-refresh",
+				expires: Date.now() + 60 * 60_000,
+			},
+		]);
+		const registry = new ModelRegistry(authStorage, modelsPath);
+
+		const resolver = registry.resolver(grokBuildModel("openai-responses", XAI_GROK_BUILD_BASE_URL), "session");
+
+		expect(isOAuthCredentialResolver(resolver, "xai-grok-build")).toBe(true);
+		await expect(resolveApiKeyOnce(resolver)).resolves.toBe("oauth-access");
+	});
+
+	test("rejects noncanonical Build base URLs before OAuth resolver creation", async () => {
+		await authStorage.credentials.set("xai-grok-build", [
+			{
+				type: "oauth",
+				access: "oauth-access",
+				refresh: "oauth-refresh",
+				expires: Date.now() + 60 * 60_000,
+			},
+		]);
+		const registry = new ModelRegistry(authStorage, modelsPath);
+		const createOAuthResolverSpy = spyOn(authStorage, "createOAuthApiKeyResolver");
+		const getApiKeySpy = spyOn(authStorage.keys, "get");
+		const noncanonicalBaseUrl = "https://custom-build-proxy.example.com/v1";
+
+		expect(() => registry.resolver(grokBuildModel("openai-responses", noncanonicalBaseUrl), "session")).toThrow(
+			AIError.ConfigurationError,
+		);
+		expect(() => registry.resolver("xai-grok-build", { baseUrl: noncanonicalBaseUrl, sessionId: "session" })).toThrow(
+			AIError.ConfigurationError,
+		);
+		expect(createOAuthResolverSpy).not.toHaveBeenCalled();
+		expect(getApiKeySpy).not.toHaveBeenCalled();
+	});
+
+	test("rejects non-Responses Build models before OAuth resolver creation", async () => {
+		await authStorage.credentials.set("xai-grok-build", [
+			{
+				type: "oauth",
+				access: "oauth-access",
+				refresh: "oauth-refresh",
+				expires: Date.now() + 60 * 60_000,
+			},
+		]);
+		const registry = new ModelRegistry(authStorage, modelsPath);
+		const createOAuthResolverSpy = spyOn(authStorage, "createOAuthApiKeyResolver");
+		const getApiKeySpy = spyOn(authStorage.keys, "get");
+
+		expect(() => registry.resolver(grokBuildModel("openai-completions", XAI_GROK_BUILD_BASE_URL), "session")).toThrow(
+			AIError.ConfigurationError,
+		);
+		expect(createOAuthResolverSpy).not.toHaveBeenCalled();
+		expect(getApiKeySpy).not.toHaveBeenCalled();
+	});
+
+	test("accepts Build voice runners on api.x.ai with the Build OAuth resolver", async () => {
+		await authStorage.credentials.set("xai-grok-build", [
+			{
+				type: "oauth",
+				access: "oauth-access",
+				refresh: "oauth-refresh",
+				expires: Date.now() + 60 * 60_000,
+			},
+		]);
+		const registry = new ModelRegistry(authStorage, modelsPath);
+
+		for (const api of ["xai-tts", "xai-stt"] as const) {
+			const resolver = registry.resolver(grokBuildModel(api, "https://api.x.ai/v1"), "session");
+			expect(isOAuthCredentialResolver(resolver, "xai-grok-build")).toBe(true);
+			await expect(resolveApiKeyOnce(resolver)).resolves.toBe("oauth-access");
+		}
+	});
+
+	test("rejects Build voice runners off api.x.ai and other APIs on api.x.ai", async () => {
+		await authStorage.credentials.set("xai-grok-build", [
+			{
+				type: "oauth",
+				access: "oauth-access",
+				refresh: "oauth-refresh",
+				expires: Date.now() + 60 * 60_000,
+			},
+		]);
+		const registry = new ModelRegistry(authStorage, modelsPath);
+		const createOAuthResolverSpy = spyOn(authStorage, "createOAuthApiKeyResolver");
+		const getApiKeySpy = spyOn(authStorage.keys, "get");
+
+		const rejected: Array<[Api, string]> = [
+			["xai-tts", XAI_GROK_BUILD_BASE_URL],
+			["xai-stt", XAI_GROK_BUILD_BASE_URL],
+			["xai-tts", "https://attacker.example/v1"],
+			["xai-stt", "https://api.x.ai/v2"],
+			["openai-responses", "https://api.x.ai/v1"],
+			["openai-transcriptions", "https://api.x.ai/v1"],
+			["openai-images", "https://api.x.ai/v1"],
+		];
+		for (const [api, baseUrl] of rejected) {
+			expect(() => registry.resolver(grokBuildModel(api, baseUrl), "session")).toThrow(AIError.ConfigurationError);
+		}
+		// A bare provider id carries no API, so the voice origin does not qualify it.
+		expect(() =>
+			registry.resolver("xai-grok-build", { baseUrl: "https://api.x.ai/v1", sessionId: "session" }),
+		).toThrow(AIError.ConfigurationError);
+		expect(createOAuthResolverSpy).not.toHaveBeenCalled();
+		expect(getApiKeySpy).not.toHaveBeenCalled();
+	});
+
+	test("auth:none does not make OAuth-only Build keyless", async () => {
+		fs.writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					"xai-grok-build": {
+						baseUrl: "https://cli-chat-proxy.grok.com/v1",
+						api: "openai-responses",
+						auth: "none",
+						discovery: { type: "openai-models-list" },
+						models: [{ id: "grok-4.5", name: "Build fixture" }],
+					},
+					"normal-keyless": {
+						baseUrl: "https://normal-keyless.example.com/v1",
+						api: "openai-completions",
+						auth: "none",
+						discovery: { type: "openai-models-list" },
+						models: [{ id: "normal-keyless-model", name: "Normal keyless" }],
+					},
+				},
+			}),
+		);
+		const requestedUrls: string[] = [];
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			requestedUrls.push(url);
+			if (url === "https://normal-keyless.example.com/v1/models") {
+				return new Response(JSON.stringify({ data: [{ id: "normal-keyless-model" }] }));
+			}
+			if (url === "https://models.dev/api.json") {
+				return new Response(JSON.stringify({}));
+			}
+			throw new Error(`Unexpected discovery request: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsPath, { fetch: fetchMock });
+		const buildModel = registry.getAll().find(model => model.provider === "xai-grok-build");
+		const normalKeylessModel = registry.find("normal-keyless", "normal-keyless-model");
+		if (!buildModel || !normalKeylessModel) throw new Error("Expected configured models");
+
+		expect(registry.getAvailable()).not.toContainEqual(buildModel);
+		expect(registry.hasConfiguredAuth(buildModel)).toBe(false);
+		expect(await registry.getApiKey(buildModel)).toBeUndefined();
+		await registry.refreshProvider("xai-grok-build");
+		expect(registry.getProviderDiscoveryState("xai-grok-build")?.status).toBe("unauthenticated");
+
+		await registry.refreshProvider("normal-keyless");
+		expect(requestedUrls).toEqual(["https://normal-keyless.example.com/v1/models", "https://models.dev/api.json"]);
+		expect(
+			registry
+				.getAvailable()
+				.some(model => model.provider === "normal-keyless" && model.id === "normal-keyless-model"),
+		).toBe(true);
+		expect(registry.hasConfiguredAuth(normalKeylessModel)).toBe(true);
+		expect(await registry.getApiKey(normalKeylessModel)).toBe(kNoAuth);
 	});
 
 	test("refresh('online') re-runs a command-backed API key only when credentials refresh is requested", async () => {

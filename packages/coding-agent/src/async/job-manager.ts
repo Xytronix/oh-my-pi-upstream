@@ -1,9 +1,10 @@
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AgentPeerMetadata, ImageContent } from "@oh-my-pi/pi-ai";
 import type { PipeStreams } from "@oh-my-pi/pi-natives";
 import { isRecord, logger, truncate } from "@oh-my-pi/pi-utils";
 import { collapseCommand } from "../cli/ps-model";
 import type { StructuredSubagentOutput } from "../task/task-details";
 import type { OutputMeta } from "../tools/output-meta-format";
+import { enforceInlineByteCap, type InlineByteCapOptions } from "../tools/streaming-output";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { IrcBus } from "../irc/bus";
 import { deriveJobSlug, sanitizeJobSlug } from "./job-id";
@@ -33,6 +34,20 @@ export const ASYNC_JOB_LABEL_MAX_CHARS = 120;
 /** Format a command into a single-line bounded label stored on a managed job row. */
 export function formatAsyncJobLabel(command: string): string {
 	return truncate(collapseCommand(command), ASYNC_JOB_LABEL_MAX_CHARS, "...");
+}
+
+/**
+ * Run a job body whose text reaches the model verbatim, with its result or its failure's message capped by
+ * {@link enforceInlineByteCap} under `cap`, as `bash` caps the output it hands the model.
+ */
+export async function capAsyncJobOutcome(body: () => Promise<string>, cap: InlineByteCapOptions): Promise<string> {
+	let text: string;
+	try {
+		text = await body();
+	} catch (error) {
+		throw new Error(await enforceInlineByteCap(error instanceof Error ? error.message : String(error), cap));
+	}
+	return await enforceInlineByteCap(text, cap);
 }
 /**
  * A settled job row whose result was already consumed — auto-delivered to its
@@ -122,6 +137,8 @@ export class AsyncJobError extends Error {
 export interface AsyncJobDetails extends Record<string, unknown> {
 	/** Images recovered from command output, independent of text truncation. */
 	images?: ImageContent[];
+	/** Observed worker presentation retained through deferred delivery, retry and eviction. */
+	peer?: AgentPeerMetadata;
 	/** Tool output metadata needed when a completion is delivered or recovered later. */
 	meta?: OutputMeta;
 }
@@ -210,8 +227,12 @@ export interface AsyncJob {
 	structured?: StructuredSubagentOutput;
 	/** Latest progress text the running job reported (a bash job's output tail). */
 	progressText?: string;
+	/** When the job last reported something new: changed {@link progressText} or a subagent `progress` record. */
+	lastProgressAt?: number;
 	/** Latest tool-render details reported by the running job. */
 	latestDetails?: AsyncJobDetails;
+	/** `Date.now()` when {@link latestDetails} arrived; its run durations were current then. */
+	latestDetailsAt?: number;
 	/**
 	 * Registry id of the agent that owns the job (e.g. "Main", "AuthLoader"):
 	 * the one that registered it, or the parent a finishing subagent handed it
@@ -274,6 +295,11 @@ export interface AsyncJob {
 	 * outlive the job row it was kept alive for.
 	 */
 	retainedArtifactsCleanup?: () => Promise<void>;
+	/**
+	 * `"idle"`: the completion push never wakes the owner. Its session holds the result until a turn runs anyway
+	 * (the next prompt, another wake) or a `wait` takes it, and keeps the row until then. Default: wake now.
+	 */
+	deliver?: "now" | "idle";
 }
 
 /**
@@ -442,6 +468,8 @@ export interface AsyncJobRegisterOptions {
 	widgetInputs?: JobWidgetInputs;
 	/** See {@link AsyncJob.deliveryGroup}. */
 	deliveryGroup?: string;
+	/** See {@link AsyncJob.deliver}. */
+	deliver?: "now" | "idle";
 }
 
 /**
@@ -461,6 +489,17 @@ export interface AsyncJobRunContext {
 	reportProgress: (text: string, details?: AsyncJobDetails) => Promise<void>;
 	/** Clear the queued flag once the job actually starts executing. */
 	markRunning: () => void;
+	/**
+	 * Give the running slot back while the job waits on something outside the session tree (a
+	 * provider quota reset). The job stays running for its owner, its waves and its delivery; it
+	 * shows as queued and stops counting toward the running-job cap until {@link resumeRunning}.
+	 */
+	suspendRunning: () => void;
+	/**
+	 * Hold a running slot again after {@link suspendRunning}: at once under the cap, else once one
+	 * frees, ahead of new registrations and in suspension order. Rejects when the job is cancelled first.
+	 */
+	resumeRunning: () => Promise<void>;
 }
 
 /** A job body: the work {@link AsyncJobManagerApi.register} runs and tracks. */
@@ -664,6 +703,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #settleListeners = new Set<() => void>();
 	readonly #deliverySettleListeners = new Set<() => void>();
 	readonly #changeListeners = new Set<(id: string) => void>();
+	/** Suspended jobs waiting in {@link AsyncJobRunContext.resumeRunning} for a running slot, oldest first. */
+	readonly #resumeWaiters: { job: AsyncJob; admit: () => void }[] = [];
 
 	/**
 	 * Calls `listener` whenever a job settles (completed, failed or cancelled), so
@@ -709,6 +750,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	#notifyJobsChanged(jobId: string): void {
+		// Every slot a job frees (it settled or suspended) goes to the oldest resuming job first.
+		this.#admitResumers();
+		this.#emitJobChange(jobId);
+	}
+
+	#emitJobChange(jobId: string): void {
 		for (const listener of this.#changeListeners) {
 			try {
 				listener(jobId);
@@ -719,6 +766,39 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				});
 			}
 		}
+	}
+
+	/** Hand free running slots to suspended jobs waiting to resume, oldest first. */
+	#admitResumers(): void {
+		while (this.#resumeWaiters.length > 0 && this.availableSlots > 0) this.#resumeWaiters.shift()!.admit();
+	}
+
+	/** {@link AsyncJobRunContext.resumeRunning} for `job`; `signal` is the job's own cancellation. */
+	#resumeRunning(job: AsyncJob, signal: AbortSignal): Promise<void> {
+		if (!job.queued) return Promise.resolve();
+		if (signal.aborted) return Promise.reject(signal.reason);
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		const onAbort = () => {
+			const index = this.#resumeWaiters.indexOf(waiter);
+			if (index >= 0) this.#resumeWaiters.splice(index, 1);
+			reject(signal.reason);
+		};
+		const waiter = {
+			job,
+			admit: () => {
+				signal.removeEventListener("abort", onAbort);
+				// A job that settled meanwhile takes no slot.
+				if (job.status === "running" && job.queued) {
+					job.queued = false;
+					this.#emitJobChange(job.id);
+				}
+				resolve();
+			},
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		this.#resumeWaiters.push(waiter);
+		this.#admitResumers();
+		return promise;
 	}
 
 	#filterJobs(jobs: Iterable<AsyncJob>, filter?: AsyncJobFilter): AsyncJob[] {
@@ -809,6 +889,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		}
 		// Queued jobs hold no execution slot yet — only count jobs that are
 		// actually running so a large parked batch cannot starve registration.
+		// A slot that freed without a change notice (a raised cap) still goes to resuming jobs first.
+		this.#admitResumers();
 		if (!options?.admitted && this.atCapacity) {
 			const maxRunningJobs = this.#maxRunningJobs;
 			// Subagents' jobs share this cap but are not listed to their parent: name who holds the slots.
@@ -859,12 +941,19 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			widgetInputs: options?.widgetInputs,
 			queued: options?.queued === true,
 			...(options?.foreground ? { foreground: true } : {}),
+			...(options?.deliver === "idle" ? { deliver: "idle" as const } : {}),
 			...(options?.deliveryGroup ? { deliveryGroup: options.deliveryGroup } : {}),
 		};
 
 		const reportProgress = async (text: string, details?: AsyncJobDetails): Promise<void> => {
+			// A subagent job repeats one status line while it works; each of its
+			// `progress` reports comes from an agent event, so it counts as output.
+			if (text !== job.progressText || details?.progress !== undefined) job.lastProgressAt = Date.now();
 			job.progressText = text;
-			if (details) job.latestDetails = details;
+			if (details) {
+				job.latestDetails = details;
+				job.latestDetailsAt = Date.now();
+			}
 			this.#notifyJobsChanged(id);
 			if (!options?.onProgress) return;
 			try {
@@ -890,6 +979,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 						job.queued = false;
 						this.#notifyJobsChanged(id);
 					},
+					suspendRunning: () => {
+						if (job.status !== "running" || job.queued) return;
+						job.queued = true;
+						this.#notifyJobsChanged(id);
+					},
+					resumeRunning: () => this.#resumeRunning(job, abortController.signal),
 				});
 				if (this.#jobs.get(id) !== job) return;
 				job.endTime ??= Date.now();
@@ -1136,12 +1231,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		for (const jobId of uniqueJobIds) {
 			const watchers = this.#watchedJobs.get(jobId);
 			if (!watchers) continue;
+			removed += 1;
 			if (watchers > 1) {
 				this.#watchedJobs.set(jobId, watchers - 1);
 				continue;
 			}
 			this.#watchedJobs.delete(jobId);
-			removed += 1;
 			const job = this.#jobs.get(jobId);
 			if (
 				!job ||
@@ -1781,20 +1876,30 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#filterDeliveries(filter?: AsyncJobFilter, holdingOnly = false): AsyncJobDelivery[] {
 		return this.#deliveries.filter(
 			delivery =>
-				(!filter || delivery.ownerId === filter.ownerId) &&
+				this.#drainable(delivery, filter) &&
 				(!holdingOnly || !delivery.jobSnapshot || holdsOwnerRun(delivery.jobSnapshot)) &&
-				this.#currentDelivery(delivery) &&
-				!this.isDeliverySuppressed(delivery.jobId),
+				this.#currentDelivery(delivery),
 		);
 	}
 
 	#filterInFlightDeliveries(filter?: AsyncJobFilter, holdingOnly = false): AsyncJobDelivery[] {
 		return this.#inFlightDeliveries.filter(
 			delivery =>
-				(!filter || delivery.ownerId === filter.ownerId) &&
+				this.#drainable(delivery, filter) &&
 				(!holdingOnly || !delivery.jobSnapshot || holdsOwnerRun(delivery.jobSnapshot)) &&
-				this.#currentDelivery(delivery) &&
-				!this.isDeliverySuppressed(delivery.jobId),
+				this.#currentDelivery(delivery),
+		);
+	}
+
+	/**
+	 * Whether a drain or wake waits on this delivery. A held push (see AsyncJob.deliver) does not: its sink receipt
+	 * stays parked until the owner's next turn or a `wait` takes it.
+	 */
+	#drainable(delivery: AsyncJobDelivery, filter?: AsyncJobFilter): boolean {
+		return (
+			(!filter || delivery.ownerId === filter.ownerId) &&
+			!this.isDeliverySuppressed(delivery.jobId) &&
+			this.#jobs.get(delivery.jobId)?.deliver !== "idle"
 		);
 	}
 
@@ -1802,8 +1907,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		while (true) {
 			let selected: AsyncJobDelivery | undefined;
 			for (const delivery of this.#deliveries) {
-				if (delivery.ownerId !== filter.ownerId) continue;
-				if (this.isDeliverySuppressed(delivery.jobId)) continue;
+				if (!this.#drainable(delivery, filter)) continue;
 				if (!selected || delivery.nextAttemptAt < selected.nextAttemptAt) {
 					selected = delivery;
 				}
@@ -2108,13 +2212,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
-	 * Whether a wave member's row must stay: the owner's session batches a released wave from these rows when the
-	 * first of its pushes reaches the sink, and a watching `wait` reports from them. A row outlives its hold, then
-	 * its result until something takes it: its first delivery attempt starts (retention then bounds the receipt, as
-	 * for any job), a snapshot consumes it, or the `wait` watching it ends.
+	 * Whether a wave member's or held job's row must stay: the owner's session batches a released wave from these
+	 * rows when the first of its pushes reaches the sink, and a watching `wait` reports from them. A row outlives its
+	 * hold, then its result until something takes it: its first delivery attempt starts (retention then bounds the
+	 * receipt, as for any job), a snapshot consumes it, or the `wait` watching it ends.
 	 */
 	#waveRowOwed(row: AsyncJob): boolean {
-		if (row.deliveryGroup === undefined) return false;
+		if (row.deliveryGroup === undefined && row.deliver !== "idle") return false;
 		if (row.waveHeldUntil !== undefined) return true;
 		if (this.#consumedJobResults.has(row.id)) return false;
 		return (
@@ -2124,12 +2228,20 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
-	 * Arm the eviction {@link #scheduleEviction} put off while a wave member's row was owed. A row whose run has
-	 * not settled (a cancelled job still unwinding) is skipped: its settle path arms its own eviction.
+	 * Arm the eviction {@link #scheduleEviction} put off while a wave member's or held job's row was owed. A row
+	 * whose run has not settled (a cancelled job still unwinding, a running held job a `wait` watched) is skipped:
+	 * its settle path arms its own eviction.
 	 */
 	#armWaveEviction(jobId: string): void {
 		const row = this.#jobs.get(jobId);
-		if (row?.deliveryGroup === undefined || row.endTime === undefined || this.#evictionTimers.has(jobId)) return;
+		if (
+			!row ||
+			row.endTime === undefined ||
+			(row.deliveryGroup === undefined && row.deliver !== "idle") ||
+			this.#evictionTimers.has(jobId)
+		) {
+			return;
+		}
 		this.#scheduleEviction(jobId, this.#consumedJobResults.has(jobId) ? this.#consumedResultEvictionMs : undefined);
 	}
 

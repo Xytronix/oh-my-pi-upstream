@@ -448,6 +448,39 @@ export const xaiOauthUsageProvider: UsageProvider = {
 };
 
 /**
+ * Grok Build uses the same first-party CLI billing payload as SuperGrok, but
+ * its OAuth credential is stored under a separate provider id. Keep the
+ * normalized report identity aligned with the credential so AuthStorage can
+ * collect and display the account.
+ */
+export const xaiGrokBuildUsageProvider: UsageProvider = {
+	id: "xai-grok-build",
+
+	supports(params: UsageFetchParams): boolean {
+		return (
+			params.provider === "xai-grok-build" && params.credential.type === "oauth" && !!params.credential.accessToken
+		);
+	},
+
+	async fetchUsage(params: UsageFetchParams, ctx: UsageFetchContext): Promise<UsageReport | null> {
+		if (params.provider !== "xai-grok-build") return null;
+		const report = await xaiOauthUsageProvider.fetchUsage({ ...params, provider: "xai-oauth" }, ctx);
+		if (!report) return null;
+
+		return {
+			...report,
+			provider: "xai-grok-build",
+			limits: report.limits.map(limit => ({
+				...limit,
+				id: limit.id.replace(/^xai-oauth:/, "xai-grok-build:"),
+				label: limit.label.replace(/^SuperGrok /, "Grok Build "),
+				scope: { ...limit.scope, provider: "xai-grok-build" },
+			})),
+		};
+	},
+};
+
+/**
  * Ranks SuperGrok accounts by weekly credits (or unified monthly included quota).
  * xAI reports no short window, so the meter maps to `secondary`, which drives drain ranking.
  */

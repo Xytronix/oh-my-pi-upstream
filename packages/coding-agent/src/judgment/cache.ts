@@ -17,6 +17,7 @@
  * judgment_model    (id, name)
  * judgment_question (id, name, type, instruction, criteria)
  * judgment_answer   (id, state, model, question, answer, created_at), UNIQUE(state, model, question)
+ * judgment_answer_provenance (answer → judgment_answer.id, response_model, request_identity)
  * judgment_usage    (id, state, results = JSON [judgment_answer.id…], provider, model, tokens, price)
  * ```
  */
@@ -30,6 +31,7 @@ import {
 	type JudgmentResult,
 	type Question,
 	type Questions,
+	validateJudgmentRequest,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
@@ -59,6 +61,12 @@ export interface CachedAnswers {
 	state: string;
 	/** Answers already known for the request's questions, keyed by question id. */
 	answers: Record<string, Answer>;
+	/** Actual native producer shared by the cached answers, never the routing selector. */
+	responseModel?: string;
+	/** Digest-only route/options identity; never contains transport secrets. */
+	requestIdentity?: string;
+	/** Binary assets cannot be synchronously hashed and are never stored. */
+	cacheable?: false;
 }
 
 type QuestionKey = [name: string, type: string, instruction: string, criteria: string];
@@ -68,7 +76,7 @@ function questionKey(name: string, question: Question): QuestionKey {
 	return [
 		name,
 		question.type,
-		question.instructions,
+		typeof question.instructions === "string" ? question.instructions : stableStringifyJson(question.instructions),
 		stableStringifyJson(question.type === "box" ? null : (question.criteria ?? null)),
 	];
 }
@@ -100,9 +108,7 @@ class InternedIds<Parts extends string[]> {
 
 function cacheStateIdentity(request: JudgmentRequest): string {
 	const state = stableStringifyJson(request.state);
-	if (!request.images?.length) return state;
-
-	const images = request.images.map(image => {
+	const images = request.images?.map(image => {
 		if (!isEmbeddedImageContent(image)) {
 			throw new AIError.ValidationError("Judgment cache images must be valid embedded image content");
 		}
@@ -113,7 +119,27 @@ function cacheStateIdentity(request: JudgmentRequest): string {
 			detail: image.detail ?? "auto",
 		};
 	});
-	return `multimodal-judgment-cache-v1:${stableStringifyJson({ state, images })}`;
+	const assets = request.assets
+		? Object.fromEntries(
+				Object.entries(request.assets).map(([reference, asset]) => {
+					if (!("data_base64" in asset)) {
+						throw new AIError.ValidationError("Binary judgment assets cannot be cached");
+					}
+					return [
+						reference,
+						{
+							type: asset.type,
+							format: asset.format,
+							digest: new Bun.CryptoHasher("sha256")
+								.update(Buffer.from(asset.data_base64, "base64"))
+								.digest("hex"),
+						},
+					];
+				}),
+			)
+		: undefined;
+	if (!images?.length && (!assets || Object.keys(assets).length === 0)) return state;
+	return `multimodal-judgment-cache-v1:${stableStringifyJson({ state, images, assets })}`;
 }
 
 /** `request`'s state identity text and its `sha256`, the `judgment_state.hash` its answers are cached under. */
@@ -170,10 +196,11 @@ export class JudgmentCache {
 		stateId: string,
 		model: string,
 		questions: Questions,
-		answers: Record<string, Answer>,
-	) => void;
+		requestIdentity: string,
+	) => Pick<CachedAnswers, "answers" | "responseModel">;
 	readonly #insertState: Statement<{ id: number }, [string, Uint8Array, number]>;
 	readonly #upsertAnswer: Statement<{ id: number }, [number, number, number, string, number]>;
+	readonly #setProvenance: Statement<unknown, [string, string, number]>;
 	readonly #insertUsage: Statement<unknown, [number, string, string, string, number, number, number, number]>;
 
 	private constructor(db: Database) {
@@ -183,21 +210,31 @@ export class JudgmentCache {
 		this.#questions = new InternedIds(db, "judgment_question", ["name", "type", "instruction", "criteria"]);
 		this.#state = db.prepare("SELECT id FROM judgment_state WHERE hash=unhex(?)");
 		const answer = db.prepare<
-			{ answer: string },
+			{ answer: string; response_model: string | null; request_identity: string | null },
 			[number, number, ...QuestionKey]
-		>(`SELECT answer FROM judgment_answer
- WHERE state=? AND model=? AND question=(SELECT id FROM judgment_question WHERE (name,type,instruction,criteria)=(?,?,?,?))`);
+		>(`SELECT a.answer, p.response_model, p.request_identity FROM judgment_answer a
+ LEFT JOIN judgment_answer_provenance p ON p.answer=a.id
+ WHERE a.state=? AND a.model=? AND a.question=(SELECT id FROM judgment_question WHERE (name,type,instruction,criteria)=(?,?,?,?))`);
 		// A maintenance batch can prune a state or question (and its rowid can be reused).
 		// Resolve every ID and its answers in the same read snapshot.
 		this.#readAnswers = db.transaction(
-			(stateId: string, model: string, questions: Questions, answers: Record<string, Answer>) => {
+			(stateId: string, model: string, questions: Questions, requestIdentity: string) => {
+				const answers: Record<string, Answer> = idMap();
 				const state = this.#state.get(stateId);
 				const modelId = state && this.#models.find(model);
-				if (!state || modelId == null) return;
+				if (!state || modelId == null) return { answers };
+				let responseModel: string | undefined;
 				for (const name in questions) {
-					const row = answer.get(state.id, modelId, ...questionKey(name, questions[name]));
-					if (row) answers[name] = JSON.parse(row.answer);
+					const question = questions[name];
+					const row = answer.get(state.id, modelId, ...questionKey(name, question));
+					// Rows without provenance establish neither producer nor request/transport identity.
+					if (!row?.response_model || row.request_identity !== requestIdentity) continue;
+					// Answers from different producers are never served together.
+					if (responseModel !== undefined && responseModel !== row.response_model) return { answers: idMap() };
+					responseModel = row.response_model;
+					answers[name] = JSON.parse(row.answer) as Answer;
 				}
+				return { answers, responseModel };
 			},
 		);
 		this.#insertState = db.prepare(
@@ -207,6 +244,9 @@ export class JudgmentCache {
 INSERT INTO judgment_answer (state, model, question, answer, created_at) VALUES (?, ?, ?, ?, ?)
 ON CONFLICT (state, model, question) DO UPDATE SET answer=excluded.answer, created_at=excluded.created_at
 RETURNING id`);
+		this.#setProvenance = db.prepare(
+			"INSERT OR REPLACE INTO judgment_answer_provenance (response_model, request_identity, answer) VALUES (?, ?, ?)",
+		);
 		this.#insertUsage = db.prepare(`
 INSERT INTO judgment_usage (state, results, provider, model, input_tokens, output_tokens, price, created_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
@@ -238,21 +278,39 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 	}
 
 	/**
-	 * Answers already recorded for `request`'s questions under `model`. Best-effort:
+	 * The state identity {@link record} files `request`'s answers under, with no
+	 * answers read: what a caller that must never be served cached answers records
+	 * against. Invalid image input is rejected.
+	 */
+	entry(request: JudgmentRequest, requestIdentity = ""): CachedAnswers {
+		if (request.assets !== undefined) validateJudgmentRequest(request);
+		if (Object.values(request.assets ?? {}).some(asset => "data" in asset)) {
+			const state = stableStringifyJson(request.state);
+			const stateId = new Bun.CryptoHasher("sha256").update(state).digest("hex");
+			return { stateId, state, answers: idMap(), requestIdentity, cacheable: false };
+		}
+		return { ...stateKey(request), answers: idMap(), requestIdentity };
+	}
+
+	/**
+	 * Answers already recorded for `request`'s questions under `model`, served only
+	 * from rows the same producer wrote for the same request identity. Best-effort:
 	 * a database failure is logged and reported as no cached answers. Invalid image
 	 * input is rejected before the best-effort database lookup.
 	 */
-	lookup(model: string, request: JudgmentRequest): CachedAnswers {
-		const { state, stateId } = stateKey(request);
-		const answers: Record<string, Answer> = idMap();
+	lookup(model: string, request: JudgmentRequest, requestIdentity = ""): CachedAnswers {
+		const target = this.entry(request, requestIdentity);
+		if (target.cacheable === false) return target;
+		const { state, stateId } = target;
+		let found: Pick<CachedAnswers, "answers" | "responseModel">;
 		try {
-			this.#readAnswers(stateId, model, request.questions, answers);
+			found = this.#readAnswers(stateId, model, request.questions, requestIdentity);
 		} catch (error) {
 			if (isSqliteBusyError(error)) logger.debug("judgment cache busy; treating lookup as a miss");
 			else logger.warn("judgment cache lookup failed", { error: String(error) });
-			return { stateId, state, answers: idMap() };
+			return { stateId, state, answers: idMap(), requestIdentity };
 		}
-		return { stateId, state, answers };
+		return { stateId, state, answers: found.answers, responseModel: found.responseModel, requestIdentity };
 	}
 
 	/**
@@ -261,6 +319,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 	 * failures are logged and never surface to the judgment.
 	 */
 	record(model: string, cached: CachedAnswers, questions: Questions, result: JudgmentResult): void {
+		if (cached.cacheable === false) return;
 		const now = unixSeconds();
 		try {
 			this.#db.run(this.#writeBusyTimeout);
@@ -272,14 +331,19 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 					const modelId = this.#models.intern(model);
 					const results: number[] = [];
 					for (const name in questions) {
+						const question = questions[name];
 						const row = this.#upsertAnswer.get(
 							state.id,
 							modelId,
-							this.#questions.intern(...questionKey(name, questions[name])),
+							this.#questions.intern(...questionKey(name, question)),
 							JSON.stringify(result.answers[name]),
 							now,
 						);
-						if (row) results.push(row.id);
+						if (row) {
+							// The upsert dropped any older provenance; attach this answer's producer and identity.
+							this.#setProvenance.run(result.model, cached.requestIdentity ?? "", row.id);
+							results.push(row.id);
+						}
 					}
 					this.#insertUsage.run(
 						state.id,

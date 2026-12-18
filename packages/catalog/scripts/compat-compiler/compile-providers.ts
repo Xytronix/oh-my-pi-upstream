@@ -30,8 +30,9 @@ import {
 	type Api,
 	type KindApiKind,
 	type KnownApi,
+	type ModelCost,
 	runnerApiKind,
-	type TokenCost,
+	type TokenCostLeg,
 } from "../../src/types";
 import { axisFor, collectAxis } from "./compile-axes";
 import {
@@ -56,6 +57,7 @@ const KNOWN_APIS = [
 	"anthropic-messages",
 	"bedrock-converse-stream",
 	"google-generative-ai",
+	"google-gemini-cli",
 	"google-vertex",
 	"google-interactions",
 	"kiro-api",
@@ -110,6 +112,7 @@ export const PROVIDER_CATALOG_NODES: ReadonlySet<string> = new Set([
 	"dynamic-models-authoritative",
 	"skip-cross-provider-reference-fills",
 	"keep-bundled-names",
+	"native-transport-only",
 	"use-model-names-in-picker",
 	"discovery",
 	"kind-apis",
@@ -176,17 +179,29 @@ function parseBaseUrlEnv(node: KdlNodeView): string | undefined {
 	return singleString(node.children[0]);
 }
 
-function parseCost(node: KdlNodeView): TokenCost {
+function parseCost(node: KdlNodeView): ModelCost {
 	validateProps(node, COST_PROPS);
 	if (node.args.length > 0 || node.children) malformed(node);
-	const input = propNumber(node, "input");
-	const output = propNumber(node, "output");
-	const cacheRead = propNumber(node, "cache-read");
-	const cacheWrite = propNumber(node, "cache-write");
-	if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) {
-		malformed(node);
+	const cost: ModelCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const unknownLegs: TokenCostLeg[] = [];
+	for (const [property, leg] of [
+		["input", "input"],
+		["output", "output"],
+		["cache-read", "cacheRead"],
+		["cache-write", "cacheWrite"],
+	] as const) {
+		const prop = node.props.find(entry => entry.name === property);
+		if (!prop) malformed(node);
+		if (prop.value === null) {
+			unknownLegs.push(leg);
+		} else {
+			const value = propNumber(node, property);
+			if (value === undefined) malformed(node);
+			cost[leg] = value;
+		}
 	}
-	return { input, output, cacheRead, cacheWrite };
+	if (unknownLegs.length > 0) cost.unknownLegs = unknownLegs;
+	return cost;
 }
 
 function parseInput(node: KdlNodeView): ("text" | "image" | "audio")[] {
@@ -212,7 +227,7 @@ function parseModel(node: KdlNodeView, provider: string, defaults: SeedDefaults)
 
 	let reasoning: boolean | undefined;
 	let input: ("text" | "image" | "audio")[] | undefined;
-	let cost: TokenCost | undefined;
+	let cost: ModelCost | undefined;
 	let limits: { contextWindow: number | null; maxTokens: number | null } | undefined;
 	let supportsTools: boolean | undefined;
 	let requestModelId: string | undefined;
@@ -438,6 +453,12 @@ function parseProvider(node: KdlNodeView): ParsedProvider | undefined {
 			case "keep-bundled-names":
 				if (provider.keepBundledNames !== undefined) malformed(child);
 				provider.keepBundledNames = singleBoolean(child);
+				break;
+			case "native-transport-only":
+				if (provider.nativeTransportOnly !== undefined) malformed(child);
+				validateProps(child, []);
+				if (child.children) malformed(child);
+				provider.nativeTransportOnly = validateApi(child, requiredName(child));
 				break;
 			case "use-model-names-in-picker":
 				if (provider.useModelNamesInPicker !== undefined) malformed(child);

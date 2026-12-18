@@ -155,18 +155,19 @@ export function resolveCompactionMethodOrder(value: unknown): CompactionMethod[]
  * agent's ordered preference lists.
  */
 export function resolveMethodSettings(
-	settings: CompactionSettings,
+	settings: CompactionSettings & { remoteEnabled?: boolean },
 	method: CompactionMethod,
 ): EngineCompactionSettings {
 	return {
 		...settings,
 		strategy: METHOD_DEF_BY_ID[method].engineStrategy,
-		remoteEnabled: method === "remote",
+		remoteEnabled: method === "remote" && settings.remoteEnabled !== false,
 	};
 }
 
 /** Whether server compaction has either a configured endpoint or an active native route. */
 export function canUseRemoteCompaction(model: Model | null | undefined, settings: EngineCompactionSettings): boolean {
+	if (settings.remoteEnabled === false) return false;
 	return (
 		(typeof settings.remoteEndpoint === "string" && settings.remoteEndpoint.length > 0) ||
 		(model !== null && model !== undefined && shouldUseProviderNativeCompaction(model, settings))

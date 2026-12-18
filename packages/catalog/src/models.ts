@@ -1,16 +1,19 @@
 import { classifyModel } from "./compat/taxonomy";
 import { modelMatchesHost } from "./hosts";
+import { dueDatedCard, dueEffectiveRate, normalizeUnpricedCost } from "./pricing";
 import { getCatalogProvider, getCatalogProviders, openModelCatalog } from "./model-catalog-format";
 import modelsData from "./models.json" with { type: "json" };
-import { dueDatedCard, dueEffectiveRate } from "./pricing";
 import type {
 	Api,
 	EffectiveTokenCost,
+	LongContextTokenCost,
 	Model,
 	ModelCost,
 	ModelPricingStatus,
+	PeakPricingWindow,
 	TimeBasedCost,
 	TokenCost,
+	TokenCostLeg,
 	Usage,
 } from "./types";
 
@@ -18,7 +21,7 @@ import type {
  * Static bundled model registry loaded from `models.json`.
  *
  * This module intentionally exposes compile-time defaults only.
- * It does not include runtime discovery, stencil.so overlays, or on-disk cache state.
+ * It does not include runtime discovery, models.dev overlays, or on-disk cache state.
  *
  * For runtime-aware resolution, use `createModelManager()` / `resolveProviderModels()`.
  */
@@ -33,6 +36,45 @@ const bundledProviders: readonly GeneratedProvider[] = Object.freeze(getCatalogP
 const bundledProviderSet = new Set<string>(bundledProviders);
 const modelRegistry = new Map<string, Map<string, Model<Api>>>();
 
+/** Trailing release stamp on a pinned snapshot id: `claude-opus-4-20250514`, `gpt-4-0613`. */
+const DATED_SNAPSHOT_PATTERN = /-\d{4,8}$/;
+
+/**
+ * A pinned snapshot is the same model as its rolling alias, so a snapshot row
+ * reporting no thinking while an identically-classified sibling thinks is
+ * stale upstream metadata, not a capability difference
+ * (`claude-opus-4-20250514` reads non-reasoning beside `claude-opus-4-0`).
+ *
+ * The snapshot adopts that sibling's thinking policy only when a classified
+ * family and revision, thinking variant, context window and input price all
+ * match. A class-only identity cannot establish that two rows are the same
+ * model; an instruct SKU must not borrow a thinking SKU's policy.
+ */
+export function inheritSnapshotThinking(models: Map<string, Model<Api>>): void {
+	const thinkingSiblings: Model<Api>[] = [];
+	const snapshots: Model<Api>[] = [];
+	for (const [id, model] of models) {
+		if (model.thinking) thinkingSiblings.push(model);
+		else if (!model.reasoning && DATED_SNAPSHOT_PATTERN.test(id)) snapshots.push(model);
+	}
+	if (snapshots.length === 0 || thinkingSiblings.length === 0) return;
+	for (const snapshot of snapshots) {
+		if (snapshot.identity.family === undefined || snapshot.identity.revision === undefined) continue;
+		const sibling = thinkingSiblings.find(
+			candidate =>
+				candidate.identity.class === snapshot.identity.class &&
+				candidate.identity.family === snapshot.identity.family &&
+				candidate.identity.revision === snapshot.identity.revision &&
+				candidate.identity.thinkingVariant === snapshot.identity.thinkingVariant &&
+				candidate.contextWindow === snapshot.contextWindow &&
+				candidate.cost.input === snapshot.cost.input,
+		);
+		if (!sibling) continue;
+		snapshot.reasoning = true;
+		snapshot.thinking = sibling.thinking;
+	}
+}
+
 /** Return one provider's bundled models, materialized by the generator. */
 function getProviderModels(provider: string): Map<string, Model<Api>> | undefined {
 	const cachedModels = modelRegistry.get(provider);
@@ -43,11 +85,21 @@ function getProviderModels(provider: string): Map<string, Model<Api>> | undefine
 	const providerModels = new Map<string, Model<Api>>();
 	for (const id in rawModels) {
 		const row = rawModels[id];
+		// Legacy single-tier cards become the canonical tier list. Decoded nested
+		// values are shared, so replace the card rather than mutating it.
+		const longContext = row.cost.longContext as unknown;
+		if (longContext !== null && typeof longContext === "object" && !Array.isArray(longContext)) {
+			row.cost = { ...row.cost, longContext: [longContext as LongContextTokenCost] };
+		}
 		// Rows baked before the compat engine (and stale cache snapshots) lack
 		// `identity`; classify lazily so consumers can rely on the field.
 		row.identity ??= classifyModel(provider, id, { lenient: true });
+		// Snapshot rows can carry an upstream "no price" sentinel (OpenRouter's
+		// `-1` for dynamic routers); it is an unknown rate, never a free one.
+		row.cost = normalizeUnpricedCost(row.cost);
 		providerModels.set(id, row);
 	}
+	inheritSnapshotThinking(providerModels);
 	modelRegistry.set(provider, providerModels);
 	return providerModels;
 }
@@ -88,6 +140,14 @@ export function getBundledProviders(): readonly GeneratedProvider[] {
 export function getBundledModels(provider: GeneratedProvider): Model<Api>[] {
 	const models = getProviderModels(provider);
 	return models ? (Array.from(models.values()) as Model<Api>[]) : [];
+}
+/**
+ * First prompt size a long-context tier prices: its threshold when inclusive,
+ * otherwise the next whole token. Tiers are ordered by this, so an inclusive and
+ * an exclusive tier on the same raw threshold have distinct, ordered starts.
+ */
+function longContextTierStart(tier: LongContextTokenCost): number {
+	return tier.inputThresholdInclusive === true ? Math.ceil(tier.inputThreshold) : Math.floor(tier.inputThreshold) + 1;
 }
 
 const bundledSlices = new Map<string, readonly Model<Api>[]>();
@@ -179,78 +239,211 @@ export function getFactoryDroidCreditRate(
  * when the row was built while bundles, caches, and long sessions outlive it.
  * Applies no long-context tier or peak/off-peak multiplier.
  */
-export function getEffectiveTokenCost(cost: ModelCost, timestamp?: number): TokenCost {
+export function getEffectiveTokenCost(cost: ModelCost, timestamp?: number): ModelCost {
 	// Only dated rate cards depend on the time: rows without any skip reading the clock.
-	return resolveTokenCost(cost, 0, cost.timeBased?.effectiveRates?.length ? (timestamp ?? Date.now()) : timestamp);
+	if (!cost.timeBased?.effectiveRates?.length) return cost;
+	return dueEffectiveRate(cost.timeBased, timestamp ?? Date.now()) ?? cost;
 }
 
-function resolveTokenCost(cost: ModelCost, promptInputTokens: number, timestamp: number | undefined): TokenCost {
+/**
+ * Select the effective rate card and prompt-size tier, before recurring tariff
+ * multipliers. The tier is that card's tier with the latest start the prompt
+ * reaches (dated cards carry their own tiers), and prices the whole request.
+ * Equal starts keep the first tier listed. Unquoted legs always price at 0.
+ */
+export function resolveTokenCost(cost: ModelCost, promptInputTokens: number, timestamp: number | undefined): TokenCost {
 	const rates: ModelCost | EffectiveTokenCost =
 		(timestamp === undefined ? undefined : dueEffectiveRate(cost.timeBased, timestamp)) ?? cost;
-	const longContext = rates.longContext;
-	if (!longContext) return rates;
-	const reachesThreshold =
-		promptInputTokens > longContext.inputThreshold ||
-		(longContext.inputThresholdInclusive === true && promptInputTokens === longContext.inputThreshold);
-	return reachesThreshold ? longContext : rates;
+	let tier: LongContextTokenCost | undefined;
+	let tierStart = -Infinity;
+	for (const candidate of rates.longContext ?? []) {
+		const start = longContextTierStart(candidate);
+		if (promptInputTokens >= start && start > tierStart) {
+			tier = candidate;
+			tierStart = start;
+		}
+	}
+	const selected: TokenCost & { unknownLegs?: readonly TokenCostLeg[] } = tier ?? rates;
+	const unknownLegs = selected.unknownLegs;
+	if (!unknownLegs?.length) return selected;
+	const priced: TokenCost = {
+		input: selected.input,
+		output: selected.output,
+		cacheRead: selected.cacheRead,
+		cacheWrite: selected.cacheWrite,
+	};
+	for (const leg of unknownLegs) priced[leg] = 0;
+	return priced;
 }
 
-function isPeakPricingPeriod(schedule: TimeBasedCost, timestamp: number): boolean {
-	// Unix epoch was Thursday. Arithmetic keeps this UTC-only without allocating a Date.
-	const day = Math.floor(timestamp / 86_400_000);
+const DAY_MS = 86_400_000;
+const MINUTE_MS = 60_000;
+
+/** One formatter per IANA zone, reused across requests; `null` marks a zone this runtime does not know. */
+const zoneFormatters = new Map<string, Intl.DateTimeFormat | null>();
+
+/** The schedule's zone formatter; `undefined` for UTC (the allocation-free fast path). */
+function scheduleZone(schedule: TimeBasedCost): Intl.DateTimeFormat | null | undefined {
+	const timezone = schedule.timezone;
+	if (!timezone || timezone === "UTC") return undefined;
+	let formatter = zoneFormatters.get(timezone);
+	if (formatter === undefined) {
+		try {
+			formatter = new Intl.DateTimeFormat("en-US", {
+				timeZone: timezone,
+				hourCycle: "h23",
+				year: "numeric",
+				month: "numeric",
+				day: "numeric",
+				hour: "numeric",
+				minute: "numeric",
+			});
+		} catch {
+			formatter = null;
+		}
+		zoneFormatters.set(timezone, formatter);
+	}
+	return formatter;
+}
+
+/** Offset of the zone's wall clock from UTC at `timestamp`, in ms (DST-aware). */
+function zoneOffsetMs(formatter: Intl.DateTimeFormat, timestamp: number): number {
+	let year = 0;
+	let month = 1;
+	let day = 1;
+	let hour = 0;
+	let minute = 0;
+	for (const part of formatter.formatToParts(timestamp)) {
+		if (part.type === "year") year = Number(part.value);
+		else if (part.type === "month") month = Number(part.value);
+		else if (part.type === "day") day = Number(part.value);
+		else if (part.type === "hour") hour = Number(part.value);
+		else if (part.type === "minute") minute = Number(part.value);
+	}
+	const utcMinute = timestamp - (((timestamp % MINUTE_MS) + MINUTE_MS) % MINUTE_MS);
+	return Date.UTC(year, month - 1, day, hour, minute) - utcMinute;
+}
+
+/** Peak test on a wall-clock timestamp (ms since the epoch on that clock). Epoch day 0 was a Thursday. */
+function isPeakWallTime(windows: readonly PeakPricingWindow[], wallMs: number): boolean {
+	const day = Math.floor(wallMs / DAY_MS);
 	const weekday = (((day + 4) % 7) + 7) % 7;
-	const minute = Math.floor((timestamp - day * 86_400_000) / 60_000);
-	for (const window of schedule.peakWindows) {
+	const minute = Math.floor((wallMs - day * DAY_MS) / MINUTE_MS);
+	for (const window of windows) {
 		if (minute >= window.startMinute && minute < window.endMinute && window.weekdays.includes(weekday)) return true;
 	}
 	return false;
 }
 
-function timeBasedMultiplier(schedule: TimeBasedCost | undefined, timestamp: number | undefined): number {
-	if (!schedule || timestamp === undefined) return 1;
-	return isPeakPricingPeriod(schedule, timestamp) ? 1 : schedule.offPeakMultiplier;
+type RecurringTariff = TimeBasedCost & { offPeakMultiplier: number; peakWindows: readonly PeakPricingWindow[] };
+
+/**
+ * Whether the schedule has an off-peak tariff to apply: both a multiplier in
+ * (0, 1] and at least one peak window. Either alone, or an out-of-range
+ * multiplier, bills at peak, as the gateway does.
+ */
+export function hasRecurringTariff(schedule: TimeBasedCost): schedule is RecurringTariff {
+	const multiplier = schedule.offPeakMultiplier;
+	return multiplier !== undefined && multiplier > 0 && multiplier <= 1 && (schedule.peakWindows?.length ?? 0) > 0;
 }
 
 /**
- * Whether a schedule carries a recurring peak/off-peak tariff. A schedule with
- * no peak windows at a 1x off-peak multiplier only carries dated rate cards
- * (`cost-patch`/`cost-fallback` `effective-rates`): its price changes on a
- * date, never by time of day.
+ * Peak windows are wall-clock weekdays/minutes in the schedule's IANA zone
+ * (UTC when unset). A zone this runtime cannot resolve bills at peak, as the
+ * gateway does.
  */
-export function hasRecurringTariff(schedule: TimeBasedCost): boolean {
-	return schedule.peakWindows.length > 0 || schedule.offPeakMultiplier !== 1;
+function isPeakPricingPeriod(schedule: RecurringTariff, timestamp: number): boolean {
+	const zone = scheduleZone(schedule);
+	if (zone === undefined) return isPeakWallTime(schedule.peakWindows, timestamp);
+	if (zone === null) return true;
+	return isPeakWallTime(schedule.peakWindows, timestamp + zoneOffsetMs(zone, timestamp));
 }
 
-/** Return the recurring UTC tariff period, independently of its monetary multiplier. */
+function timeBasedMultiplier(schedule: TimeBasedCost | undefined, timestamp: number | undefined): number {
+	if (!schedule || timestamp === undefined || !hasRecurringTariff(schedule)) return 1;
+	return isPeakPricingPeriod(schedule, timestamp) ? 1 : schedule.offPeakMultiplier;
+}
+
+/** Return the recurring tariff period, independently of its monetary multiplier. */
 export function getTimeBasedPricingPeriod(cost: ModelCost, timestamp?: number): "peak" | "off-peak" | undefined {
 	const schedule = cost.timeBased;
 	if (!schedule || !hasRecurringTariff(schedule)) return undefined;
 	return isPeakPricingPeriod(schedule, timestamp ?? Date.now()) ? "peak" : "off-peak";
 }
 
+/** Spacing of offset probes; zones never change offset twice within it. */
+const OFFSET_PROBE_MS = 6 * 60 * MINUTE_MS;
+
+/**
+ * Split `[from, to)` into spans of constant UTC offset. Offsets change on
+ * minute boundaries, so each change found between two probes is located to
+ * the minute by bisection.
+ */
+function zoneOffsetSegments(zone: Intl.DateTimeFormat, from: number, to: number): { start: number; offset: number }[] {
+	const segments = [{ start: from, offset: zoneOffsetMs(zone, from) }];
+	let probed = from;
+	while (probed < to) {
+		const at = Math.min(probed + OFFSET_PROBE_MS, to);
+		const current = segments[segments.length - 1]!.offset;
+		const offset = zoneOffsetMs(zone, at);
+		if (offset !== current) {
+			let lo = probed - (probed % MINUTE_MS);
+			let hi = at + ((MINUTE_MS - (at % MINUTE_MS)) % MINUTE_MS);
+			while (hi - lo > MINUTE_MS) {
+				const mid = lo + Math.floor((hi - lo) / 2 / MINUTE_MS) * MINUTE_MS;
+				if (zoneOffsetMs(zone, mid) === current) lo = mid;
+				else hi = mid;
+			}
+			segments.push({ start: hi, offset });
+		}
+		probed = at;
+	}
+	return segments;
+}
+
 /** Return the next actual peak/off-peak change strictly after the Unix-ms timestamp. */
 export function getNextTimeBasedPricingTransition(cost: ModelCost, timestamp?: number): number | undefined {
 	const schedule = cost.timeBased;
-	if (!schedule) return undefined;
+	if (!schedule || !hasRecurringTariff(schedule)) return undefined;
+	const zone = scheduleZone(schedule);
+	// An unresolvable zone always bills at peak: nothing ever changes.
+	if (zone === null) return undefined;
 	const now = timestamp ?? Date.now();
-	const firstDay = Math.floor(now / 86_400_000);
-	const horizon = now + 7 * 86_400_000;
 	let next = Infinity;
-	// All changes occur at window edges; one UTC week covers the entire recurrence.
-	for (let offset = 0; offset <= 7; offset++) {
-		const day = firstDay + offset;
-		const weekday = (((day + 4) % 7) + 7) % 7;
-		for (const window of schedule.peakWindows) {
-			if (!window.weekdays.includes(weekday)) continue;
-			for (let edge = 0; edge < 2; edge++) {
-				const minute = edge === 0 ? window.startMinute : window.endMinute;
-				const candidate = day * 86_400_000 + minute * 60_000;
-				if (candidate <= now || candidate > horizon || candidate >= next) continue;
-				// Overlapping/touching windows can hide an edge, including at midnight.
-				if (isPeakPricingPeriod(schedule, candidate - 1) !== isPeakPricingPeriod(schedule, candidate)) {
-					next = candidate;
+	const consider = (candidate: number, horizon: number) => {
+		if (candidate <= now || candidate > horizon || candidate >= next) return;
+		// Overlapping/touching windows can hide an edge, including at midnight.
+		if (isPeakPricingPeriod(schedule, candidate - 1) !== isPeakPricingPeriod(schedule, candidate)) next = candidate;
+	};
+	/** Consider every window edge whose wall-clock time falls in `[wallFrom, wallTo)`, shifted back to UTC by `offset`. */
+	const considerEdges = (wallFrom: number, wallTo: number, offset: number, horizon: number) => {
+		for (let day = Math.floor(wallFrom / DAY_MS); day * DAY_MS < wallTo; day++) {
+			const weekday = (((day + 4) % 7) + 7) % 7;
+			for (const window of schedule.peakWindows) {
+				if (!window.weekdays.includes(weekday)) continue;
+				for (const minute of [window.startMinute, window.endMinute]) {
+					const wall = day * DAY_MS + minute * MINUTE_MS;
+					if (wall >= wallFrom && wall < wallTo) consider(wall - offset, horizon);
 				}
 			}
+		}
+	};
+	if (!zone) {
+		// All changes occur at window edges; one UTC week covers the recurrence.
+		const horizon = now + 7 * DAY_MS;
+		considerEdges(Math.floor(now / DAY_MS) * DAY_MS, horizon + 1, 0, horizon);
+	} else {
+		// Wall time is UTC plus a piecewise-constant offset, so the period can
+		// change only at a window edge inside a constant-offset span, or where the
+		// offset itself changes (a skipped or repeated hour). One wall-clock week
+		// plus any offset shift fits in eight days.
+		const horizon = now + 8 * DAY_MS;
+		const segments = zoneOffsetSegments(zone, now, horizon);
+		for (let index = 0; index < segments.length; index++) {
+			const { start, offset } = segments[index]!;
+			const end = segments[index + 1]?.start ?? horizon + 1;
+			if (index > 0) consider(start, horizon);
+			considerEdges(start + offset, end + offset, offset, horizon);
 		}
 	}
 	return next === Infinity ? undefined : next;

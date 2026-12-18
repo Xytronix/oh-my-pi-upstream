@@ -77,7 +77,7 @@ async function buildService(
 	const sha256 = Bun.SHA256.hash(bytes, "hex");
 	const name = ABKIT_BUILD.fileName(host, LATEST);
 	const signed = signedManifestRoutes(
-		buildServiceUrl(),
+		buildServiceUrl(ABKIT_BUILD),
 		{
 			product: "abkit",
 			version: LATEST,

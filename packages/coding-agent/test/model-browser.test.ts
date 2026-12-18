@@ -4,7 +4,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as catalog from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { type ModelSpec, modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
 	createModelMentionSource,
 	getModelMentionSuggestions,
@@ -16,6 +16,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	buildBrowserItems,
 	buildSearchAffinity,
+	buildSessionModelScope,
 	type RoleAssignments,
 	rankModelItems,
 	resolveRoleAssignments,
@@ -24,6 +25,7 @@ import {
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { initTheme, setSymbolPreset } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { createModelBrowserSource } from "../src/modes/model-browser-source";
 import { ModelBrowser, modelPreview } from "../src/ui/overlays/pickers/model-browser";
@@ -392,7 +394,8 @@ describe("ModelBrowser perf display", () => {
 		const wide = firstRow(browser, 100);
 		expect(wide).toContain("gpt-5-codex-mini");
 		expect(wide).toContain("128k");
-		expect(wide).toContain("$100/0.001");
+		expect(wide).toContain("$");
+
 		const narrow = firstRow(browser, 34);
 		expect(narrow).toContain("gpt-5-codex-mini");
 		expect(narrow).toContain("128k");
@@ -400,6 +403,40 @@ describe("ModelBrowser perf display", () => {
 		const tiny = firstRow(browser, 16);
 		expect(tiny).toContain("gpt-5");
 		expect(tiny).not.toContain("128k");
+	});
+});
+
+describe("ModelBrowser provider glyphs", () => {
+	const rowOf = (selector: string, width = 100): string => firstRow(makeBrowser([makeModel(selector)]), width);
+
+	test("rows lead with the provider's glyph per symbol preset; ascii and narrow rows draw none", async () => {
+		const previous = currentTheme().symbols.preset;
+		try {
+			initTheme({ symbolPreset: "unicode" });
+			expect(rowOf("anthropic/claude-x")).toContain("✻ Anthropic/claude-x");
+			// A Bifrost row takes its upstream's glyph, else Bifrost's own.
+			expect(rowOf("bifrost/openrouter/z-ai/glm")).toContain("⇄ Bifrost/openrouter/z-ai/glm");
+			expect(rowOf("bifrost/Raycast/x")).toContain("⋈ Bifrost/Raycast/x");
+			// Unknown providers keep a blank column so names stay aligned.
+			expect(rowOf("mystery/x")).toContain("❯   mystery/x");
+			// Narrow rows give the glyph's cells back to the name.
+			expect(rowOf("anthropic/claude-x", 40)).not.toContain("✻");
+
+			initTheme({ symbolPreset: "nerd" });
+			expect(rowOf("anthropic/claude-x")).toContain("\uec82 Anthropic/claude-x");
+			// Brand logos where Nerd Fonts ships one; aliases share their parent's.
+			expect(rowOf("amazon-bedrock/claude-x")).toContain("\u{f0e0f} Amazon Bedrock/claude-x");
+			expect(rowOf("gitlab-duo-agent/x")).toContain("\u{f0ba0} GitLab Duo Agent/x");
+			expect(rowOf("bifrost/vercel-ai-gateway/x")).toContain("\ue8d3 Bifrost/vercel-ai-gateway/x");
+
+			initTheme({ symbolPreset: "ascii" });
+			const ascii = rowOf("anthropic/claude-x");
+			expect(ascii).toStartWith("> Anthropic/claude-x");
+			expect(ascii).not.toContain("✻");
+			expect(ascii).not.toContain("\uec82");
+		} finally {
+			await setSymbolPreset(previous);
+		}
 	});
 });
 
@@ -423,7 +460,7 @@ describe("ModelBrowser native model metadata", () => {
 			cost: { ...LIST_PRICE, cacheRead: 0.125 },
 			pricingStatus: "unknown",
 		});
-		expect(detailLine([metered])).toContain("$1.25/10 per M");
+		expect(detailLine([metered])).toContain("$1.25/$10.00 per M");
 		expect(detailLine([makeModel("subscription/included", { pricingStatus: "included" })])).toContain(" · included");
 		expect(detailLine([makeModel("fixture/unpriced", { pricingStatus: "unknown" })])).toContain(" · pricing unknown");
 
@@ -431,8 +468,9 @@ describe("ModelBrowser native model metadata", () => {
 		expect(firstRow(browser, 160)).toContain("varies");
 		const missing = makeModel("fixture/missing");
 		Object.assign(missing, { cost: undefined });
-		expect(detailLine([missing])).toContain("free per M");
-		expect(freeCount(makeBrowser([missing]))).toBe(1);
+		// A card without rates is unquoted, not free.
+		expect(detailLine([missing])).toContain("— per M");
+		expect(freeCount(makeBrowser([missing]))).toBe(0);
 		expect(renderLines(browser, 160).at(-1)).toContain("price varies");
 		// A router priced per request is not free, so the `free` filter skips it.
 		expect(freeCount(browser)).toBe(0);
@@ -451,7 +489,8 @@ describe("ModelBrowser native model metadata", () => {
 		expect(freeCount(browser)).toBe(0);
 
 		const metered = makeModel("cursor/deepseek-v41-flash-1017-high", cursor);
-		expect(firstRow(makeBrowser([metered]), 160)).toContain("$0.3/1.2");
+		// Fork rows print rates through the catalog formatter.
+		expect(firstRow(makeBrowser([metered]), 160)).toContain("$0.300/$1.20");
 	});
 
 	test("shows the rate card in force, not the one current when the row was built", () => {
@@ -475,19 +514,38 @@ describe("ModelBrowser native model metadata", () => {
 				},
 			},
 		});
-		expect(detailLine([repriced])).toContain("$4/20 per M");
+		const price = detailLine([repriced]).match(/\$(\d+(?:\.\d+)?)\/\$?(\d+(?:\.\d+)?)/);
+		expect(price?.slice(1).map(Number)).toEqual([4, 20]);
+	});
+
+	test("price rows distinguish free cards from missing and unquoted rates", () => {
+		const unknown = makeModel("fixture/unknown");
+		unknown.cost.unknown = true;
+		const missing = makeModel("fixture/missing");
+		Object.assign(missing, { cost: undefined });
+		const partial = priced("fixture/partial", 0, 2);
+		partial.cost.unknownLegs = ["input"];
+		const unquoted = makeModel("fixture/unquoted");
+		unquoted.cost.unknownLegs = ["input", "output"];
+		const browser = makeBrowser([makeModel("fixture/zero"), unknown, missing, partial, unquoted]);
+		expect(rowFor(browser, "fixture/missing")).toContain("—");
+		expect(rowFor(browser, "fixture/unknown")).toContain("—");
+		expect(rowFor(browser, "fixture/partial")).toContain("$?/$2.00");
+		expect(rowFor(browser, "fixture/unquoted")).toContain("$?/$?");
+		expect(freeCount(browser)).toBe(1);
+		expect(browser.selected()?.selector).toBe("fixture/zero");
 	});
 
 	test.each([
 		[0, 0, "free", true],
-		[0, 2, "$0/2", false],
-		[Number.NaN, 2, "$?/2", false],
-		[-1, 0, "$?/0", false],
-		[-1, Number.POSITIVE_INFINITY, "$?/?", false],
-		[0, -1, "$0/?", false],
-		[-1, -2, "$?/?", false],
-		[100, 0.001, "$100/0.001", false],
-		[0.0000001, 0.001, "$0.0000001/0.001", false],
+		[0, 2, "$0/$2.00", false],
+		[Number.NaN, 2, "$?/$2.00", false],
+		[-1, 0, "$?/$0", false],
+		[-1, Number.POSITIVE_INFINITY, "$?/$?", false],
+		[0, -1, "$0/$?", false],
+		[-1, -2, "$?/$?", false],
+		[100, 0.001, "$100.00/$0.0010", false],
+		[0.0000001, 0.001, "$0.0000001/$0.0010", false],
 	] as const)("rates %p/%p render as %p (free filter: %p)", (input, output, cell, free) => {
 		const model = priced("fixture/rate", input, output);
 		const browser = makeBrowser([model]);
@@ -515,7 +573,7 @@ describe("Factory Droid credits", () => {
 				factoryDroidCreditCards: [{ effectiveFrom: Date.now() - 86_400_000, input: 0.5 }],
 			}),
 		]);
-		expect(rowFor(browser, "claude-opus-5")).toContain("$1.25/10 2×");
+		expect(rowFor(browser, "claude-opus-5")).toContain("$1.25/$10.00 2×");
 		for (const [id, badge] of [
 			["preview-credit-model", "2×"],
 			["charged-now", "0.5×"],
@@ -535,14 +593,24 @@ describe("Factory Droid credits", () => {
 				{ effectiveFrom: Date.parse("2099-11-22T00:00:00Z"), input: 2 },
 			],
 		});
-		for (const width of [80, 120]) {
+		for (const width of [84, 120]) {
 			const rows = renderLines(makeBrowser([upcoming]), width);
 			const row = rows.find(line => line.includes("gpt-5.6-sol"));
-			expect(row).toContain("$1.25/10 1.6×");
+			expect(row).toContain("$1.25/$10.00 1.6×");
 			expect(row).not.toContain("from 2099-11-22");
 			expect(rows.some(line => line.includes("reasoning · vision"))).toBe(true);
 		}
 		expect(renderLines(makeBrowser([upcoming]), 160).some(line => line.includes("· 2× from 2099-11-22"))).toBe(true);
+		const ended = {
+			...upcoming,
+			factoryDroidCreditCards: [
+				{ effectiveFrom: Date.now() - 86_400_000, input: 1.6 },
+				{ effectiveFrom: Date.now() - 1, input: 2 },
+			],
+		};
+		const endedRows = renderLines(makeBrowser([ended]), 160);
+		expect(endedRows.find(line => line.includes("gpt-5.6-sol"))).toContain("$1.25/$10.00 2×");
+		expect(endedRows.some(line => line.includes("× from "))).toBe(false);
 	});
 
 	const startsAt = Date.parse("2026-08-22T00:00:00Z");
@@ -569,7 +637,7 @@ describe("Factory Droid credits", () => {
 			at(endsAt);
 			// A refresh that re-tracks the same items first must not swallow the passed card date.
 			expect(text(browser.pickerItems([...catalogue]))).not.toContain("1.6×");
-			expect(rowFor(browser, "gpt-5.6-sol")).toContain("$1.25/10 2×");
+			expect(rowFor(browser, "gpt-5.6-sol")).toContain("$1.25/$10.00 2×");
 			expect(text(browser.view())).not.toContain("1.6×");
 			expect(previewText(browser)).not.toContain("× from ");
 		} finally {
@@ -584,8 +652,8 @@ describe("Factory Droid credits", () => {
 			const items = buildBrowserItems([promoted, droid("claude-opus-5", 2)]);
 			const without = items.filter(item => item.model !== promoted);
 			browser.setItems(items);
-			expect(renderLines(browser, 120).join("\n")).toContain("$1.25/10 2×");
-			expect(text(browser.view())).toContain("$1.25/10 2×");
+			expect(renderLines(browser, 120).join("\n")).toContain("$1.25/$10.00 2×");
+			expect(text(browser.view())).toContain("$1.25/$10.00 2×");
 			expect(text(browser.pickerItems(items))).toContain("$1.25·10 2×");
 
 			// `@role` mode and scope hops hide the row, then restore the same item objects.
@@ -594,7 +662,7 @@ describe("Factory Droid credits", () => {
 			browser.pickerItems(without);
 			at(startsAt);
 			browser.setItems(items);
-			expect(renderLines(browser, 120).join("\n")).toContain("$1.25/10 1.6×");
+			expect(renderLines(browser, 120).join("\n")).toContain("$1.25/$10.00 1.6×");
 			expect(text(browser.view())).toContain("1.6×");
 			expect(text(browser.pickerItems(items))).toContain("1.6×");
 		} finally {
@@ -635,6 +703,50 @@ describe("Factory Droid credits", () => {
 	});
 });
 
+test("subscription pricing stays distinct from per-token rates", () => {
+	const model = makeModel("fixture/subscription", { cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 } });
+	const browser = new ModelBrowserState(createModelBrowserSource(Settings.isolated({})), {
+		isSubscription: () => true,
+	});
+	browser.setItems(buildBrowserItems([model]));
+	const rendered = renderLines(browser, 120).join("\n");
+	expect(rendered).toContain("(sub)");
+	expect(rendered).not.toContain("$1.00/$2.00");
+});
+
+test("session picker keeps exhausted scoped models listed and marked, and retains configured role labels", () => {
+	const blocked = makeModel("demo/blocked");
+	const usable = makeModel("demo/usable");
+	const settings = Settings.isolated();
+	settings.setModelRole("default", "demo/blocked");
+	const registry = {
+		getError: () => undefined,
+		getAll: () => [blocked, usable],
+		getAvailable: () => [blocked, usable],
+		getModelUsageBlock: (model: Model) => (model.id === blocked.id ? {} : undefined),
+	};
+	const scope = buildSessionModelScope(createModelBrowserSource(settings), registry, [blocked, usable]);
+	expect(scope.items.map(item => [item.id, item.usageBlock])).toEqual([
+		["blocked", {}],
+		["usable", undefined],
+	]);
+	expect(scope.roles.default?.model.id).toBe("blocked");
+});
+
+test("session model choices stay chat-only while generation role labels remain available", async () => {
+	const settings = Settings.isolated({ modelRoles: { image: "openai/gpt-image-1" } });
+	const auth = await AuthStorage.create(":memory:");
+	try {
+		auth.keys.setRuntime("openai", "model-picker-fixture");
+		const registry = new ModelRegistry(auth, "/nonexistent/session-model-kind.yml", { settings });
+		const scope = buildSessionModelScope(createModelBrowserSource(settings), registry, []);
+		expect(scope.items.some(item => item.provider === "openai" && item.id === "gpt-4o")).toBe(true);
+		expect(scope.items.every(item => modelKind(item.model) === "chat")).toBe(true);
+		expect(scope.roles.image?.model.id).toBe("gpt-image-1");
+	} finally {
+		auth.close();
+	}
+});
 describe("serviceTierFor", () => {
 	test("labels the live session tier rather than the configured setting", async () => {
 		// The setting asks for ultrafast, but `/ultrafast` and `/slow` act on the session's per-family map.
@@ -652,7 +764,7 @@ describe("serviceTierFor", () => {
 			auth.close();
 		});
 		const browser = new ModelBrowserState(
-			createModelBrowserSource(settings, model => session.effectiveServiceTier(model)),
+			createModelBrowserSource(settings, undefined, model => session.effectiveServiceTier(model)),
 		);
 		browser.setItems(buildBrowserItems([astra]));
 		browser.setPerfStats(

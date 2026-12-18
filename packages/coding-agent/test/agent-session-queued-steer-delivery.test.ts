@@ -7,21 +7,25 @@
  */
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { MockHandler, MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { tryRunRpcSkillCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { cfgMagicKeyword, cfgMagicKeywordsEnabled } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { type CustomMessage, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { convertToLlm, type CustomMessage, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { formatSessionHistoryMarkdown } from "@oh-my-pi/pi-coding-agent/session/session-history-format";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import manualContinuePrompt from "../src/prompts/system/manual-continue.md" with { type: "text" };
 import { useSessionHarness } from "./helpers/agent-session-9";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { createTaskModelFixture } from "./helpers/model-fixtures";
 
 const COLLAB_PROMPT_TYPE = "collab-prompt";
 const IMAGE_SOURCE_PATH = "/tmp/private-project/screenshot.png";
@@ -263,6 +267,71 @@ describe("AgentSession queued steer delivery", () => {
 		expect(entry).toMatchObject({ message: { attribution: "agent", steering: true } });
 	});
 
+	it("delivers parent IRC at the yield boundary as steering and preserves its snapshot in history", async () => {
+		const { session, sessionManager, mock } = createSession(["host answer", "ack parent"]);
+		const registry = AgentRegistry.global();
+		const ref = registry.register({
+			id: "YieldBoundaryChild",
+			displayName: "scout",
+			kind: "sub",
+			parentId: "Main",
+			session,
+		});
+		const fromPeer = { name: "Coordinator", title: "Original assignment", route: "supervisor" } as const;
+		try {
+			await runWithYield(session, async () => {
+				const outcome = await session.deliverIrcMessage({
+					id: "parent-yield-message",
+					from: "Main",
+					to: ref.id,
+					fromPeer,
+					body: "Review the queue boundary.",
+					ts: 1234,
+				});
+				expect(outcome).toBe("injected");
+				expect(session.agent.peekSteeringQueue()).toMatchObject([
+					{
+						role: "user",
+						attribution: "agent",
+						steering: true,
+						agentCommunication: { kind: "irc", from: "Main", fromPeer, body: "Review the queue boundary." },
+					},
+				]);
+				expect(session.agent.peekFollowUpQueue()).toEqual([]);
+			});
+			expect(mock.calls).toHaveLength(2);
+			expect(session.agent.hasQueuedMessages()).toBe(false);
+			const persisted = sessionManager
+				.getEntries()
+				.find(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "user" &&
+						entry.message.agentCommunication?.from === "Main",
+				);
+			if (persisted?.type !== "message" || persisted.message.role !== "user") {
+				throw new Error("Expected persisted parent IRC steering");
+			}
+			expect(persisted.message).toMatchObject({
+				steering: true,
+				attribution: "agent",
+				agentCommunication: { fromPeer },
+			});
+			const history = formatSessionHistoryMarkdown([JSON.parse(JSON.stringify(persisted.message))]);
+			for (const value of [
+				"Main",
+				"Coordinator",
+				"Original assignment",
+				"supervisor",
+				"Review the queue boundary.",
+			]) {
+				expect(history).toContain(value);
+			}
+		} finally {
+			registry.unregister(ref.id, ref);
+		}
+	});
+
 	it("attributes text messages to the user by default and to the agent when explicit", async () => {
 		const { session } = createSession(["ack user"]);
 		await session.sendUserMessage("typed normally");
@@ -307,6 +376,95 @@ describe("AgentSession queued steer delivery", () => {
 		expect(mock.calls[1].context.messages.filter(m => m.role === "user").map(m => m.content)).toEqual(
 			texts("replacement"),
 		);
+	});
+
+	it.each([false, true])("settles a real streaming interrupt with queued steer=%s", async queued => {
+		const requests: Array<{
+			messages: Array<{ role: string; content: string | Array<{ type: string; text?: string }> }>;
+		}> = [];
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				requests.push((await request.json()) as (typeof requests)[number]);
+				const start =
+					'data: {"id":"interrupt","object":"chat.completion.chunk","created":0,"choices":[{"index":0,"delta":{"role":"assistant","content":"Streaming response"}}]}\n\n';
+				if (requests.length === 1) {
+					return new Response(
+						new ReadableStream<Uint8Array>({
+							start(controller) {
+								controller.enqueue(new TextEncoder().encode(start));
+							},
+						}),
+						{ headers: { "Content-Type": "text/event-stream" } },
+					);
+				}
+				return new Response(
+					start +
+						'data: {"id":"interrupt","object":"chat.completion.chunk","created":0,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+						"data: [DONE]\n\n",
+					{ headers: { "Content-Type": "text/event-stream" } },
+				);
+			},
+		});
+		const settings = Settings.isolated({ "compaction.enabled": false });
+		const fixture = createTaskModelFixture(settings, { baseUrl: `${server.url}v1` });
+		const agent = new Agent({
+			getApiKey: () => "test-only-key",
+			initialState: { model: fixture.models.primary, systemPrompt: ["Test"], tools: [] },
+			convertToLlm,
+		});
+		const target = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry: fixture.modelRegistry,
+		});
+		try {
+			const settles: string[] = [];
+			const streaming = Promise.withResolvers<void>();
+			const settled = Promise.withResolvers<void>();
+			target.subscribe(event => {
+				if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+					streaming.resolve();
+				}
+				if (event.type !== "agent_end" && event.type !== "agent_pause") return;
+				settles.push(event.type);
+				if (event.type === "agent_end") settled.resolve();
+			});
+			const run = target.prompt("hello");
+			await withTimeout(streaming.promise, 2_000, "first turn never streamed");
+			if (queued) await target.steer("change course");
+			await target.abort({ reason: USER_INTERRUPT_LABEL });
+			await withTimeout(settled.promise, 2_000, "interrupt never settled");
+			await target.waitForIdle();
+			await run;
+			// The interrupted loop only pauses the run while the queued steer resumes it.
+			expect(settles).toEqual(queued ? ["agent_pause", "agent_end"] : ["agent_end"]);
+			expect(target.isStreaming).toBe(false);
+			expect(requests).toHaveLength(queued ? 2 : 1);
+			if (queued) {
+				const delivered = requests[1].messages
+					.filter(message => message.role === "user")
+					.map(message =>
+						typeof message.content === "string"
+							? message.content
+							: message.content
+									.filter(part => part.type === "text")
+									.map(part => part.text ?? "")
+									.join(""),
+					);
+				expect(delivered.join("\n")).toContain("change course");
+			}
+			expect(target.messages.some(message => message.role === "assistant" && message.stopReason === "aborted")).toBe(
+				true,
+			);
+			expect(target.getQueuedMessages().steering).toEqual([]);
+		} finally {
+			await target.dispose();
+			server.stop(true);
+			fixture.close();
+		}
 	});
 
 	// Interrupt-and-send (empty Enter with a queued steer): the abort's own drain

@@ -1,6 +1,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { getEnvApiKey } from "../env-api-key";
+import { isOAuthOnlyProvider } from "../registry";
 import type { AuthCredential, OAuthCredential, SessionRestrictionLease, SessionsApi } from "./types";
 import type { AuthCredentialStore } from "./store";
 import type { CredentialPool } from "./pool";
@@ -359,11 +360,13 @@ export class SessionAffinity implements SessionsApi {
 			(c): c is OAuthCredential => c.type === "oauth" && this.allows(provider, sessionId, c),
 		);
 		if (oauthCredentials.length === 0) return undefined;
+		const oauthOnly = isOAuthOnlyProvider(provider);
 
 		// Runtime / config overrides bypass OAuth account_uuid attribution — the
 		// caller is authenticating with an explicit key, not the broker's OAuth.
 		// A restricted session skips a runtime key, and a config key fails it
-		// closed (see `KeyCascade.get`).
+		// closed (see `KeyCascade.get`); OAuth-only providers ignore overrides
+		// outside restricted sessions.
 		const restricted = this.isRestricted(provider, sessionId);
 		if (this.#overrides.suppressesOAuth(provider, restricted)) return undefined;
 
@@ -378,7 +381,7 @@ export class SessionAffinity implements SessionsApi {
 		// would misattribute traffic. Only apply this guard when sessionPref is absent; a
 		// recorded OAuth sticky (sessionPref.type === "oauth") must NOT be blocked even if an
 		// env key also happens to exist.
-		if (!restricted && !sessionPref && getEnvApiKey(provider)) return undefined;
+		if (!oauthOnly && !restricted && !sessionPref && getEnvApiKey(provider)) return undefined;
 		// Resolve the sticky index against the full credential list — the index is
 		// recorded against the unfiltered provider array (by record /
 		// CredentialSelector.tryOAuth), not the OAuth-only subset, so dereferencing it into the
@@ -452,9 +455,12 @@ export class SessionAffinity implements SessionsApi {
 	 * re-runs native pool ranking. This never blocks or penalizes the released
 	 * account; usage-aware routing uses it when another sibling has more
 	 * headroom, before considering a model/provider fallback.
+	 * `automaticOnly` preserves an explicit user pin, checking the live
+	 * affinity here rather than a potentially stale caller-side snapshot.
 	 */
-	release(provider: string, sessionId: string): boolean {
-		if (!this.get(provider, sessionId)) return false;
+	release(provider: string, sessionId: string, options?: { automaticOnly?: boolean }): boolean {
+		const credential = this.get(provider, sessionId);
+		if (!credential || (options?.automaticOnly === true && credential.explicit === true)) return false;
 		this.clear(provider, sessionId);
 		return true;
 	}

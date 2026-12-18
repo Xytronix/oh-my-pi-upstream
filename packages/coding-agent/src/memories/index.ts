@@ -18,9 +18,13 @@ import {
 	getMemoriesDir,
 	isEnoent,
 	logger,
+	isGzipContent,
 	parseJsonlLenient,
 	peekFile,
+	peekFileInflated,
 	prompt,
+	readFileInflated,
+	readTextInflated,
 } from "@oh-my-pi/pi-utils";
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -770,14 +774,14 @@ export async function collectThreads(session: AgentSession, currentThreadId?: st
 			const HEAD_CAP = 64 * 1024;
 			let isLarge = stat.size > HEAD_CAP;
 			let fileText = isLarge
-				? await peekFile(fullPath, HEAD_CAP, bytes => new TextDecoder().decode(bytes))
-				: await Bun.file(fullPath).text();
+				? await peekFileInflated(fullPath, HEAD_CAP, bytes => new TextDecoder().decode(bytes))
+				: await readTextInflated(fullPath);
 			let lines = fileText.split(/\r?\n/);
 			let sawTitleSlot = false;
 			for (let i = 0; i < lines.length; i++) {
 				// If the slice was cut before this line terminated, fall back to full read
 				if (isLarge && i === lines.length - 1) {
-					fileText = await Bun.file(fullPath).text();
+					fileText = await readTextInflated(fullPath);
 					lines = fileText.split(/\r?\n/);
 					isLarge = false;
 				}
@@ -865,7 +869,7 @@ const MEMORY_CACHE_RETENTION: CacheRetention = "none";
 const STAGE1_ROLLOUT_WINDOW_BYTES = 1024 * 1024;
 
 /** Persistable messages from the start of the rollout, in file order, read window by window. */
-async function* persistableMessagesFromFront(file: Bun.BunFile, size: number): AsyncGenerator<AgentMessage> {
+async function* persistableMessagesFromFront(file: Blob, size: number): AsyncGenerator<AgentMessage> {
 	const decoder = new TextDecoder();
 	let carry: Uint8Array | undefined;
 	let offset = 0;
@@ -881,7 +885,7 @@ async function* persistableMessagesFromFront(file: Bun.BunFile, size: number): A
 }
 
 /** Persistable messages from the end of the rollout, in reverse file order, read window by window. */
-async function* persistableMessagesFromBack(file: Bun.BunFile, size: number): AsyncGenerator<AgentMessage> {
+async function* persistableMessagesFromBack(file: Blob, size: number): AsyncGenerator<AgentMessage> {
 	const decoder = new TextDecoder();
 	let carry: Uint8Array | undefined;
 	let end = size;
@@ -911,10 +915,16 @@ async function* persistableMessagesFromBack(file: Bun.BunFile, size: number): As
  * JSONL record (a record spanning windows is carried until its newline), not by rollout size.
  */
 export async function buildStage1RolloutItems(rolloutPath: string, tokenLimit: number): Promise<string> {
-	const file = Bun.file(rolloutPath);
+	const onDisk = Bun.file(rolloutPath);
 	// stat() throws for a missing rollout, matching the previous Bun.file().text() failure.
-	const { size } = await file.stat();
+	const stat = await onDisk.stat();
 	if (tokenLimit <= 0) return "";
+	// A cold rollout gc compressed is windowed over its inflated content.
+	const file =
+		stat.size >= 2 && (await peekFile(rolloutPath, 2, isGzipContent))
+			? new Blob([await readFileInflated(rolloutPath)])
+			: onDisk;
+	const size = file.size;
 	const maxChars = tokenLimit * 4;
 	const headChars = Math.floor(maxChars * 0.6);
 	const tailChars = maxChars - headChars;

@@ -11,12 +11,18 @@
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { pricingPeerFor } from "@oh-my-pi/pi-catalog/compat/behavior";
-import { getBundledModel, type GeneratedProvider } from "@oh-my-pi/pi-catalog/models";
-import { getSessionsDir, isEnoent } from "@oh-my-pi/pi-utils";
-import { initDb, isScheduledCatalogModel } from "./db";
-import { extractFolderFromPath, parseAllSessionEntries, resolveUsageTotal } from "./parser";
+import { getSessionsDir, inflateGzipContent, isEnoent, peekFileInflated } from "@oh-my-pi/pi-utils";
+import { initDb } from "./db";
+import {
+	extractFolderFromPath,
+	finiteTokenCount,
+	isToolExecutionError,
+	parseAllSessionEntries,
+	resolveUsageTotal,
+} from "./parser";
+import { resolveRequestPricing } from "./pricing";
 import { getSessionRollups } from "./rollup";
+import { currentRouteFilter } from "./sources/filter";
 import type {
 	SessionEntry,
 	SessionSummary,
@@ -35,7 +41,7 @@ export class TracePathError extends Error {}
  * span assembly changes so browsers don't revalidate stale cached bodies
  * against an unchanged transcript mtime.
  */
-export const TRACE_ETAG_VERSION = 6;
+export const TRACE_ETAG_VERSION = 8;
 
 const MAX_TRACK_DEPTH = 6;
 const LABEL_MAX = 80;
@@ -98,7 +104,7 @@ interface MessageView {
 		cacheWrite?: unknown;
 		totalTokens?: unknown;
 		orchestration?: { input?: unknown; output?: unknown; cacheRead?: unknown };
-		cost?: { total?: unknown };
+		cost?: { input?: unknown; output?: unknown; cacheRead?: unknown; cacheWrite?: unknown; total?: unknown };
 	};
 	model?: string;
 	provider?: string;
@@ -172,10 +178,10 @@ function resolveSessionPath(fileParam: string): string {
 	return resolved;
 }
 
-/** Read a transcript, transparently gunzipping gc-compressed sessions. */
+/** Read a transcript, transparently inflating gc-compressed sessions (`.jsonl.gz` archives and gzip content). */
 async function readTranscript(resolved: string): Promise<Uint8Array> {
 	const bytes = await Bun.file(resolved).bytes();
-	return resolved.endsWith(".gz") ? Bun.gunzipSync(bytes) : bytes;
+	return resolved.endsWith(".gz") ? Bun.gunzipSync(bytes) : inflateGzipContent(bytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -405,34 +411,51 @@ function scanTranscript(
 
 		if (msg.role === "assistant") {
 			requests++;
-			// Mirror the db's unpriced predicate so the trace headline agrees
-			// with Costs/Recent Requests: a zero that is unknown spend, not free.
-			// Counted before the span-timing `continue` below so a fully
-			// dateless entry still surfaces as N/A rather than vanishing.
-			// Derive a missing total from the buckets via the shared ingest
-			// helper, so a legacy entry with tokens but no total still
-			// classifies as unpriced.
 			const totalTokens = resolveUsageTotal(msg.usage);
-			const costObj = msg.usage?.cost;
-			const costTotal =
-				typeof costObj?.total === "number" && Number.isFinite(costObj.total) ? costObj.total : undefined;
-			if (totalTokens > 0 && (costTotal === undefined || costTotal === 0)) {
-				const provider = typeof msg.provider === "string" ? msg.provider : "";
-				const model = typeof msg.model === "string" ? msg.model : "";
-				const peer = provider && model ? pricingPeerFor(provider, model) : undefined;
-				if (peer) {
-					const priced = peer.peers.some(peerProvider => {
-						const ref = getBundledModel(peerProvider as GeneratedProvider, peer.peerId)?.cost;
-						return ref && (ref.input !== 0 || ref.output !== 0 || ref.cacheRead !== 0 || ref.cacheWrite !== 0);
-					});
-					if (!priced) unpricedRequests++;
-				} else if (costObj == null && provider && model) {
-					const hasTimestamp =
-						(typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp) && msg.timestamp > 0) ||
-						envelopeTs !== undefined;
-					if (!hasTimestamp && isScheduledCatalogModel(provider, model)) unpricedRequests++;
-				}
-			}
+			const rawCost = msg.usage?.cost;
+			const pricing = resolveRequestPricing({
+				provider: typeof msg.provider === "string" ? msg.provider : "unknown",
+				model: typeof msg.model === "string" ? msg.model : "unknown",
+				timestamp:
+					typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp) && msg.timestamp > 0
+						? msg.timestamp
+						: (envelopeTs ?? 0),
+				source: "omp",
+				tokensKnown:
+					typeof msg.usage?.input === "number" &&
+					Number.isFinite(msg.usage.input) &&
+					msg.usage.input >= 0 &&
+					typeof msg.usage.output === "number" &&
+					Number.isFinite(msg.usage.output) &&
+					msg.usage.output >= 0,
+				usage: {
+					input: finiteTokenCount(msg.usage?.input),
+					output: finiteTokenCount(msg.usage?.output),
+					cacheRead: finiteTokenCount(msg.usage?.cacheRead),
+					cacheWrite: finiteTokenCount(msg.usage?.cacheWrite),
+					totalTokens,
+					orchestration: msg.usage?.orchestration
+						? {
+								input: finiteTokenCount(msg.usage.orchestration.input),
+								output: finiteTokenCount(msg.usage.orchestration.output),
+								cacheRead: finiteTokenCount(msg.usage.orchestration.cacheRead),
+							}
+						: undefined,
+					cost: rawCost
+						? {
+								input: finiteTokenCount(rawCost.input),
+								output: finiteTokenCount(rawCost.output),
+								cacheRead: finiteTokenCount(rawCost.cacheRead),
+								cacheWrite: finiteTokenCount(rawCost.cacheWrite),
+								total:
+									typeof rawCost.total === "number" && Number.isFinite(rawCost.total)
+										? rawCost.total
+										: undefined,
+							}
+						: undefined,
+				},
+			});
+			if (pricing.unpriced) unpricedRequests++;
 			let start = typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp) ? msg.timestamp : undefined;
 			let end =
 				typeof msg.completedAt === "number" && Number.isFinite(msg.completedAt)
@@ -448,22 +471,22 @@ function scanTranscript(
 			}
 			if (end === undefined) end = envelopeTs ?? start;
 			end = Math.max(start, end);
-			if (typeof msg.model === "string" && firstAssistantModel === null) firstAssistantModel = msg.model;
+			if (firstAssistantModel === null) firstAssistantModel = pricing.model;
 
 			const span: TraceSpan = {
 				id: `${trackId}:${entry.id}`,
 				kind: "model",
 				start,
 				end,
-				label: headText(msg.model ?? "model", LABEL_MAX),
+				label: headText(pricing.model, LABEL_MAX),
 			};
 			const detail = contentHead(msg.content, DETAIL_MAX);
 			if (detail) span.detail = detail;
 			if (entry.id) span.entryId = entry.id;
-			if (typeof msg.model === "string") span.model = msg.model;
+			span.model = pricing.model;
 			if (totalTokens > 0) span.tokens = totalTokens;
 
-			if (costTotal !== undefined) span.cost = costTotal;
+			if (!pricing.unpriced) span.cost = pricing.cost.total;
 			if (typeof msg.ttft === "number") span.ttft = msg.ttft;
 			if (msg.stopReason === "error" || msg.errorMessage) span.isError = true;
 			spans.push(span);
@@ -490,7 +513,7 @@ function scanTranscript(
 			if (end === undefined) continue;
 			toolResults.set(msg.toolCallId, {
 				end,
-				isError: msg.isError === true,
+				isError: isToolExecutionError(msg),
 				entryId: entry.id,
 				toolName: msg.toolName ?? "tool",
 			});
@@ -1143,7 +1166,7 @@ const metadataCache = new Map<string, SessionMetadata & { mtimeMs: number }>();
 
 /** Read enough decompressed transcript bytes to cover the title slot and session header. */
 async function readSessionMetadataHead(file: string): Promise<string> {
-	if (!file.endsWith(".gz")) return Bun.file(file).slice(0, TITLE_SCAN_BYTES).text();
+	if (!file.endsWith(".gz")) return peekFileInflated(file, TITLE_SCAN_BYTES, head => new TextDecoder().decode(head));
 
 	const reader = Bun.file(file).stream().pipeThrough(new DecompressionStream("gzip")).getReader();
 	const decoder = new TextDecoder();
@@ -1240,6 +1263,11 @@ let diskRootsMemo:
 	| undefined;
 const DISK_ROOTS_TTL_MS = 5_000;
 
+/** Preserve historical trace labels; never use lossy storage keys as project identity. */
+function traceFolderLabel(sessionPath: string): string {
+	return extractFolderFromPath(sessionPath).replace(/--/g, "/");
+}
+
 async function scanDiskRoots(limit: number): Promise<Array<{ file: string; mtimeMs: number; startedAt: number }>> {
 	const now = Date.now();
 	const sessionsDir = getSessionsDir();
@@ -1305,7 +1333,7 @@ export async function listSessionSummaries(limit = 100, q?: string): Promise<Ses
 		if (!fold) {
 			fold = {
 				file: rootFile,
-				folder: extractFolderFromPath(rootFile),
+				folder: traceFolderLabel(rootFile),
 				title: null,
 				startedAt: row.startedAt,
 				endedAt: row.endedAt,
@@ -1335,9 +1363,10 @@ export async function listSessionSummaries(limit = 100, q?: string): Promise<Ses
 		}
 	}
 
-	// Fold in on-disk roots the sync pass hasn't indexed yet, so the currently
-	// running session shows up without a manual Sync.
-	for (const root of await scanDiskRoots(LIST_FOLD_LIMIT)) {
+	// Unindexed disk roots have no known route and must not displace scoped
+	// sessions before the list's limit is applied.
+	const diskRoots = currentRouteFilter() === null ? await scanDiskRoots(LIST_FOLD_LIMIT) : [];
+	for (const root of diskRoots) {
 		const existing = byRoot.get(root.file);
 		if (existing) {
 			// Live sessions keep writing after the last sync; sort by real recency.
@@ -1346,7 +1375,7 @@ export async function listSessionSummaries(limit = 100, q?: string): Promise<Ses
 		}
 		byRoot.set(root.file, {
 			file: root.file,
-			folder: extractFolderFromPath(root.file),
+			folder: traceFolderLabel(root.file),
 			title: null,
 			startedAt: root.startedAt,
 			endedAt: root.mtimeMs,
@@ -1366,7 +1395,7 @@ export async function listSessionSummaries(limit = 100, q?: string): Promise<Ses
 		folds.map(async fold => {
 			const metadata = await readSessionMetadata(fold.file);
 			fold.title = metadata.title;
-			fold.folder = metadata.cwd ?? extractFolderFromPath(fold.file);
+			fold.folder = metadata.cwd ?? traceFolderLabel(fold.file);
 			fold.models = [...fold.modelSet].sort();
 		}),
 	);

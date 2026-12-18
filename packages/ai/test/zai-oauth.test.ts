@@ -2,7 +2,7 @@ import type { Mock } from "bun:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
-import { refreshProviderOAuthToken } from "@oh-my-pi/pi-ai/registry/oauth";
+import { getOAuthApiKey, refreshProviderOAuthToken } from "@oh-my-pi/pi-ai/registry/oauth";
 import * as nativeSchemeCallback from "@oh-my-pi/pi-ai/registry/oauth/native-scheme-callback";
 import type { OAuthCredentials, OAuthController } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
@@ -24,6 +24,11 @@ interface RecordedRequest {
 }
 
 const tokenEnvelope = (data: unknown) => Response.json({ code: 0, data });
+/** A token exchange without the ZCode JWT (`data.token`), which takes the public-key mint path. */
+const NO_JWT_TOKEN = {
+	zai: { access_token: "oauth-access-token" },
+	user: { email: "user@example.com", id: "user-42" },
+};
 const bizEnvelope = (data: unknown) => Response.json({ code: 200, success: true, data });
 
 async function loginZai(fetch?: FetchImpl, options: OAuthController = {}): Promise<OAuthCredentials> {
@@ -184,7 +189,7 @@ describe("zai oauth flow", () => {
 		const progress: string[] = [];
 		nativeReceiverSpy.mockRejectedValueOnce(new Error("registration denied"));
 		const credentials = await loginZai(fetchMock, { onProgress: message => progress.push(message) });
-		expect(credentials.access).toBe("pat-for-created-key");
+		expect(credentials.access).toBe("zcode-jwt");
 		expect(progress).toContain(
 			"Native OAuth callback setup failed; paste the authorization code instead: registration denied",
 		);
@@ -196,7 +201,7 @@ describe("zai oauth flow", () => {
 		const options = captureNative(() => {}, events);
 		const manual = vi.fn(waitForAbort(() => events.push("manual-abort")));
 		const credentials = await loginZai(fetchMock, { ...options, onManualCodeInput: manual });
-		expect(credentials.access).toBe("pat-for-created-key");
+		expect(credentials.access).toBe("zcode-jwt");
 		expect(events.filter(event => event !== "manual-abort")).toEqual(["listen:zcode", "auth", "callback", "dispose"]);
 		expect(events).toContain("manual-abort");
 		expect(manual).toHaveBeenCalledTimes(1);
@@ -212,7 +217,7 @@ describe("zai oauth flow", () => {
 			}),
 		});
 		const credentials = await loginZai(fetchMock);
-		expect(credentials.access).toBe("pat-for-created-key");
+		expect(credentials.access).toBe("zcode-jwt");
 		expect(aborted).toBe(true);
 		expect(requests[0]?.body).toMatchObject({ code: "auth-code" });
 	});
@@ -259,16 +264,45 @@ describe("zai oauth flow", () => {
 			expect(error).toBeInstanceOf(AIError.OAuthError);
 			expect(error).toHaveProperty("message", expect.stringContaining("token rejected"));
 		} else {
-			expect((await result).access).toBe("pat-for-created-key");
+			expect((await result).access).toBe("zcode-jwt");
 		}
-		expect(counts).toEqual([failed ? 1 : 6]);
+		expect(counts).toEqual([1]);
 		expect(progress).toContain(
 			"Native OAuth callback cleanup failed; recovery information was retained: restore retained in recovery journal",
 		);
 	});
 
-	it("exchanges the code, does business-login, then issues a project token for a new key", async () => {
+	it("keeps the official ZCode JWT and routes to zcode-plan (ZCode 3.7.7)", async () => {
 		const { fetchMock, requests } = makeBizFetch();
+
+		const creds = await loginZai(fetchMock);
+
+		expect(creds).toMatchObject({
+			access: "zcode-jwt",
+			refresh: "oauth-access-token",
+			expires: 8.64e15,
+			apiEndpoint: "https://zcode.z.ai/api/v1/zcode-plan/anthropic",
+			email: "user@example.com",
+			accountId: "user-42",
+		});
+		const resolved = await getOAuthApiKey("zai", { zai: creds });
+		expect(JSON.parse(resolved!.apiKey)).toMatchObject({
+			token: "zcode-jwt",
+			apiEndpoint: "https://zcode.z.ai/api/v1/zcode-plan/anthropic",
+		});
+
+		// JWT path must not mint a public PAYG key.
+		expect(requests.map(r => `${r.method} ${r.url}`)).toEqual([`POST ${TOKEN_URL}`]);
+		expect(requests[0]?.body).toEqual({
+			provider: "zai",
+			code: "auth-code",
+			redirect_uri: REDIRECT_URI,
+			state: expect.any(String),
+		});
+	});
+
+	it("exchanges the code, does business-login, then issues a project token for a new key when the ZCode JWT is absent", async () => {
+		const { fetchMock, requests } = makeBizFetch({ tokenResponse: tokenEnvelope(NO_JWT_TOKEN) });
 
 		const before = Date.now();
 		const creds = await loginZai(fetchMock);
@@ -276,6 +310,7 @@ describe("zai oauth flow", () => {
 		expect(creds).toMatchObject({
 			access: "pat-for-created-key",
 			refresh: "biz-token",
+			apiEndpoint: "https://api.z.ai/api/anthropic",
 			email: "user@example.com",
 			accountId: "user-42",
 		});
@@ -307,6 +342,7 @@ describe("zai oauth flow", () => {
 
 	it("reuses OMP's existing key instead of ZCode's or creating another", async () => {
 		const { fetchMock, requests } = makeBizFetch({
+			tokenResponse: tokenEnvelope(NO_JWT_TOKEN),
 			existingKeys: [
 				{ name: "zcode-api-key", apiKey: "zcode-key", secretKey: "*****aaaa" },
 				{ name: "oh-my-pi", apiKey: "existing-key", secretKey: "*****pz5Y" },
@@ -400,10 +436,26 @@ describe("zai oauth flow", () => {
 			expect(AIError.isDefinitiveOAuthFailure(error)).toBe(true);
 			expect(fetchSpy).not.toHaveBeenCalled();
 		});
+
+		it("asks for a new sign-in instead of spending a ZCode JWT login's OAuth token as a biz token", async () => {
+			const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+			const error = await refreshZai({
+				access: "zcode-jwt",
+				refresh: "oauth-access-token",
+				expires: 8.64e15,
+				apiEndpoint: "https://zcode.z.ai/api/v1/zcode-plan/anthropic",
+			}).catch((caught: unknown) => caught);
+
+			expect(error).toBeInstanceOf(AIError.OAuthError);
+			expect(AIError.isDefinitiveOAuthFailure(error)).toBe(true);
+			expect(fetchSpy).not.toHaveBeenCalled();
+		});
 	});
 
 	it("resolves the default organization and project from the nested customer response", async () => {
 		const { fetchMock, requests } = makeBizFetch({
+			tokenResponse: tokenEnvelope(NO_JWT_TOKEN),
 			customerResponse: bizEnvelope({
 				organizations: [
 					{ organizationId: "org-other", isDefault: false, projects: [{ projectId: "proj-x", isDefault: true }] },
@@ -427,7 +479,10 @@ describe("zai oauth flow", () => {
 		["non-zero token code", () => ({ tokenResponse: Response.json({ code: 1, msg: "nope" }) }), "nope"],
 		[
 			"unsuccessful business login",
-			() => ({ businessResponse: Response.json({ code: 401, success: false }) }),
+			() => ({
+				tokenResponse: tokenEnvelope(NO_JWT_TOKEN),
+				businessResponse: Response.json({ code: 401, success: false }),
+			}),
 			"business login failed",
 		],
 		[

@@ -11,7 +11,7 @@
  * - Prompt completion: one `prompt_result` per accepted prompt, correlated by the command `id`
  * - Extension UI: Extension UI requests are emitted, client responds with extension_ui_response
  */
-import * as fs from "node:fs";
+import { createWriteStream } from "node:fs";
 import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
@@ -19,7 +19,7 @@ import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, prompt, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
 	type ExtensionAskDialogQuestion,
@@ -41,6 +41,7 @@ import {
 	type SkillPromptInput,
 	type SkillRediscoverySource,
 } from "../../extensibility/skills";
+import { parseAgentPeerMetadata } from "../../irc/irc-types";
 import {
 	choiceValue,
 	defaultFormData,
@@ -59,14 +60,24 @@ import {
 	wordCompletionQuery,
 } from "../view-model/prompt/word-completion";
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
-import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
+import ircIncomingTemplate from "../../prompts/system/irc-incoming.md" with { type: "text" };
+import {
+	type AgentSession,
+	type NavigateTreeResult,
+	type PendingInputRecovery,
+	PromptDroppedError,
+	SessionBusyError,
+} from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import { isAgentInSession } from "../agent-hub-runtime";
+import type { ExternalAgentControls } from "../../registry/agent-hub-types";
 import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
+import { escapeHarnessTags } from "../../session/harness-tags";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
 	assertSessionIdFormat,
@@ -80,6 +91,9 @@ import { createSkillPromptMessage } from "../skill-command";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
+import { lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
+import { parseSlashCommand } from "../../slash-commands/helpers/parse";
+import type { SlashCommandRuntime } from "../../slash-commands/types";
 import { cfgSttEnabled } from "../../stt/settings";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
@@ -99,7 +113,7 @@ import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from 
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { RpcBtwController } from "./rpc-btw";
-import { RpcGoalController } from "./rpc-goal";
+import { RpcGoalController, toRpcGoalState } from "./rpc-goal";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
@@ -114,6 +128,7 @@ import { RpcSessionEventForwarder } from "./rpc-session-events";
 import { RpcSessionSettleWatcher, watchedScheduledTurnProbe } from "./rpc-session-settle";
 import {
 	RpcSubagentRegistry,
+	readRpcExternalSubagentTranscript,
 	readRpcSubagentTranscript,
 	resolveOwnedLiveSubagent,
 	resolveOwnedRunningSubagent,
@@ -279,7 +294,10 @@ export type RpcSessionChangeResult =
 	| { type: "branch"; data: { text: string; cancelled: boolean } }
 	| { type: "fork"; data: { cancelled: boolean } };
 
-export type RpcSessionChangeSession = Pick<AgentSession, "newSession" | "switchSession" | "branch" | "fork">;
+export type RpcSessionChangeSession = Pick<
+	AgentSession,
+	"newSession" | "switchSession" | "branch" | "fork" | "restoreSupervisorJobs" | "replaySupervisorJobs"
+>;
 
 export type RpcSkillCommandSession = Pick<
 	AgentSession,
@@ -316,11 +334,13 @@ export function resolveRpcSkillInvocation(session: RpcSkillCommandSession, text:
 export async function runRpcSkillCommand(
 	session: RpcSkillCommandSession,
 	invocation: RpcSkillInvocation,
-	streamingBehavior: "steer" | "followUp" = "steer",
+	streamingBehavior: "steer" | "followUp" | "aside" = "steer",
 	prebuilt?: BuiltSkillPromptMessage,
 	onPromptAdmitted?: () => void,
 	images?: ImageContent[],
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void,
+	queuedInputId?: string,
+	queueOnly?: boolean,
 ): Promise<boolean> {
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
 	return session.promptCustomMessage(createSkillPromptMessage(built, images), {
@@ -328,6 +348,8 @@ export async function runRpcSkillCommand(
 		queueChipText: built.details.prompt,
 		onPromptAdmitted,
 		onPromptQueued,
+		queuedInputId,
+		...(queueOnly ? { queueOnly: true } : {}),
 		throwOnDrop: true,
 	});
 }
@@ -348,7 +370,7 @@ export async function dispatchRpcSkillPrompt(input: {
 	ticket: RpcPromptTicket;
 	session: RpcSkillCommandSession;
 	message: string;
-	streamingBehavior: "steer" | "followUp" | undefined;
+	streamingBehavior: "steer" | "followUp" | "aside" | undefined;
 	results: RpcPromptResults;
 	onError: (error: Error) => void;
 	extensionUserMessageTracker: RpcExtensionUserMessageTracker;
@@ -389,7 +411,7 @@ export async function dispatchRpcSkillPrompt(input: {
 export async function tryRunRpcSkillCommand(
 	session: RpcSkillCommandSession,
 	text: string,
-	streamingBehavior: "steer" | "followUp" = "steer",
+	streamingBehavior: "steer" | "followUp" | "aside" = "steer",
 	images?: ImageContent[],
 ): Promise<RpcSkillCommandResult | false> {
 	const invocation = resolveRpcSkillInvocation(session, text);
@@ -521,6 +543,7 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 		command.type === "abort_and_deliver_queue" ||
 		command.type === "dictation_start" ||
 		command.type === "follow_up" ||
+		command.type === "confirm_pending_inputs" ||
 		command.type === "steer_subagent" ||
 		command.type === "handoff"
 	) {
@@ -545,6 +568,7 @@ const USER_INPUT_TYPES: Record<string, true> = {
 	prompt: true,
 	steer: true,
 	follow_up: true,
+	confirm_pending_inputs: true,
 	abort_and_prompt: true,
 	abort_and_deliver_queue: true,
 	resume: true,
@@ -832,7 +856,14 @@ export type RpcSubagentResetRegistry = Pick<RpcSubagentRegistry, "clear">;
 export async function handleRpcCancelSubagent(
 	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
 	subagentId: string,
+	external?: ExternalAgentControls,
 ): Promise<boolean> {
+	// An external agent of this session (a Supervisor job, an extension's agent) is cancelled through its owner.
+	if (external) {
+		if (!external.capabilities.cancel.available) return false;
+		await external.cancel();
+		return true;
+	}
 	// A running agent without a local session (an extension runs it elsewhere) is stopped by the release alone:
 	// its `aborted` tombstone cancels the job that runs it.
 	const ref = resolveOwnedRunningSubagent(subagentRegistry, subagentId);
@@ -881,8 +912,20 @@ export async function handleRpcSteerSubagent(
 	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
 	subagentId: string,
 	message: string,
+	external?: ExternalAgentControls,
 ): Promise<string | undefined> {
 	const notRunning = `Subagent not running: ${subagentId}`;
+	// An external agent takes the message through its owner, which responds once it accepted it.
+	if (external) {
+		const capability = external.capabilities.steer;
+		if (!capability.available) return `Subagent refused the message: ${capability.reason}`;
+		try {
+			await external.steer(message);
+			return undefined;
+		} catch (err) {
+			return `Subagent refused the message: ${err instanceof Error ? err.message : String(err)}`;
+		}
+	}
 	// An agent an extension runs elsewhere takes the message through its bus receiver, as Agent Hub chat does.
 	if (resolveOwnedRunningSubagent(subagentRegistry, subagentId)?.runsElsewhere) {
 		try {
@@ -950,24 +993,29 @@ export async function handleRpcSessionChange(
 	subagentRegistry?: RpcSubagentResetRegistry,
 	requestedModel?: Model,
 ): Promise<RpcSessionChangeResult> {
+	const restoreSubagents = async (): Promise<void> => {
+		subagentRegistry?.clear();
+		await session.restoreSupervisorJobs();
+		session.replaySupervisorJobs();
+	};
 	switch (command.type) {
 		case "new_session": {
 			const options = { parentSession: command.parentSession || undefined, sessionId: command.sessionId };
 			const cancelled = !(await session.newSession(options));
-			if (!cancelled) subagentRegistry?.clear();
+			if (!cancelled) await restoreSubagents();
 			return { type: "new_session", data: { cancelled } };
 		}
 
 		case "switch_session": {
 			const options = requestedModel ? { model: requestedModel } : undefined;
 			const cancelled = !(await session.switchSession(command.sessionPath, options));
-			if (!cancelled) subagentRegistry?.clear();
+			if (!cancelled) await restoreSubagents();
 			return { type: "switch_session", data: { cancelled } };
 		}
 
 		case "branch": {
 			const result = await session.branch(command.entryId);
-			if (!result.cancelled) subagentRegistry?.clear();
+			if (!result.cancelled) await restoreSubagents();
 			return { type: "branch", data: { text: result.selectedText, cancelled: result.cancelled } };
 		}
 
@@ -988,7 +1036,8 @@ export type RpcOpenSessionSession = Pick<
 	AgentSession,
 	"newSession" | "switchSession" | "sessionFile" | "messages" | "model" | "setModel"
 > & {
-	sessionManager: RpcSessionLookup & Pick<AgentSession["sessionManager"], "getSessionId" | "assertSessionIdAvailable">;
+	sessionManager: RpcSessionLookup &
+		Pick<AgentSession["sessionManager"], "getSessionId" | "assertSessionIdAvailable" | "getActiveModelRole">;
 };
 
 /** Where `open_session` lands, decided by {@link findRpcOpenSessionTarget} before anything changes. */
@@ -1046,12 +1095,12 @@ export async function findRpcOpenSessionTarget(
 }
 
 /**
- * Open the session `target` names (see {@link findRpcOpenSessionTarget}). Reopening the session that is already
- * active is a no-op and does not abort a run.
+ * Open the session `target` names (see {@link findRpcOpenSessionTarget}). Reopening the active session without a model
+ * or role change is a no-op and does not abort a run.
  *
- * With `model`, the session uses that model instead of its saved one, like an
- * explicit `--model`; otherwise a saved model that cannot be restored fails the
- * switch (see {@link AgentSession.switchSession}).
+ * With `model`, the session uses that model instead of its saved one and activates
+ * the default role, like an explicit `--model`; otherwise a saved model that cannot
+ * be restored fails the switch (see {@link AgentSession.switchSession}).
  */
 export async function openRpcSession(
 	session: RpcOpenSessionSession,
@@ -1067,9 +1116,16 @@ export async function openRpcSession(
 			: !(await session.newSession(target.fresh));
 		if (!cancelled) subagentRegistry?.clear();
 	}
-	// A resumed session is bound to the model by the switch; an already-open or
-	// fresh one selects it as `set_model` would.
-	if (!cancelled && model && !routedModelsAreEqual(session.model, model)) await session.setModel(model);
+	// A resumed session is bound to the model and default role by the switch; an
+	// already-open or fresh one selects them as `set_model` would.
+	if (
+		!cancelled &&
+		model &&
+		(!routedModelsAreEqual(session.model, model) ||
+			(session.sessionManager.getActiveModelRole() ?? "default") !== "default")
+	) {
+		await session.setModel(model);
+	}
 	return {
 		cancelled,
 		resumed: !cancelled && resume !== null,
@@ -1738,11 +1794,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	process.env.PI_NOTIFICATIONS = "off";
 
 	const frameEncoder = new RpcFrameEncoder();
-	// Bun on Windows writes a piped process.stdout with a blocking WriteFile on the
-	// JS thread and never reports backpressure, so a client that stops reading
-	// stdout froze the whole worker, stdin reader included. An fd write stream
-	// writes from the threadpool and reports backpressure, letting the writer spool.
-	const stdout = process.platform === "win32" ? fs.createWriteStream("", { fd: 1, autoClose: false }) : process.stdout;
+	// Windows process.stdout writes can block the event loop on a stalled pipe.
+	// Use asynchronous fd writes so backpressure and output-close deadlines can run.
+	// The path is ignored when fd is provided; RPC does not own the stdout descriptor.
+	const stdout = process.platform === "win32" ? createWriteStream("", { fd: 1, autoClose: false }) : process.stdout;
 	// The writer can fail before the bridge is constructed.
 	let dictationBridge: RpcDictationBridge | undefined = undefined;
 	const outputWriter = new RpcOutputWriter(stdout, failure => {
@@ -1753,16 +1808,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			.finally(() => disposeLocalMcpHost())
 			.finally(() => process.exit(1));
 	});
-	outputWriter.write(
-		frameEncoder.encodeFrames({
-			type: "ready",
-			protocolVersion: 1,
-			supportedProtocolVersions: [1, 2],
-			maxFrameBytes: MAX_RPC_FRAME_BYTES,
-			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
-			supportsBashExcludeFromContext: true,
-		}),
-	);
+
 	const encodeFrames = (frame: object) => frameEncoder.encodeFrames(frame);
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
 		const delta = streamDeltaOf(obj, encodeFrames);
@@ -1857,6 +1903,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 	};
 	const subagentRegistry = subagentEventBus ? new RpcSubagentRegistry(subagentEventBus, output) : undefined;
+	await session.restoreSupervisorJobs();
+	session.replaySupervisorJobs();
+	outputWriter.write(
+		frameEncoder.encodeFrames({
+			type: "ready",
+			protocolVersion: 1,
+			supportedProtocolVersions: [1, 2],
+			maxFrameBytes: MAX_RPC_FRAME_BYTES,
+			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
+			supportsBashExcludeFromContext: true,
+		}),
+	);
 
 	// Shutdown request flag (wrapped in object to allow mutation with const)
 	const shutdownState = { requested: false };
@@ -2237,6 +2295,125 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	});
 	await emitAvailableCommandsUpdate();
 
+	const builtinRuntime = (isCurrent: () => boolean, signal?: AbortSignal): SlashCommandRuntime => ({
+		session,
+		sessionManager: session.sessionManager,
+		settings: session.settings,
+		cwd: session.sessionManager.getCwd(),
+		output: commandOutput => output({ type: "command_output", text: commandOutput }),
+		refreshCommands: emitAvailableCommandsUpdate,
+		reloadPlugins: reloadPluginState,
+		mcpManager: options.mcpManager,
+		reconnectMcpServer: options.mcpManager
+			? async (mcpName, selected) => {
+					const manager = options.mcpManager!;
+					const state = await reconnectMcpManagerServer(manager, mcpName, selected);
+					if (state) {
+						// RPC mode wires no tools-changed callback; refresh the
+						// session binding so later prompts see the recovered tools.
+						await session.refreshMCPTools(manager.getTools());
+					}
+					return state;
+				}
+			: undefined,
+		signal,
+		runCommandInBackground: task => shutdownCoordinator.track(task()),
+		dispatchPendingInput: input => dispatchPendingInput(input, isCurrent, signal),
+		preflightPendingInputs,
+		isCurrent,
+		notifyTitleChanged: async () => {
+			output({
+				type: "session_info_update",
+				title: session.sessionName,
+				sessionId: session.sessionManager.getSessionId(),
+			});
+		},
+		notifyConfigChanged: async () => {
+			output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
+		},
+	});
+
+	const preflightPendingInput = (input: PendingInputRecovery): void => {
+		if (!input.requiresDispatch) return;
+		const parsed = parseSlashCommand(input.text);
+		const builtin = parsed && lookupBuiltinSlashCommand(parsed.name);
+		if (builtin && !builtin.handle) {
+			throw new Error(
+				`Cannot confirm /${builtin.name} in RPC mode: this command requires the TUI. Resume there or discard the input.`,
+			);
+		}
+	};
+
+	const preflightPendingInputs = (ids: string[]): void => {
+		const selected = new Set(ids);
+		for (const input of session.getPendingInputRecovery()) {
+			if (selected.has(input.id)) preflightPendingInput(input);
+		}
+	};
+
+	const dispatchPendingInput = async (
+		input: PendingInputRecovery,
+		isCurrent: () => boolean,
+		signal?: AbortSignal,
+	): Promise<void> => {
+		const assertCurrent = () => {
+			if (!isCurrent()) throw new PromptDroppedError();
+		};
+		assertCurrent();
+		preflightPendingInput(input);
+		// Input hooks already accepted this payload; rawText is display-only history.
+		let text = input.text;
+		const parsed = parseSlashCommand(text);
+		// Extension and custom commands can have local effects too. Persist ambiguity
+		// before entering any raw command handler, not only the builtin dispatcher.
+		if (parsed) {
+			await session.markPendingInputInFlight(input.id);
+			assertCurrent();
+		}
+		if (parsed && lookupBuiltinSlashCommand(parsed.name)?.handle) {
+			const result = await executeAcpBuiltinSlashCommand(text, {
+				...builtinRuntime(isCurrent, signal),
+				runCommandInBackground: undefined,
+				onSessionCommandConsumed: () => session.completePendingInput(input.id),
+			});
+			if (result !== false) {
+				if (!("prompt" in result)) {
+					await session.completePendingInput(input.id);
+					return;
+				}
+				text = result.prompt;
+			}
+		}
+		const invocation = resolveRpcSkillInvocation(session, text);
+		const loaded = invocation ? await loadSkillPrompt(invocation.skill, session) : undefined;
+		assertCurrent();
+		const built =
+			invocation && loaded ? await session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body) : undefined;
+		// Queue-only dispatch preserves earlier restored groups even while idle.
+		// Await actual enqueue or local completion: extension routing alone is not
+		// a queue handoff and must not release this UUID's confirmation claim.
+		if (invocation) {
+			await runRpcSkillCommand(
+				session,
+				invocation,
+				input.mode,
+				built,
+				undefined,
+				input.images,
+				undefined,
+				input.id,
+				true,
+			);
+		} else {
+			await session.prompt(text, {
+				images: input.images,
+				streamingBehavior: input.mode,
+				queuedInputId: input.id,
+				queueOnly: true,
+			});
+		}
+	};
+
 	const inputGate = new RpcUserInputGate();
 	// A pre-clear hook or queued admission can finish *during* reset (e.g. while session_clear
 	// extensions run). Wait for its outcome before admitting that frame or discarding it.
@@ -2253,13 +2430,26 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	): Promise<OrderedInputOutcome> =>
 		inputGate.enqueue(async () => {
 			const sessionId = session.sessionId;
-			const isCurrent = async () =>
-				(await isCurrentInput(command)) && !shutdownState.requested && session.sessionId === sessionId;
+			const isCurrentNow = () =>
+				inputGate.isCurrent(command) && !shutdownState.requested && session.sessionId === sessionId;
+			// Admission checks also wait out a context clear in flight; builtin commands poll synchronously.
+			const isCurrent = async () => (await isCurrentInput(command)) && isCurrentNow();
 			if (!(await isCurrent())) return "cancelled";
 			let text = command.message;
 			let images = command.images;
+			if (
+				command.type === "prompt" &&
+				command.source !== undefined &&
+				(!isRecord(command.source) ||
+					command.source.kind !== "agent" ||
+					typeof command.source.from !== "string" ||
+					!command.source.from.trim())
+			)
+				throw new Error("source requires kind agent and a non-empty from");
 			// The client's user is attending: peers this instance is talking to get a fresh wake budget.
-			if (text.trim() || images?.length) agentMesh()?.noteUserInput();
+			// A prompt sourced from another agent is not the user attending.
+			const fromAgent = command.type === "prompt" && command.source !== undefined;
+			if (!fromAgent && (text.trim() || images?.length)) agentMesh()?.noteUserInput();
 			const runner = session.extensionRunner;
 			if (runner?.hasHandlers("input")) {
 				const result = await runner.emitInput(text, images, "rpc");
@@ -2271,14 +2461,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!(await isCurrent())) return "cancelled";
 			if (!text.trim() && !images?.length) return "local";
 			if (command.type === "steer") {
-				await session.steer(text, images);
+				await session.steer(text, images, { humanTyped: true });
 				return "admitted";
 			}
 			if (command.type === "follow_up") {
-				await session.followUp(text, images);
+				await session.followUp(text, images, { humanTyped: true });
 				return "admitted";
 			}
-			if (command.type === "prompt") {
+			// A builtin command can rewrite the prompt; only text the client sent is typed.
+			let typed = true;
+			if (command.type === "prompt" && !command.source) {
 				if (!ticket) return "cancelled";
 				const skillResult = await dispatchRpcSkillPrompt({
 					ticket,
@@ -2302,43 +2494,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const releaseSettle = settleWatcher.hold();
 				try {
 					const builtinResult = await executeAcpBuiltinSlashCommand(text, {
-						session,
-						sessionManager: session.sessionManager,
-						settings: session.settings,
-						cwd: session.sessionManager.getCwd(),
-						output: commandOutput => output({ type: "command_output", text: commandOutput }),
-						refreshCommands: emitAvailableCommandsUpdate,
-						reloadPlugins: reloadPluginState,
-						mcpManager: options.mcpManager,
-						reconnectMcpServer: options.mcpManager
-							? async (mcpName, selected) => {
-									const manager = options.mcpManager!;
-									const state = await reconnectMcpManagerServer(manager, mcpName, selected);
-									if (state) {
-										// RPC mode wires no tools-changed callback; refresh the
-										// session binding so later prompts see the recovered tools.
-										await session.refreshMCPTools(manager.getTools());
-									}
-									return state;
-								}
-							: undefined,
-						signal: builtinAbort.signal,
+						...builtinRuntime(isCurrentNow, builtinAbort.signal),
 						runCommandInBackground: task => {
 							backgroundedBuiltin = true;
 							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
 						},
-						notifyTitleChanged: async () => {
-							output({
-								type: "session_info_update",
-								title: session.sessionName,
-								sessionId: session.sessionManager.getSessionId(),
-							});
-						},
-						notifyConfigChanged: async () => {
-							output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
-						},
+					}).finally(() => {
+						if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);
 					});
-					if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);
 					if (!(await isCurrent())) return "cancelled";
 					if (builtinResult !== false) {
 						if (!("prompt" in builtinResult)) {
@@ -2356,22 +2519,56 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							return "local";
 						}
 						text = builtinResult.prompt;
+						typed = false;
 					}
 				} finally {
 					releaseSettle();
 				}
 			}
 			if (!(await isCurrent()) || !ticket) return "cancelled";
+			const incoming =
+				command.type === "prompt" && command.source
+					? prompt.render(ircIncomingTemplate, {
+							from: escapeHarnessTags(command.source.from),
+							message: escapeHarnessTags(text),
+							replyTo: "",
+							interrupting: session.isStreaming && command.streamingBehavior === "steer",
+							relayOnStop: false,
+						})
+					: text;
 			await watchAndReportPromptResult({
 				ticket,
 				startPrompt: onPromptAdmitted =>
-					session.prompt(text, {
-						images,
-						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
-						onPromptAdmitted,
-						onPromptQueued: queued => promptResults.queued(ticket, queued),
-						throwOnDrop: true,
-					}),
+					command.type === "prompt" && command.source
+						? session.promptCustomMessage(
+								{
+									customType: "irc:incoming",
+									content: images?.length ? [{ type: "text", text: incoming }, ...images] : incoming,
+									display: true,
+									details: {
+										id: command.id,
+										from: command.source.from,
+										to: session.getAgentId(),
+										fromPeer: parseAgentPeerMetadata(command.source),
+										message: text,
+									},
+									attribution: "agent",
+								},
+								{
+									streamingBehavior: command.streamingBehavior,
+									onPromptAdmitted,
+									onPromptQueued: queued => promptResults.queued(ticket, queued),
+									throwOnDrop: true,
+								},
+							)
+						: session.prompt(text, {
+								images,
+								...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
+								onPromptAdmitted,
+								onPromptQueued: queued => promptResults.queued(ticket, queued),
+								throwOnDrop: true,
+								humanTyped: typed,
+							}),
 				results: promptResults,
 				onError: onPromptError(command.id, command.type),
 				extensionUserMessageTracker,
@@ -2450,6 +2647,35 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return error(id, "promote_queued_message", "message must be a string");
 				}
 				return success(id, "promote_queued_message", { promoted: session.promoteQueuedMessage(command.message) });
+			}
+
+			case "get_pending_input_recovery": {
+				return success(id, "get_pending_input_recovery", { inputs: session.getPendingInputRecovery() });
+			}
+
+			case "confirm_pending_inputs": {
+				if (!Array.isArray(command.ids) || !command.ids.every(inputId => typeof inputId === "string")) {
+					return error(id, "confirm_pending_inputs", "ids must be an array of strings");
+				}
+				const sessionId = session.sessionId;
+				const isCurrent = () =>
+					inputGate.isCurrent(command) && !shutdownState.requested && session.sessionId === sessionId;
+				const result = await inputGate.enqueue(async () => {
+					if (!isCurrent()) return { confirmed: [] };
+					preflightPendingInputs(command.ids);
+					return session.confirmPendingInputs(command.ids, {
+						dispatch: input => dispatchPendingInput(input, isCurrent),
+						isCurrent,
+					});
+				});
+				return success(id, "confirm_pending_inputs", result);
+			}
+
+			case "discard_pending_inputs": {
+				if (!Array.isArray(command.ids) || !command.ids.every(inputId => typeof inputId === "string")) {
+					return error(id, "discard_pending_inputs", "ids must be an array of strings");
+				}
+				return success(id, "discard_pending_inputs", session.discardPendingInputs(command.ids));
 			}
 
 			case "abort": {
@@ -2715,9 +2941,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					continueShortcuts: [...cfgContinueShortcuts.get(session.settings)],
 					sessionFile: session.sessionFile,
 					sessionId: session.sessionManager.getSessionId(),
-					sessionName: session.sessionName,
+					sessionName: session.sessionName ?? "",
 					autoCompactionEnabled: session.autoCompactionEnabled,
 					queuedMessageCount: session.queuedMessageCount,
+					pendingInputRecoveryCount: session.getPendingInputRecovery().length,
 					hasPendingAsyncWork: session.wakeSources !== undefined,
 					// A scheduled goal continuation will start a turn: not settled. A "not settled"
 					// answer opens a stretch that `session_settled` closes.
@@ -2735,6 +2962,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					slowModeEnabled: session.isSlowModeEnabled(),
 					slowModeScope: session.getSlowModeScope(),
 					usageLimit: session.getUsageLimitState(),
+					retryFallback: session.retryFallbackOrigin,
+					modelReport: session.getModelReport(),
 					messageCount: session.messages.length,
 					systemPrompt: session.systemPrompt,
 					dumpTools: session.agent.state.tools.map(tool => ({
@@ -2744,7 +2973,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						examples: tool.examples,
 					})),
 					contextUsage: session.getContextUsage(),
-					goal: session.getGoalModeState() ?? null,
+					goal: toRpcGoalState(session.getGoalModeState()) ?? null,
 				};
 				return success(id, "get_state", state);
 			}
@@ -2917,6 +3146,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!subagentRegistry) {
 					return error(id, "get_subagents", "Subagent event bus is unavailable");
 				}
+				await session.restoreSupervisorJobs();
 				return success(id, "get_subagents", { subagents: subagentRegistry.getSubagents() });
 			}
 
@@ -2927,6 +3157,24 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				try {
 					if (command.fromByte !== undefined && !Number.isFinite(command.fromByte)) {
 						return error(id, "get_subagent_messages", "fromByte must be a finite number");
+					}
+					await session.restoreSupervisorJobs();
+					const ref = command.subagentId ? session.getExternalAgent(command.subagentId) : undefined;
+					if (ref?.kind === "external") {
+						if (
+							!isAgentInSession(ref, session.sessionManager.getSessionId()) ||
+							!ref.external ||
+							!ref.execution
+						) {
+							throw new Error("Unknown external subagent in this session");
+						}
+						const transcript = await readRpcExternalSubagentTranscript(
+							ref.id,
+							ref.external,
+							ref.execution,
+							command.fromByte,
+						);
+						return success(id, "get_subagent_messages", transcript);
 					}
 					const sessionFile = subagentRegistry.resolveSessionFile(command);
 					const transcript = await readRpcSubagentTranscript(sessionFile, command.fromByte);
@@ -2944,7 +3192,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return error(id, "cancel_subagent", "`subagentId` must be a non-empty string.");
 				}
 				try {
-					const cancelled = await handleRpcCancelSubagent(subagentRegistry, command.subagentId);
+					const external = session.getExternalAgent(command.subagentId);
+					const cancelled = await handleRpcCancelSubagent(
+						subagentRegistry,
+						command.subagentId,
+						external && isAgentInSession(external, session.sessionManager.getSessionId())
+							? external.external
+							: undefined,
+					);
 					return success(id, "cancel_subagent", { cancelled });
 				} catch (err) {
 					return error(id, "cancel_subagent", err instanceof Error ? err.message : String(err));
@@ -2961,7 +3216,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (typeof command.message !== "string" || !command.message.trim()) {
 					return error(id, "steer_subagent", "`message` is required for steer_subagent.");
 				}
-				const failure = await handleRpcSteerSubagent(subagentRegistry, command.subagentId, command.message);
+				const external = session.getExternalAgent(command.subagentId);
+				const failure = await handleRpcSteerSubagent(
+					subagentRegistry,
+					command.subagentId,
+					command.message,
+					external && isAgentInSession(external, session.sessionManager.getSessionId())
+						? external.external
+						: undefined,
+				);
 				return failure ? error(id, "steer_subagent", failure) : success(id, "steer_subagent");
 			}
 
@@ -2974,7 +3237,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!model) {
 					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
 				}
-				await session.setModel(model, command.role);
+				// A role-carrying switch (a quick-role pick) applies that role's fast-mode preference.
+				await session.setModel(model, command.role, { applyRoleFast: command.role !== undefined });
 				if (command.thinkingLevel !== undefined) session.setThinkingLevel(command.thinkingLevel);
 				return success(id, "set_model", model);
 			}

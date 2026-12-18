@@ -1,4 +1,5 @@
 import type { Usage } from "@oh-my-pi/pi-catalog/types";
+import type { MediaGatewayResult } from "../images/gateway-request";
 
 export interface RerankRequest {
 	query: string;
@@ -13,7 +14,7 @@ export interface RerankResultItem {
 	document?: string;
 }
 
-export interface RerankResult {
+export interface RerankResult extends MediaGatewayResult {
 	results: RerankResultItem[];
 	model: string;
 	usage: Usage;

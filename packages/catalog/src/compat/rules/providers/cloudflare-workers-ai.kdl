@@ -12,6 +12,10 @@ provider "cloudflare-workers-ai" {
 	// developers.cloudflare.com/workers-ai/models/clef and /clef-flash: both
 	// take text and image input and bill input tokens only.
 	seed api="workers-ai-systemone" base-url="https://api.cloudflare.com/client/v4/accounts/<account>/ai/run" bundle="always" {
+		// https://developers.cloudflare.com/workers-ai/models/clef/ (retrieved 2026-10-28):
+		// $0.24/M input and no output charge.
+		// https://api.experientiallabs.ai/api/models/clef (retrieved 2026-10-28)
+		// identifies the observed ExperientalLabs/clef as Cloudflare's model.
 		model "@cf/cloudflare/clef" name="Clef" {
 			reasoning #false
 			input "text" "image"

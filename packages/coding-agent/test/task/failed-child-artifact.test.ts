@@ -20,6 +20,7 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import type { TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { configureTaskRoleFixture } from "../helpers/task-role-fixture";
 import { mockDiscovery, taskResult, taskSession, testAgent } from "../helpers/Ucodingagen10";
 
 const AGENT = testAgent("worker");
@@ -34,14 +35,16 @@ async function initRepo(dir: string): Promise<void> {
 }
 
 function createSession(cwd: string, settings: Record<string, unknown> = {}, asyncJobManager?: AsyncJobManager) {
-	return taskSession(
-		{
-			"task.isolation.enabled": true,
-			"task.isolation.apply": true,
-			"isolation.backend": "rcopy",
-			...settings,
-		},
-		{ cwd, asyncJobManager },
+	return configureTaskRoleFixture(
+		taskSession(
+			{
+				"task.isolation.enabled": true,
+				"task.isolation.apply": true,
+				"isolation.backend": "rcopy",
+				...settings,
+			},
+			{ cwd, asyncJobManager },
+		),
 	);
 }
 

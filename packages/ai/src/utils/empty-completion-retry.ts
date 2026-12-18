@@ -96,8 +96,9 @@ class FinalizedProviderStreamError extends Error {
 	readonly status?: number;
 	readonly errorId?: number;
 
-	constructor(message: string, status: number | undefined, errorId?: number) {
+	constructor(message: string, status: number | undefined, errorId: number) {
 		super(message);
+		AIError.attach(this, errorId);
 		this.name = "FinalizedProviderStreamError";
 		this.status = status;
 		this.errorId = errorId;
@@ -182,7 +183,7 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 					new FinalizedProviderStreamError(
 						failedMessage.errorMessage,
 						failedMessage.errorStatus,
-						failedMessage.errorId,
+						AIError.classifyMessage(failedMessage),
 					),
 				);
 

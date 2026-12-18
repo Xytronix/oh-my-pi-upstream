@@ -1450,7 +1450,7 @@ describe("InteractiveMode plan review rendering", () => {
 		session.sessionManager.appendMessage({ role: "user", content: "seed two", timestamp: Date.now() - 1 });
 		vi.spyOn(session, "compact").mockImplementation(async () => {
 			// The operator types a follow-up while compaction runs.
-			mode.queueCompactionMessage("queued message", "followUp");
+			await mode.queueCompactionMessage("queued message", "followUp");
 			return undefined as never;
 		});
 		scriptReviews((_dialog, options) => options[1]!.id);

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { createInputContext, pngImage, submitDraft } from "./helpers/tcodingagen16";
 
 const image = pngImage("aW1hZ2U=");
@@ -16,6 +17,19 @@ async function submit(text: string, hasInterruptibleInput: boolean, reject = fal
 }
 
 describe("InputController submit while streaming", () => {
+	it("aborts the active stream instead of eagerly prompting a drained queue", async () => {
+		const t = createInputContext({ session: { isStreaming: true, hasInterruptibleInput: true } });
+		new InputController(t.ctx).setupEditorSubmitHandler();
+		await t.editor.onSubmit?.("", []);
+		expect(t.session.abort).toHaveBeenCalledWith({
+			reason: USER_INTERRUPT_LABEL,
+			deliverQueuedMessages: true,
+			detachTools: true,
+		});
+		expect(t.session.prompt).not.toHaveBeenCalled();
+		expect(t.ctx.showError).not.toHaveBeenCalled();
+	});
+
 	it.each([false, true])("queues an image-only steer instead of aborting (queued input: %p)", async interruptible => {
 		const t = await submit("[Image #1]", interruptible);
 		expect(t.session.abort).not.toHaveBeenCalled();
@@ -23,6 +37,7 @@ describe("InputController submit while streaming", () => {
 			streamingBehavior: "steer",
 			images: [image],
 			richText: [{ type: "image", n: 1, link: "local://draft.png" }],
+			humanTyped: true,
 		});
 		expect(t.editor.pendingImages).toEqual([]);
 		expect(t.editor.pendingImageLinks).toEqual([]);

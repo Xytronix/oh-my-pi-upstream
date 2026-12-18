@@ -1,4 +1,5 @@
 class "openai" {
+	logo "openai"
 	namespace "openai"
 	namespace "openai" bounded=#true
 	prefix "gpt-"

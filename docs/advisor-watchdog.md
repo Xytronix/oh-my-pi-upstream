@@ -438,3 +438,13 @@ Why a file:
 The file follows session switches: on `/new`, resume/switch, and branch the recorder reopens at the new session's path on the next advisor turn; before a `/delete` deletes the old artifacts dir the recorder feed is detached and drained so a queued write cannot recreate the deleted file. The on-disk log is append-only and independent of the in-memory context — re-primes and compaction never truncate it.
 
 The advisor is never a peer. The `advisor`-kind registry ref is excluded from agent-facing peer rosters and `agent://all` broadcasts, the subagent peer prompt, and the `history://` index/lookup/completions — and cannot be messaged through `write agent://<id>` or collab chat, nor [revived or killed from Agent Hub](./agent-hub.md#persisted-agents-and-advisors) or collab. It is not addressable as a peer, regardless of what tools it has been granted.
+
+
+## Installation-wide opt-out
+
+Set `advisor.disabled: true` in user configuration to prevent all advisor runtimes.
+This blocks `/advisor on`, `--advisor`, per-agent opt-ins and WATCHDOG rosters.
+Child settings inherit the opt-out. Project and child overrides cannot lower a
+global opt-out. Clearing the lock does not itself enable an advisor. Existing
+processes must reload settings or restart to observe an external file change.
+Use `/advisor off` to stop advisors without terminating an active primary agent.

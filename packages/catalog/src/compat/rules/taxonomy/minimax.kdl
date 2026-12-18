@@ -1,4 +1,5 @@
 class "minimax" {
+    logo "minimax"
     namespace "minimax"
     bounded "minimax"
     bounded "hailuo"

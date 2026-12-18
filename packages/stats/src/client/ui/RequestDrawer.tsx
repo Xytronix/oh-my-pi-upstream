@@ -13,11 +13,12 @@ import {
 } from "../data/formatters";
 import { useQuery } from "../data/query";
 import { buildHash, parseHash } from "../data/useHashRoute";
-import { type RequestStatus, requestStatus } from "../data/view-models";
+import { type RequestStatus, requestStatus, sumUsagePromptTokens, TOTAL_PROMPT_TITLE } from "../data/view-models";
 import type { RequestDetails } from "../types";
 import { Badge, type Tone } from "./Badge";
 import { Drawer, KeyValues } from "./Drawer";
 import { JsonBlock } from "./JsonBlock";
+import { SourceTag } from "./SourceTag";
 import { ErrorState, Skeleton } from "./States";
 import "./request-drawer.css";
 
@@ -61,20 +62,22 @@ export function RequestDrawer({ id, onClose }: RequestDrawerProps) {
 			actions={
 				details && status ? (
 					<div className="row" style={{ gap: 6 }}>
-						<a
-							className="btn"
-							data-size="sm"
-							data-variant="ghost"
-							href={buildHash({
-								...parseHash(window.location.hash),
-								section: "traces",
-								session: details.sessionFile,
-							})}
-							onClick={onClose}
-							title="Open this request's session in the trace view"
-						>
-							<GitBranch size={13} /> Trace
-						</a>
+						{(details.source ?? "omp") === "omp" && (
+							<a
+								className="btn"
+								data-size="sm"
+								data-variant="ghost"
+								href={buildHash({
+									...parseHash(window.location.hash),
+									section: "traces",
+									session: details.sessionFile,
+								})}
+								onClick={onClose}
+								title="Open this request's session in the trace view"
+							>
+								<GitBranch size={13} /> Trace
+							</a>
+						)}
 						<Badge tone={status.tone}>{status.label}</Badge>
 					</div>
 				) : undefined
@@ -130,11 +133,16 @@ function RequestDetailsBody({ details, aborted }: { details: RequestDetails; abo
 				<div className="section-label">Tokens</div>
 				<KeyValues
 					items={[
+						{
+							key: "prompt",
+							label: <span title={TOTAL_PROMPT_TITLE}>Total prompt</span>,
+							value: formatInteger(sumUsagePromptTokens(usage)),
+						},
 						{ key: "input", label: "Uncached input", value: formatInteger(usage.input) },
 						{ key: "cacheRead", label: "Cache read", value: formatInteger(usage.cacheRead) },
 						{ key: "cacheWrite", label: "Cache write", value: formatInteger(usage.cacheWrite) },
 						{ key: "output", label: "Output", value: formatInteger(usage.output) },
-						{ key: "total", label: "Total", value: formatInteger(usage.totalTokens) },
+						{ key: "total", label: "Total tokens", value: formatInteger(usage.totalTokens) },
 						{
 							key: "premium",
 							label: "Premium requests",
@@ -150,7 +158,7 @@ function RequestDetailsBody({ details, aborted }: { details: RequestDetails; abo
 				<KeyValues
 					items={[
 						{ key: "total", label: "Total", value: formatMessageCost(details, 4) },
-						{ key: "input", label: "Input", value: formatCost(usage.cost.input, 4) },
+						{ key: "input", label: "Uncached input", value: formatCost(usage.cost.input, 4) },
 						{ key: "cacheRead", label: "Cache read", value: formatCost(usage.cost.cacheRead, 4) },
 						{ key: "cacheWrite", label: "Cache write", value: formatCost(usage.cost.cacheWrite, 4) },
 						{ key: "output", label: "Output", value: formatCost(usage.cost.output, 4) },
@@ -163,8 +171,12 @@ function RequestDetailsBody({ details, aborted }: { details: RequestDetails; abo
 				<KeyValues
 					items={[
 						{ key: "id", label: "Request id", value: details.id ?? "–" },
+						{ key: "source", label: "Source", value: <SourceTag source={details.source ?? "omp"} /> },
 						{ key: "entry", label: "Entry id", value: details.entryId },
 						{ key: "stop", label: "Stop reason", value: details.stopReason },
+						...(details.gatewayStatus != null
+							? [{ key: "gatewayStatus", label: "Gateway status", value: details.gatewayStatus }]
+							: []),
 						{ key: "api", label: "API", value: details.api },
 						{
 							key: "project",

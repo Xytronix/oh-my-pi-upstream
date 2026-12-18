@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { VERSION } from "@oh-my-pi/pi-utils";
+import { PACKAGE_VERSION } from "@oh-my-pi/pi-utils";
 import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 import type { BunPlugin } from "bun";
 import { getTemplate } from "../src/export/html/index";
@@ -19,7 +19,7 @@ let bundlePath: string;
 const dependencyStubs: Record<string, string> = {
 	"@oh-my-pi/omp-stats/trace":
 		'export const buildSessionTraceFromSnapshots = () => { throw new Error("Trace assembly is outside the template probe"); };',
-	"@oh-my-pi/pi-utils": `export const APP_NAME = "omp"; export const VERSION = ${JSON.stringify(VERSION)}; export const isEnoent = err => err?.code === "ENOENT"; export const isCompiledBinary = () => false;`,
+	"@oh-my-pi/pi-utils": `export const APP_NAME = "omp"; export const PACKAGE_VERSION = ${JSON.stringify(PACKAGE_VERSION)}; export const isEnoent = err => err?.code === "ENOENT"; export const isCompiledBinary = () => false;`,
 	"../../ui/theme/service":
 		"export const getResolvedThemeColors = async () => ({}); export const getThemeExportColors = async () => ({});",
 	"../../session/sub-sessions": "export const collectSubSessions = async () => ({});",
@@ -129,7 +129,7 @@ describe("HTML export template", () => {
 			expect(Buffer.from(integrity!.slice("sha256-".length), "base64").toHex()).toStartWith(match![1]!);
 		}
 		expect(scripts[2]!.getAttribute("src")).toBe(
-			`https://build.stencil.so/web/omp/${encodeURIComponent(VERSION)}/${viewerAsset.file}`,
+			`https://build.stencil.so/web/omp/${encodeURIComponent(PACKAGE_VERSION)}/${viewerAsset.file}`,
 		);
 		expect(scripts[2]!.getAttribute("integrity")).toBe(viewerAsset.integrity);
 		for (const script of scripts) {

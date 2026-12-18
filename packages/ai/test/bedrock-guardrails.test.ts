@@ -42,13 +42,25 @@ it("defaults the guardrail version to DRAFT", async () => {
 	});
 });
 
-it("distinguishes model content filtering from a guardrail intervention", async () => {
-	const frame = bedrockEvent("messageStop", JSON.stringify({ stopReason: "content_filtered" }));
-	const result = await streamBedrock(model, BEDROCK_TEST_CONTEXT, {
+function stopReasonStream(stopReason: string) {
+	const frame = bedrockEvent("messageStop", JSON.stringify({ stopReason }));
+	return streamBedrock(model, BEDROCK_TEST_CONTEXT, {
 		bearerToken,
 		fetch: async () => new Response(frame, { headers: { "content-type": "application/vnd.amazon.eventstream" } }),
 	}).result();
+}
+
+it("distinguishes model content filtering from a guardrail intervention", async () => {
+	const result = await stopReasonStream("content_filtered");
 	expect(result.stopReason).toBe("error");
 	expect(result.errorMessage).toContain("content filters");
 	expect(result.errorMessage).not.toContain("guardrail");
+	expect(result.errorClassificationMessage).toBe("Bedrock content filters intervened.");
+});
+
+it("attaches a stable classification stub on guardrail intervention", async () => {
+	const result = await stopReasonStream("guardrail_intervened");
+	expect(result.stopReason).toBe("error");
+	expect(result.errorMessage).toContain("guardrail");
+	expect(result.errorClassificationMessage).toBe("Bedrock guardrail intervened.");
 });

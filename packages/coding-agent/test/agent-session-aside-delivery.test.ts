@@ -542,13 +542,25 @@ describe("AgentSession aside delivery", () => {
 
 	it("IrcBridge boundary snapshots carry deferred wakes with the other queues", () => {
 		// A parked wake surviving a session switch would wake the new transcript with the old peer message.
+		// Rollback must restore the wake with its peer snapshot intact.
 		const irc = new IrcBridge(bridgeHost());
-		irc.queueDeferredWake([peerWake]);
+		const wake: AgentMessage = {
+			...peerWake,
+			details: {
+				id: "w1",
+				from: "peer",
+				fromPeer: { name: "Research", title: "Original review", route: "supervisor" },
+				toPeer: { name: "Worker", title: "Pool batch", route: "omp" },
+				message: "peer ping",
+			},
+		} as AgentMessage;
+		const original = JSON.parse(JSON.stringify(wake));
+		irc.queueDeferredWake([wake]);
 		const snapshot = irc.clearPending();
 		expect(irc.hasPending()).toBe(false);
 		expect(irc.drainDeferredWakes()).toEqual([]);
 		irc.restorePending(snapshot);
-		expect(irc.drainDeferredWakes()).toEqual([peerWake]);
+		expect(irc.drainDeferredWakes()).toEqual([original]);
 		expect(irc.hasPending()).toBe(false);
 	});
 

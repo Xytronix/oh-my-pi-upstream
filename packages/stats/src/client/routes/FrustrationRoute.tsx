@@ -12,6 +12,8 @@ import { SERIES_COLORS } from "../data/colors";
 import { formatCost, formatInteger, formatPercent } from "../data/formatters";
 import { useQuery } from "../data/query";
 import { rangeMeta } from "../data/range";
+import type { RouteSelection } from "../data/routes";
+import { includesSource, type SourceSelection } from "../data/sources";
 import type {
 	FrustrationCounts,
 	FrustrationEstimate,
@@ -28,6 +30,8 @@ import {
 	EmptyState,
 	KeyValues,
 	Modal,
+	OmpOnlyState,
+	RouteUnattributedState,
 	PageHeader,
 	QueryView,
 	Segmented,
@@ -41,6 +45,8 @@ import "./frustration.css";
 export interface FrustrationRouteProps {
 	active: boolean;
 	range: TimeRange;
+	sources: SourceSelection;
+	route: RouteSelection;
 }
 
 /** While a judge run is active every poll re-renders with the verdicts landed so far. */
@@ -52,12 +58,15 @@ const MIN_JUDGED_SHARE = 0.5;
 /** Segmented-control value for "every model class". */
 const ALL_CLASSES = "*";
 
-export function FrustrationRoute({ active, range }: FrustrationRouteProps) {
+export function FrustrationRoute({ active, range, sources, route }: FrustrationRouteProps) {
 	const [running, setRunning] = useState(false);
-	const stats = useQuery(["frustration", range], ({ signal }) => getFrustrationDashboardStats(range, signal), {
-		enabled: active,
-		pollMs: running ? RUNNING_POLL_MS : undefined,
-	});
+	const ompIncluded = includesSource(sources, "omp");
+	const routeScoped = route !== null;
+	const stats = useQuery(
+		["frustration", range, sources],
+		({ signal }) => getFrustrationDashboardStats(range, sources, signal),
+		{ enabled: active && ompIncluded && !routeScoped, pollMs: running ? RUNNING_POLL_MS : undefined },
+	);
 	const meta = rangeMeta(range);
 
 	const jobState = stats.data?.job.state;
@@ -71,12 +80,23 @@ export function FrustrationRoute({ active, range }: FrustrationRouteProps) {
 		refetch();
 	}, [refetch]);
 
+	const description = `How often your messages sound annoyed, per model version, in ${meta.windowLabel}.`;
+	if (!ompIncluded || routeScoped) {
+		return (
+			<div className="page">
+				<PageHeader title="Frustration" description={description} />
+				{ompIncluded ? (
+					<RouteUnattributedState subject="Frustration signals" />
+				) : (
+					<OmpOnlyState subject="Frustration signals" />
+				)}
+			</div>
+		);
+	}
+
 	return (
 		<div className="page">
-			<PageHeader
-				title="Frustration"
-				description={`How often your messages sound annoyed, per model version, in ${meta.windowLabel}.`}
-			/>
+			<PageHeader title="Frustration" description={description} />
 
 			<QueryView query={stats} skeleton={<ChartSkeleton height={96} />}>
 				{data => (

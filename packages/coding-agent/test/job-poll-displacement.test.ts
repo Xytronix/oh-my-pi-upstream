@@ -148,6 +148,7 @@ function attachTerminal(fixture: Fixture) {
 		retired: node => term.backend.retired(node),
 		contentInHistory: node => term.backend.contentInHistory(node),
 		replayHistory: () => replays++,
+		handoff: () => {},
 		redescribe: () => {},
 		renew: () => {},
 	});
@@ -261,7 +262,10 @@ describe("wait and todo displacement", () => {
 		const rows = renderTranscript(fixture.ctx);
 		const poll = rows.findIndex(row => row.includes("waiting on"));
 		expect(poll).toBeGreaterThanOrEqual(0);
-		expect(rows.findIndex(row => row.includes("4.2K"))).toBeGreaterThan(poll);
+		// The fork mounts this reply above the card that raced ahead of its message_start, so its turn
+		// footer (which also counts tokens) draws above the poll; the request's usage row lands below it.
+		const requestRows = rows.map(row => (row.includes("this turn") ? "" : row));
+		expect(requestRows.findIndex(row => row.includes("4.2K"))).toBeGreaterThan(poll);
 	});
 
 	it("seals the waiting poll in place when a different tool runs next", async () => {
@@ -434,9 +438,11 @@ describe("wait and todo displacement", () => {
 		const settled = await run(fixture, "t1", "wait", {}, pollResult(["completed", "running"]));
 		const next = await run(fixture, "t2", "wait", {}, pollResult(["running", "running"]));
 
-		// A poll that carried real results is kept as history.
-		expect(shown(fixture, settled)).toBe(true);
+		// A poll that carried real results is kept as history: folded under the wait loop's row
+		// while the newest poll draws, and back in the list once the row opens.
 		expect(shown(fixture, next)).toBe(true);
+		fixture.ctx.toolOutputExpanded = true;
+		expect(shown(fixture, settled)).toBe(true);
 	});
 });
 

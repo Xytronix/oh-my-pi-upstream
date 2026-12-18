@@ -56,6 +56,8 @@ export const COLLAB_GUEST_ALLOWED_COMMANDS: Record<string, true> = {
 	copy: true,
 	// Opens a link in the guest's own browser; nothing reaches the host.
 	open: true,
+	// Searches the guest's own copy of the transcript.
+	find: true,
 	help: true,
 	hotkeys: true,
 	theme: true,
@@ -598,7 +600,7 @@ export class CollabGuestLink {
 		});
 		this.#reconcileLifecycle(pending.state.isStreaming);
 		this.#applyHostState(pending.state);
-		this.#ctx.resetObserverRegistry();
+		await this.#ctx.resetObserverRegistry();
 		this.#applyAgentSnapshots(pending.agents);
 		this.#ctx.syncRunningSubagentBadge();
 		this.#assistantStreamSynced = false;
@@ -729,7 +731,13 @@ export class CollabGuestLink {
 				const resolve = this.#pendingTranscripts.get(frame.reqId);
 				if (resolve) {
 					this.#pendingTranscripts.delete(frame.reqId);
-					resolve({ text: frame.text, newSize: frame.newSize, error: frame.error, file: frame.file });
+					resolve({
+						text: frame.text,
+						newSize: frame.newSize,
+						reset: frame.reset,
+						error: frame.error,
+						file: frame.file,
+					});
 				}
 				break;
 			}
@@ -851,6 +859,7 @@ export class CollabGuestLink {
 
 	/** Diff a host agent snapshot into the local registry (refs keep `session: null`). */
 	#applyAgentSnapshots(agents: AgentSnapshot[]): void {
+		const stored = new Map(this.agentRegistry.list().map(ref => [ref.id, ref]));
 		const seen = new Set<string>();
 		for (const snap of agents) seen.add(snap.id);
 		for (const ref of this.agentRegistry.list()) {
@@ -860,7 +869,7 @@ export class CollabGuestLink {
 			}
 		}
 		for (const snap of agents) {
-			if (this.agentRegistry.get(snap.id)) {
+			if (stored.has(snap.id)) {
 				this.agentRegistry.setStatus(snap.id, snap.status);
 			} else {
 				this.agentRegistry.register({
@@ -870,6 +879,7 @@ export class CollabGuestLink {
 					parentId: snap.parentId,
 					session: null,
 					status: snap.status,
+					execution: snap.execution,
 				});
 			}
 			// Refs are returned by reference: patch host timestamps directly so
@@ -879,6 +889,7 @@ export class CollabGuestLink {
 				ref.createdAt = snap.createdAt;
 				ref.lastActivity = snap.lastActivity;
 				ref.displayName = snap.displayName;
+				ref.execution = snap.execution;
 			}
 			this.#agentHasTranscript.set(snap.id, snap.hasSessionFile);
 		}
@@ -1018,6 +1029,7 @@ export class CollabGuestLink {
 		}
 		if (this.#ctx.collabGuest !== this) return false;
 		this.#ctx.setCollabGuest(undefined);
+		if (this.#replicaActivated) await this.#ctx.resetObserverRegistry();
 		this.#ctx.syncRunningSubagentBadge();
 		return this.#replicaActivated;
 	}
@@ -1029,7 +1041,7 @@ export class CollabGuestLink {
 		this.#ctx.eventController.resetTranscriptAnchors();
 		this.#clearAgentMirror();
 		this.#ctx.syncRunningSubagentBadge();
-		this.#ctx.resetObserverRegistry();
+		await this.#ctx.resetObserverRegistry();
 		this.#clearTransientUi();
 		this.#ctx.eventController.resetMainRun();
 		// Replica file stays on disk: it is a valid session file outside the

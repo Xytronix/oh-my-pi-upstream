@@ -9,8 +9,10 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
+	type EarlierToolCall,
 	isNonBlankContext,
 	joinAdditionalContext,
+	type ToolTier,
 } from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessage,
@@ -41,6 +43,7 @@ import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { ComposerShape } from "../../ui/styles/composer/shapes";
 import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
+import type { ToolApprovalNotification } from "../../session/approval-tracker";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker } from "../../tools/approval";
@@ -53,7 +56,13 @@ import {
 } from "../shared-events";
 import { readonlySkillCopy, type Skill } from "../skills";
 import { startExtensionAgent } from "./agent-run";
-import { startExtensionJob } from "./async-jobs";
+import {
+	capExtensionJobOutcome,
+	extensionJobResultCap,
+	extensionJobRunContext,
+	extensionJobText,
+	startExtensionJob,
+} from "./async-jobs";
 import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
@@ -167,6 +176,31 @@ export interface ToolCallPreflight {
 	) => Promise<AgentToolResult | undefined> | AgentToolResult | undefined;
 	cancel?: (toolCallId: string) => void;
 	judge?: (purpose: string, settings?: Settings) => Judge | undefined;
+}
+
+/** A call the approval gate allowed, with the arguments that will run. */
+export interface ToolGuardCall {
+	toolCallId: string;
+	tool: AgentTool;
+	args: unknown;
+	tier: ToolTier;
+	/** The user approved this call in a prompt. */
+	prompted?: boolean;
+	/**
+	 * The name the model called the tool by (`tool.name`, or its custom wire name `apply_patch`); unset for a
+	 * call that is not the model's own (bridged from an eval cell), which may have used either.
+	 */
+	name?: string;
+	/** Waits for the batch's earlier calls `matches` accepts; a guard that judges awaits those it reads after. */
+	earlier?: (matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined;
+}
+
+/**
+ * Screens a call the approval gate allowed. Returns the refusal shown to the model in place of the
+ * result, or undefined to run the call.
+ */
+export interface ToolCallGuard {
+	check(call: ToolGuardCall, signal?: AbortSignal): Promise<string | undefined>;
 }
 
 export const EXTENSION_HANDLER_TIMEOUT_MS = 30_000;
@@ -593,6 +627,9 @@ interface ToolRegistrationScope {
 	closed: boolean;
 }
 
+/** Internal, always-on observer of the tool-approval request/resolve pair. */
+export type ToolApprovalObserver = (notification: ToolApprovalNotification) => void;
+
 /** One extension's place in its delivery queue for one {@link ExtensionRunner.emit} call. */
 interface DeliveryTurn {
 	/** Settles once the extension has handled every earlier event; undefined when its queue was idle. */
@@ -651,6 +688,7 @@ export class ExtensionRunner {
 	#ownedUi = new Map<string, ExtensionUIContext>();
 	#mode: ExtensionMode = "print";
 	#toolApprovalPreviewWaiter?: (toolCallId: string) => Promise<void>;
+	#toolApprovalObservers: Set<ToolApprovalObserver> = new Set();
 	/** Grant keys (see `sessionApprovalScope`) approved "for this session", each prefixed by the session it covers. */
 	#sessionApprovals = new Set<string>();
 	/** Set by the owning session while its ACP client can answer permission requests. */
@@ -863,6 +901,7 @@ export class ExtensionRunner {
 	 */
 	#nativeToolResolver?: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined;
 	#toolCallPreflight?: ToolCallPreflight;
+	#toolGuard?: ToolCallGuard;
 
 	/** Wires the native-tool resolver used by {@link invokeNativeTool}. */
 	setNativeToolResolver(
@@ -873,6 +912,15 @@ export class ExtensionRunner {
 
 	setToolCallPreflight(preflight: ToolCallPreflight | undefined): void {
 		this.#toolCallPreflight = preflight;
+	}
+
+	setToolGuard(guard: ToolCallGuard | undefined): void {
+		this.#toolGuard = guard;
+	}
+
+	/** The installed tool guard's refusal for an approved call; undefined when none is installed or it allows the call. */
+	async runToolGuard(call: ToolGuardCall, signal?: AbortSignal): Promise<string | undefined> {
+		return this.#toolGuard?.check(call, signal);
 	}
 
 	async runToolCallPreflightBefore(
@@ -1048,6 +1096,7 @@ export class ExtensionRunner {
 		// Copy actions into the shared runtime (all extension APIs reference this)
 		this.runtime.sendMessage = actions.sendMessage;
 		this.runtime.sendUserMessage = actions.sendUserMessage;
+		if (actions.sendIrc) this.runtime.sendIrc = actions.sendIrc;
 		this.runtime.appendEntry = actions.appendEntry;
 		this.runtime.getActiveTools = actions.getActiveTools;
 		this.runtime.getAllTools = actions.getAllTools;
@@ -1253,6 +1302,31 @@ export class ExtensionRunner {
 	/** Waits until the interactive transcript can show the tool call being approved. */
 	async waitForToolApprovalPreview(toolCallId: string): Promise<void> {
 		await this.#toolApprovalPreviewWaiter?.(toolCallId);
+	}
+
+	/**
+	 * Registers an internal observer of the tool-approval lifecycle. Distinct
+	 * from the `tool_approval_*` extension events: those fire only when an
+	 * extension handler is registered, while sessions need the pair
+	 * unconditionally to know whether a turn stopped on a pending or refused
+	 * approval. Returns an unsubscribe.
+	 */
+	addToolApprovalObserver(observer: ToolApprovalObserver): () => void {
+		this.#toolApprovalObservers.add(observer);
+		return () => {
+			this.#toolApprovalObservers.delete(observer);
+		};
+	}
+
+	/** Fans a tool-approval transition out to the internal observers; never throws. */
+	notifyToolApproval(notification: ToolApprovalNotification): void {
+		for (const observer of this.#toolApprovalObservers) {
+			try {
+				observer(notification);
+			} catch (err) {
+				logger.debug("tool approval observer failed", { err: String(err) });
+			}
+		}
 	}
 
 	/** Whether the user approved `key` for the current session; a new or switched session starts with none. */
@@ -2205,7 +2279,9 @@ export class ExtensionRunner {
 			get model() {
 				return getModel();
 			},
-			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
+			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel, () =>
+				this.sessionManager.getActiveModelRole(),
+			),
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
@@ -2257,6 +2333,28 @@ export class ExtensionRunner {
 					}
 				: undefined,
 			startLive: this.#startLiveFn,
+			asyncJobs: jobHost
+				? {
+						register: (label, run, options) =>
+							jobHost.manager.register(
+								"extension",
+								extensionJobText(label),
+								({ jobId, signal, reportProgress }) =>
+									capExtensionJobOutcome(
+										() => run(extensionJobRunContext(jobId, signal, reportProgress)),
+										extensionJobResultCap(jobHost),
+									),
+								{
+									ownerId: jobHost.ownerId,
+									intent: options?.intent ? extensionJobText(options.intent) : undefined,
+									// Namespaced apart from `task` wave keys, which an extension cannot join.
+									deliveryGroup: options?.deliveryGroup ? `extension:${options.deliveryGroup}` : undefined,
+									// A subagent has no user to come back: its run ends once nothing can wake it.
+									deliver: options?.deliver === "idle" && this.agent.kind === "main" ? "idle" : undefined,
+								},
+							),
+					}
+				: undefined,
 			startAsyncJob: jobHost ? (label, run, options) => startExtensionJob(jobHost, label, run, options) : undefined,
 			startAgent:
 				jobHost && agentAccess

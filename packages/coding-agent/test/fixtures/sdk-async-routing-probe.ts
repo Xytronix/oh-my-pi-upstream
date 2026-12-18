@@ -89,6 +89,8 @@ const settings = Settings.isolated({
 	"todo.reminders": false,
 	"advisor.enabled": false,
 	"autolearn.enabled": false,
+	"task.routingConservativeProfile": "mechanical_edit",
+	"task.routingProfiles": { mechanical_edit: "@default" },
 	modelRoles: { default: "mock/mock-model" },
 });
 const create = async (

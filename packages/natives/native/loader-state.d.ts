@@ -142,7 +142,7 @@ export function validateLoadedBindings(
 	candidate: string,
 ): void;
 
-/** Identity of the addon `loadNative()` returned, for missing-export diagnostics. */
+/** Identity of the addon `loadNative()` returned, for missing-export and provenance diagnostics. */
 export interface NativeAddonStatus {
 	/** Absolute path of the loaded `.node`. */
 	path: string;
@@ -152,7 +152,20 @@ export interface NativeAddonStatus {
 	packageVersion: string;
 	/** True when the addon carries a different release than this package. */
 	stale: boolean;
+	/** Fork capability manifest the addon declares, or `null` for an addon without one (upstream build). */
+	capabilities: string[] | null;
+	/** Expected fork capabilities the addon lacks (see `capability-manifest.js`). */
+	missingCapabilities: string[];
+	/** Warning naming the missing capabilities and their consequences; `null` when none are missing. */
+	capabilityWarning: string | null;
 }
+
+/** Describe loaded bindings: release identity and fork capabilities. */
+export function describeLoadedAddon(
+	bindings: Record<string, unknown>,
+	candidate: string,
+	ctx: { packageVersion: string },
+): NativeAddonStatus;
 
 /** The addon behind this process's exports; `null` before a successful load. */
 export function nativeAddonStatus(): NativeAddonStatus | null;

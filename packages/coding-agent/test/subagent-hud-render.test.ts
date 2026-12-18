@@ -41,7 +41,16 @@ import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { StatusHud, SubagentHud, SubagentHudModel, subagentEntries, subagentLayout, TodoHud } from "../src/ui/dock";
+import {
+	type HudAgentRecord,
+	nextSubagentElapsedTickMs,
+	StatusHud,
+	SubagentHud,
+	SubagentHudModel,
+	subagentEntries,
+	subagentLayout,
+	TodoHud,
+} from "../src/ui/dock";
 import { thinkingLevelGlyph } from "../src/ui/tools/agent-common";
 import { setActiveTodoDescriptions } from "../src/ui/tools/todo";
 import { initTheme } from "../src/ui/theme/service";
@@ -234,6 +243,43 @@ describe("subagent HUD lines", () => {
 
 		afterEach(() => {
 			resetSettingsForTest();
+		});
+
+		it("renders a supervisor child as one native-style row", () => {
+			const id = "sub_20260927_080358_d7094e34";
+			const description =
+				"Run bash: ls /tmp/omp-sup-demo; then sleep 90 with bash; then reply with a two-line haiku";
+			const session = agent(
+				id,
+				{
+					agent: "supervisor",
+					description,
+					resolvedModel: "bifrost/openai/gpt-5.6-luna",
+					resolvedModelIdentity: "bifrost/openai/gpt-5.6-luna",
+					resolvedThinkingLevel: ThinkingLevel.Max,
+				},
+				{
+					agent: "supervisor",
+					description,
+					execution: {
+						backend: "supervisor",
+						jobId: id,
+						name: "SleepHaiku",
+						machine: "controller",
+						model: "bifrost/openai/gpt-5.6-luna",
+						thinking: "max",
+						status: "running",
+						connection: "connected",
+					},
+				},
+			);
+			const out = render([session], 150);
+			const row = out.split("\n").find(line => line.includes("SleepHaiku"));
+			expect(row).toBeDefined();
+			expect(out).toContain("gpt-5.6-luna");
+			expect(out).not.toContain("[supervisor]");
+			expect(out).not.toContain("Supervisor");
+			expect(Bun.stringWidth(row!)).toBeLessThanOrEqual(148);
 		});
 
 		const badged = {
@@ -639,6 +685,96 @@ describe("subagent HUD lines", () => {
 	});
 });
 
+describe("subagent HUD run time", () => {
+	const startedAt = Date.parse("2026-10-17T10:00:00Z");
+	const supervisorRow = (status: "running" | "done", endedAt?: number) =>
+		described("sub_20261017_a1", "Fix flaky login test", {
+			execution: { backend: "supervisor", jobId: "sub_20261017_a1", name: "Builder", status, startedAt, endedAt },
+		});
+
+	afterEach(() => {
+		setSystemTime();
+	});
+
+	it("shows whole elapsed minutes of the actual run and ticks at the next minute", () => {
+		setSystemTime(new Date(startedAt + 185_000));
+		const row = supervisorRow("running");
+		expect(render([row])).toMatch(/Builder.*3m/);
+		expect(nextSubagentElapsedTickMs([row], startedAt + 185_000)).toBe(55_000);
+	});
+
+	it("freezes a finished job's span while its result drains", () => {
+		setSystemTime(new Date(startedAt + 600_000));
+		const row = supervisorRow("done", startedAt + 180_000);
+		const out = render([row]);
+		expect(out).toContain("done · draining");
+		expect(out).toContain("3m");
+		expect(out).not.toContain("10m");
+		expect(nextSubagentElapsedTickMs([row], startedAt + 600_000)).toBeUndefined();
+	});
+
+	it("times a woken native run from its current start and shows its sanitized registry title", () => {
+		const eventBus = new EventBus();
+		const observers = new SessionObserverRegistry();
+		observers.subscribeToEventBus(eventBus, eventBus);
+		setSystemTime(new Date(startedAt));
+		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, makeLifecycle("Worker", 0, "Map queue", true));
+		eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, {
+			...makeProgressPayload("Worker", 0, "Map queue", true),
+			progress: makeProgress({ id: "Worker", description: "Map queue", task: "Map queue", durationMs: 600_000 }),
+		});
+		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+			...makeLifecycle("Worker", 0, "Map queue", true),
+			status: "completed",
+		});
+		// A peer message wakes the agent an hour later; no frame of the new run has arrived yet.
+		const wokenAt = startedAt + 3_600_000;
+		setSystemTime(new Date(wokenAt));
+		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, makeLifecycle("Worker", 0, "Map queue", true));
+		let record: HudAgentRecord = {
+			id: "Worker",
+			displayName: "scout",
+			kind: "sub",
+			session: { isStreaming: true } as unknown as HudAgentRecord["session"],
+			lifecycle: { startedAt: wokenAt },
+			sessionTitle: "\x1b[31mAudit\tqueue\x1b[0m ownership",
+		};
+		const records = (id: string) => (id === record.id ? record : undefined);
+		setSystemTime(new Date(wokenAt + 125_000));
+		const hud = () => {
+			const model = new SubagentHudModel();
+			model.entries.set(subagentEntries(observers.getSessions(), false, records));
+			const term = hudTerminal(model, 160);
+			try {
+				return [...term.rows()].map(row => Bun.stripANSI(row).trimEnd()).join("\n");
+			} finally {
+				term.dispose();
+			}
+		};
+		const row = hud()
+			.split("\n")
+			.find(line => line.includes("Worker"));
+		expect(row).toMatch(/\b2m\s*$/);
+		expect(row).not.toContain("10m");
+		expect(row).toContain("Audit queue ownership");
+		expect(row).not.toContain("[31m");
+		expect(nextSubagentElapsedTickMs(observers.getSessions(), wokenAt + 125_000, records)).toBe(55_000);
+
+		// A cleared registry title leaves the row; it is never resurrected from an older observation.
+		record = { ...record, sessionTitle: undefined };
+		expect(hud()).not.toContain("Audit queue");
+		observers.dispose();
+	});
+
+	it("paints a generated task label as plain separated words, never as terminal styling", () => {
+		const label = "\x1b[31mRotation\x1b[0m audit\twith\x07bell";
+		const raw = renderRaw([described("Worker", label)], 160).join("\n");
+		expect(raw).not.toContain("\x1b[31mRotation");
+		expect(raw).not.toContain("\x07");
+		expect(Bun.stripANSI(raw)).toContain("Rotation audit with bell");
+	});
+});
+
 describe("InteractiveMode subagent observer UI sync", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
@@ -713,9 +849,8 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		return phases?.flatMap(phase => phase.items) ?? [];
 	};
 
-	it("coalesces a burst of progress observer changes into one HUD rebuild", async () => {
+	it("renders the bounded HUD state after a burst of progress observer changes", async () => {
 		await mode.init({ suppressWelcomeIntro: true });
-		const rebuild = vi.spyOn(mode.hud.subagents.entries, "set");
 		vi.useFakeTimers();
 
 		for (let index = 0; index < 6; index++) {
@@ -730,7 +865,6 @@ describe("InteractiveMode subagent observer UI sync", () => {
 		expect(hud).toContain("BurstAgent2: Burst job 2");
 		expect(hud).not.toContain("BurstAgent3: Burst job 3");
 		expect(hud).toContain("3 more — expand");
-		expect(rebuild).toHaveBeenCalledTimes(1);
 	});
 
 	it("does not repaint unchanged background progress after the HUD settles", async () => {

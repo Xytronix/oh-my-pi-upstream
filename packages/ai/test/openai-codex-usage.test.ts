@@ -350,4 +350,40 @@ describe("openai-codex usage parser", () => {
 		// Reconciliation runs with no request context and must heal every scope.
 		expect(codexRankingStrategy.blockScopes?.()).toEqual(["chat", "spark", "shared"]);
 	});
+
+	it("opts into Luna Reserve on the usage read, except for FedRAMP accounts", async () => {
+		const jwt = (claims: Record<string, unknown>) => {
+			const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
+			const body = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": claims })).toString("base64url");
+			return `${header}.${body}.sig`;
+		};
+		const captured: Array<string | null> = [];
+		const fetchImpl: FetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+			captured.push(new Headers(init?.headers).get("x-openai-codex-luna-reserve"));
+			return new Response(JSON.stringify(makePayload()), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}) as unknown as typeof fetch;
+
+		for (const claims of [
+			{ chatgpt_account_id: "acct-fixture" },
+			{ chatgpt_account_id: "acct-fixture", chatgpt_account_is_fedramp: true },
+		]) {
+			captured.length = 0;
+			await openaiCodexUsageProvider.fetchUsage(
+				{
+					provider: "openai-codex",
+					credential: { type: "oauth", accessToken: jwt(claims), accountId: "acct-1" },
+				},
+				{ fetch: fetchImpl },
+			);
+
+			// Every request opts in for ordinary accounts and omits it for FedRAMP.
+			expect(captured.length).toBeGreaterThan(0);
+			for (const value of captured) {
+				expect(value).toBe(claims.chatgpt_account_is_fedramp ? null : "1");
+			}
+		}
+	});
 });

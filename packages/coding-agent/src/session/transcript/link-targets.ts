@@ -10,9 +10,15 @@ import { lexMarkdown, walkMarkdownTokens } from "@oh-my-pi/pi-tui/text/markdown/
 export interface LinkTargetHost {
 	/** The session the transcript shows; the cache lives on it. */
 	readonly viewSession: object;
+	/** Root session and selected worker identify detached history that has no local link resolver. */
+	readonly session?: object;
+	readonly focusedWorker?: object;
 	/** Resolve already-extracted Markdown link destinations to local targets. */
 	resolveAssistantMessageLinkHrefs(hrefs: readonly string[]): Promise<ReadonlyMap<string, string>>;
 }
+
+/** The host fields that tell an attached view from a detached worker's history. */
+export type DetachedViewHost = Pick<LinkTargetHost, "viewSession" | "session" | "focusedWorker">;
 
 const EMPTY_LINK_TARGETS: ReadonlyMap<string, string> = new Map();
 /** The viewed session's resolved targets. */
@@ -22,6 +28,14 @@ const kHrefs = Symbol("linkHrefs");
 
 type SessionWithTargets = { [kLinkTargets]?: ReadonlyMap<string, string> };
 type TextWithHrefs = TextContent & { [kHrefs]?: { text: string; hrefs: readonly string[] } };
+
+/**
+ * A focused worker drawn over the root session: its snapshot has no local link
+ * resolver and no local extension owner, so it gets neither.
+ */
+export function isDetachedWorkerView(host: DetachedViewHost): boolean {
+	return host.focusedWorker !== undefined && host.viewSession === host.session;
+}
 
 /** Distinct hyperlink destinations of a Markdown document (images and code excluded), file:line chips included. */
 function markdownLinkUrls(text: string): string[] {
@@ -52,12 +66,15 @@ function assistantMessageLinkHrefs(message: AssistantMessage): string[] {
 /**
  * Resolve and cache the viewed session's model-authored prose links in `messages`. Entries for
  * other links stay available to synchronous rebuilds; links in this batch are replaced at once so
- * a missing resource cannot keep a stale destination.
+ * a missing resource cannot keep a stale destination. A replay superseded while its I/O was
+ * pending (`isCurrent` false once it settles) does not publish the result.
  */
 export async function refreshAssistantMessageLinkTargets(
 	host: LinkTargetHost,
 	messages: readonly AssistantMessage[],
+	isCurrent?: () => boolean,
 ): Promise<ReadonlyMap<string, string>> {
+	if (isDetachedWorkerView(host)) return EMPTY_LINK_TARGETS;
 	const session = host.viewSession as SessionWithTargets;
 	const previous = session[kLinkTargets] ?? EMPTY_LINK_TARGETS;
 	const hrefs = new Set<string>();
@@ -66,6 +83,7 @@ export async function refreshAssistantMessageLinkTargets(
 	}
 	if (hrefs.size === 0) return previous;
 	const resolved = await host.resolveAssistantMessageLinkHrefs([...hrefs]);
+	if (isCurrent && !isCurrent()) return previous;
 	let changed = false;
 	for (const href of hrefs) {
 		if (previous.get(href) !== resolved.get(href)) {
@@ -82,7 +100,8 @@ export async function refreshAssistantMessageLinkTargets(
 }
 
 /** The viewed session's resolved destinations so far (for synchronous construction). */
-export function getAssistantMessageLinkTargets(host: Pick<LinkTargetHost, "viewSession">): ReadonlyMap<string, string> {
+export function getAssistantMessageLinkTargets(host: DetachedViewHost): ReadonlyMap<string, string> {
+	if (isDetachedWorkerView(host)) return EMPTY_LINK_TARGETS;
 	return (host.viewSession as SessionWithTargets)[kLinkTargets] ?? EMPTY_LINK_TARGETS;
 }
 

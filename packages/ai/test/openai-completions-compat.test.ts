@@ -1256,17 +1256,15 @@ it("sends each Groq Qwen only an effort value Groq accepts", async () => {
 });
 
 describe("Kimi K3 reasoning_effort contract on OpenAI-compatible routes", () => {
+	const publishedKimi = getBundledModel<"openrouter">("openrouter", "moonshotai/kimi-k3");
 	const kimiK3 = completionsModel({
 		id: "kimi-k3",
 		provider: "litellm",
 		baseUrl: "http://127.0.0.1:4000/v1",
-		reasoning: true,
-	});
-
-	it("derives K3's mandatory low/high/max ladder for a LiteLLM route", () => {
-		expect(getSupportedEfforts(kimiK3)).toEqual([Effort.Low, Effort.High, Effort.Max]);
-		expect(kimiK3.thinking).toMatchObject({ mode: "effort", defaultLevel: Effort.Max, requiresEffort: true });
-		expect(kimiK3.compat.reasoningEffortMap).toEqual({ minimal: "low", medium: "high", xhigh: "max", max: "max" });
+		reasoning: publishedKimi.reasoning,
+		reasoningEffortSupport: publishedKimi.reasoningEffortSupport,
+		thinking: publishedKimi.thinking,
+		publishedMetadata: publishedKimi.publishedMetadata,
 	});
 
 	it.each([

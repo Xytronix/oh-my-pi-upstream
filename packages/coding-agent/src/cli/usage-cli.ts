@@ -11,7 +11,10 @@ import {
 	ANTHROPIC_OAUTH_GRANT_TTL_MS,
 	type AuthAccountPolicy,
 	type AuthStorage,
+	computeUsagePace,
 	type DisabledCredentialSummary,
+	dualBarFractions,
+	enrichReportWithPace,
 	type OAuthAccountIdentity,
 	type OAuthAccountSummary,
 	type ResetCreditRedeemOutcome,
@@ -84,7 +87,7 @@ import {
 
 import { cfgRetryUsageReservePct } from "../session/settings";
 
-const BAR_WIDTH = 28;
+const BAR_WIDTH = 18;
 
 export interface UsageCommandArgs {
 	action?: string;
@@ -312,12 +315,31 @@ function describeAmount(limit: UsageLimit): string {
 	return parts.join(" · ");
 }
 
-function renderBar(limit: UsageLimit, color: (text: string) => string): string {
-	const fraction = resolveUsedFraction(limit);
-	if (fraction === undefined) return chalk.dim("·".repeat(BAR_WIDTH));
-	const clamped = Math.min(Math.max(fraction, 0), 1);
-	const filled = Math.round(clamped * BAR_WIDTH);
-	return color("█".repeat(filled)) + chalk.dim("░".repeat(BAR_WIDTH - filled));
+/**
+ * Dual bar: filled = actual used; dim mid cells up to expected linear pace
+ * (CodexBar-style). Expected marker `|` when it differs from used fill.
+ */
+function renderBar(limit: UsageLimit, color: (text: string) => string, nowMs: number = Date.now()): string {
+	const { used, expected } = dualBarFractions(limit, nowMs);
+	if (used === undefined) return chalk.dim("·".repeat(BAR_WIDTH));
+	const usedN = Math.round(Math.min(Math.max(used, 0), 1) * BAR_WIDTH);
+	const expN = expected === undefined ? undefined : Math.round(Math.min(Math.max(expected, 0), 1) * BAR_WIDTH);
+	const cells: string[] = [];
+	for (let i = 0; i < BAR_WIDTH; i++) {
+		if (i < usedN) {
+			cells.push(color("█"));
+		} else if (expN !== undefined && i < expN) {
+			// expected-but-not-yet-used band (under-pace reserve)
+			cells.push(chalk.dim("▒"));
+		} else {
+			cells.push(chalk.dim("░"));
+		}
+	}
+	// Mark expected position when it differs from used fill by ≥1 cell
+	if (expN !== undefined && expN !== usedN && expN >= 0 && expN < BAR_WIDTH) {
+		cells[expN] = chalk.white("┃");
+	}
+	return cells.join("");
 }
 
 /** Append the window label when the limit label doesn't already carry it. */
@@ -424,10 +446,24 @@ function formatLimitLine(limit: UsageLimit, labelWidth: number, nowMs: number): 
 	if (resetsAt !== undefined && resetsAt > nowMs) {
 		details.push(`${limit.window?.resetLabel ?? "resets"} in ${formatDuration(resetsAt - nowMs)}`);
 	}
-	const lines = [`      ${color("●")} ${padded}  ${renderBar(limit, color)}  ${chalk.dim(details.join(" · "))}`];
-	for (const line of formatModelShares(limit)) lines.push(`        ${chalk.dim(line)}`);
+	// Compact: bar + amount on one line; short pace tag only when off-track.
+	const pace = limit.pace ?? computeUsagePace(limit, nowMs);
+	const lines = [`    ${color("●")} ${padded} ${renderBar(limit, color, nowMs)} ${chalk.dim(details.join(" · "))}`];
+	if (pace && pace.stage !== "on_track" && pace.stage !== "slightly_ahead" && pace.stage !== "slightly_behind") {
+		// One short inline tag instead of a full second "pace: …" line.
+		const tag =
+			pace.stage === "far_ahead" || pace.stage === "ahead"
+				? chalk.yellow(`↑${Math.abs(Math.round(pace.deltaPercent))}%`)
+				: pace.stage === "far_behind" || pace.stage === "behind"
+					? chalk.green(`↓${Math.abs(Math.round(pace.deltaPercent))}%`)
+					: chalk.dim(pace.summary);
+		lines[0] += ` ${tag}`;
+	}
+	for (const line of formatModelShares(limit)) lines.push(`      ${chalk.dim(line)}`);
 	if (limit.notes && limit.notes.length > 0) {
-		lines.push(`        ${chalk.dim(limit.notes.join(" · "))}`);
+		// Collapse multi-note to one dim line, truncated.
+		const note = limit.notes.join(" · ");
+		lines.push(`      ${chalk.dim(note.length > 72 ? `${note.slice(0, 69)}…` : note)}`);
 	}
 	return lines;
 }
@@ -441,7 +477,7 @@ interface ProviderLimitTemplate {
  * One row per meter (label and window), not per limit id: Codex ids name a slot, and an
  * account without a 5-hour window reports its 7-day one as `primary`. Most providers put the
  * subscription plan in the tier (see {@link meterForLimit}), so the tier joins the key only for
- * meters a single report repeats per tier (e.g. per-tier `Usage (<tier>)` rows).
+ * meters a single report repeats per tier (e.g. Antigravity's `Usage (<tier>)` rows).
  */
 function meterKey(limit: UsageLimit): string {
 	return `${limit.label}|${limit.window?.id ?? limit.scope.windowId ?? ""}`;
@@ -488,7 +524,7 @@ function collectProviderLimitTemplates(
 
 function formatMissingLimitLine(template: ProviderLimitTemplate, labelWidth: number): string {
 	const padded = template.title.padEnd(labelWidth);
-	return `      ${chalk.dim("○")} ${padded}  ${chalk.dim("·".repeat(BAR_WIDTH))}  ${chalk.dim("not reported")}`;
+	return `    ${chalk.dim("○")} ${padded} ${chalk.dim("·".repeat(BAR_WIDTH))} ${chalk.dim("not reported")}`;
 }
 
 /** Per-window capacity stat: how much account quota is burned and left. */
@@ -885,8 +921,10 @@ function formatResetExpiryBanner(
 		const stored = options
 			.accounts(warning.provider)
 			.filter(account => reportMatchesStatus(report, { ...account, provider: warning.provider }));
+		// Claude accounts can bank resets that clear different limits; name the warned one.
+		const credit = warning.provider === "anthropic" && warning.creditId ? `:${warning.creditId}` : "";
 		const command =
-			stored.length === 1 ? `/usage reset ${warning.provider}/${stored[0]!.credentialId}` : "/usage reset";
+			stored.length === 1 ? `/usage reset ${warning.provider}/${stored[0]!.credentialId}${credit}` : "/usage reset";
 		lines.push(
 			`    ${verdicts[index]!.kind === "off" ? "spend it" : "or now"}:  ${chalk.cyan(command)} ${chalk.dim("in omp")}`,
 		);
@@ -977,13 +1015,15 @@ export function formatUsageBreakdown(
 				);
 			}
 			if (report.limits.length === 0) {
-				lines.push(`      ${chalk.dim("no limits reported")}`);
+				lines.push(`    ${chalk.dim("no limits reported")}`);
 				return;
 			}
 			const limitsByKey = Map.groupBy(report.limits, limitRowKey);
 			for (const template of providerLimitTemplates) {
 				const limits = limitsByKey.get(template.key);
 				if (!limits) {
+					// Skip "not reported" placeholders for single-account providers — noise.
+					if (providerReports.length === 1) continue;
 					lines.push(formatMissingLimitLine(template, labelWidth));
 					continue;
 				}
@@ -1548,6 +1588,7 @@ async function runUsageResetCommand(
 			label: maskText(account.label),
 			error: maskOptionalText(account.error),
 			unavailableReason: maskOptionalText(account.unavailableReason),
+			credits: account.credits?.map(credit => ({ ...credit, title: maskOptionalText(credit.title) })),
 		};
 	});
 
@@ -1595,7 +1636,10 @@ async function runUsageResetCommand(
 			return;
 		}
 		const lines = ["Saved rate-limit resets:", ...accounts.map(formatResetUsageAccountLine)];
-		lines.push("", `Spend one with \`${RESET_COMMAND} <provider>/<credential id>\`.`);
+		lines.push(
+			"",
+			`Spend one with \`${RESET_COMMAND} <provider>/<credential id>\`, or name the reset with \`${RESET_COMMAND} <provider>/<credential id>:<credit id>\`.`,
+		);
 		process.stdout.write(`${lines.join("\n")}\n`);
 		return;
 	}
@@ -1839,6 +1883,9 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 		}
 		const nowMs = Date.now();
 		const orgPolicyRejectedAccounts = collectOrgPolicyRejectedAccounts(authStorage, cmd.provider?.toLowerCase());
+
+		// Attach CodexBar-style pace projections to every limit (CLI + JSON).
+		filteredReports = filteredReports.map(report => enrichReportWithPace(report, nowMs));
 
 		const redaction = cmd.redact
 			? buildRedactionMap(

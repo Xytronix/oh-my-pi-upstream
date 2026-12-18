@@ -182,13 +182,76 @@ export function toSkillFrontmatter(name: string, description: string, provenance
 	return `---\n${frontmatter}\n---\n`;
 }
 
+/**
+ * `create` needs both fields. `update` needs at least one: a missing field keeps
+ * what the stored skill already has, so a one-line change need not resend a
+ * long body.
+ */
 export interface WriteManagedSkillInput {
 	action: "create" | "update";
 	name: string;
-	description: string;
-	body: string;
+	description?: string;
+	body?: string;
 	/** Who is writing; stamped into the skill's provenance. */
 	origin: ManagedSkillOrigin;
+}
+
+const LEADING_FRONTMATTER = /^\uFEFF?\s*---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
+
+/**
+ * Strip the `---` frontmatter blocks a body leads with. Models often include one
+ * although the tool generates it, which would leave the stored file with two.
+ * Only a block that parses as a YAML mapping carrying a skill metadata key
+ * (`name`, `description`, or the provenance key) counts, so a body opening with
+ * a horizontal rule (even one followed by a `Key: value` Setext heading) keeps
+ * it. The stripped blocks' values are discarded: the explicit `name` and
+ * `description` (or the stored ones on `update`) always win.
+ */
+export function stripBodyFrontmatter(raw: string): string {
+	let body = raw;
+	for (;;) {
+		const match = LEADING_FRONTMATTER.exec(body);
+		if (!match) break;
+		let parsed: unknown;
+		try {
+			parsed = YAML.parse(match[1]);
+		} catch {
+			break;
+		}
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) break;
+		if (!("name" in parsed || "description" in parsed || MANAGED_SKILL_PROVENANCE_KEY in parsed)) break;
+		body = body.slice(match[0].length);
+	}
+	return body;
+}
+
+/** Compose the stored file, rejecting empty fields and the size cap. */
+function composeManagedSkill(
+	name: string,
+	rawDescription: string,
+	rawBody: string,
+	provenance: ManagedSkillProvenance | undefined,
+): Buffer {
+	const description = sanitizeManagedDescription(rawDescription);
+	const body = rawBody.trim();
+	// Reject empty content: an all-whitespace/control description sanitizes to ""
+	// and the `requireDescription` discovery scan then silently drops the skill,
+	// so the tool would report success for a skill that never appears.
+	if (!description) {
+		throw new Error(`Managed skill "${name}" needs a non-empty description.`);
+	}
+	if (!body) {
+		throw new Error(`Managed skill "${name}" needs a non-empty body.`);
+	}
+	const content = Buffer.from(`${toSkillFrontmatter(name, description, provenance)}\n${body}\n`, "utf8");
+	// Cap the UTF-8 byte size of the FINAL file (body + description + frontmatter),
+	// not the UTF-16 code-unit length of the body alone.
+	if (content.byteLength > MAX_MANAGED_SKILL_BYTES) {
+		throw new Error(
+			`Managed skill is ${content.byteLength} bytes; the limit is ${MAX_MANAGED_SKILL_BYTES}. Trim the body or description.`,
+		);
+	}
+	return content;
 }
 
 /**
@@ -238,6 +301,7 @@ async function assertManagedRootSafe(): Promise<void> {
 	}
 }
 
+// Read-write: a partial update reads the stored fields through the same checked handle it writes.
 const UPDATE_FILE_OPEN_FLAGS = fsConstants.O_RDWR | fsConstants.O_NOFOLLOW;
 
 function assertManagedSkillFileSafeForUpdate(name: string, fileStat: Stats): void {
@@ -265,32 +329,24 @@ async function openManagedSkillFileForUpdate(name: string, file: string) {
 /** Create or update a managed `SKILL.md`. Returns the resolved file path. */
 export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<{ path: string }> {
 	const name = sanitizeSkillName(input.name);
-	const description = sanitizeManagedDescription(input.description);
-	const body = input.body.trim();
-	// Reject empty content: an all-whitespace/control description sanitizes to ""
-	// and the `requireDescription` discovery scan then silently drops the skill,
-	// so the tool would report success for a skill that never appears.
-	if (!description) {
-		throw new Error(`Managed skill "${name}" needs a non-empty description.`);
+	const strippedBody = input.body === undefined ? undefined : stripBodyFrontmatter(input.body);
+	const description = input.description;
+	if (input.action === "create" && (description === undefined || strippedBody === undefined)) {
+		throw new Error(`Creating managed skill "${name}" requires both a description and a body.`);
 	}
-	if (!body) {
-		throw new Error(`Managed skill "${name}" needs a non-empty body.`);
+	if (description === undefined && strippedBody === undefined) {
+		throw new Error(`Updating managed skill "${name}" requires a description, a body, or both.`);
 	}
-	const render = (prior: ManagedSkillProvenance | undefined): Buffer => {
-		const provenance = nextProvenance(input.action, prior, input.origin, new Date().toISOString());
-		const content = Buffer.from(`${toSkillFrontmatter(name, description, provenance)}\n${body}\n`, "utf8");
-		// Cap the UTF-8 byte size of the FINAL file (body + description + frontmatter),
-		// not the UTF-16 code-unit length of the body alone.
-		if (content.byteLength > MAX_MANAGED_SKILL_BYTES) {
-			throw new Error(
-				`Managed skill is ${content.byteLength} bytes; the limit is ${MAX_MANAGED_SKILL_BYTES}. Trim the body or description.`,
-			);
-		}
-		return content;
-	};
-	// Fail an oversized create/update before touching the filesystem; an update
-	// re-renders below once the stored provenance is known.
-	render(undefined);
+	const render = (prior: ManagedSkillProvenance | undefined, fullDescription: string, fullBody: string): Buffer =>
+		composeManagedSkill(
+			name,
+			fullDescription,
+			fullBody,
+			nextProvenance(input.action, prior, input.origin, new Date().toISOString()),
+		);
+	// Validate what the call supplied before touching disk; an update missing a field is
+	// composed once the stored skill is read, and re-rendered with the stored provenance.
+	if (description !== undefined && strippedBody !== undefined) render(undefined, description, strippedBody);
 	return serializeSkillMutation(name, async () => {
 		await assertManagedRootSafe();
 		const dir = path.join(getManagedSkillsDir(), name);
@@ -308,7 +364,10 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 			);
 		}
 		if (input.action === "create") {
-			const content = render(undefined);
+			if (description === undefined || strippedBody === undefined) {
+				throw new Error(`Creating managed skill "${name}" requires both fields.`);
+			}
+			const content = render(undefined, description, strippedBody);
 			await fs.mkdir(dir, { recursive: true });
 			// O_CREAT|O_EXCL ("wx"): atomic create that fails if the file already
 			// exists (closing the check-then-write race) and refuses a symlinked SKILL.md.
@@ -341,13 +400,23 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 		try {
 			const openStat = await handle.stat();
 			assertManagedSkillFileSafeForUpdate(name, openStat);
-			// Carry the stored provenance forward (created date, contributing sessions/projects).
-			const { frontmatter } = parseFrontmatter(await handle.readFile({ encoding: "utf8" }), {
+			// Read through the checked handle so a path swap cannot feed it another file:
+			// a partial update keeps the stored field the call left out, and the stored
+			// provenance (created date, contributing sessions/projects) carries forward.
+			// `normalize: false` keeps the stored body's line endings byte-for-byte when
+			// it is carried forward unchanged.
+			const stored = parseFrontmatter(await handle.readFile({ encoding: "utf8" }), {
 				source: file,
 				rawKeys: true,
 				level: "off",
+				normalize: false,
 			});
-			const content = render(readManagedSkillProvenance(frontmatter));
+			const storedDescription = stored.frontmatter.description;
+			const content = render(
+				readManagedSkillProvenance(stored.frontmatter),
+				description ?? (typeof storedDescription === "string" ? storedDescription : ""),
+				strippedBody ?? stored.body,
+			);
 			await handle.truncate(0);
 			// Positional writes: the read above advanced the handle's file position.
 			let offset = 0;

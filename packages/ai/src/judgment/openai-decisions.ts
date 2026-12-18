@@ -23,7 +23,7 @@ import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { embeddedImageDataUrl } from "../images/shared";
 import predicateTemplate from "./openai-decisions-predicate.md" with { type: "text" };
-import { type Answer, idMap, type Question, tokenUsage } from "./types";
+import { type Answer, idMap, type JudgmentContent, type Question, type ScoreAnswer, tokenUsage } from "./types";
 import { finiteNumber, type JudgmentWire } from "./wire";
 
 type DecisionQuestion =
@@ -31,38 +31,44 @@ type DecisionQuestion =
 	| { type: "choice"; name: string; instructions: string; choices: { value: string; description?: string }[] }
 	| { type: "score"; name: string; instructions: string; levels: { label: string }[] };
 
+function contentText(content: JudgmentContent): string {
+	return typeof content === "string" ? content : JSON.stringify(content);
+}
+
 function encodeQuestion(name: string, question: Question): DecisionQuestion {
 	switch (question.type) {
+		case "box":
+			throw new AIError.ConfigurationError(
+				"OpenAI Decisions does not support Box questions; select a compatible System One route",
+			);
 		case "noul":
 			return {
 				type: "predicate",
 				name,
 				instructions: question.criteria
 					? prompt.render(predicateTemplate, {
-							instructions: question.instructions,
-							yes: question.criteria.true,
-							no: question.criteria.false,
+							instructions: contentText(question.instructions),
+							yes: question.criteria.true === undefined ? undefined : contentText(question.criteria.true),
+							no: question.criteria.false === undefined ? undefined : contentText(question.criteria.false),
 						})
-					: question.instructions,
+					: contentText(question.instructions),
 			};
 		case "choice":
 			return {
 				type: "choice",
 				name,
-				instructions: question.instructions,
+				instructions: contentText(question.instructions),
 				choices: Object.entries(question.criteria).map(([value, description]) =>
-					description === null ? { value } : { value, description },
+					description === null ? { value } : { value, description: contentText(description) },
 				),
 			};
 		case "score":
 			return {
 				type: "score",
 				name,
-				instructions: question.instructions,
-				levels: question.criteria.map(label => ({ label })),
+				instructions: contentText(question.instructions),
+				levels: question.criteria.map(content => ({ label: contentText(content) })),
 			};
-		case "box":
-			throw new AIError.ValidationError(`OpenAI Decisions has no box question type (question "${name}")`);
 	}
 }
 
@@ -95,7 +101,13 @@ function decodeAnswer(entry: Record<string, unknown>): Answer | undefined {
 			const probabilities = probabilityMap(entry.probabilities);
 			if (!probabilities || typeof entry.score !== "number" || typeof entry.confidence !== "number")
 				return undefined;
-			return { type: "score", score: entry.score, probabilities, confidence: entry.confidence };
+			return {
+				type: "score",
+				score: entry.score,
+				probabilities,
+				confidence: entry.confidence,
+				...(isRecord(entry.legend) ? { legend: entry.legend as ScoreAnswer["legend"] } : {}),
+			};
 		}
 		default:
 			return undefined;
@@ -104,10 +116,18 @@ function decodeAnswer(entry: Record<string, unknown>): Answer | undefined {
 
 /** OpenAI's `/v1/decisions` route. */
 export const openaiDecisionsWire: JudgmentWire = {
+	label: "OpenAI Decisions",
+	path: "/decisions",
+	chatRoot: true,
 	// https://developers.openai.com/api/reference/resources/decisions/methods/create/
 	images: { maxCount: 128 },
 	target: (baseUrl, _model, key) => ({ url: `${baseUrl}/decisions`, token: key }),
-	encode: (request, model) => {
+	encode(request, model) {
+		if (Object.keys(request.assets ?? {}).length > 0) {
+			throw new AIError.ConfigurationError(
+				"OpenAI Decisions does not support image assets; select a compatible System One route",
+			);
+		}
 		const state = typeof request.state === "string" ? request.state : JSON.stringify(request.state);
 		return {
 			model,
@@ -152,6 +172,7 @@ export const openaiDecisionsWire: JudgmentWire = {
 				finiteNumber(usage.input_tokens) ?? finiteNumber(usage.prompt_tokens),
 				finiteNumber(usage.output_tokens) ?? finiteNumber(usage.completion_tokens),
 			),
+			confidenceKind: "distribution",
 		};
 	},
 };

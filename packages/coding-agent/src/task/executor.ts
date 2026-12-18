@@ -1,3 +1,4 @@
+import type { ModelSelectionTier } from "../config/model-resolver";
 /**
  * Subagent execution.
  *
@@ -11,7 +12,20 @@ import * as os from "node:os";
 import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
-import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
+import type {
+	AgentPeerMetadata,
+	Api,
+	AssistantMessage,
+	AssistantMessageEvent,
+	Effort,
+	ImageContent,
+	InferenceSessionContext,
+	Model,
+	ServiceTierByFamily,
+	ToolCall,
+	Usage,
+} from "@oh-my-pi/pi-ai";
+import { getSelectableEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
@@ -41,12 +55,17 @@ import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
 import { sameCommands, traceCommands } from "../tools/shell-commands";
 import {
+	type AgentModelPatternSource,
+	enabledModelScope,
 	formatModelStringWithRouting,
 	resolveAgentAdvisorRolePattern,
 	resolveAgentAdvisorSelection,
 	resolveAgentPrewalkPattern,
-	resolveConfiguredModelPatterns,
+	resolveAgentModelPatternSource,
+	resolveEffectiveAgentModelSelection,
+	resolveExactModelIdentity,
 	resolveExplicitModelRole,
+	resolveConfiguredModelPatterns,
 	resolveModelOverride,
 	resolveModelOverrideWithAuthFallback,
 } from "../config/model-resolver";
@@ -68,12 +87,13 @@ import type { PreparedExtension } from "../extensibility/extensions/types";
 import { buildSkillPromptMessage, filterSkillsByAllowlist, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
-import { IrcBus } from "../irc/bus";
+import { IrcBus, snapshotAgentPeer } from "../irc/bus";
 import { parseAgentMcp } from "../discovery/helpers";
 import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import { initializeExtensions } from "../modes/runtime-init";
+import { cfgImagesBlockImages } from "../modes/settings";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
 import subagentJobsBlockTemplate from "../prompts/system/subagent-jobs-block.md" with { type: "text" };
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
@@ -101,11 +121,13 @@ import {
 } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, HandedOffJob } from "../session/agent-session-types";
+import type { ModelReport } from "../session/model-report";
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
+import { EPHEMERAL_MODEL_CHANGE_ROLE } from "../session/session-entries";
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
 import { hasConversationalHistory, SessionManager } from "../session/session-manager";
@@ -113,21 +135,13 @@ import { EMPTY_SKILL_VISIBILITY, type SkillVisibilitySnapshot } from "../session
 import { remapMovePath } from "../session/move-control";
 import type { SessionStorage } from "../session/session-storage";
 import { truncateTail } from "../tools/streaming-output";
-import {
-	AUTO_THINKING,
-	assertModelFitsTaskEffortCeiling,
-	clampThinkingLevelToCeiling,
-	effortCeilingFor,
-	prewalkWouldBeNoop,
-	resolveTaskEffortLevel,
-	type TaskEffort,
-	type ThinkingLevelCeiling,
-} from "../thinking/levels";
+import { applyModelPolicy, cfgModelPolicyFallback } from "../config/model-policy";
+import { AUTO_THINKING, prewalkWouldBeNoop, resolveTaskEffortLevel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ContextFileEntry, ToolSession } from "../tools";
 import { resolveEvalBackends } from "../tools/eval-backends";
 import { isIrcEnabled } from "../irc/messaging";
-import { LIST_STATUS_ORDER } from "../irc/irc-types";
+import { LIST_STATUS_ORDER, parseAgentPeerMetadata } from "../irc/irc-types";
 import { DEFAULT_PEER_ROSTER_LIMIT } from "../irc/irc-types";
 import { normalizeSchema } from "../tools/jtd-to-json-schema";
 import {
@@ -148,10 +162,19 @@ import { appendToolResult, createTaskWidgetInputs, TOOLS_SOURCE_LABEL } from "./
 import { TextTap } from "../job-widgets/text-tap";
 import { TOOLS_SOURCE_ID } from "../job-widgets/types";
 import { attributeSubagentError } from "./error-attribution";
+import { type ExecutionSlot, localExecutionSlot } from "./execution-slot";
 import { generateTaskLabel } from "./label";
+import { getAgentModelConfig } from "./agents";
 import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
+import {
+	continueAfterQuotaExhaustion,
+	type QuotaExhaustion,
+	readQuotaRecoveryJournal,
+	settleQuotaRecovery,
+} from "./quota-recovery";
 import { formatTaskResultSummary } from "./result-summary";
+import { validateWorkerResult, workerResultModeOfSchema } from "../worker-result";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
@@ -177,7 +200,13 @@ import {
 	type YieldItem,
 } from "./task-details";
 import { yieldSectionShapes } from "./yield-assembly";
-import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants } from "./model-approval";
+import {
+	assertPerCallDispatchModel,
+	assertPerCallModelApproved,
+	PerCallModelError,
+	type PerCallModelGrants,
+	resolveSubagentInheritedRetryFallbackChain,
+} from "./model-approval";
 import { assembleYieldResult, endsRunOnYield, yieldItem } from "./yield-sections";
 import {
 	cfgTaskPrewalk,
@@ -196,7 +225,6 @@ import {
 	cfgTaskEnableLsp,
 	cfgTaskPendingJobs,
 	type TaskPendingJobs,
-	taskEffortCeiling,
 } from "./settings";
 import {
 	cfgTierSubagent,
@@ -332,17 +360,6 @@ const monitoredEventTypes = new Set<MonitoredEvent["type"]>([
 const isMonitoredEvent = (event: AgentSessionEvent): event is MonitoredEvent =>
 	monitoredEventTypes.has(event.type as MonitoredEvent["type"]);
 
-function normalizeModelPatterns(value: string | string[] | undefined): string[] {
-	if (!value) return [];
-	if (Array.isArray(value)) {
-		return value.map(entry => entry.trim()).filter(Boolean);
-	}
-	return value
-		.split(",")
-		.map(entry => entry.trim())
-		.filter(Boolean);
-}
-
 /** Session-scoped role owning subagent `id`'s retry fallback chain; cold revival reinstalls it under this name. */
 export function subagentRetryFallbackRole(id: string): string {
 	return `subagent:${id}`;
@@ -355,9 +372,10 @@ interface SubagentRetryFallbackCandidate {
 
 function resolveSubagentRetryFallbackCandidates(
 	modelPatterns: string[],
-	modelRegistry: ModelRegistry,
+	modelRegistry: Pick<ModelRegistry, "getAvailable">,
 	settings: Settings,
 ): SubagentRetryFallbackCandidate[] {
+	if (modelPatterns.length === 0) return [];
 	const candidates: SubagentRetryFallbackCandidate[] = [];
 	const seen = new Set<string>();
 	const disabledProviders = new Set(cfgDisabledProviders.get(settings));
@@ -365,8 +383,9 @@ function resolveSubagentRetryFallbackCandidates(
 		const resolved = resolveModelOverride([pattern], modelRegistry, settings);
 		if (!resolved.model) continue;
 		if (disabledProviders.has(resolved.model.provider)) continue;
+		const thinkingLevel = resolved.thinkingLevel;
 		const selector = resolved.explicitThinkingLevel
-			? formatModelSelectorValue(formatModelStringWithRouting(resolved.model), resolved.thinkingLevel)
+			? formatModelSelectorValue(formatModelStringWithRouting(resolved.model), thinkingLevel)
 			: formatModelStringWithRouting(resolved.model);
 		if (seen.has(selector)) continue;
 		seen.add(selector);
@@ -376,38 +395,30 @@ function resolveSubagentRetryFallbackCandidates(
 }
 
 /**
- * Chain a single-model subagent inherits when its own model patterns supply no
- * fallbacks of their own. The child is pinned to a `subagent:<id>` role whose
- * chain shadows every configured role chain (see
- * {@link installSubagentRetryFallbackChain}), so a role-alias request (`@smol`,
- * the bundled `task` agent's `@task`) MUST inherit that role's chain —
- * otherwise the pin silently re-routes the child onto the `default` role's
- * chain. Explicit model selectors keep inheriting `default`: they carry no role
- * identity, and a role that happens to be assigned the same model must not
- * capture the child's fallback routing.
- *
- * Spawn paths preserve the pre-expansion alias as `modelRole` because their
- * model patterns are already expanded. Direct callers may still supply an
- * unexpanded alias through `modelOverride` or `agent.model`; retain that
- * existing path by deriving the role only when no preserved role was supplied.
+ * The setting that chose an implicit spawn model, named in model-policy refusals and reports.
+ * Undefined when the policy does not apply: a host's explicit selection, or the human's own
+ * model inherited (or used as the auth fallback) by a top-level session's child.
  */
-function resolveSubagentInheritedRetryFallbackChain(
-	settings: Settings,
-	modelRegistry: ModelRegistry,
-	role: string | undefined,
-): string[] | undefined {
-	const configuredChains = cfgRetryFallbackChains.get(settings);
-	// An explicitly emptied role chain means "no fallbacks", not "inherit
-	// default" — mirrors expandDefaultRetryFallbackChains.
-	const fallbackChain = (role !== undefined ? configuredChains?.[role] : undefined) ?? configuredChains?.default;
-	if (!Array.isArray(fallbackChain) || !fallbackChain.every(entry => typeof entry === "string")) {
-		return undefined;
+function implicitModelPolicySetting(
+	tier: ModelSelectionTier,
+	agentName: string,
+	parentDepth: number,
+): string | undefined {
+	switch (tier) {
+		case "agent-override":
+			return `task.agentModelOverrides.${agentName}`;
+		case "agent-frontmatter":
+			return `the ${agentName} agent's frontmatter model`;
+		case "routed":
+			return "task.routingProfiles";
+		case "role-default":
+			return "modelRoles.default";
+		case "inherit-parent":
+			return parentDepth === 0 ? undefined : "the parent agent's model";
+		case "request-explicit":
+		case "request-default-inherit":
+			return undefined;
 	}
-	const disabledProviders = new Set(cfgDisabledProviders.get(settings));
-	return fallbackChain.filter(entry => {
-		const resolved = resolveModelOverride([entry], modelRegistry, settings);
-		return !resolved.model || !disabledProviders.has(resolved.model.provider);
-	});
 }
 
 function installSubagentRetryFallbackChain(args: {
@@ -506,6 +517,8 @@ export interface ExecutorOptions {
 	asyncJobManager?: AsyncJobManagerApi;
 	/** Parent session whose stored credential affinities seed the child session. */
 	credentialSourceSessionId?: string;
+	/** Calling decision depth; a spawned child inherits this value plus one. */
+	decisionDepth?: number;
 	worktree?: string;
 	agent: AgentDefinition;
 	task: string;
@@ -543,8 +556,21 @@ export interface ExecutorOptions {
 	 */
 	detached?: boolean;
 	modelOverride?: string | string[];
+	/**
+	 * `"none"` pins the run to its resolved primary model: a single pattern is dispatched, no
+	 * retry-fallback chain is walked on usage limits or provider errors, and auth
+	 * substitution, context promotion, prewalk and server-side fallback stay off. The pinned
+	 * empty chain persists through `session_init`, so cold revival restores the same routing.
+	 */
+	fallback?: "none";
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	selectionTier?: ModelSelectionTier;
+	suggestedProfile?: string;
+	/** Explicit image snapshot, attached once to the initial prompt. */
+	images?: ImageContent[];
+	/** Host-owned source metadata; each selected candidate retains its own role and effort provenance. */
+	modelPatternSources?: readonly AgentModelPatternSource[];
 	/** Extension routing note for the chosen model; surfaced as `resolvedModelRoute`. */
 	modelRoute?: string;
 	/**
@@ -561,6 +587,10 @@ export interface ExecutorOptions {
 	journalTaskLabel?: CompletionJournal;
 	/** Set for a per-call `model`; every model the child sends to must stay approved by these grants. */
 	perCallModelGrants?: PerCallModelGrants;
+	/** Selector as the caller asked for it (e.g. `@smol:low`); defaults to the agent's model selection. */
+	requestedModel?: string;
+	/** Model-policy findings the spawn made for this request; they land in the child's {@link ModelReport}. */
+	modelPolicyViolations?: string[];
 	/** The dispatched model pattern is the exact selector the caller supplied, not a spawn-hook replacement. */
 	callerSelectedModel?: boolean;
 	/**
@@ -569,8 +599,8 @@ export interface ExecutorOptions {
 	 */
 	pinnedModel?: boolean;
 	thinkingLevel?: ConfiguredThinkingLevel;
-	/** Caller-requested coarse effort (`lo`/`med`/`hi`); maps onto the resolved model's supported thinking range and wins over {@link thinkingLevel}. */
-	effort?: TaskEffort;
+	/** Exact caller-requested effort; must be supported and overrides {@link thinkingLevel}. */
+	effort?: Effort;
 	/** Caller's description of how open-ended the work is; rides the initial prompt into the child's `auto` thinking classifier. */
 	solutionSpace?: string;
 	/**
@@ -627,6 +657,11 @@ export interface ExecutorOptions {
 	 * outcome. Lets the `task` call that spawned the agent keep reporting it.
 	 */
 	onWakeJob?: (update: WakeJobUpdate) => void;
+	/**
+	 * The run's execution slot (its spawn permit, plus its background-job running slot): given back
+	 * while the run waits out a long provider quota reset and held again before its next request.
+	 */
+	executionSlot?: ExecutionSlot;
 	/**
 	 * Epochs (ms, `Date.now()`) bracketing the concurrency-semaphore wait:
 	 * `invokedAt` is stamped at the spawn boundary before `acquire()`,
@@ -731,6 +766,12 @@ export interface ExecutorOptions {
 	 * passes its own `getAgentId()`).
 	 */
 	parentAgentId?: string;
+	/**
+	 * Correlation and usage accounting for the tiny-model label request, bound to the
+	 * spawning session on its home thread so a run placed on a worker still reaches it.
+	 * {@link runSubprocess} sets it.
+	 */
+	labelUsage?: SubagentLabelUsage;
 	/** Runtime identity of the spawning session; names alone can collide across roots. */
 	parentSessionKey?: string;
 	/**
@@ -895,7 +936,9 @@ function buildSchemaViolationOutcome(
 export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): FinalizeSubprocessOutputResult {
 	let { rawOutput, exitCode, stderr } = args;
 	const { yieldItems, doneAborted, signalAborted, outputSchema, undriven } = args;
-	const mode = args.outputSchemaMode ?? "permissive";
+	// A worker report is only ever a strictly validated yield: never a permissive override, never parsed prose.
+	const workerReport = workerResultModeOfSchema(outputSchema) !== undefined;
+	const mode = workerReport ? "strict" : (args.outputSchemaMode ?? "permissive");
 	const source = args.outputSchemaSource ?? (outputSchema === undefined ? "none" : "session");
 	const includeStructuredOutput = source !== "none";
 	let structuredOutput: StructuredSubagentOutput | undefined;
@@ -998,7 +1041,7 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 			exitCode = 1;
 		}
 	} else {
-		const allowFallback = exitCode === 0 && !doneAborted && !signalAborted;
+		const allowFallback = exitCode === 0 && !doneAborted && !signalAborted && !workerReport;
 		const { normalized: normalizedSchema, error: schemaError } = normalizeSchema(outputSchema);
 		const hasOutputSchema = normalizedSchema !== undefined && !schemaError;
 		const fallback = allowFallback ? resolveFallbackCompletion(rawOutput, outputSchema) : null;
@@ -1550,6 +1593,7 @@ export function createSubagentSettings(
 			// rejected the context (#13211). A per-spawn override still wins.
 			"compaction.midTurnEnabled": true,
 			...overrides,
+			"advisor.disabled": baseSettings.isAdvisorDisabled() || overrides?.["advisor.disabled"] === true,
 		},
 		{ derived: true },
 	);
@@ -1581,6 +1625,10 @@ interface RunMonitorArgs {
 	modelRegistry?: ModelRegistry;
 	/** Parent settings for tiny-model label generation. */
 	settings?: Settings;
+	/** Label-request correlation and usage accounting of the actual requesting session. */
+	labelUsage?: SubagentLabelUsage;
+	/** Image assignments wait for resolved-model capability admission before starting any label request. */
+	deferLabel?: boolean;
 	parentActiveModelPattern?: string;
 	parentActiveProvider?: string;
 	/** See {@link ExecutorOptions.journalTaskLabel}. */
@@ -1588,6 +1636,7 @@ interface RunMonitorArgs {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	suggestedProfile?: string;
 	/** Extension routing note for the chosen model. */
 	modelRoute?: string;
 	signal?: AbortSignal;
@@ -1626,6 +1675,10 @@ interface SubagentRunMonitor {
 	/** Epoch ms when the run's terminal `yield` was recorded; undefined while none is latched. */
 	yieldAcceptedAt(): number | undefined;
 	runtimeLimitExceeded(): boolean;
+	/** Epoch ms the wall-clock cap (`maxRuntimeMs`) stops the run; undefined without one. */
+	readonly deadlineMs: number | undefined;
+	/** The provider-stated reset the last failed turn's retries ended on, taken once; cleared by any later turn. */
+	takeQuotaExhaustion(): QuotaExhaustion | undefined;
 	/** True once the soft-budget stop fired: the free-running turn was aborted and the run is being driven to a forced final yield. */
 	budgetStopRequested(): boolean;
 	/** Resolves when the budget-stop session abort has settled (immediately when no stop fired). */
@@ -1670,8 +1723,13 @@ interface SubagentRunMonitor {
 	takeActiveSession(): AgentSession | null;
 	/** Subscribe the monitor to a session's events. Returns the unsubscribe function. */
 	attach(session: AgentSession): () => void;
-	/** Best-effort capture of the last assistant text for cancelled-run salvage. */
+	/**
+	 * Capture what the settled session leaves behind: its {@link ModelReport}
+	 * and, best effort, the last assistant text for cancelled-run salvage.
+	 */
 	captureSalvage(session: AgentSession): void;
+	/** The child's model report from the last {@link captureSalvage}. */
+	modelReport(): ModelReport | undefined;
 	lastAssistantSalvageText(): string | undefined;
 	/**
 	 * Text of the last assistant turn that read as a report — prose, with no
@@ -1735,6 +1793,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		completionProbe,
 	} = args;
 	const startTime = Date.now();
+	const deadlineMs = maxRuntimeMs > 0 ? startTime + maxRuntimeMs : undefined;
+	let quotaExhaustion: QuotaExhaustion | undefined;
 
 	const progress: AgentProgress = {
 		index,
@@ -1755,6 +1815,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		durationMs: 0,
 		modelOverride: args.modelOverride,
 		modelRole: args.modelRole,
+		suggestedProfile: args.suggestedProfile,
 		resolvedModelRoute: args.modelRoute,
 	};
 
@@ -1776,6 +1837,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	const abortController = new AbortController();
 	const abortSignal = abortController.signal;
 	let activeSession: AgentSession | null = null;
+	let modelReport: ModelReport | undefined;
 	let completionProbeStarted = false;
 	let yieldCalled = false;
 	let yieldCallPending = false;
@@ -2093,8 +2155,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 
 	/**
 	 * Whether progress differs from the last emitted snapshot in anything but `durationMs`.
-	 * Fields compare by identity: every update replaces a field's value, and the emit-time
-	 * rebuilds of `recentOutput` and `streaming` keep the current value when it is unchanged.
+	 * Fields compare by identity, as updates replace a field's value; the emit-time rebuilds
+	 * of `recentOutput` and `streaming` compare by value.
 	 */
 	const progressChangedSinceEmit = (): boolean => {
 		const last = lastEmittedProgress;
@@ -2102,10 +2164,26 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		let keys = 0;
 		for (const key in progress) {
 			keys++;
-			if (key !== "durationMs" && progress[key as keyof AgentProgress] !== last[key as keyof AgentProgress])
-				return true;
+			if (key === "durationMs" || key === "recentOutput" || key === "streaming") continue;
+			if (progress[key as keyof AgentProgress] !== last[key as keyof AgentProgress]) return true;
 		}
-		return keys !== Object.keys(last).length;
+		if (keys !== Object.keys(last).length) return true;
+		const output = progress.recentOutput;
+		const lastOutput = last.recentOutput;
+		if (output !== lastOutput) {
+			if (output.length !== lastOutput.length) return true;
+			for (let i = 0; i < output.length; i++) if (output[i] !== lastOutput[i]) return true;
+		}
+		const streaming = progress.streaming;
+		const lastStreaming = last.streaming;
+		if (streaming === lastStreaming) return false;
+		if (streaming?.kind !== "call" || lastStreaming?.kind !== "call") return true;
+		return (
+			streaming.tool !== lastStreaming.tool ||
+			streaming.args !== lastStreaming.args ||
+			streaming.argsKey !== lastStreaming.argsKey ||
+			streaming.intent !== lastStreaming.intent
+		);
 	};
 
 	/** Publishes progress; unless forced, skips a snapshot whose only change is the clock until the heartbeat is due. */
@@ -2173,29 +2251,52 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// is live (its agent registered) sends no frame: it rides the first frame after
 	// `started`.
 	const labelSource = assignment?.trim();
-	if (!args.description && args.modelRegistry && args.settings && labelSource) {
-		generateTaskLabel(
-			labelSource,
-			args.modelRegistry,
-			args.settings,
-			id,
-			abortSignal,
-			args.parentActiveModelPattern,
-			args.parentActiveProvider,
-			args.journalTaskLabel,
-		)
-			.then(label => {
-				if (!label || abortSignal.aborted || progress.description) return;
-				progress.description = label;
-				if (!resolved && activeSession) scheduleProgress();
-			})
-			.catch(err => {
-				logger.debug("Subagent label generation failed", {
-					id,
-					error: err instanceof Error ? err.message : String(err),
+	let labelStarted = false;
+	const generateLabel = () => {
+		if (labelStarted) return;
+		labelStarted = true;
+		if (!args.description && args.modelRegistry && args.settings && labelSource) {
+			const labelUsage = args.labelUsage;
+			generateTaskLabel(
+				labelSource,
+				args.modelRegistry,
+				args.settings,
+				id,
+				abortSignal,
+				args.parentActiveModelPattern,
+				args.parentActiveProvider,
+				// One writer per label request: the spawning session's hook when it has one, else the caller's journal.
+				labelUsage
+					? ({ api, provider, model, usage, stopReason, errorMessage, gatewayRequestId, gatewayRequestIds }) => {
+							if (!usage) return;
+							labelUsage.record({
+								api,
+								provider,
+								model,
+								usage,
+								stopReason,
+								errorMessage,
+								gatewayRequestId,
+								gatewayRequestIds,
+							});
+						}
+					: args.journalTaskLabel,
+				labelUsage?.inferenceSession(),
+			)
+				.then(label => {
+					if (!label || abortSignal.aborted || progress.description) return;
+					progress.description = label;
+					if (!resolved && activeSession) scheduleProgress();
+				})
+				.catch(err => {
+					logger.debug("Subagent label generation failed", {
+						id,
+						error: err instanceof Error ? err.message : String(err),
+					});
 				});
-			});
-	}
+		}
+	};
+	if (!args.deferLabel) generateLabel();
 
 	const getMessageContent = (message: unknown): unknown => {
 		if (!isRecord(message) || !("content" in message)) {
@@ -2326,6 +2427,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		budgetSteerSent = true;
 		const steerSession = activeSession;
 		if (!steerSession) return;
+		steerSession.wrapUpRequested = true;
 		// Build the notice now (the count at crossing time), but send behind an
 		// async boundary: a synchronously-throwing send must never take down
 		// event processing (which escalates to terminate).
@@ -2850,8 +2952,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					delayMs: event.delayMs,
 					errorMessage: event.errorMessage,
 					startedAtMs: Date.now(),
+					...(deadlineMs !== undefined ? { deadlineMs } : {}),
 				};
 				progress.retryFailure = undefined;
+				quotaExhaustion = undefined;
 				scheduleProgress(true);
 				return;
 			}
@@ -2863,10 +2967,15 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						attempt,
 						errorMessage: event.finalError ?? "Auto-retry failed",
 					};
+					quotaExhaustion =
+						event.quotaResetAtMs !== undefined
+							? { resetAtMs: event.quotaResetAtMs, errorMessage: progress.retryFailure.errorMessage }
+							: undefined;
 				}
 				scheduleProgress(true);
 				return;
 			}
+			if (event.type === "agent_start") quotaExhaustion = undefined;
 			if (isMonitoredEvent(event)) {
 				// Breadcrumb the synchronous subagent event handling so the loop
 				// watchdog can attribute any block to this in-process subagent.
@@ -2886,6 +2995,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	};
 
 	const captureSalvage = (session: AgentSession): void => {
+		modelReport = session.getModelReport();
 		// Best-effort salvage: capture the last assistant text so
 		// cancelled/aborted children can surface "last activity" instead of
 		// "(no output)".
@@ -2913,6 +3023,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		yieldCalled: () => yieldCalled,
 		yieldAcceptedAt: () => yieldAcceptedAt,
 		runtimeLimitExceeded: () => runtimeLimitExceeded,
+		deadlineMs,
+		takeQuotaExhaustion: () => {
+			const exhaustion = quotaExhaustion;
+			quotaExhaustion = undefined;
+			return exhaustion;
+		},
 		terminalError: () => terminalError,
 		hasExplicitAbortReason: () =>
 			abortReason === "signal" ||
@@ -2968,7 +3084,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		resolveAbortReasonText,
 		setActiveSession: session => {
 			activeSession = session;
+			if (session) AgentRegistry.global().markRunStarted(id, startTime, session);
 			publishAdvisorState(session);
+			if (session && args.deferLabel) generateLabel();
 			if (session && completionProbe && !completionProbeStarted) {
 				completionProbeStarted = true;
 				startCompletionProbe({
@@ -2996,6 +3114,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		},
 		attach,
 		captureSalvage,
+		modelReport: () => modelReport,
 		lastAssistantSalvageText: () => lastAssistantSalvageText,
 		lastReportTurnText: reportTurnText,
 		sawAssistantMessage: () => sawAssistantMessage,
@@ -3105,6 +3224,8 @@ async function driveSessionToResult(
 	options: {
 		/** Open-endedness description forwarded to the session's `auto` thinking classifier. */
 		solutionSpace?: string;
+		/** Selected images belong only to the initial assignment, never to yield reminders or followups. */
+		images?: ImageContent[];
 		/** `false` = no `yield` tool; the final assistant message is the result. Default `true`. */
 		structured?: boolean;
 		/**
@@ -3131,12 +3252,15 @@ async function driveSessionToResult(
 		 * reminder. Unset, a paused run waits for its jobs.
 		 */
 		pendingJobs?: PendingJobsPolicy;
+		/** The run's execution slot: bound to the session for the drive, given back while it waits out a quota reset. */
+		executionSlot?: ExecutionSlot;
 	} = {},
 ): Promise<DriveOutcome> {
-	const { solutionSpace, onPromptBusy, restore, continuing, steps, stepReports, pendingJobs } = options;
+	const { solutionSpace, images, onPromptBusy, restore, continuing, steps, stepReports, pendingJobs } = options;
 	const handedOffJobs: HandedOffJob[] = [];
 	const structured = options.structured !== false;
 	const abortSignal = monitor.abortSignal;
+	const slot = options.executionSlot && localExecutionSlot(options.executionSlot);
 	let exitCode = 0;
 	let error: string | undefined;
 	let aborted = false;
@@ -3171,6 +3295,8 @@ async function driveSessionToResult(
 		label: string,
 		{ forceFinalYield = false }: { forceFinalYield?: boolean } = {},
 	): Promise<void> => {
+		// A retry that gave the slot back and was then cancelled leaves it released: hold it before sending.
+		if (slot) await awaitAbortable(slot.reacquire(abortSignal));
 		for (let attempt = 1; attempt <= MAX_PROMPT_DISPATCH_ATTEMPTS; attempt++) {
 			if (forceFinalYield) session.forcedFinalYield = true;
 			try {
@@ -3219,6 +3345,32 @@ async function driveSessionToResult(
 
 	// Yields before this index belong to earlier steps (or an earlier turn).
 	let stepYieldStart = recordedYields(monitor.progress).length;
+	session.executionSlot = slot;
+	// A revival may go on with an assignment that already continued after a quota reset, or owe the retry
+	// of a turn that failed on one: then it waits for the journaled reset instead of restoring a cut-off turn.
+	const recorded = restore ? readQuotaRecoveryJournal(session.sessionManager.getBranch()) : undefined;
+	if (recorded?.resumed) monitor.progress.quotaRecoveries = recorded.resumed;
+	const owedQuota = recorded?.pending;
+	let hasQuotaJournal = !!recorded?.consumed;
+	/** The failure a revival's owed quota retry did not continue past; the run's result. */
+	let unrecovered: string | undefined;
+	/** Wait out a provider-stated quota reset and retry the failed turn here; false leaves the failure as the result. */
+	const recoverQuota = async (): Promise<boolean> => {
+		const exhaustion = monitor.takeQuotaExhaustion();
+		if (!exhaustion && !owedQuota) return false;
+		hasQuotaJournal = true;
+		const continued = await continueAfterQuotaExhaustion({
+			session,
+			signal: abortSignal,
+			progress: monitor.progress,
+			publish: () => monitor.scheduleProgress(true),
+			deadlineMs: monitor.deadlineMs,
+			exhaustion,
+			cutOff: () => monitor.abortKind() === "shutdown",
+		});
+		if (continued) await awaitAbortable(session.waitForIdle());
+		return continued;
+	};
 	try {
 		if (steps && !restore) recordStepsSent(session.sessionManager, steps.sent, steps.prompts);
 		monitor.holdForSteps(steps !== undefined && steps.sent < steps.prompts.length);
@@ -3230,8 +3382,10 @@ async function driveSessionToResult(
 			let promptAttempts = 0;
 			for (;;) {
 				try {
-					if (restore) await awaitAbortable(session.restoreInterruptedTurn(continuing));
-					else await dispatchPrompt(task, { attribution: "agent", solutionSpace }, "initial prompt");
+					if (owedQuota) {
+						if (!(await recoverQuota())) unrecovered = owedQuota.errorMessage;
+					} else if (restore) await awaitAbortable(session.restoreInterruptedTurn(continuing));
+					else await dispatchPrompt(task, { attribution: "agent", solutionSpace, images }, "initial prompt");
 					return;
 				} catch (error) {
 					promptAttempts++;
@@ -3324,8 +3478,10 @@ async function driveSessionToResult(
 					if (
 						!monitor.yieldCalled() &&
 						(monitor.budgetStopRequested() || session.getLastAssistantMessage()?.stopReason === "error")
-					)
+					) {
+						if (!monitor.budgetStopRequested() && (await recoverQuota())) continue;
 						break;
+					}
 				}
 				// Let the parked yield's turn-stop session abort settle before
 				// prompting again (mirrors waitForBudgetStop).
@@ -3398,7 +3554,8 @@ async function driveSessionToResult(
 				// recorded yield: the next iteration's ladder demands a fresh one.
 			}
 		};
-		await settle();
+		// A revived failure the quota retry could not continue past sends nothing more.
+		if (unrecovered === undefined) await settle();
 
 		// Send each remaining step once the previous one was delivered: an
 		// accepted yield, or without `yield` a clean final message. A step that
@@ -3408,7 +3565,13 @@ async function driveSessionToResult(
 			const delivered = structured
 				? monitor.yieldCalled()
 				: session.getLastAssistantMessage()?.stopReason === "stop";
-			if (!delivered || monitor.hasUnansweredToolResult() || abortSignal.aborted || monitor.budgetStopRequested()) {
+			if (
+				unrecovered !== undefined ||
+				!delivered ||
+				monitor.hasUnansweredToolResult() ||
+				abortSignal.aborted ||
+				monitor.budgetStopRequested()
+			) {
 				break;
 			}
 			if (stepReports) {
@@ -3453,6 +3616,10 @@ async function driveSessionToResult(
 				error ??= attributeSubagentError(lastAssistant.errorMessage, lastAssistant);
 			}
 		}
+		if (unrecovered !== undefined) {
+			exitCode = 1;
+			error ??= unrecovered;
+		}
 
 		// A budget-stopped run that still produced no result (no yield, or no
 		// clean final message) is a budget abort: surface the precise reason
@@ -3487,7 +3654,15 @@ async function driveSessionToResult(
 		}
 	} catch (err) {
 		if (abortSignal.aborted && monitor.yieldCalled() && !monitor.runtimeLimitExceeded()) {
-			exitCode = 0;
+			// A terminal yield normally stops the turn itself. That abort can also
+			// race a provider failure and bypass the normal last-message check.
+			const last = session.getLastAssistantMessage();
+			if (last?.stopReason === "error") {
+				exitCode = 1;
+				error = attributeSubagentError(last.errorMessage, last);
+			} else {
+				exitCode = 0;
+			}
 		} else {
 			exitCode = 1;
 			if (!abortSignal.aborted) {
@@ -3501,6 +3676,14 @@ async function driveSessionToResult(
 			}
 		}
 	} finally {
+		session.executionSlot = undefined;
+		try {
+			if (hasQuotaJournal) await settleQuotaRecovery(session, monitor.abortKind() === "shutdown");
+		} catch (err) {
+			logger.warn("Closing the subagent quota journal failed", {
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
 		error ??= monitor.terminalError();
 		if (abortSignal.aborted && (!monitor.yieldCalled() || monitor.runtimeLimitExceeded())) {
 			aborted = monitor.isAbortedRun();
@@ -3589,6 +3772,7 @@ interface FinalizeRunArgs {
 async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	const { monitor, done, index, id, agent, task, assignment, signal, modelOverride, modelRole } = args;
 	const progress = monitor.progress;
+	progress.modelRole = modelRole ?? progress.modelRole;
 	let exitCode = done.exitCode;
 	let stderr = done.error ?? "";
 
@@ -3621,6 +3805,31 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	rawOutput = finalized.rawOutput;
 	exitCode = finalized.exitCode;
 	stderr = finalized.stderr;
+	// An opted-in worker report counts only from a run that itself succeeded through a valid yield;
+	// a transport failure, abort, or timeout never becomes a report. Rejection fails the run.
+	const workerResultMode = workerResultModeOfSchema(args.outputSchema);
+	let workerResult: SingleResult["workerResult"];
+	const reportOutput = finalized.structuredOutput;
+	if (
+		workerResultMode !== undefined &&
+		reportOutput?.status === "valid" &&
+		exitCode === 0 &&
+		finalized.hasYield &&
+		!finalized.abortedViaYield &&
+		!done.aborted &&
+		!signal?.aborted &&
+		!monitor.runtimeLimitExceeded()
+	) {
+		try {
+			const report = await validateWorkerResult(reportOutput.data, workerResultMode, signal);
+			workerResult = { mode: workerResultMode, report };
+		} catch (error) {
+			const message = `Worker result rejected: ${error instanceof Error ? error.message : String(error)}`;
+			finalized = { ...finalized, structuredOutput: { ...reportOutput, status: "invalid", error: message } };
+			exitCode = 1;
+			stderr = message;
+		}
+	}
 	// Salvage for cancelled/aborted children that produced no completed output:
 	// surface the last assistant text + stats instead of "(no output)" so the
 	// parent doesn't redo work the child already finished.
@@ -3779,6 +3988,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		stderr,
 		truncated: Boolean(truncated),
 		...(finalized.structuredOutput ? { structuredOutput: finalized.structuredOutput } : {}),
+		...(workerResult ? { workerResult } : {}),
 		durationMs: Date.now() - args.startTime,
 		tokens: progress.tokens,
 		requests: progress.requests,
@@ -3786,11 +3996,13 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		contextWindow: progress.contextWindow,
 		modelOverride,
 		modelRole,
+		suggestedProfile: progress.suggestedProfile,
 		resolvedModel: progress.resolvedModel,
 		resolvedModelIdentity: progress.resolvedModelIdentity,
 		resolvedThinkingLevel: progress.resolvedThinkingLevel,
 		resolvedModelIsFallback: progress.resolvedModelIsFallback,
 		resolvedModelRoute: progress.resolvedModelRoute,
+		modelReport: monitor.modelReport(),
 		advisor: progress.advisor,
 		error: exitCode !== 0 && stderr ? stderr : undefined,
 		aborted: wasAborted,
@@ -3850,6 +4062,8 @@ export interface IrcWakeTurnMonitorOptions {
 interface WakeSource {
 	from: string;
 	messageId?: string;
+	fromPeer?: AgentPeerMetadata;
+	toPeer?: AgentPeerMetadata;
 }
 
 function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
@@ -3872,7 +4086,12 @@ function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
 		)
 			continue;
 		const messageId = details ? Reflect.get(details, "id") : undefined;
-		sources.push({ from, messageId: typeof messageId === "string" ? messageId : undefined });
+		sources.push({
+			from,
+			messageId: typeof messageId === "string" ? messageId : undefined,
+			fromPeer: parseAgentPeerMetadata(details && Reflect.get(details, "fromPeer")),
+			toPeer: parseAgentPeerMetadata(details && Reflect.get(details, "toPeer")),
+		});
 	}
 	return sources;
 }
@@ -3928,6 +4147,8 @@ async function relayWakeTurnOutput(args: {
 		const receipt = await bus.send({
 			from: args.id,
 			to: source.from,
+			fromPeer: source.toPeer,
+			toPeer: source.fromPeer,
 			body,
 			replyTo: source.messageId,
 			wakeRelay: true,
@@ -4239,9 +4460,16 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 							}
 						};
 						const runningText = `Running background task ${id}...`;
-						// The progress record is what `wait` reads the turn's stage and estimate from.
+						// `wait` and widgets read the turn's stage, estimate and elapsed time from this record.
 						reportJobProgress = progress => {
-							void reportProgress(runningText, { progress: [progress] });
+							const ref = AgentRegistry.global().get(id);
+							void reportProgress(runningText, {
+								projectAgentsDir: null,
+								results: [],
+								totalDurationMs: progress.durationMs,
+								progress: [progress],
+								peer: snapshotAgentPeer(ref?.session === session ? ref : undefined),
+							});
 							report("running", runningText, progress);
 						};
 						report("running", runningText, turnMonitor.progress);
@@ -4280,7 +4508,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			task: ircTask,
 			description: options.description,
 			modelOverride: options.modelOverride,
-			modelRole: options.modelRole,
+			modelRole: session.sessionManager?.getActiveModelRole?.() ?? options.modelRole,
 			eventBus: options.eventBus,
 			subagentEventBus: options.subagentEventBus,
 			parentToolCallId: options.parentToolCallId,
@@ -4383,7 +4611,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					agent,
 					task: ircTask,
 					modelOverride: options.modelOverride,
-					modelRole: options.modelRole,
+					modelRole: session.sessionManager?.getActiveModelRole?.() ?? options.modelRole,
 					outputSchema: options.outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
 					outputSchemaSource: options.outputSchemaSource,
@@ -4680,6 +4908,8 @@ export interface FollowUpTurnOptions {
 	softRequestBudgetNotice?: boolean;
 	/** Workpool items accepted by the child yield tool during this turn. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
+	/** See {@link ExecutorOptions.executionSlot}: a restored revival's background-job running slot. */
+	executionSlot?: ExecutionSlot;
 }
 
 /**
@@ -4795,6 +5025,7 @@ async function driveFollowUpTurn(
 	// a released worker throws instead of driving a corpse. A replacement may
 	// already be streaming a wake, so ownership is reacquired every round.
 	for (let acquireAttempts = 0; ; acquireAttempts++) {
+		if (signal?.aborted) throw new DOMException("Subagent follow-up cancelled", "AbortError");
 		await session.setWorkPoolYieldItems(options.workPoolYieldItems ?? []);
 		const live = await ensureLocalLive(id);
 		if (live === session) break;
@@ -4821,7 +5052,7 @@ async function driveFollowUpTurn(
 		agent,
 		task: message,
 		description: options.description,
-		modelRole: options.modelRole,
+		modelRole: session.sessionManager?.getActiveModelRole?.() ?? options.modelRole,
 		signal,
 		onProgress: options.onProgress,
 		eventBus: options.eventBus,
@@ -4865,6 +5096,7 @@ async function driveFollowUpTurn(
 				stepReports: parentId ? { from: id, to: parentId } : undefined,
 				// Isolated agents get no follow-up turns: their workspace is gone after the run.
 				pendingJobs: pendingJobsPolicy(session.settings, parentId, false),
+				executionSlot: options.executionSlot,
 				onPromptBusy: async () => {
 					attemptUnsubscribe?.();
 					logger.debug("Subagent follow-up lost the prompt race to an IRC wake; backing off", { id });
@@ -4907,7 +5139,7 @@ async function driveFollowUpTurn(
 			id,
 			agent,
 			task: message,
-			modelRole: options.modelRole,
+			modelRole: session.sessionManager?.getActiveModelRole?.() ?? options.modelRole,
 			outputSchema: options.outputSchema,
 			outputSchemaMode: options.outputSchemaMode,
 			outputSchemaSource: options.outputSchemaSource,
@@ -4963,7 +5195,7 @@ interface SubagentPromptInputs {
 /**
  * The spawn-time inputs of a subagent session. The live run and the lifecycle reviver both build
  * their {@link createAgentSession} options from it, so the reviver retains this plain capture
- * rather than the spawning run's options, monitor, abort signals, progress sinks or settings.
+ * rather than the spawning run's options, monitor, abort signals or progress sinks.
  */
 interface SubagentSessionSpec {
 	options: Omit<
@@ -5005,8 +5237,15 @@ function buildSubagentSessionOptions(
 	// subagent revived after `/mcp reload` must see the manager's current tools.
 	const mcpTools = mcpFollower?.proxyTools() ?? [];
 	const customTools = spec.options.customTools ?? [];
+	// Revival restores the current journal, not the original launch selector.
+	const restoreSelection = !launch;
 	return {
 		...spec.options,
+		model: restoreSelection ? undefined : spec.options.model,
+		modelPattern: restoreSelection ? undefined : spec.options.modelPattern,
+		modelPatternParentFallback: restoreSelection ? undefined : spec.options.modelPatternParentFallback,
+		modelRole: restoreSelection ? undefined : spec.options.modelRole,
+		thinkingLevel: restoreSelection ? undefined : spec.options.thinkingLevel,
 		mcpTools: mcpTools.length > 0 ? mcpTools : undefined,
 		mcpToolScope: mcpFollower?.scope,
 		syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
@@ -5140,7 +5379,7 @@ interface WarmReviveCapture {
 	driver: { publishing: boolean };
 	sessionStorage: SessionStorage;
 	spec: SubagentSessionSpec;
-	/** A per-call worker never switches models; its warm revive keeps only the exact saved model. */
+	/** A per-call worker never switches models by hand; it revives only on the exact model it last ran. */
 	perCallModel: boolean;
 	/** Re-captured whenever the live session is disposed, so a revive restores its latest settings writes. */
 	settings: SubagentSettingsRecipe;
@@ -5245,7 +5484,6 @@ interface DispatchModelGuardInputs {
 	allowedProvider: string | null | undefined;
 	perCallModelGrants: PerCallModelGrants | undefined;
 	modelRegistry: ModelRegistry;
-	effortCeiling: ThinkingLevelCeiling | undefined;
 }
 
 /**
@@ -5254,16 +5492,32 @@ interface DispatchModelGuardInputs {
  * would keep the run's scope — its monitor and the session it disposes on park — reachable.
  */
 function createDispatchModelGuard(inputs: DispatchModelGuardInputs): (model: Model) => void {
-	const { allowedProvider, perCallModelGrants, modelRegistry, effortCeiling } = inputs;
+	const { allowedProvider, perCallModelGrants, modelRegistry } = inputs;
 	return model => {
 		if (allowedProvider !== undefined && model.provider !== allowedProvider) {
 			throw new Error("Offline mode: subagent dispatch must use the active parent provider.");
 		}
 		if (perCallModelGrants) {
-			assertPerCallModelApproved(model, perCallModelGrants, modelRegistry);
-			assertModelFitsTaskEffortCeiling(model, effortCeiling);
+			assertPerCallDispatchModel(model, perCallModelGrants, modelRegistry);
 		}
 	};
+}
+
+/**
+ * The exact model a per-call worker last ran: the newest retry-fallback switch or revival
+ * restore on the branch (`modelPolicy.fallback: within-policy`, recorded as its routed identity,
+ * including a switch back to the primary), else the canonical identity persisted separately from effort.
+ * A later explicit selection (`/model`, `/switch`) clears that fallback, and a per-call worker
+ * never switches models, so it then revives on the canonical identity.
+ */
+export function lastRunPerCallModel(session: SessionManager, savedIdentity: string): string {
+	const branch = session.getBranch();
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+		if (entry.type !== "model_change") continue;
+		return entry.role === EPHEMERAL_MODEL_CHANGE_ROLE && entry.model ? entry.model : savedIdentity;
+	}
+	return savedIdentity;
 }
 
 /**
@@ -5286,6 +5540,25 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 				`Cannot revive subagent "${id}": session file "${capture.sessionFile}" has no message history ` +
 					`(truncated to header/session_init). The agent was not revived.`,
 			);
+		}
+		// Pin every per-call revival explicitly, as cold revival does: the generic options
+		// builder otherwise lets the SDK restore unrelated session-local model changes.
+		// A runtime fallback replaces the spawn's model, never with a similar one.
+		const spawnModel = capture.spec.options.model;
+		let perCallReviveModel = capture.perCallModel ? spawnModel : undefined;
+		if (capture.perCallModel && spawnModel) {
+			const spawnIdentity = formatModelStringWithRouting(spawnModel);
+			const identity = lastRunPerCallModel(reopened, spawnIdentity);
+			if (identity !== spawnIdentity) {
+				const modelRegistry = capture.spec.options.modelRegistry;
+				perCallReviveModel = modelRegistry ? resolveExactModelIdentity(identity, modelRegistry) : undefined;
+				if (!perCallReviveModel) {
+					await reopened.close();
+					throw new PerCallModelError(
+						`Cannot revive subagent "${id}": its per-call model ${identity} is no longer available. A per-call worker revives only on its exact saved model.`,
+					);
+				}
+			}
 		}
 		if (capture.parentArtifactManager) {
 			reopened.adoptArtifactManager(capture.parentArtifactManager);
@@ -5316,11 +5589,10 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		// dispatch and persisted revival do, never the spawn-time copy.
 		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(capture.settings.parent));
 		capture.spec.prompt.reviving = true;
-		// A session-local switch since spawn (a prewalk handoff) owns the model and effort: the
-		// transcript restores the effort, and the spawn selection only backs the model up when it is
-		// unavailable. The spawn's prewalk stays configured; the coordinator sees it was spent.
-		// A per-call worker never switches models, so its warm revive never prepends a session-local switch.
-		const sessionLocalModel = capture.perCallModel ? undefined : reopened.getSessionLocalModelChange()?.model;
+		// A local handoff owns the serving model and effort, ahead of the spawn selector.
+		// A per-call worker never switches models by hand, so its warm revive never
+		// prepends a session-local switch.
+		const sessionLocalChange = capture.perCallModel ? undefined : reopened.getSessionLocalModelChange();
 		try {
 			try {
 				const options = buildSubagentSessionOptions(
@@ -5333,17 +5605,24 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 				({ session: revived } = await createAgentSession({
 					...options,
 					initialSkillVisibility: capture.skillVisibility ?? EMPTY_SKILL_VISIBILITY,
-					...(sessionLocalModel
+					// The SDK journals explicit restores; they are not manual model selections.
+					...(perCallReviveModel
+						? { model: perCallReviveModel, modelRole: EPHEMERAL_MODEL_CHANGE_ROLE }
+						: undefined),
+					...(sessionLocalChange?.model
 						? {
 								model: undefined,
 								modelPattern: [
-									sessionLocalModel,
-									...(options.model
-										? [formatModelStringWithRouting(options.model)]
-										: options.modelPattern === undefined
+									sessionLocalChange.model,
+									...(capture.spec.options.model
+										? [formatModelStringWithRouting(capture.spec.options.model)]
+										: capture.spec.options.modelPattern === undefined
 											? []
-											: [options.modelPattern].flat()),
+											: [capture.spec.options.modelPattern].flat()),
 								],
+								// Explicit pattern restoration is journaled by the SDK. Keep the
+								// local role so the assigned role survives and prewalk stays spent.
+								modelRole: sessionLocalChange.role,
 								modelPatternFallbackRole: undefined,
 								modelPatternDefaultFallbackChain: undefined,
 								thinkingLevel: undefined,
@@ -5355,36 +5634,87 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 				}));
 			} catch (error) {
 				mcpFollower?.dispose();
+				await reopened.close().catch(() => {});
 				throw error;
 			}
 			mcpFollower?.bind(revived);
-			trackSubagentSettings(revived, capture);
-			trackSubagentPendingCandidate(revived, capture);
-			trackSubagentIrcRoster(revived, capture.spec.prompt);
-			trackSubagentSkillVisibility(revived, capture);
-			const withoutParentOwnedTools = (toolNames: string[]): string[] =>
-				capture.keepTodo ? toolNames : toolNames.filter(name => name !== "todo");
-			// Strip what the spawn stripped, before extensions start: the rebuilt session enables its defaults again.
-			const revivedToolNames = revived.getEnabledToolNames();
-			const subagentToolNames = withoutParentOwnedTools(revivedToolNames);
-			if (subagentToolNames.length !== revivedToolNames.length) {
-				await revived.setActiveToolsByName(subagentToolNames);
+			try {
+				trackSubagentSettings(revived, capture);
+				trackSubagentPendingCandidate(revived, capture);
+				trackSubagentIrcRoster(revived, capture.spec.prompt);
+				trackSubagentSkillVisibility(revived, capture);
+				const withoutParentOwnedTools = (toolNames: string[]): string[] =>
+					capture.keepTodo ? toolNames : toolNames.filter(name => name !== "todo");
+				// Strip what the spawn stripped, before extensions start: the rebuilt session enables its defaults again.
+				const revivedToolNames = revived.getEnabledToolNames();
+				const subagentToolNames = withoutParentOwnedTools(revivedToolNames);
+				if (subagentToolNames.length !== revivedToolNames.length) {
+					await revived.setActiveToolsByName(subagentToolNames);
+				}
+				// Re-run the executor's extension wiring on the rebuilt session. Skipping it leaves the
+				// runner pre-init, so a `tool_call` handler touching a runtime action trips the
+				// fail-closed gate and blocks every tool (including `yield`) in the revived agent (issue #8824).
+				await initializeExtensions(revived, {
+					reportSendError: (action, err) => logger.error("Extension send failed", { action, error: err.message }),
+					reportRuntimeError: err =>
+						logger.error("Extension error", { path: err.extensionPath, error: err.error }),
+					filterActiveTools: withoutParentOwnedTools,
+				});
+				await replayRevivedAgentStart(revived);
+			} catch (error) {
+				await revived.dispose().catch(() => {});
+				await reopened.close().catch(() => {});
+				throw error;
 			}
-			// Re-run the executor's extension wiring on the rebuilt session. Skipping it leaves the
-			// runner pre-init, so a `tool_call` handler touching a runtime action trips the
-			// fail-closed gate and blocks every tool (including `yield`) in the revived agent (issue #8824).
-			await initializeExtensions(revived, {
-				reportSendError: (action, err) => logger.error("Extension send failed", { action, error: err.message }),
-				reportRuntimeError: err => logger.error("Extension error", { path: err.extensionPath, error: err.error }),
-				filterActiveTools: withoutParentOwnedTools,
-			});
-			await replayRevivedAgentStart(revived);
 		} finally {
 			capture.spec.prompt.reviving = false;
 		}
 		AgentRegistry.global().syncSessionStatus(id, revived);
-		attachIrcWakeTurnMonitor(revived, capture.wake);
+		attachIrcWakeTurnMonitor(revived, {
+			...capture.wake,
+			modelRole: revived.sessionManager.getActiveModelRole() ?? capture.wake.modelRole,
+		});
 		return revived;
+	};
+}
+
+/** Label-request hooks bound to the spawning session (see {@link ExecutorOptions.labelUsage}). */
+export interface SubagentLabelUsage {
+	/** The spawning session's inference context; the first call also fixes where its usage entries attach. */
+	inferenceSession(): Promise<InferenceSessionContext>;
+	/** Append one label request's usage to the spawning session's transcript. */
+	record(
+		usage: Pick<
+			AssistantMessage,
+			| "api"
+			| "provider"
+			| "model"
+			| "usage"
+			| "stopReason"
+			| "errorMessage"
+			| "gatewayRequestId"
+			| "gatewayRequestIds"
+		>,
+	): void;
+}
+
+/** Label hooks recording usage on `session`'s branch as it stood when the label request started. */
+function subagentLabelUsage(session: AgentSession): SubagentLabelUsage {
+	let owner: { sessionId: string; parentId: string | null; preserveActiveLeaf: boolean } | undefined;
+	return {
+		inferenceSession: () => {
+			owner ??= {
+				sessionId: session.sessionManager.getSessionId(),
+				parentId: session.sessionManager.getLeafId(),
+				preserveActiveLeaf: true,
+			};
+			return session.getInferenceSessionContext();
+		},
+		record: usage => {
+			if (!owner) return;
+			const entryId = session.sessionManager.appendModelUsage({ purpose: "title", ...usage }, owner);
+			if (entryId) owner.parentId = entryId;
+		},
 	};
 }
 
@@ -5404,7 +5734,13 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 		}
 	}
 	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
-	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);
+	// The spawning session is homed on this thread: bind its label hooks before the run may move to a worker.
+	const parentSession = options.parentAgentId ? AgentRegistry.global().get(options.parentAgentId)?.session : undefined;
+	const routed =
+		options.labelUsage || !parentSession || !isLocalAgentSession(parentSession)
+			? options
+			: { ...options, labelUsage: subagentLabelUsage(parentSession) };
+	return pool ? runSubprocessPlaced(pool, routed, runSubprocessOnThisThread) : runSubprocessOnThisThread(routed);
 }
 
 /** A routed {@link runSubprocess} call as it crosses into a worker. */
@@ -5478,6 +5814,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		signal,
 		onProgress,
 	} = options;
+	let selectedModelRole = modelRole;
 	const cleanupGraceMs = options.cleanupGraceMs ?? TASK_ABORT_CLEANUP_GRACE_MS;
 	const structured = usesYield(outputSchema);
 	const startTime = Date.now();
@@ -5518,17 +5855,18 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	}
 
 	const settings = options.settings ?? Settings.isolated();
+	const agentModelConfig = getAgentModelConfig(agent);
 	// Per-agent advisor: the agent definition's `advisor` frontmatter or the
 	// `task.agentAdvisor` settings override (agent name → "on"/"off"/model
 	// pattern) pairs the spawned session with an advisor. Subagents default to
 	// no advisor (createSubagentSettings forces `advisor.enabled` off); an
 	// explicit model pattern is expanded against this owner's roles (a nested
 	// spawn's owner is its parent subagent) and lands on the child's
-	// `modelRoles.advisor`. The expanded pattern is also what the session
-	// contract persists, so cold revival under root settings reuses it.
+	// `modelRoles.advisor`. Cold revival resolves advisor authority from the current
+	// owner's configuration rather than granting it from that persisted pattern.
 	const advisorSelection = resolveAgentAdvisorSelection({
 		settingsOverride: cfgTaskAgentAdvisor.get(settings)[agent.name],
-		agentAdvisor: agent.advisor,
+		agentAdvisor: agentModelConfig.advisor,
 	});
 	const advisorRolePattern = advisorSelection?.model
 		? resolveAgentAdvisorRolePattern(advisorSelection.model, settings)
@@ -5603,7 +5941,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		isIrcEnabled(subagentSettings, childDepth) &&
 		(toolNames === undefined || toolNames.includes("write"));
 
-	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
 	const sessionFile = subtaskSessionFile ?? null;
 	const spawnsEnv = atMaxDepth
 		? ""
@@ -5626,11 +5963,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		description: options.description,
 		modelRegistry: options.modelRegistry,
 		settings,
+		labelUsage: options.labelUsage,
+		deferLabel: (options.images?.length ?? 0) > 0,
 		parentActiveModelPattern: options.parentActiveModelPattern,
 		parentActiveProvider: options.parentActiveProvider,
 		journalTaskLabel: options.journalTaskLabel,
 		modelOverride,
 		modelRole,
+		suggestedProfile: options.suggestedProfile,
 		modelRoute: options.modelRoute,
 		signal,
 		onProgress,
@@ -5729,7 +6069,18 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				logger.debug("runSubagent: reusing parent modelRegistry; skipping refresh");
 			}
 			checkAbort();
-
+			const implicit = resolveEffectiveAgentModelSelection({
+				settingsOverride: modelOverride,
+				agentModel: agentModelConfig.model,
+				settings,
+				activeModelPattern: options.parentActiveModelPattern,
+				modelRegistry,
+			});
+			// `fallback: "none"` pins the run to the primary: later patterns are alternates that
+			// resolution, auth substitution and the retry-fallback chain must not substitute onto.
+			const noFallback = options.fallback === "none";
+			const modelPatterns = noFallback ? implicit.patterns.slice(0, 1) : implicit.patterns;
+			selectedModelRole ??= resolveExplicitModelRole(implicit.source, settings);
 			if (options.perCallModelGrants || options.pinnedModel) {
 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
 			}
@@ -5740,31 +6091,24 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						: undefined) ??
 					null)
 				: undefined;
-			const configuredModelPatterns = resolveConfiguredModelPatterns(modelPatterns, settings);
-			const inheritedRetryFallbackChain =
-				configuredModelPatterns.length === 1
-					? resolveSubagentInheritedRetryFallbackChain(
-							subagentSettings,
-							modelRegistry,
-							modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
-						)
-					: undefined;
-			const {
-				model,
-				thinkingLevel: resolvedThinkingLevel,
-				explicitThinkingLevel,
-				authFallbackUsed,
-				warning: modelResolutionWarning,
-			} = await awaitAbortable(
+			const configured = resolveConfiguredModelPatterns(modelPatterns, settings);
+			const resolved = await awaitAbortable(
 				resolveModelOverrideWithAuthFallback(
 					modelPatterns,
-					options.pinnedModel ? undefined : options.parentActiveModelPattern,
+					noFallback || options.pinnedModel ? undefined : options.parentActiveModelPattern,
 					modelRegistry,
 					settings,
 					id,
 					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
 				),
 			);
+			const {
+				model,
+				thinkingLevel: resolvedThinkingLevel,
+				explicitThinkingLevel,
+				authFallbackUsed,
+				warning: modelResolutionWarning,
+			} = resolved;
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
 			}
@@ -5788,11 +6132,34 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					}
 				}
 			}
-			if (options.perCallModelGrants && !model) {
+			if ((options.perCallModelGrants || noFallback) && !model) {
 				throw new PerCallModelError(
 					`Requested exact model ${JSON.stringify(modelPatterns)} is unavailable. Use an exact provider/model[:level] selector; do not substitute another model.`,
 				);
 			}
+			const source = resolveAgentModelPatternSource(
+				options.modelPatternSources ?? implicit.patternSources,
+				resolved,
+				modelRegistry,
+				settings,
+			);
+			selectedModelRole = source && options.modelPatternSources ? source.role : (source?.role ?? selectedModelRole);
+			const selectedInheritsLiveThinkingLevel = source?.inheritsLiveThinkingLevel === true;
+			if (options.images?.length) {
+				if (cfgImagesBlockImages.get(settings)) {
+					throw new Error("Image handoff is disabled by settings (images.blockImages=true).");
+				}
+				if (model && !model.input.includes("image")) {
+					throw new Error("The selected subagent model does not support image input.");
+				}
+			}
+			progress.modelRole = selectedModelRole;
+			wakeOptions.modelRole = selectedModelRole;
+			const inheritedRetryFallbackChain = noFallback
+				? []
+				: configured.length === 1
+					? resolveSubagentInheritedRetryFallbackChain(subagentSettings, modelRegistry, selectedModelRole)
+					: undefined;
 			if (modelResolutionWarning) {
 				logger.warn("Subagent model resolution warning", {
 					warning: modelResolutionWarning,
@@ -5807,10 +6174,57 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					resolvedModel: model.id,
 				});
 			}
-			// Preflight skips these checks while the registry is cold, so hold the model
-			// a per-call child actually starts on to them before its session exists.
+			// Preflight skips these checks while the registry is cold or absent, so hold the model
+			// a per-call child actually starts on, and every other literal it was offered, to them
+			// before its session exists: an unapproved literal fails the call even when an approved
+			// one ahead of it is selected. Role expansions stay skippable, as at preflight.
+			// A caller-selected `:level` outranks the call's `effort`; `:auto`, no suffix or a
+			// spawn-hook replacement leaves `effort` in charge. Approval checks the effort that runs.
+			const selectorLevel =
+				explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING ? resolvedThinkingLevel : undefined;
+			const policyViolations = [...(options.modelPolicyViolations ?? [])];
 			if (options.perCallModelGrants && model) {
-				assertPerCallModelApproved(model, options.perCallModelGrants, modelRegistry);
+				const violation = assertPerCallModelApproved(model, options.perCallModelGrants, modelRegistry, {
+					effort: (options.callerSelectedModel ? selectorLevel : undefined) ?? options.effort ?? selectorLevel,
+					selector: options.requestedModel,
+				});
+				if (violation) policyViolations.push(violation);
+				const chat = modelRegistry.getAvailable("chat");
+				for (const source of options.modelPatternSources ?? implicit.patternSources ?? []) {
+					if (source.role) continue;
+					const literal = resolveModelOverride([source.pattern], { getAvailable: () => chat }, settings, {
+						exactOnly: true,
+					});
+					if (!literal.model) continue;
+					assertPerCallModelApproved(literal.model, options.perCallModelGrants, modelRegistry, {
+						effort: options.effort ?? (literal.explicitThinkingLevel ? literal.thinkingLevel : undefined),
+						selector: source.pattern,
+						log: false,
+					});
+				}
+			}
+			// Implicit models (an override, frontmatter, a routing profile or role, an inherited or
+			// auth-fallback parent model) meet the same policy. The human's own model, inherited by a
+			// top-level session's child, and a host's explicit selection are not checked.
+			const implicitSetting =
+				!options.perCallModelGrants && model
+					? implicitModelPolicySetting(
+							authFallbackUsed ? "inherit-parent" : (options.selectionTier ?? implicit.tier),
+							agent.name,
+							parentDepth,
+						)
+					: undefined;
+			if (implicitSetting && model) {
+				// Under enforce the refusal (naming the setting) fails the spawn.
+				const inheritedLevel = explicitThinkingLevel && (authFallbackUsed || selectedInheritsLiveThinkingLevel);
+				const violation = applyModelPolicy(settings, {
+					path: "implicit",
+					setting: implicitSetting,
+					selector: modelPatterns.join(","),
+					model: formatModelStringWithRouting(model),
+					effort: options.effort ?? (inheritedLevel ? undefined : selectorLevel),
+				});
+				if (violation) policyViolations.push(violation);
 			}
 			// The tagged or exact-name override tier dispatch resolved for this
 			// agent. The session evaluates it against its final model —
@@ -5827,18 +6241,28 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								resolvedModel,
 								inheritedSubagentServiceTiers(settings, options.parentServiceTier),
 							);
+			// Leaves resolved out-of-scope candidates out of the child's retry chain; the child's retry
+			// recovery checks the scope again before every switch.
+			const inEnabledModelScope = enabledModelScope(settings, () => modelRegistry.getAvailable());
+			const isAllowedRetryModel = (candidate: Model<Api> | undefined): boolean =>
+				candidate !== undefined &&
+				(allowedProvider === undefined || candidate.provider === allowedProvider) &&
+				(inEnabledModelScope === undefined || inEnabledModelScope(candidate));
 			const retryFallbackRole = installSubagentRetryFallbackChain({
 				settings: subagentSettings,
 				id,
 				candidates: resolveSubagentRetryFallbackCandidates(modelPatterns, modelRegistry, subagentSettings).filter(
-					candidate => allowedProvider === undefined || candidate.model.provider === allowedProvider,
+					candidate => isAllowedRetryModel(candidate.model),
 				),
+				// An entry the registry cannot resolve yet stays: the child may register it later, and its
+				// retry recovery checks the enabledModels scope before switching to it. Offline mode keeps
+				// dropping it because only the parent's provider is reachable.
 				inheritedFallbackChain:
-					allowedProvider === undefined
+					allowedProvider === undefined && inEnabledModelScope === undefined
 						? inheritedRetryFallbackChain
 						: inheritedRetryFallbackChain?.filter(entry => {
 								const candidate = resolveModelOverride([entry], modelRegistry, subagentSettings).model;
-								return candidate?.provider === allowedProvider;
+								return candidate === undefined ? allowedProvider === undefined : isAllowedRetryModel(candidate);
 							}),
 				model,
 				authFallbackUsed,
@@ -5852,36 +6276,23 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (model?.contextWindow && model.contextWindow > 0) {
 				progress.contextWindow = model.contextWindow;
 			}
-			// Caller-requested coarse effort maps onto the resolved model's
-			// supported range, then respects the operator-configured ceiling.
-			// Undefined (no effort, or no controllable effort surface) falls
-			// through to the normal selectors below.
-			// The ceiling outlives initial resolution: it rides into the session so
-			// retry-fallback recovery can never clamp effort back up past it.
-			// A per-call `model` is caller-chosen too, so its `:level` is held to the same
-			// ceiling, and a model whose lowest effort is above it fails the spawn
-			// exactly as an `effort` hint does.
-			// `task.maxEffortByModel` lowers the ceiling per model, so the session keeps
-			// the resolver and re-derives it for whichever model a fallback lands on.
-			const spawnEffortCeiling =
-				options.effort !== undefined || options.perCallModelGrants ? taskEffortCeiling(settings) : undefined;
-			const modelEffortCeiling = effortCeilingFor(spawnEffortCeiling, model);
-			if (model) assertModelFitsTaskEffortCeiling(model, spawnEffortCeiling);
+			// Caller effort outranks explicit suffixes, agent defaults and inherited effort. The model
+			// policy, not a ceiling, decides which efforts may run: nothing is clamped.
 			// A per-call `model`'s explicit `:level` comes from the same caller as
 			// `effort` and is the more precise of the two, so it wins; `:auto`
 			// names no level and leaves the hint in charge.
 			const perCallLevel =
 				options.callerSelectedModel && explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING;
 			const effortLevel =
-				options.effort !== undefined && !perCallLevel
-					? resolveTaskEffortLevel(model, options.effort, modelEffortCeiling)
-					: undefined;
-			const explicitLevel =
-				explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING
-					? clampThinkingLevelToCeiling(model, resolvedThinkingLevel, modelEffortCeiling)
-					: resolvedThinkingLevel;
+				options.effort !== undefined && !perCallLevel ? resolveTaskEffortLevel(model, options.effort) : undefined;
+			const inheritedThinkingLevel =
+				explicitThinkingLevel && (authFallbackUsed || selectedInheritsLiveThinkingLevel);
+			const requestedThinkingLevel =
+				explicitThinkingLevel && !inheritedThinkingLevel ? resolvedThinkingLevel : undefined;
+			const effectiveThinkingLevel = effortLevel ?? requestedThinkingLevel ?? thinkingLevel ?? resolvedThinkingLevel;
+			progress.selectionTier = options.selectionTier;
 			if (model) {
-				const displayLevel = effortLevel ?? (explicitThinkingLevel ? explicitLevel : undefined);
+				const displayLevel = effectiveThinkingLevel;
 				progress.resolvedModelIdentity = formatModelStringWithRouting(model);
 				progress.resolvedThinkingLevel = displayLevel;
 				progress.resolvedModel =
@@ -5889,11 +6300,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						? formatModelSelectorValue(progress.resolvedModelIdentity, displayLevel)
 						: progress.resolvedModelIdentity;
 			}
-			// Precedence: per-call `:level` > caller `effort` > explicit `:level`
-			// suffix on the resolved model pattern > agent-definition default
-			// (e.g. task's `auto`) > pattern-derived level.
-			const effectiveThinkingLevel =
-				effortLevel ?? (explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel));
 			resolvedAt = performance.now();
 			const effectiveCwd = worktree ?? cwd;
 			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Before the transcript opens (opening
@@ -5952,7 +6358,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// session-level --prewalk. The bundled generic `task` agent has no
 			// frontmatter default; the `task.prewalk` toggle (default off) arms it.
 			// Resolution failures skip prewalk instead of failing the spawn. A per-call
-			// worker never switches models, so it never prewalks.
+			// worker only switches models through approved runtime fallbacks, so it never prewalks.
 			// `task.agentPrewalkAuto` (same "on"/"off"/pattern grammar; "on" targets
 			// `prewalk.autoTarget`) asks the judge per assignment when nothing arms
 			// unconditionally. The judgment runs only after the target is known to be
@@ -5962,12 +6368,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const perCallModelGrants = options.perCallModelGrants;
 			let prewalk: Prewalk | undefined;
 			const judgmentUsage: JudgmentUsage[] = [];
-			const canPrewalk = !perCallModelGrants && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
+			const canPrewalk =
+				!noFallback && !perCallModelGrants && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
 			const unconditionalPattern = !canPrewalk
 				? undefined
 				: resolveAgentPrewalkPattern({
 						settingsOverride: cfgTaskAgentPrewalk.get(settings)[agent.name],
-						agentPrewalk: resolveAgentPrewalkDefault(agent, cfgTaskPrewalk.get(settings)),
+						agentPrewalk: resolveAgentPrewalkDefault(
+							{ ...agent, prewalk: agentModelConfig.prewalk },
+							cfgTaskPrewalk.get(settings),
+						),
 					});
 			const autoEntry =
 				unconditionalPattern === undefined && canPrewalk && !restrictToolNames
@@ -5986,35 +6396,53 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
 				const resolvedPrewalk = resolveModelOverride([prewalkPattern], modelRegistry, settings);
 				const target = resolvedPrewalk.model;
+				const prewalkThinkingLevel = effortLevel ?? resolvedPrewalk.thinkingLevel;
 				if (!target || !modelRegistry.hasConfiguredAuth(target)) {
 					logger.warn("Subagent prewalk target unavailable; skipping prewalk", {
 						agent: agent.name,
 						pattern: prewalkPattern,
 						warning: resolvedPrewalk.warning,
 					});
-				} else if (prewalkWouldBeNoop(model, effectiveThinkingLevel, target, resolvedPrewalk.thinkingLevel)) {
-					// Same model AND same effective thinking level: switching would only
-					// inject the plan/checklist nudges for no gain — skip. An effort-only
-					// delta on the same model still arms (it is a real cheapening hand-off).
+				} else if (effortLevel !== undefined && !getSelectableEfforts(target).includes(effortLevel)) {
+					logger.debug("Subagent prewalk target cannot honor exact effort; skipping prewalk", {
+						agent: agent.name,
+						pattern: prewalkPattern,
+						effort: effortLevel,
+					});
+				} else if (enabledModelScope(settings, () => modelRegistry.getAvailable())?.(target) === false) {
+					// The hand-off would switch the child onto a model the enabledModels scope excludes.
+					logger.warn("Subagent prewalk target is outside enabledModels; skipping prewalk", {
+						agent: agent.name,
+						pattern: prewalkPattern,
+						target: `${target.provider}/${target.id}`,
+					});
+				} else if (prewalkWouldBeNoop(model, effectiveThinkingLevel, target, prewalkThinkingLevel)) {
+					// Do not arm an effort-only handoff when the exact request
+					// would keep the same model and level.
 					logger.debug("Subagent prewalk target matches starting model and thinking level; skipping prewalk", {
 						agent: agent.name,
 						pattern: prewalkPattern,
 					});
+				} else if (unconditionalPattern !== undefined) {
+					prewalk = { target, thinkingLevel: prewalkThinkingLevel };
 				} else {
-					const armed =
-						unconditionalPattern !== undefined ||
-						(await awaitAbortable(
-							judgeSubagentAutoPrewalk(assignment?.trim() || task, agent.name, {
-								settings,
-								registry: modelRegistry,
-								sessionModel: model,
-								sessionId: id,
-								signal: abortSignal,
-								onUsage: usage => judgmentUsage.push(usage),
-								telemetry: subagentTelemetry,
-							}),
-						));
-					if (armed) prewalk = { target, thinkingLevel: resolvedPrewalk.thinkingLevel };
+					// The judgment is billed to the child session, so it carries the
+					// child's Bifrost correlation.
+					const inferenceSession = sessionManagerPromise.then(manager => manager.getInferenceSessionContext());
+					inferenceSession.catch(() => {});
+					const armed = await awaitAbortable(
+						judgeSubagentAutoPrewalk(assignment?.trim() || task, agent.name, {
+							settings,
+							registry: modelRegistry,
+							sessionModel: model,
+							sessionId: id,
+							inferenceSession,
+							signal: abortSignal,
+							onUsage: usage => judgmentUsage.push(usage),
+							telemetry: subagentTelemetry,
+						}),
+					);
+					if (armed) prewalk = { target, thinkingLevel: prewalkThinkingLevel };
 				}
 			}
 
@@ -6050,6 +6478,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// Rebuilding an equivalent session from the same JSONL file re-invokes
 			// createAgentSession with this spec (same agent id, tools, model, system
 			// prompt, artifacts dir) — only the SessionManager and settings differ.
+			// Peer rows render scoped to the latest roster root, so a session switch
+			// hides stale parked trees.
 			const sessionSpec: SubagentSessionSpec = {
 				options: {
 					cwd: effectiveCwd,
@@ -6067,6 +6497,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					inheritedNamedSecrets: options.inheritedNamedSecrets,
 					inheritedSecretKeyDir: options.inheritedSecretKeyDir,
 					model,
+					modelRole: selectedModelRole,
 					modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
 					modelPatternParentFallback:
 						model || modelOverride === undefined ? undefined : options.parentActiveModelPattern,
@@ -6075,19 +6506,31 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					modelPatternDefaultFallbackChain:
 						model || modelOverride === undefined ? undefined : inheritedRetryFallbackChain,
 					thinkingLevel: effectiveThinkingLevel,
-					...(perCallModelGrants || allowedProvider !== undefined
+					...(perCallModelGrants || allowedProvider !== undefined || noFallback
 						? {
+								// Every request stays on an approved model (or, with policy fallbacks, a configured
+								// chain model inside the policy); offline mode also keeps it on the parent's provider.
 								assertDispatchModel: createDispatchModelGuard({
 									allowedProvider,
 									perCallModelGrants,
 									modelRegistry,
-									effortCeiling: spawnEffortCeiling,
 								}),
-								...(perCallModelGrants ? { disableModelFallback: true } : {}),
+								...(perCallModelGrants || noFallback
+									? {
+											disableModelFallback:
+												noFallback || cfgModelPolicyFallback.get(settings.grantAuthority()) === "off",
+											disableContextPromotion: true,
+											// Walk the worker's own chain first: a model-keyed or wildcard chain that covers
+											// its model would otherwise outrank it and strand it on refused entries.
+											pinnedRetryFallbackRole: subagentRetryFallbackRole(id),
+										}
+									: {}),
+								// An optional server-side fallback is a model switch the per-request check never
+								// sees, so it stays off even when runtime fallbacks are allowed.
 								disableServerSideFallback: true,
 							}
 						: {}),
-					thinkingLevelCeiling: spawnEffortCeiling,
+					requiredThinkingLevel: effortLevel,
 					// Bridge long tool waits (a third of them happen in subagents), but never
 					// warm after the subagent settles; the user's `off` still wins.
 					cacheWarming: "streaming",
@@ -6113,6 +6556,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					prewalk,
 					spawns: spawnsEnv,
 					taskDepth: childDepth,
+					decisionDepth: options.decisionDepth === undefined ? undefined : options.decisionDepth + 1,
 					// The whole spawn tree shares the root session's observability bus,
 					// so nested lifecycle/progress/event frames reach its surfaces
 					// without leaking into another root session's traffic.
@@ -6196,7 +6640,23 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							firstChatDispatchAt ??= performance.now();
 						},
 					}),
-				);
+				).then(async created => {
+					try {
+						// Deferred model resolution must reject image-incapable models before any child prompt.
+						if (options.images?.length) {
+							if (cfgImagesBlockImages.get(created.session.settings)) {
+								throw new Error("Image handoff is disabled by settings (images.blockImages=true).");
+							}
+							if (!created.session.model?.input.includes("image")) {
+								throw new Error("The selected subagent model does not support image input.");
+							}
+						}
+						return created;
+					} catch (error) {
+						await created.session.dispose().catch(() => {});
+						throw error;
+					}
+				});
 				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
 				// Stash the sibling family candidate once the child session exists,
 				// independent of its initial model, so a later model change (retry
@@ -6212,10 +6672,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				// Another agent holds the id: session creation refused it before writing anything keyed by it.
 				if (err instanceof AgentIdOwnedError) refused = true;
 				mcpFollower?.dispose();
-				// Abort raced session startup. The session may still resolve later
-				// holding live LSP/MCP child processes — dispose it when it does so
-				// a cancelled subagent cannot leak them.
-				void sessionPromise?.then(created => created.session.dispose()).catch(() => {});
+				// Abort can race startup. Dispose a session that resolves late; if startup
+				// rejects instead, no session owns the JSONL writer.
+				const disposal = sessionPromise?.then(
+					created => created.session.dispose(),
+					() => sessionManager.close(),
+				);
+				void disposal?.catch(() => {});
 				throw err;
 			}
 			mcpFollower?.bind(session);
@@ -6254,6 +6717,26 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					`Agent \`${agent.name}\` has no usable model: ${modelFallbackMessage}. Configure ${configure}, or spawn another agent.`,
 				);
 			}
+			// The parent-model auth fallback chose this model before the session existed;
+			// record it now so the child's model report and transcript carry the hop.
+			if (authFallbackUsed && model) {
+				await awaitAbortable(
+					session.recordModelSwitch({
+						from: configured[0] ?? modelPatterns.join(","),
+						to: formatModelStringWithRouting(model),
+						...(session.thinkingLevel !== undefined ? { effortTo: session.thinkingLevel } : {}),
+						reason: "no working credentials; using the parent model",
+						kind: "auth",
+					}),
+				);
+			}
+			session.setModelRequest({
+				requested: options.requestedModel ?? (modelPatterns.length > 0 ? modelPatterns.join(",") : undefined),
+				effortRequested:
+					options.effort ??
+					(explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING ? resolvedThinkingLevel : undefined),
+			});
+			for (const violation of policyViolations) session.addModelPolicyViolation(violation);
 			// Run-state notifications precede deferrable wire-level `agent_end`,
 			// so adopted keep-alive lifecycle cannot get stuck during prompt unwind.
 			registry.syncSessionStatus(id, session);
@@ -6335,8 +6818,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				tools: persistedSubagentTools,
 				mountedTools: session.getMountedToolCommandNames(),
 				agent: agent.name,
-				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
+				modelRole: selectedModelRole,
 				resolvedModel: progress.resolvedModel,
+				selectionTier: options.selectionTier,
+				suggestedProfile: options.suggestedProfile,
 				...(perCallModelGrants
 					? {
 							perCallModel: true,
@@ -6345,11 +6830,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							perCallThinkingLevel: session.configuredThinkingLevel() ?? null,
 						}
 					: {}),
-				// An `effort` hint's ceiling must survive a cold revive; a per-call worker's revival applies its own.
-				...(spawnEffortCeiling !== undefined && !perCallModelGrants ? { taskEffortCeiling: true } : {}),
 				// Deferred model resolution installs this role inside createAgentSession,
 				// so read it back from the settings both install paths write.
 				retryFallback: getRetryFallbackRole(subagentSettings, subagentRetryFallbackRole(id)),
+				...(noFallback ? { fallback: "none" as const } : {}),
 				readOnly: isReadOnlyAgent(agent),
 				spawns: spawnsEnv,
 				readSummarize: agent.readSummarize,
@@ -6363,6 +6847,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				// Marks a workpool worker for its whole life, so a revival keeps its `yield` shape.
 				workPoolYieldItems: options.workPoolYieldItems && [...options.workPoolYieldItems],
 				restrictToolNames: restrictToolNames || undefined,
+				requiredThinkingLevel: effortLevel,
 				mcpServers: mcpServers && [...mcpServers],
 				// Isolated runs are never revivable (worktree merged + cleaned):
 				// stamp the contract so cold revival leaves them transcript-only
@@ -6430,10 +6915,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (options.keepAlive !== false) releaseIrcWakes = session.holdIrcWakes();
 			const outcome = await driveSessionToResult(session, monitor, task, {
 				solutionSpace: options.solutionSpace,
+				images: options.images,
 				structured,
 				steps: options.steps?.length ? { prompts: options.steps, sent: 1 } : undefined,
 				stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
 				pendingJobs,
+				executionSlot: options.executionSlot,
 			});
 			// Acceptance boundary (#11079): the run's final result is settled, so
 			// stamp the lifecycle and terminalize a ref the run-state mirror left
@@ -6650,7 +7137,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			task,
 			assignment,
 			modelOverride,
-			modelRole,
+			modelRole: selectedModelRole,
 			outputSchema,
 			outputSchemaMode: options.outputSchemaMode,
 			outputSchemaSource: options.outputSchemaSource,

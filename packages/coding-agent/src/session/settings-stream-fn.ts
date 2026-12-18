@@ -28,6 +28,7 @@ import {
 	cfgProvidersAnthropicCacheKeepalive,
 	cfgProvidersAnthropicDumpRefusals,
 	cfgProvidersAnthropicSlowMode,
+	cfgProvidersAntigravityEndpoint,
 	cfgProvidersCacheRetention,
 	cfgProvidersGeminiStreamToolArguments,
 	cfgProvidersMaxInFlightRequests,
@@ -78,7 +79,7 @@ export interface SettingsStreamSlowModeContext {
 	notify?: (level: "info" | "warning" | "error", message: string) => void;
 	/** Record which account lane served the session's latest Anthropic request. */
 	onLane?: (lane: string) => void;
-	/** Never inject the opt-in server-side fallback chain (per-call `model` workers never switch models). */
+	/** Never inject the opt-in Anthropic chain or permit Factory server-side model switches. */
 	disableServerSideFallback?: boolean;
 }
 
@@ -86,11 +87,12 @@ export interface SettingsStreamSlowModeContext {
  * Build a {@link StreamFn} that reads provider routing/guard settings from
  * `settings` per call and forwards to `base` (defaults to `streamSimple`).
  *
- * Caller-supplied `streamOptions` normally win. Standard Responses WS requires
- * its opt-in setting and honors either explicit false; the output cap is lowered
- * when prompt plus cap would exceed the model's context window (see
- * {@link fitOutputTokensToContextWindow}); every request this session drives,
- * including side turns like `/btw`, goes through here.
+ * Caller-supplied `streamOptions` normally win, except for a session's Factory
+ * fallback opt-out. Standard Responses WS requires its opt-in setting and honors
+ * either explicit false; the output cap is lowered when prompt plus cap would
+ * exceed the model's context window (see {@link fitOutputTokensToContextWindow}).
+ * Every request this session drives, including side turns like `/btw`, goes
+ * through here.
  */
 export function createSettingsAwareStreamFn(
 	settings: Settings,
@@ -105,6 +107,7 @@ export function createSettingsAwareStreamFn(
 		const openrouterRoutingPreset = cfgProvidersOpenrouterVariant.get(settings);
 		const openrouterVariant =
 			openrouterRoutingPreset && openrouterRoutingPreset !== "default" ? openrouterRoutingPreset : undefined;
+		const antigravityEndpointMode = cfgProvidersAntigravityEndpoint.get(settings);
 		const textVerbosity =
 			model.api === "openai-codex-responses" || model.api === "openai-responses"
 				? cfgTextVerbosity.get(settings)
@@ -176,6 +179,7 @@ export function createSettingsAwareStreamFn(
 			maxTokens,
 			preferWebsockets: resolveWebsocketPreference(settings, model, streamOptions?.preferWebsockets),
 			openrouterVariant: streamOptions?.openrouterVariant ?? openrouterVariant,
+			antigravityEndpointMode: streamOptions?.antigravityEndpointMode ?? antigravityEndpointMode,
 			textVerbosity: streamOptions?.textVerbosity ?? textVerbosity,
 			cacheRetention: streamOptions?.cacheRetention ?? cacheRetention,
 			streamFirstEventTimeoutMs: streamOptions?.streamFirstEventTimeoutMs ?? streamFirstEventTimeoutMs,

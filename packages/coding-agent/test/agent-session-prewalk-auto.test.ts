@@ -6,6 +6,7 @@ import { type Api, type Context, Effort, type Model, type SimpleStreamOptions } 
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AUTO_PREWALK_TIMEOUT_MS, type PrewalkRoute } from "@oh-my-pi/pi-coding-agent/auto-prewalk/classifier";
+import { cfgRetryCacheHoldMaxMs, cfgRetryTransientFallbackAfter } from "@oh-my-pi/pi-coding-agent/config/fork-settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -128,7 +129,7 @@ describe("AgentSession auto-prewalk", () => {
 				}
 				const reply = replies.shift() ?? DIRECT;
 				if (reply === "http-400") return new Response("bad request", { status: 400 });
-				return Response.json({ model: "jev", answers: { route: reply }, usage });
+				return Response.json({ model: "jev-1.14.0", answers: { route: reply }, usage });
 			}),
 		);
 		return calls;
@@ -311,9 +312,15 @@ describe("AgentSession auto-prewalk", () => {
 	});
 
 	it("keeps a same-model, same-effort retry fallback route on the next task", async () => {
-		const [source, target] = routed("cerebras", "sambanova");
-		const targetSelector = "openrouter/z-ai/glm-4.7@sambanova";
-		const fallbackSelector = "openrouter/z-ai/glm-4.7@chutes";
+		// The fork catalog publishes no OpenRouter effort ladder for z-ai/glm-4.7, so `:high` needs a row that has one.
+		const row = getBundledModel("openrouter", "anthropic/claude-sonnet-4.6");
+		if (!row) throw new Error("Expected bundled OpenRouter model");
+		const sourceSelector = "openrouter/anthropic/claude-sonnet-4.6@cerebras";
+		const targetSelector = "openrouter/anthropic/claude-sonnet-4.6@sambanova";
+		const fallbackSelector = "openrouter/anthropic/claude-sonnet-4.6@chutes";
+		const source = parseModelPattern(sourceSelector, [row]).model;
+		const target = parseModelPattern(targetSelector, [row]).model;
+		if (!source || !target) throw new Error("Expected routed prewalk models");
 		stubJudge([PREWALK, DIRECT]);
 		const f = createFixture([...cycle(), { throw: "500 upstream is unwell" }, done("fallback"), done("two")], {
 			auto: "on",
@@ -324,6 +331,9 @@ describe("AgentSession auto-prewalk", () => {
 		cfgRetryBaseDelayMs.override(f.settings, 5);
 		cfgRetryFallbackChains.override(f.settings, { [`${targetSelector}:high`]: [`${fallbackSelector}:high`] });
 		cfgRetryFallbackRevertPolicy.override(f.settings, "never");
+		// Fork retry holds: fall back on the first transient failure instead of retrying the route first.
+		cfgRetryCacheHoldMaxMs.override(f.settings, 0);
+		cfgRetryTransientFallbackAfter.override(f.settings, 0);
 		mockSchedulerWaitWithClock();
 
 		await f.session.prompt(TASK);
@@ -379,7 +389,15 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.notices.filter(message => message.startsWith("Prewalk: armed"))).toHaveLength(1);
 			expect(f.notices.some(message => message.startsWith("Auto-prewalk"))).toBe(false);
 			const usage = f.session.sessionManager.getBranch().filter(entry => entry.type === "model_usage");
-			expect(usage).toEqual([expect.objectContaining({ purpose: "auto-prewalk", role: "typesafe" })]);
+			expect(usage).toEqual([
+				expect.objectContaining({
+					purpose: "auto-prewalk",
+					role: "judge",
+					api: "typesafe",
+					provider: "typesafe",
+					model: "jev-1.14.0",
+				}),
+			]);
 		});
 
 		it.each([

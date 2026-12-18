@@ -100,4 +100,87 @@ describe("codex SSE request body zstd compression", () => {
 		expect(requests).toHaveLength(2);
 		for (const request of requests) expectZstd(request);
 	});
+
+	it.each([
+		["compressed", "An amended system instruction. ".repeat(100)],
+		["plain", "An amended system instruction."],
+	] as const)(
+		"serves an async payload replacement before compression (%s)",
+		async (encoding, replacementInstructions) => {
+			await withEnv({ PI_REQUEST_COMPRESSION: undefined }, async () => {
+				let body: RequestInit["body"];
+				let headers: Headers | undefined;
+				let hooks = 0;
+				const context = createCodexTestContext();
+				// Cross the compression floor in either direction after the hook runs.
+				if (encoding === "plain") context.systemPrompt = ["An original system instruction. ".repeat(100)];
+				const result = await streamOpenAICodexResponses(createSseTestModel(), context, {
+					apiKey: createCodexTestToken(),
+					reasoning: "high",
+					onPayload: async payload => {
+						hooks++;
+						// The base instructions ride in a leading developer message of `input`;
+						// the replacement drops that message so the body size follows the new text.
+						const { input, ...rest } = payload as { input: Array<{ role?: string }> };
+						return {
+							...rest,
+							input: input.filter(item => item.role !== "developer"),
+							instructions: replacementInstructions,
+						};
+					},
+					fetch: async (_input, init) => {
+						body = init?.body;
+						headers = new Headers(init?.headers);
+						return new Response(createCompletedCodexSse("approved replacement"), {
+							headers: { "content-type": "text/event-stream" },
+						});
+					},
+				}).result();
+				expect(result.stopReason).toBe("stop");
+				let json: string;
+				if (encoding === "compressed") {
+					expect(headers?.get("content-encoding")).toBe("zstd");
+					if (!(body instanceof Uint8Array)) throw new Error("expected a compressed binary body");
+					json = new TextDecoder().decode(Bun.zstdDecompressSync(body));
+				} else {
+					expect(headers?.has("content-encoding")).toBe(false);
+					if (typeof body !== "string") throw new Error("expected a plain JSON body");
+					json = body;
+				}
+				expect(JSON.parse(json)).toMatchObject({
+					model: "gpt-5.3-codex-spark",
+					reasoning: { effort: "high" },
+					instructions: replacementInstructions,
+				});
+				expect(hooks).toBe(1);
+			});
+		},
+	);
+
+	it("retains ordinary thenable payload replacement behavior", async () => {
+		await withEnv({ PI_REQUEST_COMPRESSION: undefined }, async () => {
+			let body: RequestInit["body"];
+			let thenCalls = 0;
+			const result = await streamOpenAICodexResponses(createSseTestModel(), createCodexTestContext(), {
+				apiKey: createCodexTestToken(),
+				onPayload: () => ({
+					// oxlint-disable-next-line unicorn/no-thenable -- Deliberate fixture preserves ordinary hook assimilation.
+					then(resolve: (payload: unknown) => void) {
+						thenCalls++;
+						resolve(JSON.parse(PLAIN));
+					},
+				}),
+				fetch: async (_input, init) => {
+					body = init?.body;
+					return new Response(createCompletedCodexSse("ordinary response"), {
+						headers: { "content-type": "text/event-stream" },
+					});
+				},
+			}).result();
+			expect(result.stopReason).toBe("stop");
+			if (!(body instanceof Uint8Array)) throw new Error("expected a compressed binary body");
+			expect(new TextDecoder().decode(Bun.zstdDecompressSync(body))).toBe(PLAIN);
+			expect(thenCalls).toBe(1);
+		});
+	});
 });

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { AuthStorage, type StoredAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { zaiRankingStrategy } from "@oh-my-pi/pi-ai/usage/zai";
+import { parseZaiApiKey } from "@oh-my-pi/pi-catalog/wire/zai";
 import { seededAuthStore } from "./helpers/uai1";
 
 function creditLimit(windowId: string, fraction: number): UsageLimit {
@@ -71,7 +72,8 @@ describe("ZAI usage-block healing", () => {
 		await storage.usage.reports();
 
 		expect(blocks.has("")).toBe(false);
-		expect(await storage.keys.get("zai", "recovered", { modelId: "glm-5.3" })).toBe("zai-access");
+		const apiKey = await storage.keys.get("zai", "recovered", { modelId: "glm-5.3" });
+		expect(apiKey && parseZaiApiKey(apiKey).token).toBe("zai-access");
 	});
 
 	const preflight = (storage: AuthStorage) =>
@@ -82,7 +84,8 @@ describe("ZAI usage-block healing", () => {
 		await storage.credentials.reload();
 		expect((await preflight(storage)).accounts[0]?.state).toBe("healthy");
 		expect(blocks.has(scope)).toBe(false);
-		expect(await storage.keys.get("zai", "recovered", { modelId: "glm-5.3" })).toBe("zai-access");
+		const apiKey = await storage.keys.get("zai", "recovered", { modelId: "glm-5.3" });
+		expect(apiKey && parseZaiApiKey(apiKey).token).toBe("zai-access");
 	});
 
 	const featureReport = (): UsageReport => ({

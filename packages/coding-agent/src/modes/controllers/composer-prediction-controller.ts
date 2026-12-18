@@ -268,6 +268,7 @@ export class ComposerPredictionController {
 				maxTokens: composerPredictionCapFits(source.session) ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
 				minimizeEffort: true,
 				signal: AbortSignal.any([abort.signal, deadline]),
+				requestPurpose: COMPOSER_PREDICTION_USAGE_PURPOSE,
 				onUsage: message => {
 					if (pendingUsage) this.#recordUsage(source, pendingUsage);
 					pendingUsage = undefined;
@@ -330,6 +331,8 @@ export class ComposerPredictionController {
 					usage: message.usage,
 					stopReason: message.stopReason,
 					errorMessage: message.errorMessage,
+					gatewayRequestId: message.gatewayRequestId,
+					gatewayRequestIds: message.gatewayRequestIds,
 					duration: message.duration,
 					ttft: message.ttft,
 					completion,

@@ -48,6 +48,10 @@ const PYTHON_BINDING: PythonBinding = {
 	fieldNames: {
 		"RetryFallbackAppliedEvent.from": "from_model",
 		"RetryFallbackAppliedEvent.to": "to_model",
+		"ModelSwitch.from": "from_model",
+		"ModelSwitch.to": "to_model",
+		"ModelSwitchEvent.from": "from_model",
+		"ModelSwitchEvent.to": "to_model",
 		"ModelInfo.input": "input_modalities",
 	},
 	flatten: {

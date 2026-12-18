@@ -10,6 +10,7 @@ import * as path from "node:path";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { parseAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
+import { parseDevinCredential } from "@oh-my-pi/pi-catalog/wire/devin";
 import { parseOtariCredential } from "@oh-my-pi/pi-catalog/wire/otari";
 import {
 	getAgentDbPath,
@@ -341,6 +342,10 @@ export function matchesReplacementCredential(
 			const incomingToken = parseCloudflareCredential(incoming.key)?.token;
 			return existingToken !== undefined && existingToken === incomingToken;
 		}
+		if (provider === "devin") {
+			const existingToken = parseDevinCredential(existing.key).token;
+			return existingToken !== "" && existingToken === parseDevinCredential(incoming.key).token;
+		}
 		return false;
 	}
 	const incomingIdentifiers = extractOAuthCredentialIdentifiers(incoming);
@@ -400,7 +405,7 @@ export function matchesReplacementCredential(
  * whichever identity key each is stored under. The email decides when both carry one;
  * otherwise a matching account id does, unless it is the organization's own id (a
  * ChatGPT workspace id shared by every member). Project ids are shared between users
- * and never count.
+ * (every consumer Antigravity login has the same one) and never count.
  */
 export function isSameOAuthAccount(a: OAuthCredential, b: OAuthCredential): boolean {
 	const orgId = normalizeStoredAccountId(a.orgId);

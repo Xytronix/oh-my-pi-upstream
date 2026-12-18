@@ -1,0 +1,9 @@
+// SSH/remote Windsurf Enterprise login matching `devin auth login
+// --force-manual-token-flow`: the sign-in page shows a token to paste back.
+auth "devin-windsurf-manual" {
+	name "Devin (Windsurf Enterprise, paste token for SSH/remote)"
+	login "custom" hook="devin-windsurf-manual"
+	refresh "none"
+	paste-code #true
+	store-as "devin"
+}

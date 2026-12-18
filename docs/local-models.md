@@ -4,27 +4,24 @@ This document covers the on-device models in the `local` catalog and records the
 
 ```yaml
 modelRoles:
-   tiny: local/lfm2.5-230m
-   memory: local/lfm2-1.2b
-   speech: local/phonon-31m
-   dictation: local/fluid-speech-pro
-   # A local tiny model may also serve typed judgments:
-   judge: local/lfm2-1.2b
+  tiny: local/lfm2.5-230m
+  memory: local/lfm2-1.2b
+  speech: local/phonon-31m
+  dictation: local/fluid-speech-pro
 
 retry:
-   fallbackChains:
-      tiny: []
-      memory: []
-      speech: []
-      dictation: []
-      judge: []
+  fallbackChains:
+    tiny: []
+    memory: []
+    speech: []
+    dictation: []
 ```
 
-An explicit empty chain keeps each workload local. Leaving a model-kind chain unset instead uses that role's built-in priority list. The `default` fallback chain does not apply to `speech`, `dictation`, or `judge`.
+An explicit empty chain keeps each shown workload local. Leaving a model-kind chain unset instead uses that role's built-in priority list. The `default` fallback chain does not apply to `speech`, `dictation`, or `judge`. Configure the `judge` role separately with a native judgment API, which may be locally hosted; the tiny workers shown above are not native judge-role candidates.
 
 Inspect the catalog with `omp models --kind tiny`, `omp models --kind tts`, and `omp models --kind stt`. Download tiny models with `omp tiny-models list`, `omp tiny-models download <model-id>`, or `omp tiny-models download all`. Run `omp setup speech` to choose, persist, and download the local speech and dictation models selected by their roles.
 
-The tiny-model CLI and source registry retain **title** and **memory** groupings because those are the workloads used to benchmark and recommend model sizes. They are not runtime model classes: every entry in both groups has catalog kind `tiny`, and any compatible entry can be assigned to `tiny`, `memory`, or `judge`. Choose based on quality and resource needs rather than the CLI grouping alone.
+The tiny-model CLI and source registry retain **title** and **memory** groupings because those are the workloads used to benchmark and recommend model sizes. They are not runtime model classes: every entry in both groups has catalog kind `tiny`, and any compatible entry can be assigned to `tiny` or `memory`. Choose based on quality and resource needs rather than the CLI grouping alone.
 
 ## Runtime / environment findings
 
@@ -75,8 +72,8 @@ The tiny-model CLI and source registry retain **title** and **memory** groupings
   `python3 -m venv` with Python ≥ 3.10). It downloads the model's pre-quantized 4-bit MLX export
   (`mlxRepo` in the registry) into `~/.omp/agent/cache/tiny-models/mlx/` with per-byte progress
   (both directories sit under `$XDG_CACHE_HOME/omp/cache/` instead when XDG caching is enabled),
-  loads it with `mlx_lm.load`, and speaks the exact protocol the ONNX worker speaks, so titles,
-  memory completions, and local typed judgments use the same backend. Inference runs in the
+  loads it with `mlx_lm.load`, and speaks the exact protocol the ONNX worker speaks, so titles
+  and memory completions use the same backend. Inference runs in the
   Python worker. `PI_TINY_DTYPE` is ignored by MLX. If the venv bootstrap fails (no Python,
   install error, non-Apple host) omp logs a warning and uses the ONNX CPU worker for the rest of
   the process. Measured on an M4 Max: cold venv install + LFM2.5-230M download + load 15.7s; a
@@ -273,8 +270,8 @@ In Tern, click the microphone beside Send, speak when **Recording · Stop** appe
 
 ## Integration notes
 
-- Local tiny inference for title, memory, or judgment workloads is selected with a `local/<model-id>` role assignment. An unset `tiny` role stays on its online default; an unset `memory` role follows the effective `tiny` role and can therefore become local when `tiny` is local. Unset `speech` and `dictation` roles use their own built-in priority lists, whose first candidates are local.
+- Local tiny inference for title and memory workloads is selected with a `local/<model-id>` role assignment. An unset `tiny` role stays on its online default; an unset `memory` role follows the effective `tiny` role and can therefore become local when `tiny` is local. Unset `speech` and `dictation` roles use their own built-in priority lists, whose first candidates are local.
 - Local inference runs **in a worker** (off the main thread); weights are downloaded only when a local candidate is used or explicitly prefetched with `omp tiny-models` or `omp setup speech`, then cached on disk.
 - Session-title generation uses `modelRoles.tiny`; Mnemopi extraction and consolidation use `modelRoles.memory` when its LLM mode is enabled. Their distinct prompts and benchmark groups do not impose separate runtime model types.
-- Auto-thinking, Smart unexpected-stop detection, typed Eval judgments, and AI-assisted git staging use the `judge` role. Assign `typesafe/jev-1.14.0` for TypeSafe or a compatible local tiny model for on-device judgment; order alternatives under `retry.fallbackChains.judge`.
+- Auto-thinking, Smart unexpected-stop detection, the stuck-turn guard (`model.stuckTurnGuard.enabled`), typed Eval judgments, AI-assisted git staging, and the background-job process watch (`async.processWatch.enabled`) use the native-only `judge` role. Assign a native judgment API, such as `typesafe/jev-1.14.0` or a separately configured locally hosted SystemOne server, and order native alternatives under `retry.fallbackChains.judge`. Provider name and locality do not determine eligibility; a tiny worker is not eligible merely because it runs locally, and no active-session model is appended.
 - Managed memory extraction uses the shared line-format, small-talk-guarded system prompt on both local and online transports. A local primary additionally selects the local consolidation prompt. Explicit external Mnemopi endpoints remain authoritative instead of being replaced by the memory role.

@@ -20,6 +20,7 @@ function attachedTranscript() {
 		retired: node => retired.has(node),
 		contentInHistory: () => false,
 		replayHistory: () => replays++,
+		handoff: () => {},
 		redescribe: () => {},
 		renew: () => {},
 	});

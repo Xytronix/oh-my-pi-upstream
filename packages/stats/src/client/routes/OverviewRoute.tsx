@@ -1,6 +1,6 @@
 import { ArrowRight } from "lucide-react";
 import { useMemo, useState } from "react";
-import { getOverviewStats, getRecentRequests } from "../api";
+import { getOverviewStats, getRecentRequests, getSourceStats } from "../api";
 import { Legend, ShareBar, TimeChart } from "../charts";
 import { OTHER_COLOR } from "../data/colors";
 import {
@@ -13,37 +13,51 @@ import {
 	formatMessageCost,
 	formatPercent,
 	formatRelativeTime,
+	formatTimestamp,
 	formatTokensPerSecond,
 } from "../data/formatters";
-import { useQuery } from "../data/query";
+import { excludedGatewayNote } from "../data/gateway";
+import { type QueryResult, useQuery } from "../data/query";
 import { bucketAxis, rangeMeta } from "../data/range";
+import { formatRoute, type RouteSelection } from "../data/routes";
 import { densify } from "../data/series";
+import { describeSources, SOURCE_META, type SourceSelection } from "../data/sources";
+import { sectionHash } from "../data/useHashRoute";
 import {
 	buildDecisionModelShare,
 	buildUsageTokenShare,
+	requestStatus,
 	sumConversationTokens,
+	sumPromptTokens,
+	TOTAL_PROMPT_TITLE,
 	type TokenShareSegment,
 	type TokenShareView,
 } from "../data/view-models";
-import type { AgentType, MessageStats, TimeRange } from "../types";
+import type { AgentType, MessageStats, SourcesStats, StatsSourceTotals, TimeRange } from "../types";
 import {
 	Badge,
 	Card,
 	ChartSkeleton,
+	type Column,
 	Dot,
 	LabelCell,
+	MeterCell,
 	PageHeader,
 	QueryView,
 	Segmented,
+	SourceTag,
 	Stat,
 	StatGrid,
 	Table,
 	TableSkeleton,
 } from "../ui";
+import { REQUEST_STATUS } from "../ui/RequestDrawer";
 
 export interface OverviewRouteProps {
 	active: boolean;
 	range: TimeRange;
+	sources: SourceSelection;
+	route: RouteSelection;
 	onRequestClick: (id: number) => void;
 }
 
@@ -69,11 +83,25 @@ const TOKEN_MIX = [
 	{ key: "output", label: "Output", color: "var(--chart-secondary)" },
 ] as const;
 
-export function OverviewRoute({ active, range, onRequestClick }: OverviewRouteProps) {
-	const overview = useQuery(["overview", range], ({ signal }) => getOverviewStats(range, signal), { enabled: active });
-	const recent = useQuery(["recent-requests"], ({ signal }) => getRecentRequests(12, signal), { enabled: active });
+export function OverviewRoute({ active, range, sources, route, onRequestClick }: OverviewRouteProps) {
+	const overview = useQuery(
+		["overview", range, sources, route],
+		({ signal }) => getOverviewStats(range, sources, route, signal),
+		{ enabled: active },
+	);
+	const sourceTotals = useQuery(
+		["sources", range, sources, route],
+		({ signal }) => getSourceStats(range, sources, route, signal),
+		{ enabled: active },
+	);
+	const recent = useQuery(
+		["recent-requests", sources, route],
+		({ signal }) => getRecentRequests(12, sources, route, signal),
+		{ enabled: active },
+	);
 	const [metric, setMetric] = useState<ActivityMetric>("requests");
 	const meta = rangeMeta(range);
+	const via = route === null ? "" : ` via ${formatRoute(route)}`;
 
 	const series = useMemo(() => {
 		const points = overview.data?.timeSeries ?? [];
@@ -112,7 +140,14 @@ export function OverviewRoute({ active, range, onRequestClick }: OverviewRoutePr
 
 	return (
 		<div className="page">
-			<PageHeader title="Overview" description={`Everything omp did across your sessions in ${meta.windowLabel}.`} />
+			<PageHeader
+				title="Overview"
+				description={
+					sources === null
+						? `Usage across every source${via} in ${meta.windowLabel}, each request counted once.`
+						: `Usage from ${describeSources(sources)}${via} in ${meta.windowLabel}.`
+				}
+			/>
 
 			<QueryView query={overview} skeleton={<ChartSkeleton height={112} />}>
 				{({ overall }) => (
@@ -142,6 +177,12 @@ export function OverviewRoute({ active, range, onRequestClick }: OverviewRoutePr
 								value={formatCompact(sumConversationTokens(overall))}
 								hint={`${formatCompact(overall.totalOutputTokens)} output`}
 								spark={series.tokens}
+							/>
+							<Stat
+								label="Total prompt"
+								title={TOTAL_PROMPT_TITLE}
+								value={formatCompact(sumPromptTokens(overall))}
+								hint="uncached + cache read + write"
 							/>
 							<Stat
 								label="Cache rate"
@@ -175,6 +216,8 @@ export function OverviewRoute({ active, range, onRequestClick }: OverviewRoutePr
 					</div>
 				)}
 			</QueryView>
+
+			<SourcesCard query={sourceTotals} />
 
 			<div className="grid grid-main-side">
 				<Card
@@ -262,7 +305,7 @@ export function OverviewRoute({ active, range, onRequestClick }: OverviewRoutePr
 				}
 				description="Most recent model calls across every session"
 				actions={
-					<a className="btn" data-size="sm" data-variant="ghost" href={`#/requests?range=${range}`}>
+					<a className="btn" data-size="sm" data-variant="ghost" href={sectionHash("requests")}>
 						All requests <ArrowRight size={13} />
 					</a>
 				}
@@ -281,6 +324,138 @@ export function OverviewRoute({ active, range, onRequestClick }: OverviewRoutePr
 				</QueryView>
 			</Card>
 		</div>
+	);
+}
+
+interface SourcesCardProps {
+	query: QueryResult<SourcesStats>;
+}
+
+/**
+ * Canonical totals per source. The rows partition the dashboard totals; the
+ * gateway's excluded journaled-client traffic is reported beside them, never
+ * added in.
+ */
+function SourcesCard({ query }: SourcesCardProps) {
+	const excluded = query.data?.unjournaledGateway ?? null;
+	const columns = useMemo<Column<StatsSourceTotals>[]>(() => {
+		const rows = query.data?.sources ?? [];
+		let total = 0;
+		let max = 0;
+		for (const row of rows) {
+			total += row.totalRequests;
+			max = Math.max(max, row.totalRequests);
+		}
+		return [
+			{
+				key: "source",
+				header: "Source",
+				render: row => (
+					<LabelCell primary={<SourceTag source={row.source} />} secondary={SOURCE_META[row.source].description} />
+				),
+			},
+			{
+				key: "requests",
+				header: "Requests",
+				align: "right",
+				width: 170,
+				render: row => (
+					<MeterCell
+						value={row.totalRequests}
+						max={max}
+						display={formatInteger(row.totalRequests)}
+						color={SOURCE_META[row.source].color}
+					/>
+				),
+			},
+			{
+				key: "share",
+				header: "Share",
+				align: "right",
+				render: row => (
+					<span className="num muted">{total > 0 ? formatPercent(row.totalRequests / total) : "–"}</span>
+				),
+			},
+			{
+				key: "tokens",
+				header: "Tokens",
+				title: "Uncached input + cache reads + cache writes + output",
+				align: "right",
+				render: row => (
+					<span
+						className="num"
+						title={
+							row.unknownTokenRequests > 0
+								? `${formatInteger(row.unknownTokenRequests)} requests without complete token counts`
+								: undefined
+						}
+					>
+						{formatCompact(row.totalTokens)}
+					</span>
+				),
+			},
+			{
+				key: "cost",
+				header: "Cost",
+				title: "Recorded or API-equivalent cost; N/A when every request is unpriced",
+				align: "right",
+				render: row => <span className="num">{formatEstimatedCost(row.totalCost, row.unpricedRequests)}</span>,
+			},
+			{
+				key: "pricing",
+				header: "Priced",
+				title: "Requests with a known cost vs. unpriced requests whose $0 is unknown spend, not free",
+				align: "right",
+				render: row => (
+					<span
+						className="num"
+						title={`${formatInteger(row.pricedRequests)} priced (${formatInteger(row.freeRequests)} catalog-free) · ${formatInteger(row.unpricedRequests)} unpriced`}
+					>
+						{formatInteger(row.pricedRequests)}
+						{row.unpricedRequests > 0 ? (
+							<span className="tone-warn"> · {formatInteger(row.unpricedRequests)} unpriced</span>
+						) : null}
+					</span>
+				),
+			},
+			{
+				key: "ingested",
+				header: "Last ingest",
+				align: "right",
+				render: row =>
+					row.lastIngestedAt === null ? (
+						<span className="dim">Never</span>
+					) : (
+						<span className="muted" title={formatTimestamp(row.lastIngestedAt)}>
+							{formatRelativeTime(row.lastIngestedAt)}
+						</span>
+					),
+			},
+		];
+	}, [query.data]);
+
+	return (
+		<Card
+			index={1}
+			title="Sources"
+			description="Each request is counted once, under the source that journaled it, so the rows add up to the totals above."
+			flush
+			stale={query.stale}
+			footer={
+				excluded !== null && excluded.totalRequests > 0 ? (
+					<>
+						<span>{excludedGatewayNote(excluded.totalRequests, excluded.totalCost)}</span>
+						<a className="btn" data-size="sm" data-variant="ghost" href={sectionHash("gateway")}>
+							Gateway view <ArrowRight size={13} />
+						</a>
+					</>
+				) : undefined
+			}
+		>
+			<QueryView query={query} skeleton={<TableSkeleton rows={3} />}>
+				{data => <Table rows={data.sources} rowKey={row => row.source} columns={columns} dense />}
+			</QueryView>
+		</Card>
 	);
 }
 
@@ -340,6 +515,16 @@ const REQUEST_COLUMNS = [
 		render: (row: MessageStats) => <LabelCell primary={row.model} secondary={row.provider} />,
 	},
 	{
+		key: "source",
+		header: "Source",
+		render: (row: MessageStats) => <SourceTag source={row.source ?? "omp"} />,
+	},
+	{
+		key: "route",
+		header: "Route",
+		render: (row: MessageStats) => <span className="mono muted">{formatRoute(row.route)}</span>,
+	},
+	{
 		key: "time",
 		header: "When",
 		render: (row: MessageStats) => <span className="muted">{formatRelativeTime(row.timestamp)}</span>,
@@ -366,7 +551,9 @@ const REQUEST_COLUMNS = [
 		key: "status",
 		header: "Status",
 		align: "right" as const,
-		render: (row: MessageStats) =>
-			row.errorMessage ? <Badge tone="bad">Failed</Badge> : <Badge tone="ok">OK</Badge>,
+		render: (row: MessageStats) => {
+			const status = REQUEST_STATUS[requestStatus(row)];
+			return <Badge tone={status.tone}>{status.label}</Badge>;
+		},
 	},
 ];

@@ -25,7 +25,10 @@ import { resolveAgentModelPatterns } from "../config/model-resolver";
 import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { agentDisplayState, agentPresentation, agentRuntime } from "../modes/view-model/overlays/agent-hub-projection";
+import type { ExternalAgentControls } from "../registry/agent-hub-types";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { readExternalTranscriptMessages } from "../registry/external-agents";
 import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
@@ -146,12 +149,13 @@ function decodeSegment(segment: string): string {
 	}
 }
 
-/** What a progress view reads: a live session, else a transcript file. */
+/** What a progress view reads: a live session, else a transcript file, else an external agent's transcript. */
 interface ProgressSource {
 	id: string;
 	status: string;
 	session: AgentSessionHandle | null;
 	sessionFile: string | null;
+	external?: ExternalAgentControls;
 	/** Another omp instance's agent, which `history://` cannot address. */
 	remote?: true;
 }
@@ -179,6 +183,8 @@ interface OutputTarget {
 	remoteStatus?: string;
 	/** Transcript-backed progress source for a peer, including retained agents. */
 	remoteProgress?: () => Promise<ProgressSource | undefined>;
+	/** Caller's abort signal, for transcripts read through an external agent's owner. */
+	signal?: AbortSignal;
 }
 
 /** Upper bound on the ids a `Not found` error suggests. */
@@ -191,6 +197,9 @@ interface OutputScan {
 	anyDirExists: boolean;
 	availableIds: Set<string>;
 }
+
+const OUTPUT_WAIT_HINT =
+	"agent:// reads persisted output, not worker liveness. For a newly returned handle, await handle.wait() or wait([handle]) before reading; do not respawn merely because output is missing.";
 
 /** True when the URL extracts a `/<json-path>` value instead of naming the whole output. */
 function hasPathExtraction(url: InternalUrl): boolean {
@@ -456,10 +465,13 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
 		// A spawn waiting for a slot (or still opening its session) has a job but
 		// no live session yet: hold the message for its run to take on start. An
-		// agent run elsewhere never gets one; its bus receiver takes the message.
+		// external agent or an agent run elsewhere never gets one; the bus hands the message to its owner or receiver.
 		const recipient = registry.get(to);
 		const startingJob =
-			recipient?.session || (recipient && recipient.status !== "running") || IrcBus.global().hasReceiver(to)
+			recipient?.session ||
+			recipient?.kind === "external" ||
+			(recipient && recipient.status !== "running") ||
+			IrcBus.global().hasReceiver(to)
 				? undefined
 				: session.asyncJobManager?.getJob(to);
 		if (startingJob?.agentId === to && startingJob.status === "running") {
@@ -503,6 +515,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
 			...(await this.#outputScope(context)),
 			registry,
+			signal: context?.signal,
 		});
 	}
 
@@ -605,9 +618,15 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			// non-terminal yield, or parked before publishing) is the same
 			// registry `write agent://<id>` delivers to: answer with its progress.
 			const progress = await progressSource();
-			if (progress) return this.#resolveProgress(url, progress, { extraction, main: ref?.kind === "main", storage });
-			if (!scan) throw new Error("No session - agent outputs unavailable");
-			if (!scan.anyDirExists) throw new Error("No artifacts directory found");
+			if (progress)
+				return this.#resolveProgress(
+					url,
+					progress,
+					{ extraction, main: ref?.kind === "main", storage },
+					target.signal,
+				);
+			if (!scan) throw new Error(`No agent output directory is registered. ${OUTPUT_WAIT_HINT}`);
+			if (!scan.anyDirExists) throw new Error(`No agent output artifacts exist yet. ${OUTPUT_WAIT_HINT}`);
 			const registered =
 				registry
 					?.list()
@@ -623,7 +642,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		// read would pass for success, so show what the agent did instead.
 		if (!extraction && !rawContent.trim()) {
 			const progress = await progressSource();
-			if (progress) return this.#resolveProgress(url, progress, { publishedEmpty: true, storage });
+			if (progress) return this.#resolveProgress(url, progress, { publishedEmpty: true, storage }, target.signal);
 		}
 		const notes: string[] = target.remoteStatus === undefined ? [] : [`Status: ${target.remoteStatus}`];
 		// `history://` reads this instance's agents only; a peer's id there names another agent or none.
@@ -708,8 +727,9 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 */
 	async #resolveProgress(
 		url: InternalUrl,
-		ref: ProgressSource,
+		ref: ProgressSource | AgentRef,
 		options: ProgressOptions = {},
+		signal?: AbortSignal,
 	): Promise<InternalResource> {
 		const { extraction, publishedEmpty = false, main = false } = options;
 		if (extraction) {
@@ -727,18 +747,40 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		} else if (ref.sessionFile) {
 			messages = await loadSessionMessagesReadOnly(ref.sessionFile, options.storage);
 			source = "session file (read-only)";
+		} else if (ref.external) {
+			messages = await readExternalTranscriptMessages(ref.external, signal);
+			source = "external transcript";
 		}
 		const sections = yieldSections(messages);
 		const lastText = lastAssistantText(messages);
+		// A peer's progress source carries no registry record: only its published status.
+		const local = "kind" in ref ? ref : undefined;
+		let status = ref.status;
+		let meta = "";
+		if (local) {
+			const identity = agentPresentation(local);
+			const runtime = agentRuntime(local, undefined, local.history?.metrics);
+			status = agentDisplayState(local).label;
+			meta = [
+				identity.name,
+				identity.title ? `session "${identity.title}"` : undefined,
+				identity.route ? `route ${identity.route}` : undefined,
+				local.execution?.machine ? `machine ${local.execution.machine}` : undefined,
+				runtime ? `${runtime.live ? "elapsed" : "ran"} ${formatDuration(runtime.ms)}` : undefined,
+			]
+				.filter(Boolean)
+				.join(" · ");
+		}
 		const content = `${prompt.render(agentProgressTemplate, {
 			id: ref.id,
-			status: ref.status,
+			status,
+			meta,
 			sections,
 			lastText,
 			empty: sections.length === 0 && !lastText,
 			main,
 			publishedEmpty,
-			transcript: !ref.remote,
+			transcript: !("remote" in ref && ref.remote),
 		})}\n`;
 		return {
 			url: url.href,

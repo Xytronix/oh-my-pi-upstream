@@ -564,6 +564,32 @@ describe("RpcPromptResults", () => {
 		expect(frames).toEqual([outcome("req_2")]);
 	});
 
+	test.each([
+		{
+			label: "a provider prompt-policy denial Codex reported as a 502",
+			fields: {
+				errorMessage:
+					"Codex error event: Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt.",
+				stopDetails: { type: "refusal", category: "provider_policy" },
+			},
+			retryable: false,
+		},
+		{ label: "a generic 502", fields: { errorMessage: "502 Bad Gateway" }, retryable: true },
+	])("reports $label as retryable: $retryable", async ({ fields, retryable }) => {
+		const { frames, results } = createHarness();
+		const ticket = results.begin("req_policy");
+		results.observe(agentStart);
+		results.observe(agentEnd([assistant({ stopReason: "error", errorStatus: 502, ...fields })]));
+		results.settle(ticket);
+		await flushFrames();
+
+		expect(frames).toEqual([
+			outcome("req_policy", "error", {
+				error: expect.objectContaining({ httpStatus: 502, retryable }),
+			}),
+		]);
+	});
+
 	test("waits for the continuation when the prompt resolves idle after an unyielded pause", async () => {
 		const { frames, results } = createHarness();
 		const ticket = results.begin("req_3");

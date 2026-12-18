@@ -267,7 +267,7 @@ export function setModelCompactionPoint(
 	if (tiers && plan.opensExtended && !options.confirmed && !cfgExtendedContext.get(settings)) {
 		// Pricing follows where compaction actually triggers: the fixed point, or the policy scaled from the base.
 		const trigger = resolveThresholdTokens(tiers.extended, plan.settings);
-		const threshold = model.cost.longContext?.inputThreshold;
+		const threshold = model.cost.longContext?.[0]?.inputThreshold;
 		const premiumFrom = threshold !== undefined && trigger > threshold ? threshold : undefined;
 		const pricing = premiumFrom !== undefined ? `; >${formatWindow(premiumFrom)} costs more` : "";
 		// Kept short: the hub shows it on one line beside the input field.

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as tls from "node:tls";
 import { isOfficialAnthropicApiUrl } from "@oh-my-pi/pi-catalog/compat/anthropic";
+import { parseZaiApiKey } from "@oh-my-pi/pi-catalog/wire/zai";
 import { $env, isEnoent } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { Api, Model } from "../types";
@@ -47,6 +48,10 @@ function foundryTlsOptionsCacheKey(): string {
 export function resolveAnthropicBaseUrl(model: Model<"anthropic-messages">, apiKey?: string): string | undefined {
 	if (model.provider === "github-copilot") {
 		return normalizeAnthropicBaseUrl(resolveGitHubCopilotBaseUrl(model.baseUrl, apiKey) ?? model.baseUrl);
+	}
+	if (model.provider === "zai" && apiKey) {
+		const parsed = parseZaiApiKey(apiKey);
+		if (parsed.apiEndpoint) return normalizeAnthropicBaseUrl(parsed.apiEndpoint);
 	}
 	if (model.compat.firstPartyProvider) return resolveDirectAnthropicBaseUrl(model);
 	return normalizeAnthropicBaseUrl(model.baseUrl);

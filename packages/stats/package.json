@@ -1,7 +1,7 @@
 {
 	"name": "@oh-my-pi/omp-stats",
 	"version": "19.7.1",
-	"description": "Local observability dashboard for omp AI usage statistics",
+	"description": "Unified dashboard for omp, AgentsView, and gateway AI usage statistics",
 	"keywords": [
 		"ai",
 		"dashboard",

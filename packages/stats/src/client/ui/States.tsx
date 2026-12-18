@@ -1,5 +1,6 @@
 import { Inbox, RotateCw, TriangleAlert } from "lucide-react";
 import type { CSSProperties, ReactNode } from "react";
+import { Card } from "./Card";
 
 export function EmptyState({ title = "Nothing here yet", hint }: { title?: ReactNode; hint?: ReactNode }) {
 	return (
@@ -8,6 +9,30 @@ export function EmptyState({ title = "Nothing here yet", hint }: { title?: React
 			<div className="empty-title">{title}</div>
 			{hint !== undefined && <div className="empty-hint">{hint}</div>}
 		</div>
+	);
+}
+
+/** Stand-in for a page built only from local omp transcripts while the source filter excludes omp. */
+export function OmpOnlyState({ subject }: { subject: string }) {
+	return (
+		<Card>
+			<EmptyState
+				title={`${subject} come only from omp sessions`}
+				hint="Add omp to the source filter to see them."
+			/>
+		</Card>
+	);
+}
+
+/** Stand-in for a page whose data is not attributed to gateway routes while a route filter is active. */
+export function RouteUnattributedState({ subject }: { subject: string }) {
+	return (
+		<Card>
+			<EmptyState
+				title={`${subject} are not attributed to gateway routes`}
+				hint="Clear the route filter in the top bar to see them."
+			/>
+		</Card>
 	);
 }
 

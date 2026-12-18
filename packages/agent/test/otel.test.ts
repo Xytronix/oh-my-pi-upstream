@@ -594,6 +594,59 @@ describe("agent-loop OTEL instrumentation", () => {
 });
 
 describe("detectGatewayFromHeaders", () => {
+	it("prefers Bifrost over forwarded gateway headers and keeps request and trace IDs distinct", () => {
+		expect(
+			detectGatewayFromHeaders({
+				"x-bifrost-trace-id": "0123456789abcdef0123456789abcdef",
+				"x-bifrost-request-id": "bifrost-request-1",
+				"x-omp-gateway-request-id": "omp-request-2",
+				"x-request-id": "omp-request-2",
+				"x-bifrost-routing-info-provider": "omp-gw",
+				"x-litellm-call-id": "ll-1",
+				"x-litellm-model-id": "anthropic/claude-sonnet-4-7",
+				"helicone-id": "he-1",
+				"x-portkey-trace-id": "pk-1",
+				"x-generation-id": "gen-1",
+			}),
+		).toEqual({
+			name: "bifrost",
+			callId: "bifrost-request-1",
+			traceId: "0123456789abcdef0123456789abcdef",
+			upstreamCallId: "omp-request-2",
+			routedTo: "omp-gw",
+		});
+	});
+
+	it("does not substitute a Bifrost trace ID or upstream call ID for a missing request ID", () => {
+		expect(
+			detectGatewayFromHeaders({
+				"x-bifrost-trace-id": "0123456789abcdef0123456789abcdef",
+				"x-request-id": "upstream-request",
+				"x-litellm-call-id": "ll-1",
+			}),
+		).toEqual({
+			name: "bifrost",
+			callId: undefined,
+			traceId: "0123456789abcdef0123456789abcdef",
+			upstreamCallId: undefined,
+			routedTo: undefined,
+		});
+	});
+
+	it("recognizes direct omp-gw requests without mistaking upstream headers for its identity", () => {
+		expect(
+			detectGatewayFromHeaders({
+				"x-omp-gateway-request-id": "omp-request",
+				"x-request-id": "other-request",
+				"x-litellm-model-id": "openai/model",
+				"x-litellm-call-id": "upstream-call",
+			}),
+		).toEqual({ name: "omp-gw", callId: "omp-request", routedTo: "openai/model" });
+		expect(
+			detectGatewayFromHeaders({ "x-request-id": "other-request", "x-litellm-model-id": "openai/model" }),
+		).toBeUndefined();
+	});
+
 	it.each([
 		[
 			"LiteLLM with routed_to from x-litellm-model-id",
@@ -638,6 +691,7 @@ describe("detectGatewayFromHeaders", () => {
 		["x-generation-id without the gen- prefix", { "x-generation-id": "1234567890" }],
 		["no headers", {}],
 		["unrelated headers", { "content-type": "application/json", "x-request-id": "rid" }],
+		["an empty Bifrost trace id", { "x-request-id": "rid", "x-bifrost-trace-id": "" }],
 		["an absent map", undefined],
 	])("returns undefined for %s", (_name, headers) => {
 		expect(detectGatewayFromHeaders(headers)).toBeUndefined();
@@ -706,6 +760,7 @@ describe("omp.gen_ai.gateway.* span attributes", () => {
 		const plain = await run([{ content: ["ok"], responseHeaders: { "x-request-id": "rid-1" } }]);
 		expect(plain.chat?.attributes[OmpGenAIAttr.GatewayName]).toBeUndefined();
 		expect(plain.chat?.attributes[OmpGenAIAttr.GatewayCallId]).toBeUndefined();
+		expect(plain.chat?.attributes[OmpGenAIAttr.GatewayTraceId]).toBeUndefined();
 		expect(plain.chat?.attributes[OmpGenAIAttr.GatewayEndpoint]).toBeUndefined();
 	});
 

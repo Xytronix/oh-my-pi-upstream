@@ -304,6 +304,7 @@ describe("createAgentSession session storage isolation", () => {
 				const secret = "sdk-secret-token-123456";
 				const { cwd, agentDir, options } = setup(`- type: plain\n  content: ${secret}\n`);
 				const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+				sharedAuthStorage.keys.setRuntime(model.provider, "test-key");
 				const obfuscator = new secrets.SecretObfuscator(
 					[{ type: "plain", content: secret }],
 					await secrets.getSecretPlaceholderKey(agentDir),
@@ -328,6 +329,7 @@ describe("createAgentSession session storage isolation", () => {
 					expect(assistantText(session)).toBe(masked);
 				} finally {
 					await session.dispose();
+					sharedAuthStorage.keys.removeRuntime(model.provider);
 				}
 			}),
 		);

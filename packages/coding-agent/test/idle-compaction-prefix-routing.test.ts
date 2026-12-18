@@ -32,8 +32,10 @@ function flushSettlingCheck(): Promise<void> {
 
 describe("prefix-aware idle compaction routing", () => {
 	const harness = useSessionHarness();
+	const cloudKey = Bun.env.STENCIL_CLOUD_API_KEY;
 	afterEach(() => {
-		harness.modelRegistry.authStorage.keys.removeRuntime("stencil");
+		if (cloudKey === undefined) delete Bun.env.STENCIL_CLOUD_API_KEY;
+		else Bun.env.STENCIL_CLOUD_API_KEY = cloudKey;
 		harness.modelRegistry.authStorage.keys.removeRuntime("openai");
 		vi.useRealTimers();
 	});
@@ -122,7 +124,7 @@ describe("prefix-aware idle compaction routing", () => {
 		});
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 		harness.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
-		harness.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+		Bun.env.STENCIL_CLOUD_API_KEY = "test-stencil-token";
 		// Spotlight is known to serve the account; an unknown one would send a real access probe.
 		vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
 		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
@@ -171,7 +173,7 @@ describe("prefix-aware idle compaction routing", () => {
 		});
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 		harness.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
-		harness.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+		Bun.env.STENCIL_CLOUD_API_KEY = "test-stencil-token";
 		// Spotlight is known to serve the account; an unknown one would send a real access probe.
 		vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
 		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
@@ -337,7 +339,7 @@ describe("prefix-aware idle compaction routing", () => {
 			},
 		});
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
-		harness.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+		Bun.env.STENCIL_CLOUD_API_KEY = "test-stencil-token";
 		// Spotlight is known to serve the account; an unknown one would send a real access probe.
 		vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
 		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
@@ -380,7 +382,7 @@ describe("prefix-aware idle compaction routing", () => {
 				},
 			});
 			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
-			harness.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+			Bun.env.STENCIL_CLOUD_API_KEY = "test-stencil-token";
 			vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
 			const shake = vi.spyOn(session, "shake").mockResolvedValue({
 				mode: "elide",
@@ -483,7 +485,7 @@ describe("prefix-aware idle compaction routing", () => {
 		});
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 		session.modelRegistry.authStorage.keys.setRuntime(session.model!.provider, "test-key");
-		session.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+		Bun.env.STENCIL_CLOUD_API_KEY = "test-stencil-token";
 		// Spotlight is known to serve the account; an unknown one would send a real access probe.
 		vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
 		session.agent.getApiKey = () => "test-key";
@@ -653,7 +655,13 @@ describe("prefix-aware idle compaction routing", () => {
 		const client = new SpotlightClient({
 			url: deniedUrl,
 			timeoutMs: 5_000,
-			credential: { resolve: async () => deniedToken, close() {} } as never,
+			credential: {
+				resolve: async () => deniedToken,
+				forScope() {
+					return this;
+				},
+				close() {},
+			} as never,
 			fetch: (async () =>
 				new Response(JSON.stringify({ error: "waitlisted", message: "No Spotlight access yet." }), {
 					status: 403,
@@ -673,7 +681,13 @@ describe("prefix-aware idle compaction routing", () => {
 		const entitled = new SpotlightClient({
 			url: deniedUrl,
 			timeoutMs: 5_000,
-			credential: { resolve: async () => entitledToken, close() {} } as never,
+			credential: {
+				resolve: async () => entitledToken,
+				forScope() {
+					return this;
+				},
+				close() {},
+			} as never,
 			fetch: (async () =>
 				Response.json({
 					answers: { q: { scores: [0.5] } },

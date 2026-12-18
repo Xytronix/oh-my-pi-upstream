@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
+import {
+	resolveJudgmentBatchSharp,
+	resolveJudgmentQuestionsMax,
+	resolveJudgmentStateTokens,
+} from "@oh-my-pi/pi-catalog/compat/judgment-questions";
 import type { Api } from "@oh-my-pi/pi-catalog/types";
 import { spec } from "./helpers/ucatalog2";
 
@@ -20,6 +24,13 @@ test.each<[string, Api, string, number | undefined]>([
 	// GitHub Copilot's direct API, per route; scoped to the provider, so OpenAI's own row stays uncapped.
 	["gpt-6-luna-decisions", "openai-decisions", "github-copilot", 256],
 	["microsoft-decision-1-1", "typesafe", "github-copilot", 255],
+	// ExperientalLabs Clef, Clef Flash and its gateway-qualified JEV: 32 on System One only.
+	["clef-flash", "typesafe", "ExperientalLabs", 32],
+	["ExperientalLabs/clef-flash", "typesafe", "bifrost", 32],
+	["clef", "typesafe", "ExperientalLabs", 32],
+	["ExperientalLabs/clef", "typesafe", "bifrost", 32],
+	["ExperientalLabs/jev-latest", "typesafe", "bifrost", 32],
+	["ExperientalLabs/clef-flash", "openrouter-decisions", "openrouter", undefined],
 	// Cloudflare Clef: the Workers AI schema's 64, on Workers AI and through OpenRouter only.
 	["@cf/cloudflare/clef", "workers-ai-systemone", "cloudflare-workers-ai", 64],
 	["@cf/cloudflare/clef-flash", "workers-ai-systemone", "cloudflare-workers-ai", 64],
@@ -28,4 +39,29 @@ test.each<[string, Api, string, number | undefined]>([
 	["gemini-decision-1", "google-decisions", "google", 1000],
 ])("%s via %s on %s caps at %p questions", (id, api, provider, max) => {
 	expect(resolveJudgmentQuestionsMax(buildModel(spec(api, provider, id)))).toBe(max);
+});
+
+test("keys the Clef Flash cap by route identity, not expected response identity", () => {
+	const judge = (id: string, expectedResponseModelId: string) => ({
+		...buildModel(spec("typesafe", "bifrost", id)),
+		expectedResponseModelId,
+	});
+	expect(resolveJudgmentQuestionsMax(judge("ExperientalLabs/clef-flash", "test-producer"))).toBe(32);
+	expect(resolveJudgmentQuestionsMax(judge("test-judge", "ExperientalLabs/clef-flash"))).toBeUndefined();
+});
+
+test.each<[string, Api, string, number | undefined, number | undefined]>([
+	// Hosted jev: a 64k-token state and a 32-item sharp batch on every route that serves it.
+	["jev-latest", "typesafe", "typesafe", 65536, 32],
+	["~typesafe/jev-latest", "openrouter-decisions", "openrouter", 65536, 32],
+	["typesafe/jev-latest", "openai-decisions", "bifrost", 65536, 32],
+	// Perplexity's decider: a 262k-token context, sized for whole-catalogue batches.
+	["openrouter/perplexity/pplx-decider-v1.3:free", "openai-decisions", "bifrost", 262144, 128],
+	// Unassigned: callers apply their own defaults.
+	["gpt-6-luna-decisions", "openai-decisions", "openai", undefined, undefined],
+	["clef-flash", "typesafe", "ExperientalLabs", undefined, undefined],
+])("%s via %s on %s carries %p state tokens with a sharp batch of %p", (id, api, provider, tokens, sharp) => {
+	const model = buildModel(spec(api, provider, id));
+	expect(resolveJudgmentStateTokens(model)).toBe(tokens);
+	expect(resolveJudgmentBatchSharp(model)).toBe(sharp);
 });

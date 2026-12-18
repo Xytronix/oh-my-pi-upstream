@@ -1,5 +1,7 @@
-import { describe, expect, it } from "bun:test";
-import { type Answer, type Judge, type JudgmentRequest, type Questions, tokenUsage } from "@oh-my-pi/pi-ai";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as ai from "@oh-my-pi/pi-ai";
+import type { Answer, JudgmentRequest } from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	candidateCharts,
 	chartQuestions,
@@ -7,10 +9,16 @@ import {
 	pickTableChart,
 	readingQuestions,
 } from "@oh-my-pi/pi-coding-agent/auto-graph/planner";
-import type { ChainJudge, JudgeKind } from "@oh-my-pi/pi-coding-agent/judgment";
 import { buildChart, planChart } from "@oh-my-pi/pi-coding-agent/auto-graph/chart-plan";
 import { analyzeTable } from "@oh-my-pi/pi-coding-agent/auto-graph/table-data";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resolveJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import type { TableChartRequest } from "@oh-my-pi/pi-coding-agent/session/transcript/table-chart";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { asGlobalFetch } from "./helpers/fetch-mock";
+
+afterEach(() => vi.restoreAllMocks());
 
 /** A smart-mode request for a table given as rows of cells, header first. */
 function request(rows: string[][]): TableChartRequest {
@@ -40,6 +48,213 @@ describe("local guess", () => {
 			],
 		);
 		expect(planChart(commits)).toBeUndefined();
+	});
+
+	it("draws rows across period columns as one line each, not a one-hue heatmap", () => {
+		const quarters = analyzeTable(
+			["Product", "Q1 2026", "Q2 2026", "Q3 2026", "Q4 2026"],
+			[
+				["Widgets", "12.4", "14.1", "13.2", "16.8"],
+				["Gadgets", "8.7", "9.3", "11.6", "10.2"],
+				["Gizmos", "4.2", "5.9", "7.8", "9.1"],
+			],
+		);
+		const spec = buildChart(quarters, planChart(quarters)!)!;
+		expect(spec.kind).toBe("line");
+		expect(spec.series.map(entry => entry.name)).toEqual(["Widgets", "Gadgets", "Gizmos"]);
+		expect(spec.categories).toEqual(["Q1 2026", "Q2 2026", "Q3 2026", "Q4 2026"]);
+	});
+
+	it("keeps rows that are themselves an ordered axis as its x, whatever the columns name", () => {
+		const workers = analyzeTable(
+			["Workers", "Run 1", "Run 2", "Run 3", "Run 4"],
+			[
+				["1", "100", "104", "98", "101"],
+				["2", "190", "185", "196", "188"],
+				["4", "350", "362", "341", "355"],
+				["8", "610", "598", "640", "622"],
+			],
+		);
+		expect(planChart(workers)?.transpose).toBe(false);
+	});
+
+	it("does not overlay rows of unlike sizes across period columns on one axis", () => {
+		const kpis = analyzeTable(
+			["Metric", "Q1", "Q2", "Q3", "Q4"],
+			[
+				["Revenue", "120", "130", "150", "170"],
+				["Customers", "4500", "4700", "5200", "5600"],
+				["NPS", "42", "44", "41", "47"],
+			],
+		);
+		const plan = planChart(kpis)!;
+		expect(plan.kind === "line" && plan.transpose).toBe(false);
+	});
+
+	it("draws period lines only for one measure in plain cells, beside no other measure", () => {
+		const lines = (header: string[], rows: string[][]) => {
+			const plan = planChart(analyzeTable(header, rows));
+			return plan?.kind === "line" && plan.transpose;
+		};
+		const regions = [
+			["North", "$120", "$12", "$130", "$15"],
+			["South", "$90", "$9", "$110", "$11"],
+		];
+		expect(lines(["Region", "Q1 Revenue", "Q1 Profit", "Q2 Revenue", "Q2 Profit"], regions)).toBe(false);
+		const retention = [
+			["North", "40", "42", "44", "46"],
+			["South", "38", "40", "41", "43"],
+		];
+		const windows = ["Q1 7-day", "Q2 30-day", "Q3 7-day", "Q4 30-day"];
+		expect(lines(["Region", ...windows.map(window => `${window} retention`)], retention)).toBe(false);
+		const weekly = ["Q1", "Q2", "Q3", "Q4"].map(quarter => `${quarter} 7-day retention`);
+		expect(lines(["Region", ...weekly], retention)).toBe(true);
+		const arrows = [
+			["North", "10", "12 → 18", "15", "17"],
+			["South", "8", "9", "11", "12"],
+			["East", "5", "6", "7", "9"],
+		];
+		expect(lines(["Product", "Q1", "Q2", "Q3", "Q4"], arrows)).toBe(false);
+		const latency = [
+			["Widgets", "12", "14", "13", "16", "120 ms"],
+			["Gadgets", "8", "9", "11", "10", "95 ms"],
+			["Gizmos", "4", "5", "7", "9", "210 ms"],
+		];
+		const header = ["Product", "Q1 Revenue", "Q2 Revenue", "Q3 Revenue", "Q4 Revenue", "Average latency"];
+		expect(lines(header, latency)).toBe(false);
+	});
+
+	it("keeps period tables whose cells hold more than a line shows in their previous chart", () => {
+		const lines = (rows: string[][]) => {
+			const plan = planChart(analyzeTable(["Product", "Q1", "Q2", "Q3", "Q4"], rows));
+			return plan?.kind === "line" && plan.transpose;
+		};
+		const products = [
+			["South", "40", "45", "50", "55"],
+			["East", "30", "35", "33", "38"],
+			["West", "50", "48", "52", "60"],
+		];
+		expect(lines([["North", "60", "50", "40", "10–100"], ...products])).toBe(false);
+		expect(lines([...products, ["Flaky", "80", "TIMEOUT", "TIMEOUT", "TIMEOUT"]])).toBe(false);
+		expect(lines([...products, ["Flaky", "80", "90", "TIMEOUT", "TIMEOUT"]])).toBe(false);
+		expect(lines([["North", "60", "50 ± 30", "40", "45"], ...products])).toBe(false);
+		expect(lines(products)).toBe(true);
+		expect(lines([...products, ["Late", "n/a", "45", "50", "55"]])).toBe(true);
+		expect(lines([["North", "60", "<50", "40", "45"], ...products])).toBe(false);
+		expect(lines([...products, ["Total", "120", "128", "135", "153"]])).toBe(false);
+		expect(lines([...products, ["Sparse", "40", "", "", "45"]])).toBe(false);
+	});
+
+	it("draws period lines only through cells of one unit and steps of one kind", () => {
+		const lines = (header: string[], rows: string[][]) => {
+			const plan = planChart(analyzeTable(header, rows));
+			return plan?.kind === "line" && plan.transpose;
+		};
+		const quarters = ["Product", "Q1", "Q2", "Q3", "Q4"];
+		const north = ["North", "120 MB/s", "140 MB/s", "160 MB/s", "180 MB/s"];
+		expect(lines(quarters, [north, ["South", "10 MB/s", "100 MB/s", "500 MB/s", "1000 MB/s"]])).toBe(true);
+		expect(lines(quarters, [north, ["South", "10 MB/s", "100 MB/s", "500 MB/s", "1 GB/s"]])).toBe(false);
+		const revenue = ["Q1 2026 Revenue", "Q2 2026 Revenue", "Q3 2026 Revenue", "Q4 2026 Revenue"];
+		const regions = [
+			["North", "$450", "$100", "$110", "$120", "$140"],
+			["South", "$380", "$90", "$95", "$100", "$105"],
+		];
+		const quarterly = regions.map(([name, , ...quarters]) => [name!, ...quarters]);
+		expect(lines(["Region", ...revenue], quarterly)).toBe(true);
+		expect(lines(["Region", "2025 Revenue", ...revenue], regions)).toBe(false);
+	});
+
+	it("draws period lines only through steps in time order", () => {
+		const lines = (header: string[], rows: string[][]) => {
+			const plan = planChart(analyzeTable(header, rows));
+			return plan?.kind === "line" && plan.transpose;
+		};
+		const sales = [
+			["North", "100", "120", "200", "220"],
+			["South", "90", "110", "180", "200"],
+		];
+		expect(lines(["Region", "Q3 2025", "Q4 2025", "Q1 2026", "Q2 2026"], sales)).toBe(true);
+		expect(lines(["Region", "Q1 2025", "Q2 2025", "Q1 2026", "Q2 2026"], sales)).toBe(false);
+		expect(lines(["Region", "2020", "2021", "2030", "2031"], sales)).toBe(false);
+		const monthly = ["2026-01-01", "2026-02-01", "2026-03-01", "2026-04-01"];
+		expect(lines(["Region", ...monthly], sales)).toBe(true);
+		expect(lines(["Region", "March", "April", "May", "June"], sales)).toBe(true);
+		expect(lines(["Region", "Market 1", "Market 2", "Market 3", "Market 4"], sales)).toBe(false);
+		const yearOnYear = sales.map(([name, a, b, c, d]) => [name!, a!, c!, b!, d!]);
+		expect(lines(["Region", "Q1 2025", "Q1 2026", "Q2 2025", "Q2 2026"], yearOnYear)).toBe(false);
+		expect(lines(["Region", "Q3", "Q4", "Q1", "Q2"], sales)).toBe(true);
+		expect(lines(["Region", "Q1", "Q3", "Q2", "Q4"], sales)).toBe(false);
+		const days = ["Jan 1 2026", "Jan 2 2026", "Jan 3 2026", "Jan 4 2026"];
+		expect(lines(["Region", ...days], sales)).toBe(true);
+		expect(lines(["Region", days[0]!, days[2]!, days[1]!, days[3]!], sales)).toBe(false);
+		expect(lines(["Region", "Jan 30", "Jan 31", "Feb 1", "Feb 2"], sales)).toBe(true);
+		expect(lines(["Region", "Feb 19", "Feb 26", "Mar 5", "Mar 12"], sales)).toBe(true);
+		expect(lines(["Region", "Dec 30", "Dec 31", "Jan 1", "Jan 2"], sales)).toBe(true);
+		expect(lines(["Region", "Dec 30 2025", "Dec 31 2025", "Jan 1 2026", "Jan 2 2026"], sales)).toBe(true);
+		expect(lines(["Region", "Feb 27", "Feb 28", "Mar 1", "Mar 2"], sales)).toBe(true);
+		expect(lines(["Region", "Feb 27", "Feb 28", "Feb 29", "Mar 1"], sales)).toBe(true);
+		expect(lines(["Region", "Jan 30", "Jan 31", "Feb 2", "Feb 3"], sales)).toBe(false);
+		const iso = ["2026-01-01 Revenue", "2026-01-02 Revenue", "2026-01-03 Revenue", "2026-01-04 Revenue"];
+		expect(lines(["Region", ...iso], sales)).toBe(true);
+		expect(lines(["Region", iso[0]!, iso[2]!, iso[1]!, iso[3]!], sales)).toBe(false);
+		const hours = ["00:00", "06:00", "12:00", "18:00"].map(time => `2026-01-01 ${time} Revenue`);
+		expect(lines(["Region", ...hours], sales)).toBe(true);
+		expect(lines(["Region", hours[0]!, hours[2]!, hours[1]!, hours[3]!], sales)).toBe(false);
+		const versions = ["v19.6.0", "v19.6.1", "v19.6.2", "v19.6.10"];
+		expect(lines(["Region", ...versions], sales)).toBe(true);
+		expect(lines(["Region", versions[0]!, versions[2]!, versions[1]!, versions[3]!], sales)).toBe(false);
+		const yearFirst = ["Q1", "Q2", "Q3", "Q4"].map(quarter => `2026 ${quarter} Revenue`);
+		expect(lines(["Region", ...yearFirst], sales)).toBe(true);
+		expect(lines(["Region", yearFirst[0]!, yearFirst[2]!, yearFirst[1]!, yearFirst[3]!], sales)).toBe(false);
+		const months = ["Jan", "Feb", "Mar", "Apr", "May"];
+		const blankMarch = [
+			["North", "100", "120", "", "200", "220"],
+			["South", "90", "110", "", "180", "200"],
+		];
+		expect(lines(["Region", ...months], blankMarch)).toBe(false);
+		const filledMarch = [
+			["North", "100", "120", "160", "200", "220"],
+			["South", "90", "110", "140", "180", "200"],
+		];
+		expect(lines(["Region", ...months], filledMarch)).toBe(true);
+	});
+
+	it("keeps rows a status column badges or a focus highlights in a chart of the rows", () => {
+		const products = [
+			["Widgets", "12", "14", "13", "16"],
+			["Gadgets", "8", "9", "11", "10"],
+			["Gizmos", "4", "5", "7", "9"],
+			["Doohickeys", "6", "7", "6", "8"],
+		];
+		const quarters = ["Q1", "Q2", "Q3", "Q4"];
+		const statuses = ["PASS", "FAIL", "PASS", "FAIL"];
+		const badged = analyzeTable(
+			["Product", "Status", ...quarters],
+			products.map(([name, ...values], at) => [name!, statuses[at]!, ...values]),
+		);
+		const spec = buildChart(badged, planChart(badged)!)!;
+		expect(spec.kind === "line" && spec.transposed).toBe(false);
+		expect([...new Set(spec.status)].sort()).toEqual(["bad", "good"]);
+		const plain = planChart(analyzeTable(["Product", ...quarters], products));
+		expect(plain?.kind === "line" && plain.transpose).toBe(true);
+		const focusedTable = analyzeTable(
+			["Product", ...quarters],
+			products.map(([name, ...values], at) => [at === 0 ? `**${name}**` : name!, ...values]),
+		);
+		const focused = buildChart(focusedTable, planChart(focusedTable)!)!;
+		expect(focused.kind === "line" && focused.transposed).toBe(false);
+		expect(focused.annotations?.some(mark => mark.kind === "highlight")).toBe(true);
+	});
+
+	it("states no factor for a period line that changes sign", () => {
+		const quarters = request([
+			["Product", "Q1", "Q2", "Q3", "Q4"],
+			["North", "$120", "$60", "$10", "-$120"],
+			["South", "$90", "$95", "$100", "$110"],
+			["East", "$50", "$55", "$60", "$70"],
+		]);
+		const takeaways = candidateCharts(quarters, {}).flatMap(candidate => candidate.takeaways.map(fact => fact.text));
+		expect(takeaways.some(text => text.startsWith("North:") && text.includes("×"))).toBe(false);
 	});
 
 	it("does not turn a commit subject ending in ‘default’ into a baseline", () => {
@@ -340,6 +555,42 @@ describe("candidateCharts", () => {
 		);
 	});
 
+	it.each([
+		[0.95, false],
+		[0.1, true],
+	] as const)("offers rows across period columns as one line each unless they are metrics (%s)", (score, offered) => {
+		const quarters = request([
+			["Product", "Q1 2026", "Q2 2026", "Q3 2026", "Q4 2026"],
+			["Widgets", "12.4", "14.1", "13.2", "16.8"],
+			["Gadgets", "8.7", "9.3", "11.6", "10.2"],
+			["Gizmos", "4.2", "5.9", "7.8", "9.1"],
+		]);
+		expect(has(drawn(quarters, { metrics: yes(score) }), "Line chart: one line per row")).toBe(offered);
+	});
+
+	it("draws a picked line across period columns through each row only while a few rows share a scale", () => {
+		const picked = (rows: string[][]) => {
+			const { table, guess } = request(rows);
+			return buildChart(table, { ...guess, kind: "line", transpose: false })?.kind;
+		};
+		const header = ["Metric", "Q1", "Q2", "Q3", "Q4"];
+		expect(picked([header, ["North", "120", "130", "150", "170"], ["South", "95", "110", "105", "140"]])).toBe(
+			"line",
+		);
+		expect(
+			picked([
+				header,
+				["Revenue", "120", "130", "150", "170"],
+				["Customers", "4500", "4700", "5200", "5600"],
+				["NPS", "42", "44", "41", "47"],
+			]),
+		).toBe("multiples");
+		const products = ["Widgets", "Gadgets", "Gizmos", "Doohickeys", "Sprockets", "Cogs", "Levers"];
+		expect(
+			picked([header, ...products.map((name, i) => [name, `${8 + i}`, `${10 + i}`, `${12 + i}`, `${14 + i}`])]),
+		).toBe("multiples");
+	});
+
 	it("pairs two same-unit columns only as one quantity under two conditions", () => {
 		const shells = request([
 			["workload", "omp", "ksh93"],
@@ -442,22 +693,71 @@ describe("treemap candidates", () => {
 });
 
 describe("pickTableChart", () => {
-	it("asks an on-device judge only which chart, over the charts of the local reading", async () => {
-		const asked: Questions[] = [];
-		const local: Judge = {
-			label: "local",
-			judge: async <Q extends Questions>(request: JudgmentRequest<Q>) => {
-				asked.push(request.questions);
-				const answers: Record<string, Answer> = { chart: choice("B", 0.9, { A: 0.05 }) };
-				return { api: "local", provider: "local", model: "tiny", answers, usage: tokenUsage(0, 0) } as never;
-			},
-		};
-		const judge = {
-			withCandidate: <T>(run: (candidate: Judge, kind: JudgeKind) => Promise<T>) => run(local, "local"),
-		} as unknown as ChainJudge;
-		const plan = await pickTableChart(LANES, judge);
-		expect(asked.map(questions => Object.keys(questions))).toEqual([["chart"]]);
-		expect(plan?.series).toEqual(candidateCharts(LANES, {})[1]!.plan.series);
+	it("asks the native SystemOne judge the reading, then the chart among whole candidates", async () => {
+		const model = buildModel({
+			id: "chart-native",
+			name: "Native chart judge",
+			api: "typesafe",
+			provider: "chart-provider",
+			kind: "judge",
+			baseUrl: "https://chart-native.test",
+			reasoning: false,
+			input: ["text"],
+			contextWindow: 128_000,
+			maxTokens: 4096,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+		const auth = createInMemoryAuthStorage();
+		auth.keys.setRuntime(model.provider, "chart-key");
+		const registry = new ModelRegistry(auth, "/nonexistent/chart-models.yml");
+		vi.spyOn(registry, "getAvailable").mockReturnValue([model]);
+		const settings = Settings.isolated({ modelRoles: { judge: `${model.provider}/${model.id}` } });
+		const judge = resolveJudge({ settings, registry, purpose: "auto-graph" });
+		const completion = vi.spyOn(ai, "completeSimple");
+		const latency = ARMS.table.columns.findIndex(column => column.header === "latency");
+		const requests: JudgmentRequest[] = [];
+		const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (url, init) => {
+				expect(String(url)).toBe("https://chart-native.test/v1/systemone");
+				expect(new Headers(init?.headers).get("authorization")).toBe("Bearer chart-key");
+				const body = JSON.parse(String(init?.body)) as JudgmentRequest & { model: string };
+				expect(body.model).toBe(model.id);
+				requests.push(body);
+				const answers: Record<string, Answer> = {};
+				for (const [id, question] of Object.entries(body.questions)) {
+					if (question.type === "choice") {
+						const labels = Object.keys(question.criteria);
+						const selected = id === "chart" ? "A" : id === `p${latency}` ? "higher" : labels[0]!;
+						expect(labels).toContain(selected);
+						answers[id] = {
+							type: "choice",
+							choice: selected,
+							confidence: 1,
+							probabilities: Object.fromEntries(labels.map(label => [label, label === selected ? 1 : 0])),
+						};
+					} else if (question.type === "noul") {
+						answers[id] = { type: "noul", noul: id === `c${latency}` || id === "worth" ? 0.99 : 0 };
+					} else {
+						throw new Error(`Unexpected chart question type: ${question.type}`);
+					}
+				}
+				return Response.json({
+					model: model.id,
+					answers,
+					usage: { input_tokens: 50, output_tokens: 5 },
+				});
+			}),
+		);
+
+		const plan = await pickTableChart(ARMS, judge);
+
+		expect(fetcher).toHaveBeenCalledTimes(2);
+		expect(Object.keys(requests[0]!.questions)).toEqual(Object.keys(readingQuestions(ARMS)));
+		expect(requests[0]!.questions[`p${latency}`]?.type).toBe("choice");
+		expect(requests[1]!.questions.chart?.type).toBe("choice");
+		expect(plan?.series).toEqual([latency]);
+		expect(plan?.polarity?.[latency]).toBe("higher");
+		expect(completion).not.toHaveBeenCalled();
 	});
 });
 

@@ -118,7 +118,7 @@ describe("platform leaf beside a bun-cache copy of the core package", () => {
 		const manifest = { name: "@oh-my-pi/pi-natives", version: VERSION };
 		const optional = declaresLeaf ? { optionalDependencies: { [LEAF_PACKAGE]: VERSION } } : {};
 		fs.writeFileSync(path.join(coreDir, "package.json"), JSON.stringify({ ...manifest, ...optional }));
-		for (const file of ["loader-state.js", "embedded-addon.js", "version-sentinel.js"]) {
+		for (const file of ["loader-state.js", "embedded-addon.js", "version-sentinel.js", "capability-manifest.js"]) {
 			fs.copyFileSync(path.join(import.meta.dir, "..", "native", file), path.join(native, file));
 		}
 		fs.mkdirSync(leafDir, { recursive: true });

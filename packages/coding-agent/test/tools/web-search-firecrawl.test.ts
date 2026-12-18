@@ -1,7 +1,12 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { resolveFirecrawlUrl } from "@oh-my-pi/pi-coding-agent/web/firecrawl";
-import { FirecrawlProvider, searchFirecrawl } from "@oh-my-pi/pi-coding-agent/web/search/providers/firecrawl";
+import {
+	FirecrawlDeveloperProvider,
+	FirecrawlProvider,
+	searchFirecrawl,
+	searchFirecrawlDeveloper,
+} from "@oh-my-pi/pi-coding-agent/web/search/providers/firecrawl";
 import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { recordingFetch, webSearchParams, withEnv } from "../helpers/Ucodingagen4";
@@ -184,6 +189,116 @@ describe("Firecrawl web search provider", () => {
 			sources: [{ title: "Keyless", url: "https://example.com/keyless", snippet: "From keyless" }],
 			requestId: "keyless-request-456",
 			authMode: "keyless",
+		});
+	});
+});
+
+describe("Firecrawl Developer Index provider", () => {
+	it("searches keyless and maps passages, scoping a GitHub site: to the repository half", async () => {
+		const { fetch, requests } = recordingFetch(() => ({
+			success: true,
+			partial: false,
+			results: [
+				{
+					id: "issue:oven-sh/bun#1234",
+					url: "https://github.com/oven-sh/bun/issues/1234",
+					title: "toMatchSnapshot marks snapshots obsolete",
+					passages: [{ text: "Running with --update-snapshots" }, { text: "Fixed in 1.3.2" }],
+				},
+				{ id: "doc:https://bun.com/docs/test", url: "https://bun.com/docs/test", passages: [] },
+			],
+		}));
+		const response = await withEnv(NO_FIRECRAWL_ENV, () =>
+			searchFirecrawlDeveloper({
+				...params("obsolete snapshots site:github.com/oven-sh/bun", keylessAuthStorage),
+				fetch,
+			}),
+		);
+
+		const [request] = requests;
+		expect(`${request.url.origin}${request.url.pathname}`).toBe("https://api.firecrawl.dev/v2/search/developer");
+		expect(request.headers.has("Authorization")).toBe(false);
+		expect(Object.fromEntries(request.url.searchParams)).toEqual({
+			query: "obsolete snapshots",
+			k: "10",
+			passages: "2",
+			repos: "oven-sh/bun",
+			types: "issue,pull_request,readme",
+		});
+		expect(response).toEqual({
+			provider: "firecrawl-dev",
+			sources: [
+				{
+					title: "toMatchSnapshot marks snapshots obsolete",
+					url: "https://github.com/oven-sh/bun/issues/1234",
+					snippet: "Running with --update-snapshots\n\nFixed in 1.3.2",
+				},
+				{ title: "https://bun.com/docs/test", url: "https://bun.com/docs/test" },
+			],
+			authMode: "keyless",
+		});
+	});
+
+	it("sends a hosted credential and ignores a self-hosted base: the Developer Index is hosted-only", async () => {
+		const { fetch, requests } = recordingFetch(() => ({ results: [] }));
+		const response = await withEnv({ ...NO_FIRECRAWL_ENV }, () =>
+			searchFirecrawlDeveloper({ ...params("hosted credential"), fetch }),
+		);
+		expect(requests[0].headers.get("Authorization")).toBe(`Bearer ${TEST_KEY}`);
+		expect(response.authMode).toBe("api_key");
+
+		await withEnv({ FIRECRAWL_BASE_URL: "http://localhost:3002/v1/" }, () =>
+			searchFirecrawlDeveloper({ ...params("self hosted", keylessAuthStorage), fetch }),
+		);
+		expect(`${requests[1].url.origin}${requests[1].url.pathname}`).toBe(
+			"https://api.firecrawl.dev/v2/search/developer",
+		);
+	});
+
+	it("never sends a self-hosted server's credential to the hosted index", async () => {
+		const { fetch, requests } = recordingFetch(() => ({ results: [] }));
+		const response = await withEnv({ FIRECRAWL_BASE_URL: "http://localhost:3002" }, () =>
+			searchFirecrawlDeveloper({ ...params("self hosted with credential", providerAuthStorage), fetch }),
+		);
+		expect(requests[0].headers.get("Authorization")).toBeNull();
+		expect(response.authMode).toBe("keyless");
+	});
+
+	it("runs keyless instead of erroring when an unresolvable credential belongs to a self-hosted server", async () => {
+		const authStorage = createInMemoryAuthStorage();
+		storages.push(authStorage);
+		vi.spyOn(authStorage.keys, "source").mockReturnValue({ kind: "config", concrete: true });
+		const { fetch, requests } = recordingFetch(() => ({ results: [] }));
+		const response = await withEnv({ FIRECRAWL_BASE_URL: "http://localhost:3002" }, () =>
+			searchFirecrawlDeveloper({ ...params("unresolvable self hosted", authStorage), fetch }),
+		);
+		expect(requests[0].headers.get("Authorization")).toBeNull();
+		expect(response.authMode).toBe("keyless");
+	});
+
+	it("errors instead of downgrading to keyless when a hosted credential does not resolve", async () => {
+		const authStorage = createInMemoryAuthStorage();
+		storages.push(authStorage);
+		vi.spyOn(authStorage.keys, "source").mockReturnValue({ kind: "config", concrete: true });
+		const { fetch, requests } = recordingFetch();
+		await withEnv(NO_FIRECRAWL_ENV, async () => {
+			await expect(searchFirecrawlDeveloper({ ...params("private query", authStorage), fetch })).rejects.toThrow(
+				"Firecrawl credentials could not be resolved",
+			);
+		});
+		expect(requests).toHaveLength(0);
+	});
+
+	it("is keyless when no hosted-usable credential exists, so a self-hosted endpoint alone never disqualifies it", async () => {
+		await withEnv(NO_FIRECRAWL_ENV, () => {
+			const provider = new FirecrawlDeveloperProvider();
+			expect(provider.isAvailable(keylessAuthStorage)).toBe(false);
+			expect(provider.isExplicitlyAvailable(keylessAuthStorage)).toBe(true);
+			expect(provider.isKeyless(keylessAuthStorage)).toBe(true);
+			expect(provider.isKeyless(providerAuthStorage)).toBe(false);
+			process.env.FIRECRAWL_BASE_URL = "http://localhost:3002";
+			expect(provider.isKeyless(keylessAuthStorage)).toBe(true);
+			expect(provider.isKeyless(providerAuthStorage)).toBe(true);
 		});
 	});
 });

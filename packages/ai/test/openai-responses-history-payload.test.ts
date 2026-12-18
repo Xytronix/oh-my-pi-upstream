@@ -3,6 +3,7 @@ import { type } from "@oh-my-pi/omptype";
 import {
 	buildTransformedCodexRequestBody,
 	convertCodexResponsesMessages,
+	streamOpenAICodexResponses,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
@@ -185,6 +186,23 @@ function capture(model: ResponsesModel, context: Context, state?: SessionState, 
 		providerSessionState: state,
 		...options,
 		onPayload: payload => resolve(payload as Payload),
+	});
+	return promise;
+}
+function createCodexToken(accountId: string): string {
+	const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
+	const payload = Buffer.from(
+		JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: accountId } }),
+	).toString("base64url");
+	return `${header}.${payload}.signature`;
+}
+
+function captureCodexPayload(model: Model<"openai-codex-responses">, context: Context): Promise<unknown> {
+	const { promise, resolve } = Promise.withResolvers<unknown>();
+	streamOpenAICodexResponses(model, context, {
+		apiKey: createCodexToken("acct_test"),
+		signal: AbortSignal.abort(),
+		onPayload: payload => resolve(payload),
 	});
 	return promise;
 }
@@ -1207,6 +1225,95 @@ describe("OpenAI responses history payload", () => {
 			{ type: "function_call", name: "read", arguments: '{"path":"README.md"}' },
 			{ type: "function_call_output", output: "Tool execution was aborted." },
 		]);
+	});
+
+	it("rebuilds failed tool calls before replaying tool results for openai-codex-responses", async () => {
+		const callId = "call_failed_codex_1";
+		const context: Context = {
+			messages: [
+				{ role: "user", content: "Start", timestamp: Date.now() },
+				{
+					role: "assistant",
+					content: [{ type: "toolCall", id: callId, name: "read", arguments: { path: "README.md" } }],
+					api: "openai-codex-responses",
+					provider: "openai-codex",
+					model: "gpt-5.5",
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "error",
+					errorMessage: "Tool arguments were invalid.",
+					timestamp: Date.now(),
+				},
+				{
+					role: "toolResult",
+					toolCallId: callId,
+					toolName: "read",
+					content: [{ type: "text", text: "Tool execution was aborted." }],
+					isError: true,
+					timestamp: Date.now(),
+				},
+				{ role: "user", content: "Resume", timestamp: Date.now() },
+			],
+		};
+		const model = getBundledModel<"openai-codex-responses">("openai-codex", "gpt-5.5");
+		const payload = (await captureCodexPayload(model, context)) as { input?: unknown[] };
+		const functionCallItem = findItem(payload.input, "function_call");
+		const functionCallOutputItem = findItem(payload.input, "function_call_output");
+
+		expect(functionCallItem).toMatchObject({
+			type: "function_call",
+			call_id: callId,
+			name: "read",
+			arguments: '{"path":"README.md"}',
+		});
+		expect(functionCallOutputItem).toMatchObject({
+			type: "function_call_output",
+			call_id: callId,
+			output: "Tool execution was aborted.",
+		});
+	});
+	it("drops malformed native function-call names on providerPayload replay", async () => {
+		const pollutedName = `read ${"argument ".repeat(1000)}`;
+		const context: Context = {
+			messages: [
+				{
+					role: "user",
+					content: "continue",
+					providerPayload: historyPayload("openai", [
+						{
+							type: "function_call",
+							id: "fc_polluted",
+							call_id: "call_polluted",
+							name: pollutedName,
+							arguments: "{}",
+						},
+						{
+							type: "function_call",
+							id: "fc_valid",
+							call_id: "call_valid",
+							name: "read",
+							arguments: '{"path":"README.md"}',
+						},
+						{ type: "function_call_output", call_id: "call_valid", output: "file contents" },
+					]),
+					timestamp: Date.now(),
+				},
+			],
+		};
+		const payload = await capture(gpt5Mini, context);
+		const functionNames: string[] = [];
+		for (const item of payload.input ?? []) {
+			if (item === null || typeof item !== "object" || !("type" in item) || item.type !== "function_call") continue;
+			if ("name" in item && typeof item.name === "string") functionNames.push(item.name);
+		}
+		expect(functionNames).toEqual(["read"]);
+		expect(JSON.stringify(payload.input)).not.toContain(pollutedName);
 	});
 
 	it("keeps an invocation-text tool name from another API out of the Responses request", async () => {

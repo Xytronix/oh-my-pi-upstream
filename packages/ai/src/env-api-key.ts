@@ -13,12 +13,18 @@ type KeyResolver = string | (() => string | undefined);
 const LEGACY_ENV_KEYS: Record<string, KeyResolver> = {
 	// Non-provider / search-tool keys and API-name keys not modeled as registry provider defs.
 	"azure-openai-responses": "AZURE_OPENAI_API_KEY",
+	exa: "EXA_API_KEY",
 	jina: "JINA_API_KEY",
 	brave: "BRAVE_API_KEY",
 	tinyfish: "TINYFISH_API_KEY",
 	keenable: "KEENABLE_API_KEY",
 	sofya: "SOFYA_API_KEY",
 	firecrawl: "FIRECRAWL_API_KEY",
+	steel: "STEEL_API_KEY",
+	"opera-neon": "OPERA_NEON_API_KEY",
+	core: "CORE_API_KEY",
+	openalex: "OPENALEX_API_KEY",
+	"semantic-scholar": "SEMANTIC_SCHOLAR_API_KEY",
 };
 
 /**
@@ -46,8 +52,6 @@ const serviceProviderMap: Record<string, KeyResolver> = {
 
 /**
  * Get API key for provider from known environment variables, e.g. OPENAI_API_KEY.
- *
- * Will not return API keys for providers that require OAuth tokens.
  * Checks Bun.env, then cwd/.env, then ~/.env.
  */
 export function getEnvApiKey(provider: string): string | undefined {

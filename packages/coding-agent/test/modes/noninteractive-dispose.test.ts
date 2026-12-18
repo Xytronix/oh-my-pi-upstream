@@ -20,6 +20,7 @@ function session(message: AssistantMessage, overrides: Partial<AgentSession>) {
 		waitForIdle: async () => {},
 		setTextOutputCommitted: () => {},
 		waitForAdvisorCatchup: async () => true,
+		getModelReport: () => ({ switches: [] }),
 		prompt: async () => {},
 		...overrides,
 	} as unknown as AgentSession;
@@ -66,8 +67,8 @@ describe("print mode shutdown (#11498)", () => {
 		expect(await runPrintMode(failed, { mode: "text", messages: ["continue"] })).toBe(1);
 
 		// "Working..." (the text-mode admission indicator) precedes the
-		// terminal error line; dispose still lands before the error stderr.
-		expect(order).toEqual(["stderr", "catchup", "flush", "dispose", "stderr"]);
+		// `omp: ran …` model report; dispose still lands before the error stderr.
+		expect(order).toEqual(["stderr", "catchup", "flush", "stderr", "dispose", "stderr"]);
 		expect(stderrLines.join("")).toContain("boom");
 	});
 

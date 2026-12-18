@@ -23,6 +23,8 @@ import type {
 	ToolView,
 	ToolViewState,
 } from "./contract";
+import type { AgentPeerMetadata } from "@oh-my-pi/pi-ai";
+import { formatAgentPeer } from "../../irc/irc-types";
 import { cleanText, ErrorText, NoteText } from "./agent-common";
 import { resultText } from "./default";
 import {
@@ -44,6 +46,7 @@ export interface WriteArgs {
 
 interface Receipt {
 	readonly to: string;
+	readonly toPeer?: AgentPeerMetadata;
 	readonly outcome: "delivered" | "woken" | "revived" | "queued" | "failed" | (string & {});
 	readonly error?: string;
 }
@@ -56,6 +59,7 @@ export interface WriteDetails {
 		readonly to?: string;
 		/** Session title of a recipient in another omp instance, shown in place of its pid `to`. */
 		readonly toLabel?: string;
+		readonly toPeer?: AgentPeerMetadata;
 		readonly receipts?: readonly Receipt[];
 	};
 	readonly proc?: unknown;
@@ -143,6 +147,7 @@ function procTarget(target: string): {
 } {
 	if (target.endsWith("/kill")) return { id: target.slice(0, -5), action: "kill" };
 	if (target.endsWith("/mode")) return { id: target.slice(0, -5), action: "mode" };
+	if (target.endsWith("/raw")) return { id: target.slice(0, -4), action: "stdin" };
 	return { id: target, action: "stdin" };
 }
 
@@ -167,12 +172,15 @@ const RECEIPT_TONE: Record<string, TspTone> = {
 
 function messageView(target: string, body: string, result: ToolResult<WriteDetails> | undefined): ToolView {
 	const details = result?.details?.message;
-	const recipient = cleanText(details?.toLabel || details?.to || target || "…");
+	const recipientId = details?.to || target || "…";
 	const receipts = details?.receipts ?? [];
+	const recipient = details?.toLabel
+		? cleanText(details.toLabel)
+		: formatAgentPeer(recipientId, details?.toPeer ?? receipts.find(receipt => receipt.to === recipientId)?.toPeer);
 	const delivered = receipts.filter(receipt => receipt.outcome !== "failed").length;
 	const failed = receipts.length - delivered;
 	const meta: TspSpan[] = [];
-	if (recipient === "all") meta.push({ s: "muted", t: "broadcast" });
+	if (recipientId === "all") meta.push({ s: "muted", t: "broadcast" });
 	const tone = (outcome: string): TspTone => RECEIPT_TONE[outcome] ?? "success";
 	if (receipts.length === 1) meta.push({ s: tone(receipts[0]!.outcome), t: receipts[0]!.outcome });
 	else if (receipts.length > 1) {
@@ -195,6 +203,7 @@ function messageView(target: string, body: string, result: ToolResult<WriteDetai
 	if (result?.isError && receipts.length === 0) {
 		return {
 			label,
+			intent: recipient,
 			tone: "error",
 			body: <ErrorText message={resultText(result) || "Message delivery failed."} />,
 			term,
@@ -202,6 +211,7 @@ function messageView(target: string, body: string, result: ToolResult<WriteDetai
 	}
 	return {
 		label,
+		intent: recipient,
 		tone: error ? "error" : undefined,
 		body: [
 			<QuotedPreview body={body} />,
@@ -213,7 +223,7 @@ function messageView(target: string, body: string, result: ToolResult<WriteDetai
 					{receipts.map(receipt => (
 						<item
 							key={receipt.to}
-							label={[{ s: "toolOutput", t: cleanText(receipt.to) }]}
+							label={[{ s: "toolOutput", t: formatAgentPeer(receipt.to, receipt.toPeer) }]}
 							value={[{ s: tone(receipt.outcome), t: receipt.outcome }]}
 							detail={receipt.error ? [{ s: "error", t: cleanText(receipt.error) }] : undefined}
 							tone={tone(receipt.outcome)}
@@ -243,6 +253,17 @@ interface ProcJob {
 	readonly status?: string;
 	readonly label?: string;
 	readonly durationMs?: number;
+	/** Peer presentation captured with this job, independent of its address. */
+	readonly peer?: AgentPeerMetadata;
+	/** `agent://` handle when it differs from the job id. */
+	readonly agentUrlId?: string;
+}
+
+/** A job's address, with its peer name and `agent://` handle when known. */
+function jobIdentity(job: ProcJob): string {
+	if (!job.peer) return cleanText(job.id);
+	const handle = job.agentUrlId ?? job.id;
+	return `${formatAgentPeer(handle, job.peer)}${job.agentUrlId && job.agentUrlId !== job.id ? ` · job ${cleanText(job.id)}` : ""}`;
 }
 
 interface ProcDetails {
@@ -282,7 +303,7 @@ function CancelledJobs(props: { readonly details: ProcDetails }): JSXNode {
 				return (
 					<item
 						key={job.id}
-						label={[{ s: "accent", t: job.type ?? "job" }, { t: " " }, { s: "toolOutput", t: cleanText(job.id) }]}
+						label={[{ s: "accent", t: job.type ?? "job" }, { t: " " }, { s: "toolOutput", t: jobIdentity(job) }]}
 						detail={[{ s: "muted", t: cleanText(job.label ?? "") }]}
 						value={value}
 						tone={tone}
@@ -490,6 +511,7 @@ export const writePresenter: ToolPresenter<WriteArgs, WriteDetails> = {
 		const figure = writeFigure(args, undefined, state);
 		return {
 			head: fileHead(raw, content),
+			access: "write",
 			body: content ? [<Figure figure={figure} />, <Source path={raw} content={content} />] : undefined,
 			preview: figure ? FIGURE_PREVIEW : WRITE_PREVIEW,
 			term: {
@@ -532,6 +554,7 @@ export const writePresenter: ToolPresenter<WriteArgs, WriteDetails> = {
 		const figure = args ? writeFigure(args, result, state) : undefined;
 		return {
 			head,
+			access: "write",
 			body: [
 				partial && progress ? <text spans={[{ s: "muted", t: progress }]} truncate="end" /> : undefined,
 				<Figure figure={figure} />,

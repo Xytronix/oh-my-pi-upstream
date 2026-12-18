@@ -29,7 +29,9 @@ import { JUDGMENT_BATCH_PROGRESS_EVENT_CHANNEL, type JudgmentBatchProgress } fro
 import type { JsStatusEvent } from "./js/shared/types";
 import {
 	type CellAnswer,
+	type EvalJudgmentOptions,
 	loadEvalJudgmentImages,
+	parseJudgmentOptions,
 	parseQuestions,
 	parseState,
 	sessionJudge,
@@ -105,7 +107,7 @@ interface BatchInput {
 	imageSourceError?: string;
 }
 
-interface BatchOptions {
+interface BatchOptions extends EvalJudgmentOptions {
 	concurrency: number;
 	retries: number;
 	minOk: number;
@@ -150,6 +152,7 @@ function parseCount(value: unknown, name: string, fallback: number, max = Number
 function parseBatchOptions(args: Record<string, unknown>, total: number): BatchOptions {
 	const concurrency = parseCount(args.concurrency, "concurrency", EVAL_HANDLE_CONCURRENCY, EVAL_HANDLE_CONCURRENCY);
 	return {
+		...parseJudgmentOptions(args),
 		concurrency: concurrency > 0 ? concurrency : EVAL_HANDLE_CONCURRENCY,
 		retries: parseCount(args.retries, "retries", DEFAULT_RETRIES),
 		minOk: parseCount(args.minOk, "minOk", 1, total),
@@ -422,9 +425,10 @@ export class JudgmentBatch {
 							{
 								state: input.state,
 								questions: this.#questions,
+								assets: this.#options.assets,
 								...(images === undefined ? {} : { images }),
 							},
-							{ signal },
+							{ signal, headers: this.#options.headers },
 						),
 					);
 					return { key: input.key, answers: result.answers, model: result.model };

@@ -38,14 +38,14 @@ describe("StatsLive full sync schedule", () => {
 			const initial = nextFullSync(live);
 			live.start();
 			// The initial sync outlasts the interval: the next one must still wait a full interval after it ends.
-			vi.advanceTimersByTime(5 * 60_000);
+			vi.advanceTimersByTime(30 * 60_000);
 			await initial;
 			// Let the drain loop pick up anything queued while the initial sync ran.
 			for (let i = 0; i < 10; i++) await Promise.resolve();
 			expect(started).toBe(1);
 
 			const periodic = nextFullSync(live);
-			vi.advanceTimersByTime(5 * 60_000);
+			vi.advanceTimersByTime(30 * 60_000);
 			await periodic;
 			expect(started).toBe(2);
 		} finally {
@@ -66,7 +66,7 @@ describe("StatsLive full sync schedule", () => {
 			live.start();
 			await initial;
 
-			vi.advanceTimersByTime(4 * 60_000);
+			vi.advanceTimersByTime(29 * 60_000);
 			const manual = nextFullSync(live);
 			const { promise: running, resolve } = Promise.withResolvers<void>();
 			const unsubscribe = live.subscribe(status => {

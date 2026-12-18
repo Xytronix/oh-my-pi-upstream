@@ -17,6 +17,9 @@ import {
 import { type QueryResult, useQuery } from "../data/query";
 import { bucketAxis, formatBucket, formatTick, rangeMeta } from "../data/range";
 import { bucketAt, densify, pivotSeries } from "../data/series";
+import { formatRoute, type RouteSelection } from "../data/routes";
+import type { SourceSelection } from "../data/sources";
+import { sumPromptTokens, TOTAL_PROMPT_TITLE } from "../data/view-models";
 import type {
 	ProviderAggregate,
 	ProviderHourlyPoint,
@@ -48,6 +51,8 @@ import "./providers.css";
 export interface ProvidersRouteProps {
 	active: boolean;
 	range: TimeRange;
+	sources: SourceSelection;
+	route: RouteSelection;
 }
 
 type BurnMetric = "tokens" | "cost" | "requests";
@@ -75,25 +80,29 @@ interface WindowRef {
 	windowKey: string;
 }
 
-export function ProvidersRoute({ active, range }: ProvidersRouteProps) {
-	const stats = useQuery(["providers", range], ({ signal }) => getProviderDashboardStats(range, signal), {
-		enabled: active,
-	});
+export function ProvidersRoute({ active, range, sources, route }: ProvidersRouteProps) {
+	const stats = useQuery(
+		["providers", range, sources, route],
+		({ signal }) => getProviderDashboardStats(range, sources, route, signal),
+		{ enabled: active },
+	);
 	const [metric, setMetric] = useState<BurnMetric>("tokens");
 	const [hidden, toggleHidden] = useHiddenSeries();
 	const meta = rangeMeta(range);
 
 	// Subscription windows load independently: insights for every provider
 	// first, then utilization series for the one provider being charted.
-	const windows = useQuery(["provider-windows", range], ({ signal }) => getProviderWindowStats(range, null, signal), {
-		enabled: active,
-	});
+	const windows = useQuery(
+		["provider-windows", range, sources, route],
+		({ signal }) => getProviderWindowStats(range, sources, route, null, signal),
+		{ enabled: active },
+	);
 	const [picked, setPicked] = useState<WindowRef | null>(null);
 	const selected = resolveWindow(windows.data?.windowInsights ?? [], picked);
 	const selectedProvider = selected?.provider ?? null;
 	const accounts = useQuery(
-		["provider-windows", range, selectedProvider],
-		({ signal }) => getProviderWindowStats(range, selectedProvider, signal),
+		["provider-windows", range, sources, route, selectedProvider],
+		({ signal }) => getProviderWindowStats(range, sources, route, selectedProvider, signal),
 		{ enabled: active && selectedProvider !== null },
 	);
 
@@ -105,11 +114,12 @@ export function ProvidersRoute({ active, range }: ProvidersRouteProps) {
 			range,
 			points.map(p => p.timestamp),
 		);
-		const totals = { requests: 0, failed: 0, tokens: 0, cost: 0, unpriced: 0 };
+		const totals = { requests: 0, failed: 0, tokens: 0, prompt: 0, cost: 0, unpriced: 0 };
 		for (const p of providers) {
 			totals.requests += p.totalRequests;
 			totals.failed += p.failedRequests;
 			totals.tokens += p.totalTokens;
+			totals.prompt += sumPromptTokens(p);
 			totals.cost += p.totalCost;
 			totals.unpriced += p.unpricedRequests;
 		}
@@ -148,7 +158,7 @@ export function ProvidersRoute({ active, range }: ProvidersRouteProps) {
 		<div className="page">
 			<PageHeader
 				title="Providers"
-				description={`Burn, reliability and subscription headroom per provider over ${meta.windowLabel}.`}
+				description={`Burn, reliability and subscription headroom per upstream provider over ${meta.windowLabel}${route === null ? "" : ` via ${formatRoute(route)}`}. Gateways a request crossed are routes, not providers.`}
 			/>
 
 			<QueryView query={stats} skeleton={<ChartSkeleton height={112} />}>
@@ -171,6 +181,12 @@ export function ProvidersRoute({ active, range }: ProvidersRouteProps) {
 								title="Uncached input + cache reads + cache writes + output"
 								value={formatCompact(t.tokens)}
 								spark={view.spark.tokens}
+							/>
+							<Stat
+								label="Total prompt"
+								title={TOTAL_PROMPT_TITLE}
+								value={formatCompact(t.prompt)}
+								hint="uncached + cache read + write"
 							/>
 							<Stat
 								label="API-equivalent cost"
@@ -451,8 +467,15 @@ function TokenMix({ provider }: { provider: ProviderAggregate }) {
 		cacheWrite: provider.totalCacheWriteTokens,
 		output: provider.totalOutputTokens,
 	};
+	const prompt = sumPromptTokens(provider);
 	return (
 		<div className="providers-mix">
+			<div className="row" style={{ justifyContent: "space-between" }} title={TOTAL_PROMPT_TITLE}>
+				<span className="row">
+					Total prompt <span className="dim">uncached input + cache reads + cache writes</span>
+				</span>
+				<span className="num">{formatCompact(prompt)}</span>
+			</div>
 			<ShareBar segments={TOKEN_MIX.map(m => ({ key: m.key, label: m.label, value: mix[m.key], color: m.color }))} />
 			<Legend
 				items={TOKEN_MIX.map(m => ({

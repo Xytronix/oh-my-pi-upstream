@@ -28,7 +28,7 @@ function expectedToolSnapshot(servers: string[]): ToolSnapshot {
 	return servers
 		.flatMap(server =>
 			Array.from({ length: MANY_TOOL_COUNT }, (_, index) => ({
-				name: `mcp__${server}_${manyToolName(index)}`,
+				name: `mcp__${server}__${manyToolName(index)}`,
 				mcpServerName: server,
 			})),
 		)

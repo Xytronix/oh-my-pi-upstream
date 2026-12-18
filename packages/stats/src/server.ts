@@ -41,6 +41,22 @@ import {
 import { getStatsByModel, getTimeSeries } from "./rollup";
 import { buildSpotlightDashboardJson, getSpotlightSessionContext } from "./spotlight-aggregator";
 import {
+	parseRouteFilter,
+	parseSourceFilter,
+	RouteFilterError,
+	SourceFilterError,
+	type StatsFilter,
+	withStatsFilter,
+} from "./sources/filter";
+import { getGatewayStats, getSourceStats, getUnpricedModelStats, sourceExcludedResponse } from "./sources/queries";
+import {
+	getUnifiedProjects,
+	getUnifiedSessionDetail,
+	getUnifiedSessions,
+	parseSessionQuery,
+	SessionQueryError,
+} from "./sources/sessions";
+import {
 	buildSessionTrace,
 	getTraceEntry,
 	listSessionSummaries,
@@ -219,13 +235,68 @@ export function setStatsCloseHandler(close: (() => void) | undefined): void {
  */
 export async function handleApi(req: Request): Promise<Response> {
 	const url = new URL(req.url);
+	let filter: StatsFilter;
+	try {
+		filter = {
+			sources: parseSourceFilter(url.searchParams.get("source")),
+			routes: parseRouteFilter(url.searchParams.get("route")),
+		};
+	} catch (error) {
+		if (error instanceof SourceFilterError || error instanceof RouteFilterError) {
+			return Response.json({ error: error.message }, { status: 400 });
+		}
+		throw error;
+	}
+	return withStatsFilter(filter, () => handleScopedApi(req, url));
+}
+
+async function handleScopedApi(req: Request, url: URL): Promise<Response> {
 	const path = url.pathname;
+	const excluded = await sourceExcludedResponse(path, url.searchParams);
+	if (excluded) return excluded;
 
 	// Stats reads are DB-only; ingest runs in the background (see `live.ts`).
 	const range = url.searchParams.get("range");
 
 	if (path === "/api/status") {
 		return Response.json(statsLive().status());
+	}
+
+	if (path === "/api/stats/sources") {
+		return Response.json(await getSourceStats(getTimeRangeConfig(range).cutoff));
+	}
+
+	if (path === "/api/stats/unpriced-models") {
+		return Response.json(await getUnpricedModelStats(getTimeRangeConfig(range).cutoff));
+	}
+
+	if (path === "/api/stats/gateway") {
+		return Response.json(await getGatewayStats(getTimeRangeConfig(range).cutoff));
+	}
+
+	if (path === "/api/stats/sessions" || path === "/api/stats/projects" || path.startsWith("/api/stats/sessions/")) {
+		if (req.method !== "GET") return Response.json({ error: "GET required" }, { status: 405 });
+		try {
+			const options = parseSessionQuery(
+				url.searchParams,
+				getTimeRangeConfig(range).cutoff,
+				path === "/api/stats/projects",
+			);
+			if (path === "/api/stats/projects") return Response.json(await getUnifiedProjects(options));
+			if (path === "/api/stats/sessions") return Response.json(await getUnifiedSessions(options));
+			const rawId = path.slice("/api/stats/sessions/".length);
+			let id: string;
+			try {
+				id = decodeURIComponent(rawId);
+			} catch {
+				throw new SessionQueryError("Invalid session id encoding.");
+			}
+			const detail = await getUnifiedSessionDetail(id, options);
+			return detail ? Response.json(detail) : Response.json({ error: "session not found" }, { status: 404 });
+		} catch (error) {
+			if (error instanceof SessionQueryError) return Response.json({ error: error.message }, { status: 400 });
+			throw error;
+		}
 	}
 
 	if (path === "/api/stats") {
@@ -575,12 +646,11 @@ const EVENT_HEARTBEAT_MS = 15_000;
 /**
  * Server-sent events of {@link LiveStatus}: the current status immediately,
  * then every change (sync progress, data version bumps, indexing backlog).
- * Disconnects unsubscribe, so ingest winds down once no page is listening.
+ * Disconnects only unsubscribe; background ingest runs for the dashboard's
+ * lifetime when {@link startServer} was asked to ingest, whether or not a page is listening.
  */
 function liveEventStream(headers: Record<string, string>, signal: AbortSignal): Response {
 	const live = statsLive();
-	// Ingest starts when the first page connects, not when the server binds.
-	live.start();
 	const encoder = new TextEncoder();
 	let cleanup = () => {};
 	const stream = new ReadableStream<Uint8Array>({
@@ -641,6 +711,14 @@ let liveServers = 0;
 export interface StartServerOptions {
 	/** Host judge for the Frustration dashboard's judge runs; replaces any previously registered one. */
 	judge?: StatsJudgeProvider;
+	/** Resolved journal directives, retained for all background syncs. */
+	journaledGatewayClients?: string;
+	/**
+	 * Run background ingest (full sync, transcript watcher, periodic resyncs) for this dashboard's
+	 * lifetime, from the moment it binds rather than when a page first connects, so a restarted
+	 * server keeps the database current while nobody has it open. Off for probes and smoke tests.
+	 */
+	ingest?: boolean;
 }
 
 /**
@@ -655,10 +733,14 @@ export async function startServer(
 	options: StartServerOptions = {},
 ): Promise<StatsServerHandle> {
 	if (options.judge) setStatsJudgeProvider(options.judge);
+	statsLive().configure(options);
 	const requestedKey = `${hostname}:${port}`;
 	if (port !== 0) {
 		const active = activeServers.get(requestedKey);
-		if (active) return active;
+		if (active) {
+			if (options.ingest) statsLive().start();
+			return active;
+		}
 	}
 	await ensureClientBuild();
 	const register = (server: Server<undefined>): StatsServerHandle => {
@@ -684,6 +766,8 @@ export async function startServer(
 			},
 		};
 		for (const key of keys) activeServers.set(key, handle);
+		// Idempotent across dashboards in this process.
+		if (options.ingest) statsLive().start();
 		return handle;
 	};
 

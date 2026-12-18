@@ -190,7 +190,7 @@ describe("InteractiveMode.showStatus", () => {
 				reconcileHostViewActivity: async () => {},
 				resetMainRun: () => {},
 			},
-			resetObserverRegistry: () => {},
+			resetObserverRegistry: async () => {},
 			syncRunningSubagentBadge: () => {},
 		});
 		guestCtx.setCollabGuest = guest => {

@@ -5,6 +5,7 @@ import {
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
 import { type ImageContent, toolWireSchema } from "@oh-my-pi/pi-ai";
+import { fuzzyRank } from "../../utils/fuzzy";
 import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
@@ -24,6 +25,14 @@ import {
 } from "../judgment-batch-bridge";
 import { EVAL_JUDGMENT_BRIDGE_NAME, type EvalJudgmentResult, runEvalJudgment } from "../judgment-bridge";
 import { EVAL_SHELL_BRIDGE_NAME, type EvalShellResult, runEvalShell } from "../shell-bridge";
+import {
+	EVAL_DECISION_BRIDGE_NAME,
+	EVAL_RANK_BRIDGE_NAME,
+	runEvalDecision,
+	runEvalRank,
+	type EvalDecisionResult,
+	type EvalRankResult,
+} from "../../decision/eval-bridge";
 import {
 	EVAL_CANCEL_BRIDGE_NAME,
 	EVAL_STATUS_BRIDGE_NAME,
@@ -77,6 +86,8 @@ type ToolValue =
 	| MCPNamespaceValue
 	| { items: EvalHandleSnapshot[] }
 	| { cancelled: boolean }
+	| EvalDecisionResult
+	| EvalRankResult<unknown>
 	| {
 			text: string;
 			details?: unknown;
@@ -88,14 +99,45 @@ function toolResultHasError(result: AgentToolResult): boolean {
 	return isRecord(result.details) && result.details.isError === true;
 }
 
+/** Advisory typo matching only; a suggestion never resolves or authorizes a tool. */
+function isSingleEditToolName(name: string, candidate: string): boolean {
+	if (Math.abs(name.length - candidate.length) > 1) return false;
+	let edits = 0;
+	for (let left = 0, right = 0; left < name.length && right < candidate.length;) {
+		if (name[left] === candidate[right]) {
+			left++;
+			right++;
+			continue;
+		}
+		if (edits++ > 0) return false;
+		if (name.length >= candidate.length) left++;
+		if (candidate.length >= name.length) right++;
+	}
+	return true;
+}
+
 function getTool(session: ToolSession, name: string): AgentTool {
 	const tool = session.getToolForEvalBridge ? session.getToolForEvalBridge(name) : session.getToolByName?.(name);
 	if (tool) return tool;
-	// A registry hit means the tool exists, but the session does not expose it here.
+	// A registry hit is unavailable, not an unknown tool or an execution fallback.
 	if (session.getToolForEvalBridge && session.getToolByName?.(name)) {
-		throw new ToolError(`Tool is registered but not available in this session: ${name}`);
+		throw new ToolError(`${name} is disabled in this session (registered but not available in this session)`);
 	}
-	throw new ToolError(`Unknown tool from js runtime: ${name}`);
+	const query = name.split("__").at(-1) ?? name;
+	const names = session.getEvalBridgeToolNames?.() ?? [];
+	let suggestions =
+		query.length >= 2
+			? fuzzyRank(names, query, candidate => candidate)
+					.slice(0, 3)
+					.map(match => match.item)
+			: [];
+	if (suggestions.length === 0 && query.length >= 3) {
+		suggestions = names
+			.filter(candidate => isSingleEditToolName(query, candidate.split("__").at(-1) ?? candidate))
+			.slice(0, 3);
+	}
+	const hint = suggestions.length > 0 ? `. Did you mean ${suggestions.join(", ")}?` : "";
+	throw new ToolError(`Unknown tool ${name}${hint}`);
 }
 
 function parsePreludeRequest(args: unknown): { name: string; parameters: unknown } {
@@ -316,6 +358,12 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 			});
 			throw error;
 		}
+	}
+	if (name === EVAL_DECISION_BRIDGE_NAME) {
+		return await runEvalDecision(args, { session: options.session, signal: options.signal });
+	}
+	if (name === EVAL_RANK_BRIDGE_NAME) {
+		return await runEvalRank(args, { session: options.session, signal: options.signal });
 	}
 	if (name === EVAL_COMPLETION_BRIDGE_NAME) {
 		return await runEvalCompletion(args, options);

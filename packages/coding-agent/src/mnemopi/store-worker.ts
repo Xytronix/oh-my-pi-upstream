@@ -13,6 +13,7 @@
 import { MessagePort, parentPort } from "node:worker_threads";
 import { installGlobalProxyFetch } from "@oh-my-pi/pi-ai/utils/proxy";
 import type { Mnemopi } from "@oh-my-pi/pi-mnemopi";
+import { withMnemopiInferenceSession } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { logger } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { type RpcFrame, RpcLink, type RpcServe } from "../thread/rpc";
@@ -20,6 +21,7 @@ import { loadMnemopi } from "./module";
 import {
 	MNEMOPI_BANK_KIND,
 	type MnemopiBankProtocol,
+	type MnemopiRequester,
 	type MnemopiRetentionCursorRow,
 	type MnemopiStoreApi,
 	type MnemopiStoreHostApi,
@@ -48,15 +50,22 @@ function storedRow(row: unknown): MnemopiStoredMemoryRow | null {
 	return typeof row === "object" && row !== null ? row : null;
 }
 
+/** Runs `operation` for the session that asked, so work it starts (and its background extraction) is billed to it. */
+function asRequester<T>(requester: MnemopiRequester | undefined, operation: () => T): T {
+	return requester ? withMnemopiInferenceSession(requester, operation) : operation();
+}
+
 const serveBank: RpcServe<Mnemopi, MnemopiBankProtocol> = {
-	remember: (bank, memory, options) => bank.remember(memory, options),
+	remember: (bank, memory, options, requester) => asRequester(requester, () => bank.remember(memory, options)),
 	get: (bank, id) => storedRow(bank.get(id)),
-	update: (bank, id, content, importance) => bank.update(id, content, importance),
+	update: (bank, id, content, importance, requester) =>
+		asRequester(requester, () => bank.update(id, content, importance)),
 	forget: (bank, id) => bank.forget(id),
 	invalidate: (bank, id, replacementId) => bank.beam.invalidate(id, replacementId),
-	recallEnhanced: (bank, query, limit, options) => bank.recallEnhanced(query, limit, options),
-	embedQuery: async (bank, query) => {
-		const vector = await bank.embedQuery(query);
+	recallEnhanced: (bank, query, limit, options, requester) =>
+		asRequester(requester, () => bank.recallEnhanced(query, limit, options)),
+	embedQuery: async (bank, query, requester) => {
+		const vector = await asRequester(requester, () => bank.embedQuery(query));
 		return vector && Array.from(vector);
 	},
 	formatContext: (bank, results, format) => bank.beam.formatContext(results, format),
@@ -78,10 +87,11 @@ const serveBank: RpcServe<Mnemopi, MnemopiBankProtocol> = {
 	setBusyTimeout: (bank, timeoutMs) => {
 		bank.beam.db.exec(`PRAGMA busy_timeout=${Math.max(1, Math.floor(timeoutMs))}`);
 	},
-	sleep: (bank, allSessions) => {
-		if (allSessions) bank.sleepAllSessions(false);
-		else bank.sleep(false);
-	},
+	sleep: (bank, allSessions, requester) =>
+		asRequester(requester, () => {
+			if (allSessions) bank.sleepAllSessions(false);
+			else bank.sleep(false);
+		}),
 	flushExtractions: bank => bank.flushExtractions(),
 	close: bank => {
 		banks.delete(bank);

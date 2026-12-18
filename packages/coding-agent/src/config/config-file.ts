@@ -3,7 +3,8 @@ import * as path from "node:path";
 import { OmpErrors, type Type } from "@oh-my-pi/omptype";
 import { getAgentDir, isEnoent, logger, stringifyYamlConfig } from "@oh-my-pi/pi-utils";
 import { JSONC, YAML } from "bun";
-import { writeFileAtomicallySync } from "../utils/atomic-file";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { replaceFileAtomically, writeFileAtomicallySync } from "../utils/atomic-file";
 
 /** Minimal subset of the AJV ConfigSchemaError shape this module actually relies on. */
 interface ConfigSchemaError {
@@ -250,6 +251,17 @@ export class ConfigFile<T> implements IConfigFile<T> {
 		return this;
 	}
 
+	createDefault(): T {
+		const parsed = this.schema({});
+		if (!(parsed instanceof Error)) return parsed as T;
+		const fallback = this.schema(undefined);
+		if (!(fallback instanceof Error)) return fallback as T;
+		throw new ConfigError(this.id, undefined, {
+			err: new Error("Schema produced no default value"),
+			stage: "createDefault",
+		});
+	}
+
 	#storeCache(result: LoadResult<T>): LoadResult<T> {
 		this.#cache = result;
 		return result;
@@ -336,6 +348,82 @@ export class ConfigFile<T> implements IConfigFile<T> {
 
 	load(): T | null {
 		return this.tryLoad().value ?? null;
+	}
+
+	/** Mutate the raw document under its physical file lock, retaining undeclared fields. */
+	async update(mutate: (value: T) => void): Promise<void> {
+		const readPath = this.#resolveReadPath();
+		const writePath = await this.#resolveWritePath(readPath);
+		await withFileLock(writePath, async () => {
+			if ((await this.#resolveWritePath(this.#resolveReadPath())) !== writePath) {
+				throw new Error(`Configuration path changed while editing ${readPath}; reopen the editor.`);
+			}
+			let content: string | undefined;
+			try {
+				content = await fs.promises.readFile(writePath, "utf-8");
+			} catch (error) {
+				if (!isEnoent(error)) throw new Error(`Cannot read configuration ${readPath}; refusing to overwrite it.`);
+			}
+			let raw: T;
+			try {
+				raw =
+					content === undefined
+						? this.createDefault()
+						: ((readPath.endsWith(".json") || readPath.endsWith(".jsonc")
+								? JSONC.parse(content)
+								: YAML.parse(content)) as T);
+				this.#validateForWrite(raw);
+			} catch {
+				// Parser excerpts and schema values may contain credentials. Never surface them.
+				throw new Error(`Invalid configuration in ${readPath}; correct the file before saving.`);
+			}
+			mutate(raw);
+			try {
+				this.#validateForWrite(raw);
+			} catch {
+				throw new Error(`The requested edit is not valid for ${readPath}; the file was not changed.`);
+			}
+			const serialized =
+				readPath.endsWith(".json") || readPath.endsWith(".jsonc")
+					? `${JSON.stringify(raw, null, 2)}\n`
+					: stringifyYamlConfig(raw);
+			const temporaryPath = `${writePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+			try {
+				const handle = await fs.promises.open(temporaryPath, "wx", 0o600);
+				try {
+					await handle.writeFile(serialized, "utf-8");
+					await handle.sync();
+				} finally {
+					await handle.close();
+				}
+				await replaceFileAtomically(temporaryPath, writePath);
+			} finally {
+				await fs.promises.rm(temporaryPath, { force: true }).catch(() => {});
+			}
+			this.invalidate();
+		});
+	}
+
+	#validateForWrite(value: T): void {
+		const checked = this.schema(value);
+		if (checked instanceof OmpErrors) throw checked;
+		this.#auxValidate?.(checked as T);
+	}
+
+	async #resolveWritePath(filePath: string): Promise<string> {
+		try {
+			return await fs.promises.realpath(filePath);
+		} catch (error) {
+			if (!isEnoent(error)) throw new Error(`Cannot resolve configuration ${filePath}; refusing to overwrite it.`);
+		}
+		try {
+			await fs.promises.lstat(filePath);
+			throw new Error(`Cannot edit dangling configuration link ${filePath}; repair the link first.`);
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+		const directory = await fs.promises.realpath(path.dirname(filePath));
+		return path.join(directory, path.basename(filePath));
 	}
 
 	path(): string {

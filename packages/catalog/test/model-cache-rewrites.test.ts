@@ -307,10 +307,18 @@ describe("model cache write churn", () => {
 	});
 
 	it("uses a plain snapshot offline until a compact refresh wins in every startup reader", () => {
-		const legacyPolicy = `app-${VERSION}:builder-2:rules-${rules.version}-${rules.hash}`;
 		const ids = [P, "absent"];
 		expect(areModelCacheRowsAbsent([P], dbPath)).toBe(true);
 		write(1_000, ["previous"]);
+		// The plain policy is the compact one minus its encoding suffix; derive it
+		// from the written row so builder-version bumps do not stale this fixture.
+		const [written] = query<{ policy: string }>(
+			dbPath,
+			"SELECT materialization_policy AS policy FROM model_cache LIMIT 1",
+		);
+		const legacyPolicy = written?.policy.replace(/:compat-ref-\d+$/, "") ?? "";
+		expect(legacyPolicy).toStartWith(`app-${VERSION}:builder-`);
+		expect(legacyPolicy).toEndWith(`:rules-${rules.version}-${rules.hash}`);
 		sql("UPDATE model_cache SET materialization_policy = ?", legacyPolicy);
 		expect(areModelCacheRowsAbsent(ids, dbPath)).toBe(false);
 		expect(readIds(2_000)).toEqual(["previous"]);

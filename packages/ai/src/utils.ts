@@ -659,9 +659,12 @@ function sanitizeOpenAIResponsesHistoryItemForReplay(
 	supportsImageDetailOriginal: boolean,
 	preserveReasoningItemIds: boolean,
 ): OpenAIResponsesReplayItem | undefined {
-	// Pair filtering already removed malformed calls and the outputs that answer
-	// them. This remains so a malformed name cannot be replayed if it reaches
-	// per-item sanitization without that pass.
+	// Native replay sends these items instead of the assistant content that
+	// `transformMessages` already stripped of malformed calls (and their paired
+	// results), so apply the same name check here. Pair filtering already
+	// removed malformed calls and the outputs that answer them. This remains
+	// so a malformed name cannot be replayed if it reaches per-item
+	// sanitization without that pass.
 	if (isMalformedOpenAIResponsesToolCall(item)) {
 		return undefined;
 	}

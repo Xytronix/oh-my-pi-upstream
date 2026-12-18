@@ -305,6 +305,31 @@ describe("streamPiNative event flow", () => {
 		await expect(native(async () => new Response(body, { status })).result()).rejects.toThrow(message);
 	});
 
+	it("aborts the gateway request when onResponse rejects before the SSE reader starts", async () => {
+		const failure = new Error("response hook failed");
+		const caller = new AbortController();
+		const captured: { signal?: AbortSignal; response?: Response } = {};
+		const stream = native(
+			async (_input, init) => {
+				captured.signal = init?.signal ?? undefined;
+				captured.response = sse(stalledBody());
+				return captured.response;
+			},
+			{
+				signal: caller.signal,
+				onResponse: async () => {
+					expect(captured.response?.body?.locked).toBe(false);
+					throw failure;
+				},
+			},
+		);
+
+		await expect(stream.result()).rejects.toBe(failure);
+		expect(captured.signal?.aborted).toBe(true);
+		expect(captured.signal?.reason).toBe(failure);
+		expect(caller.signal.aborted).toBe(false);
+	});
+
 	it("rejects when SSE headers arrive without a first event", async () => {
 		await expect(native(silent, watchdog).result()).rejects.toThrow(/first event/);
 	});

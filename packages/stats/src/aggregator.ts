@@ -11,11 +11,15 @@ import {
 	getFileOffsets,
 	getMessageById,
 	getMessageCount,
+	holdSyncPasses,
 	initDb,
 	markSessionBackfillsComplete,
 	type ParsedSession,
 	prepareSessionSync,
+	releaseSyncPasses,
 	replayInheritedPrefixes,
+	repriceRequestCosts,
+	requestPricingChanged,
 	setFileOffset,
 } from "./db";
 import {
@@ -43,6 +47,10 @@ import {
 	getUsageAttribution,
 	type RangeWindow,
 } from "./rollup";
+import { currentRouteFilter, includesSource } from "./sources/filter";
+import { syncExternalSources } from "./sources/ingest";
+import { externalReconcileDue, recordExternalReconcile } from "./sources/reconcile";
+import { getSourceStats } from "./sources/queries";
 import { spotlightRowCount } from "./spotlight-ingest";
 import type { SyncWorkerRequest, SyncWorkerResponse } from "./sync-worker";
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
@@ -59,6 +67,7 @@ import type {
 	SessionEntry,
 	SessionModelUsageEntry,
 	ToolDashboardStats,
+	UnifiedDashboardStats,
 } from "./types";
 import { computeUsageWindowStats, fetchUsageData, type UsageDataSnapshot } from "./usage-windows";
 
@@ -115,6 +124,15 @@ export interface SyncOptions {
 	 * listing every session. Missing files are skipped.
 	 */
 	files?: readonly string[];
+	/** Resolved journal directives; an explicit value overrides the environment. */
+	journaledGatewayClients?: string;
+	/**
+	 * Ingest transcripts only: leave external sources and the passes that rescan
+	 * every stored row (session ownership, reconciliation, repricing) to a later
+	 * sync. Rows this sync writes keep the passes pending, so the next sync
+	 * without this option runs them.
+	 */
+	deferPasses?: boolean;
 }
 
 function defaultWorkerCount(): number {
@@ -239,6 +257,14 @@ export async function smokeTestSyncWorker({ timeoutMs = 5_000 }: { timeoutMs?: n
 	}
 }
 
+/** What {@link syncAllSessions} ingested and which settling passes ran. */
+export interface SyncResult {
+	processed: number;
+	files: number;
+	externalChanges?: number;
+	passes: { reconcile: boolean; reprice: boolean };
+}
+
 /**
  * Sync all session files to the database.
  *
@@ -249,17 +275,83 @@ export async function smokeTestSyncWorker({ timeoutMs = 5_000 }: { timeoutMs?: n
  * holding a database transaction open during file I/O.
  * `onProgress` fires once per completed file (skipped files included so the
  * bar walks at a steady rate).
+ *
+ * Reconciliation and repricing rescan every stored row, so they run only when
+ * that can change one: the sync wrote rows, pricing inputs or the reconcile
+ * configuration changed, a reconciliation replay is pending, a time-based
+ * reconcile transition arrived, or an earlier pass wrote rows (both then run
+ * again until a pass writes none). `passes` reports which ran.
  */
-export async function syncAllSessions(opts?: SyncOptions): Promise<{ processed: number; files: number }> {
+export async function syncAllSessions(opts?: SyncOptions): Promise<SyncResult> {
 	return withStatsSyncLock(getStatsDbPath(), async () => {
+		const database = await initDb();
+		const hold = holdSyncPasses(database);
 		let processed = 0;
 		let files = 0;
+		let changes = 0;
+		let replayed = false;
 		while (true) {
 			const result = await syncAllSessionsLocked(opts);
 			processed += result.processed;
 			files += result.files;
-			if (!result.reconcile) return { processed, files };
+			changes += result.changes;
+			replayed ||= result.replay;
+			if (!result.reconcile) break;
 		}
+		if (processed > 0) {
+			database
+				.query("INSERT OR REPLACE INTO source_ingests (source, ingested_at) VALUES ('omp', ?)")
+				.run(Date.now());
+		}
+		const settle = hold.unsettled || replayed || changes > 0 || requestPricingChanged(database);
+		const passes = { reconcile: false, reprice: false };
+		if (opts?.deferPasses) {
+			// Rows written here are inputs of every pass: keep them pending for the next full sync.
+			if (!settle) releaseSyncPasses(database, hold.token);
+			return { processed, files, passes };
+		}
+		const reconcileOptions = { journaledGatewayClients: opts?.journaledGatewayClients };
+		// Rows this connection inserted, updated or deleted, trigger writes included.
+		const writes = database.query<{ count: number }, []>("SELECT total_changes() AS count");
+		const ingestStart = writes.get()!.count;
+		let reconcileWrote = false;
+		const external = await syncExternalSources(database, {
+			...reconcileOptions,
+			// Ownership, like both passes, only needs a rerun when stored rows changed.
+			ownership: () => settle || writes.get()!.count !== ingestStart,
+			reconcile: run => {
+				const now = Date.now();
+				// Rows written by ingest or session ownership are inputs of both passes.
+				passes.reprice = settle || writes.get()!.count !== ingestStart;
+				passes.reconcile = passes.reprice || externalReconcileDue(database, reconcileOptions, now);
+				if (!passes.reconcile) return { linked: 0, promoted: 0, removed: 0 };
+				const before = writes.get()!.count;
+				const reconciled = run(now);
+				reconcileWrote = writes.get()!.count !== before;
+				passes.reprice ||= reconcileWrote;
+				recordExternalReconcile(database, reconcileOptions, now);
+				return reconciled;
+			},
+		});
+		// Re-run canonical identity and pricing over every stored request, so rows
+		// ingested before a catalog or normalization change converge too; repriced
+		// rows are changes the live dashboard must revalidate.
+		const repriced = passes.reprice ? await repriceRequestCosts(database) : 0;
+		// Rows a pass wrote are inputs of both passes: keep the hold so the next
+		// sync runs them again, as every sync once did.
+		if (!reconcileWrote && repriced === 0) releaseSyncPasses(database, hold.token);
+		const ledger = external.ledger ?? 0;
+		const externalChanges =
+			external.agentsview +
+			external.gateway +
+			external.promoted +
+			external.linked +
+			external.removed +
+			ledger +
+			(external.metadataChanges ?? 0) +
+			repriced;
+		processed += external.agentsview + external.promoted + external.linked + external.removed + ledger + repriced;
+		return externalChanges > 0 ? { processed, files, externalChanges, passes } : { processed, files, passes };
 	});
 }
 
@@ -295,13 +387,18 @@ async function orderForIngest(files: string[]): Promise<string[]> {
 			});
 		}
 	}
-	ranked.sort((a, b) => a.tier - b.tier || a.born - b.born || a.index - b.index);
+	// Filesystems without birth time (or with coarse timestamps) tie parents and
+	// forks. Directory enumeration order is unspecified, so break ties by the
+	// transcript path, whose timestamped file names preserve creation order.
+	ranked.sort(
+		(a, b) => a.tier - b.tier || a.born - b.born || (a.file < b.file ? -1 : a.file > b.file ? 1 : a.index - b.index),
+	);
 	return ranked.map(entry => entry.file);
 }
 
 async function syncAllSessionsLocked(
 	opts?: SyncOptions,
-): Promise<{ processed: number; files: number; reconcile: boolean }> {
+): Promise<{ processed: number; files: number; changes: number; replay: boolean; reconcile: boolean }> {
 	await initDb();
 	await replayInheritedPrefixes();
 	const replay = prepareSessionSync();
@@ -347,12 +444,13 @@ async function syncAllSessionsLocked(
 
 	const finish = () => {
 		flush();
+		const synced = { processed: totalProcessed, files: filesProcessed, changes: totalChanges, replay };
 		// A targeted sync cannot settle reconciliation or backfills (they need
 		// every transcript); leave their markers for the next full sync.
-		if (opts?.files) return { processed: totalProcessed, files: filesProcessed, reconcile: false };
+		if (opts?.files) return { ...synced, reconcile: false };
 		completeSessionSync(reconcile);
 		markSessionBackfillsComplete();
-		return { processed: totalProcessed, files: filesProcessed, reconcile };
+		return { ...synced, reconcile };
 	};
 	if (files.length === 0) return finish();
 
@@ -554,7 +652,7 @@ export function getTimeRangeConfig(range?: string | null): RangeWindow {
 /**
  * Get all dashboard stats.
  */
-export async function getDashboardStats(range?: string | null): Promise<DashboardStats> {
+export async function getDashboardStats(range?: string | null): Promise<UnifiedDashboardStats> {
 	await initDb();
 	const window = getTimeRangeConfig(range);
 	return {
@@ -566,6 +664,7 @@ export async function getDashboardStats(range?: string | null): Promise<Dashboar
 		modelSeries: getModelTimeSeries(window),
 		modelPerformanceSeries: getModelPerformanceSeries(window),
 		costSeries: getCostTimeSeries(window.cutoff),
+		...(await getSourceStats(window.cutoff)),
 	};
 }
 
@@ -629,6 +728,7 @@ export async function getRequestDetails(id: number): Promise<RequestDetails | nu
 	await initDb();
 	const msg = getMessageById(id);
 	if (!msg) return null;
+	if (msg.source !== "omp") return { ...msg, messages: [], output: null };
 
 	const entry = await getSessionEntry(msg.sessionFile, msg.entryId);
 	// Off-transcript model calls (judge, auto-thinking, title, …) journal only a
@@ -716,6 +816,8 @@ export async function getProviderWindowStats(
 	range?: string | null,
 	provider?: string | null,
 ): Promise<ProviderWindowStats> {
+	// Subscription snapshots are local and not attributed to gateway routes.
+	if (!includesSource("omp") || currentRouteFilter() !== null) return { windowInsights: [], usageSeries: [] };
 	await initDb();
 	const { cutoff } = getTimeRangeConfig(range);
 	const usage = await cachedUsageData(cutoff ?? 0);

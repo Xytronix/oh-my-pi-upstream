@@ -1,5 +1,7 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
 import * as os from "node:os";
+import * as path from "node:path";
 import type { ModuleClient, ModuleContext } from "../../src/daemon/module";
 import { lspModule } from "../../src/daemon/modules/lsp";
 import {
@@ -12,6 +14,9 @@ import {
 /** No units yet: every instance key is free unless reserved. */
 const CONTEXT = { unit: () => undefined } as unknown as ModuleContext;
 const CLIENT: ModuleClient = { connectionId: crypto.randomUUID(), pid: 0, build: "" };
+/** A private workspace: the shared temporary-directory root is refused as an LSP workspace. */
+const CWD = fs.mkdtempSync(path.join(os.tmpdir(), "omp-lsp-identity-split-"));
+afterAll(() => fs.rmSync(CWD, { recursive: true, force: true }));
 
 function acquire(server: LspServerParams): Promise<LspAcquireResult> {
 	return lspModule.call!(CONTEXT, LSP_ACQUIRE_METHOD, server, CLIENT, undefined) as Promise<LspAcquireResult>;
@@ -26,7 +31,7 @@ describe("lsp acquire identity split", () => {
 		const running: LspServerParams = {
 			command: "fake-language-server",
 			args: [],
-			cwd: os.tmpdir(),
+			cwd: CWD,
 			env: { API_TOKEN: "secret-a" },
 			initializationOptions: { shared: true, tsserver: { maxTsServerMemory: 4096 } },
 		};

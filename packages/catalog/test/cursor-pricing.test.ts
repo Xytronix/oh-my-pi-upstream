@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { buildModel } from "../src/build";
+import { calculateCost } from "../src/models";
+import type { Usage } from "../src/types";
 import { card, modelSpec } from "./helpers/tcatalog2";
 
 /** Builds a zero-cost discovery spec, mirroring GetUsableModels (no pricing upstream). */
@@ -20,28 +22,51 @@ describe("cursor API-equivalent pricing", () => {
 		expect(cost("claude-opus-5-5-fast")).toMatchObject(card(4, 20, 0.2, 5));
 		expect(cost("grok-4.7-medium")).toMatchObject({
 			...card(2, 6, 0.5),
-			longContext: { inputThreshold: 256_000, ...card(4, 12, 1) },
+			longContext: [{ inputThreshold: 256_000, ...card(4, 12, 1) }],
 		});
 		// Fast long context bills at 3x standard rates (1.5x the fast base card).
 		expect(cost("grok-4.7-xhigh-fast")).toMatchObject({
 			...card(4, 12, 1),
-			longContext: { inputThreshold: 256_000, ...card(6, 18, 1.5) },
+			longContext: [{ inputThreshold: 256_000, ...card(6, 18, 1.5) }],
 		});
 		// GPT-5.6: 2x input and cache, 1.5x output above 272K.
 		expect(cost("gpt-5.6-sol")).toMatchObject({
 			...card(4, 20, 0.4, 5),
-			longContext: { inputThreshold: 272_000, ...card(8, 30, 0.8, 10) },
+			longContext: [{ inputThreshold: 272_000, ...card(8, 30, 0.8, 10) }],
 		});
 		// Claude Haiku 5.5's 5x tier above 100K applies on both lanes.
 		for (const id of ["claude-haiku-5-5", "claude-haiku-5-5-1m"]) {
 			expect(cost(id), id).toMatchObject({
 				...card(0.1, 0.5, 0.01, 0.125),
-				longContext: { inputThreshold: 100_000, ...card(0.5, 2.5, 0.05, 0.625) },
+				longContext: [{ inputThreshold: 100_000, ...card(0.5, 2.5, 0.05, 0.625) }],
 			});
 		}
 		// DeepSeek V4.1 Flash 1017 bills one card for its bare id and every reasoning-effort wire id.
 		for (const id of lanes("deepseek-v41-flash-1017", ["", "-none", "-low", "-medium", "-high", "-max"])) {
 			expect(cost(id), id).toMatchObject(card(0.3, 1.2, 0.006));
+		}
+	});
+
+	it("bills Cursor Haiku's corrected rates at 5x only above 100K prompt tokens", () => {
+		const haiku = model("claude-haiku-5-5-1m");
+		for (const [input, multiplier] of [
+			[99_749, 1],
+			[99_750, 1],
+			[99_751, 5],
+		] as const) {
+			const billed: Usage = {
+				input,
+				output: 200,
+				cacheRead: 200,
+				cacheWrite: 50,
+				totalTokens: input + 450,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			};
+			calculateCost(haiku, billed);
+			expect(billed.cost.input).toBeCloseTo((0.1 * multiplier * input) / 1e6, 10);
+			expect(billed.cost.output).toBeCloseTo((0.5 * multiplier * 200) / 1e6, 10);
+			expect(billed.cost.cacheRead).toBeCloseTo((0.01 * multiplier * 200) / 1e6, 10);
+			expect(billed.cost.cacheWrite).toBeCloseTo((0.125 * multiplier * 50) / 1e6, 10);
 		}
 	});
 

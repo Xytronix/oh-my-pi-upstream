@@ -18,18 +18,30 @@ export type TranscriptPollDecision =
 	/** Terminal host error: stop polling and surface the message (prior rows stay). */
 	| { action: "stop"; message: string }
 	/** Rows read: advance the cursor and append the parsed entries. */
-	| { action: "advance"; newSize: number; carry: string; fresh: readonly SessionEntry[] };
+	| { action: "advance"; newSize: number; carry: string; fresh: readonly SessionEntry[]; reset?: boolean };
 
 /** Maps one {@link TranscriptResult} reply to a polling decision. */
-export function decideTranscriptPoll(reply: TranscriptResult | null, carry: string): TranscriptPollDecision {
+export function decideTranscriptPoll(
+	reply: TranscriptResult | null,
+	carry: string,
+	fromByte = 0,
+): TranscriptPollDecision {
 	if (reply === null) return { action: "retry" };
 	if (reply.kind === "error") return { action: "stop", message: reply.message };
-	const parsed = parseJsonl(reply.text, carry);
+	const reset = reply.reset === true || reply.newSize < fromByte;
+	const legacyReset = reset && !reply.reset;
+	const parsed = parseJsonl(legacyReset ? "" : reply.text, reset ? "" : carry);
 	const fresh: SessionEntry[] = [];
 	for (const item of parsed.items) {
 		if (typeof item !== "object" || item === null) continue;
 		if ("type" in item && item.type === "session") continue;
 		fresh.push(item as SessionEntry);
 	}
-	return { action: "advance", newSize: reply.newSize, carry: parsed.carry, fresh };
+	return {
+		action: "advance",
+		newSize: legacyReset ? 0 : reply.newSize,
+		carry: parsed.carry,
+		fresh,
+		...(reset ? { reset: true } : {}),
+	};
 }

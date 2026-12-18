@@ -11,6 +11,7 @@ import { prompt, readSseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { applySessionHeader } from "../providers/inference-headers";
+import { createMediaGatewayRequest } from "./gateway-request";
 import {
 	errorMessage,
 	ImageApiError,
@@ -88,7 +89,7 @@ async function headers(
 	return result;
 }
 
-function collectResponse(response: HostedResponse): ImageGenerationResult {
+function collectResponse(catalogModel: Model, response: HostedResponse): ImageGenerationResult {
 	const images: GeneratedImage[] = [];
 	const texts: string[] = [];
 	for (const output of response.output ?? []) {
@@ -112,12 +113,12 @@ function collectResponse(response: HostedResponse): ImageGenerationResult {
 	return {
 		images,
 		...(text ? { text } : {}),
-		usage: usageFromWire(response.usage),
+		usage: usageFromWire(catalogModel, response.usage),
 		...(model ? { model } : {}),
 	};
 }
 
-async function parseSse(response: Response, signal?: AbortSignal): Promise<ImageGenerationResult> {
+async function parseSse(catalogModel: Model, response: Response, signal?: AbortSignal): Promise<ImageGenerationResult> {
 	if (!response.body) {
 		throw new AIError.ProviderResponseError("OpenAI hosted image response has no body", { kind: "empty-body" });
 	}
@@ -137,7 +138,10 @@ async function parseSse(response: Response, signal?: AbortSignal): Promise<Image
 			completed = event.response;
 		}
 	}
-	return collectResponse(completed?.output?.length ? completed : { ...completed, output: fallbackOutput });
+	return collectResponse(
+		catalogModel,
+		completed?.output?.length ? completed : { ...completed, output: fallbackOutput },
+	);
 }
 
 /**
@@ -196,8 +200,9 @@ export async function generateHostedImage(
 		store: false,
 		...(stream ? { instructions: IMAGE_SYSTEM_INSTRUCTION, stream: true } : {}),
 	};
-	const fetchImpl = options.fetch ?? fetch;
-	return withAuth(
+	const gateway = createMediaGatewayRequest(carrier, options, "image");
+	const fetchImpl = gateway.fetch;
+	const result = await withAuth(
 		options.apiKey,
 		async key => {
 			const response = await fetchImpl(responsesUrl(carrier), {
@@ -215,7 +220,7 @@ export async function generateHostedImage(
 				);
 			}
 			if (stream || response.headers.get("content-type")?.includes("text/event-stream")) {
-				return parseSse(response, options.signal);
+				return parseSse(model, response, options.signal);
 			}
 			const value = (await response.json()) as HostedResponse;
 			if (value.error) throw new AIError.ProviderResponseError(value.error.message ?? "OpenAI image request failed");
@@ -224,8 +229,9 @@ export async function generateHostedImage(
 					kind: "envelope",
 				});
 			}
-			return collectResponse(value);
+			return collectResponse(model, value);
 		},
 		{ signal: options.signal },
 	);
+	return gateway.result(result);
 }

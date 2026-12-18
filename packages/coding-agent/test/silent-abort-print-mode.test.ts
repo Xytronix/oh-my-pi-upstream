@@ -41,6 +41,7 @@ function mockSession(messages: AssistantMessage[], settledAs?: AssistantMessage)
 		subscribe: () => () => {},
 		prompt: async () => {},
 		disableStopTimeTodoReminders: () => {},
+		getModelReport: () => ({ switches: [] }),
 		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		setTextOutputCommitted: () => {},
@@ -88,7 +89,8 @@ describe("Print-mode exit status", () => {
 	] as const)("a silent abort classified by %s writes nothing to stderr and returns 0", async (_label, fields) => {
 		const { session } = mockSession([message({ stopReason: "aborted", ...fields })]);
 		expect(await runPrintMode(session, { mode: "text" })).toBe(0);
-		expect(stderr.join("")).toBe("");
+		// Only the trailing `omp: ran` model report line every run writes.
+		expect(stderr.filter(chunk => !chunk.startsWith("omp: ran ")).join("")).toBe("");
 		expect(exitSpy).not.toHaveBeenCalled();
 	});
 

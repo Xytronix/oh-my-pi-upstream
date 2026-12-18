@@ -23,6 +23,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import {
 	createBranchSummaryMessage,
@@ -47,6 +48,7 @@ import {
 	type CompactionEntry,
 	type CustomMessageEntry,
 	EPHEMERAL_MODEL_CHANGE_ROLE,
+	type ModelChangeRetryFallback,
 	resolveSessionLeafId,
 	type SessionEntry,
 	type SessionMessageEntry,
@@ -183,6 +185,14 @@ export interface SessionContext {
 	serviceTier?: ServiceTierByFamily;
 	/** Model roles: { default: "provider/modelId", small: "provider/modelId", ... } */
 	models: Record<string, string>;
+	/** Initial legacy selector; its effort applies only when it resolves to the inferred same model. */
+	legacyModelSelector?: string;
+	/**
+	 * Fork: retry-fallback ownership recorded by the latest `model_change` when
+	 * that change switched to a fallback; undefined otherwise (including legacy
+	 * fallback entries that predate the metadata).
+	 */
+	retryFallback?: ModelChangeRetryFallback;
 	/** Names of TTSR rules that have been injected this session */
 	injectedTtsrRules: string[];
 	/** Active mode (e.g. "plan") or "none" if no special mode is active */
@@ -203,24 +213,37 @@ export interface SessionContext {
 	nextCacheMissExplained?: boolean;
 }
 
-/** Lists session model strings to try when restoring, in fallback order. */
+/**
+ * Restore the last selected model, or an owned retry fallback whose recovery
+ * state can be resumed. A different saved role is not an alternative when the
+ * selected identity is unavailable.
+ */
 export function getRestorableSessionModels(
 	models: Readonly<Record<string, string>>,
 	lastModelChangeRole: string | undefined,
+	activeModelRole: string | undefined,
+	retryFallback?: ModelChangeRetryFallback,
 ): string[] {
-	const defaultModel = models.default;
-	if (
-		!lastModelChangeRole ||
-		lastModelChangeRole === "default" ||
-		lastModelChangeRole === EPHEMERAL_MODEL_CHANGE_ROLE
-	) {
-		return defaultModel ? [defaultModel] : [];
+	let role = lastModelChangeRole;
+	if (lastModelChangeRole === EPHEMERAL_MODEL_CHANGE_ROLE) {
+		// A persisted fallback is restored only when it was serving THIS session's
+		// own model: its `originalSelector` must be the session's active-role
+		// selection (effort suffix aside — identity comparison strips a recognized
+		// effort suffix only, never a literal colon inside the model id).
+		// Role-scoped fallbacks (`task`, `advisor`, a subagent chain) also journal
+		// into the session file, and restoring one as the session model would
+		// silently hand the user's turns to a subagent's fallback — the resume
+		// must then fall back to the session's own active-role selection.
+		const activeSelection = models[activeModelRole ?? "default"] ?? models.default;
+		const fallbackServedActiveSelection =
+			retryFallback !== undefined &&
+			activeSelection !== undefined &&
+			splitThinkingSuffix(retryFallback.originalSelector, -1, MAX_THINKING_SUFFIX_OPTIONS).base ===
+				splitThinkingSuffix(activeSelection, -1, MAX_THINKING_SUFFIX_OPTIONS).base;
+		role = fallbackServedActiveSelection ? EPHEMERAL_MODEL_CHANGE_ROLE : activeModelRole;
 	}
-
-	const roleModel = models[lastModelChangeRole];
-	if (!roleModel) return defaultModel ? [defaultModel] : [];
-	if (!defaultModel || roleModel === defaultModel) return [roleModel];
-	return [roleModel, defaultModel];
+	const selected = models[role ?? "default"];
+	return selected ? [selected] : [];
 }
 
 export function getLatestCompactionEntry(entries: readonly SessionEntry[]): CompactionEntry | null {
@@ -506,18 +529,17 @@ export function buildBranchContext(
 	let configuredThinkingLevel: string | undefined;
 	let serviceTier: ServiceTierByFamily | undefined;
 	const models: Record<string, string> = {};
+	let retryFallback: ModelChangeRetryFallback | undefined;
+	let initialModel: string | undefined;
+	let initialModelRole = "default";
 	let compaction: CompactionEntry | null = null;
 	const injectedTtsrRulesSet = new Set<string>();
 	let mode = "none";
 	let modeData: Record<string, unknown> | undefined;
-	// Track whether an explicit `model_change` with role="default" has been
-	// seen on this path. Once a user (or the agent itself) records an
-	// explicit default, later assistant-message inference must NOT overwrite
-	// it: temporary fallbacks (retry fallback, context promotion) and
-	// server-side model downgrades both produce assistant messages tagged
-	// with the wrong model id, which previously clobbered the user's pick on
-	// resume (issue #849).
-	let hasExplicitDefaultModel = false;
+	// Assistant response identities are a legacy seed only. Any explicit model
+	// selection, including a named role, takes precedence over provider-reported
+	// aliases, temporary routing, and compaction responses.
+	let hasExplicitModel = false;
 	// A retry-fallback hop is ephemeral: resume and revival restore the
 	// pre-fallback model, so the thinking level the hop applied (a chain entry's
 	// `:level` suffix) must not outlive it either. Snapshot the level in effect
@@ -534,6 +556,9 @@ export function buildBranchContext(
 			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
 			hasThinkingEntry = true;
 			thinkingFromFallbackHop = previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
+		} else if (entry.type === "session_init") {
+			initialModel = entry.resolvedModel;
+			initialModelRole = entry.modelRole ?? "default";
 		} else if (entry.type === "model_change") {
 			if (entry.resolvedModelIsFallback !== true) {
 				preFallbackThinking = undefined;
@@ -544,20 +569,16 @@ export function buildBranchContext(
 			if (entry.model) {
 				const role = entry.role ?? "default";
 				models[role] = entry.model;
-				if (role === "default") {
-					hasExplicitDefaultModel = true;
-				}
+				retryFallback = role === EPHEMERAL_MODEL_CHANGE_ROLE ? entry.retryFallback : undefined;
+				if (role !== EPHEMERAL_MODEL_CHANGE_ROLE && !entry.resolvedModelIsFallback) hasExplicitModel = true;
 			}
 		} else if (entry.type === "service_tier_change") {
 			serviceTier = coerceServiceTierByFamily(entry.serviceTier);
 		} else if (entry.type === "message" && entry.message.role === "assistant") {
-			// Legacy fallback: infer default model from assistant messages only
-			// when no explicit `model_change` (role=default) entry has been
-			// recorded yet. Newer sessions always record an explicit default
-			// model_change at the start of the conversation, so this branch is
-			// only used to keep pre-model_change sessions working.
+			// Older sessions without an explicit selection infer their model from
+			// assistant history; modern sessions retain the selected identity.
 			// Claude Code's synthetic API errors retain their placeholder model in history, not as a selection.
-			if (!hasExplicitDefaultModel && entry.message.model !== "<synthetic>") {
+			if (!hasExplicitModel && entry.message.model !== "<synthetic>") {
 				models.default = `${entry.message.provider}/${entry.message.model}`;
 			}
 		} else if (entry.type === "compaction") {
@@ -577,6 +598,14 @@ export function buildBranchContext(
 	if (preFallbackThinking && thinkingFromFallbackHop) {
 		thinkingLevel = preFallbackThinking.thinkingLevel;
 		configuredThinkingLevel = preFallbackThinking.configured;
+	}
+	// Legacy roles survive even when the initial contract omitted a model.
+	// Preserve its selector separately so resolution can retain the effort only
+	// when the inferred and initial concrete identities agree.
+	const legacyModelSelector = !hasExplicitModel && models.default !== undefined ? initialModel : undefined;
+	if (!hasExplicitModel) {
+		const model = models.default ?? initialModel;
+		if (model) models[initialModelRole] = model;
 	}
 
 	if (options?.model && !options.transcript) {
@@ -673,6 +702,7 @@ export function buildBranchContext(
 				!options?.transcript &&
 				(entry.customType === PREWALK_PLAN_MESSAGE_TYPE ||
 					entry.customType === VIBE_MODE_CONTEXT_MESSAGE_TYPE ||
+					entry.customType === "goal-mode-context" ||
 					entry.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE)
 			) {
 				return;
@@ -1099,6 +1129,8 @@ export function buildBranchContext(
 		configuredThinkingLevel,
 		serviceTier,
 		models,
+		...(legacyModelSelector ? { legacyModelSelector } : {}),
+		...(retryFallback ? { retryFallback } : {}),
 		injectedTtsrRules,
 		mode,
 		modeData,

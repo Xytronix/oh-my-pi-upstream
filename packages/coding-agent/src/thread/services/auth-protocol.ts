@@ -274,6 +274,14 @@ export type AuthStorageProtocol = {
 	"usage.replaceConfiguredProviders": RpcMethod<[providers: [Provider, UsageProvider][]], void>;
 
 	"health.model": RpcMethod<[provider: Provider, options: ModelUsageHealthOptions], ModelUsageHealth>;
+	"health.depleted": RpcMethod<
+		[provider: Provider, options?: Pick<ModelUsageHealthOptions, "modelId" | "baseUrl">],
+		boolean
+	>;
+	"health.depletedUntil": RpcMethod<
+		[provider: Provider, options?: Pick<ModelUsageHealthOptions, "modelId" | "baseUrl">],
+		number | undefined
+	>;
 	"health.check": RpcMethod<[options?: WireCheckCredentialsOptions], CredentialHealthResult[]>;
 
 	"limits.credentialBlocks": RpcMethod<
@@ -438,6 +446,8 @@ export type ModelRegistryProtocol = {
 	refreshInBackground: RpcMethod<[strategy: ModelRefreshStrategy], void>;
 	/** Sync. */
 	isBackgroundRefreshPending: RpcMethod<[], boolean>;
+	/** Sync. */
+	isDiscoveryPending: RpcMethod<[], boolean>;
 	awaitBackgroundRefresh: RpcMethod<[], void>;
 	refreshIfStale: RpcMethod<[], boolean>;
 	awaitInitialBackgroundRefresh: RpcMethod<[signal?: AbortSignal], void>;

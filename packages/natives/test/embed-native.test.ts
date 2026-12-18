@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -13,6 +13,20 @@ import { embeddedAddonFiles } from "../scripts/embed-native";
 import { useTempDirs } from "./helpers/tnatives1";
 
 const tempDir = useTempDirs();
+
+// These tests exercise embedding/extraction mechanics with fake addons that carry a
+// version stamp but no fork capability manifest. Since embedding now refuses
+// manifest-less (upstream-shaped) addons by default, opt the whole file into the
+// upstream-tolerant path; the fork-capability policy itself is pinned in
+// native-capabilities.test.ts.
+const previousAllowUpstream = Bun.env.PI_NATIVES_ALLOW_UPSTREAM;
+beforeAll(() => {
+	Bun.env.PI_NATIVES_ALLOW_UPSTREAM = "1";
+});
+afterAll(() => {
+	if (previousAllowUpstream === undefined) delete Bun.env.PI_NATIVES_ALLOW_UPSTREAM;
+	else Bun.env.PI_NATIVES_ALLOW_UPSTREAM = previousAllowUpstream;
+});
 
 /** A native dir holding `addons` (filename → contents). */
 async function nativeDirWith(addons: Record<string, string>): Promise<string> {

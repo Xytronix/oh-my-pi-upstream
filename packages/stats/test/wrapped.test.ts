@@ -69,6 +69,28 @@ describe("computeWrappedReport", () => {
 		expect(report?.projects.promptsByMonth[2]).toBe(1);
 	});
 
+	it("reads a cwd folder as its session directory: temp and home-tmp paths are scratch, home is no project", async () => {
+		await initDb();
+		const home = os.homedir();
+		const app = path.join(home, "work", "app");
+		const inFolder = (day: number, folder: string, dir: string) =>
+			prompt(at(6, day), { sessionFile: `${SESSIONS}/${dir}/s.jsonl`, folder });
+		insertUserMessageStats([
+			inFolder(1, app, "-work-app"),
+			inFolder(2, app, "-work-app"),
+			// The home directory itself: its prompts count, but it is not a project.
+			inFolder(3, home, "-"),
+			inFolder(4, home, "-"),
+			// Scratch: under the temp root, and `~/tmp`.
+			inFolder(5, path.join(os.tmpdir(), "scratch"), "-tmp-scratch"),
+			inFolder(6, path.join(home, "tmp", "probe"), "-tmp-probe"),
+		]);
+
+		const report = await computeWrappedReport(YEAR);
+		expect(report?.voice.prompts).toBe(4);
+		expect(report?.projects.top.map(project => [project.name, project.prompts])).toEqual([["app", 2]]);
+	});
+
 	it("unions overlapping main conversations and prompts into one timeline", async () => {
 		await initDb();
 		const main = (id: string, timestamp: number, folder: string) =>

@@ -2,7 +2,8 @@ import { type OutputMeta } from "../output-meta-format";
 import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { StructuredSubagentOutput } from "../../task/task-details";
 import { type JobWidgetView } from "./job-widget";
-import type { IrcDeliveryReceipt } from "../../irc/irc-types";
+import { formatDuration } from "@oh-my-pi/pi-utils";
+import type { AgentPeerMetadata, IrcDeliveryReceipt } from "../../irc/irc-types";
 
 /** A replaceable progress snapshot, not an elapsed wait that delivered previously unseen output. */
 export function isWaitingPollDetails(details: unknown): boolean {
@@ -32,6 +33,8 @@ export interface JobSnapshot {
 	type: "bash" | "task" | "eval" | "extension";
 	status: "running" | "completed" | "failed" | "cancelled";
 	label: string;
+	/** Peer presentation captured with this result, independent of the job/agent address. */
+	peer?: AgentPeerMetadata;
 	/** The shell step executing when sampled, or the final step of a settled command. */
 	step?: string;
 	/** What the job is for, in the model's words (a process job's `label` is its command line). */
@@ -115,6 +118,13 @@ export interface CancelOutcome {
 export interface AgentActivitySnapshot {
 	id: string;
 	parentId?: string;
+	name?: string;
+	sessionTitle?: string;
+	route?: AgentPeerMetadata["route"];
+	/** Observed execution status, distinct from registry retention/result draining. */
+	status?: "running" | "done" | "error" | "canceled" | "timed_out";
+	/** Current run duration from execution/lifecycle observations, never registration age. */
+	durationMs?: number;
 	/** Latest activity gist recorded by the registry (display-only). */
 	activity?: string;
 	/** Time since the agent was registered. */
@@ -133,6 +143,25 @@ export interface AgentActivitySnapshot {
 	acceptedAt?: number;
 }
 
+/** Whether this snapshot describes an executing turn rather than a retained result. */
+export function isAgentActivityRunning(agent: AgentActivitySnapshot): boolean {
+	return agent.live && (agent.status === undefined || agent.status === "running");
+}
+
+export function agentActivityLabel(agent: AgentActivitySnapshot): string {
+	return agent.status && agent.status !== "running"
+		? `${agent.status} · draining`
+		: agent.live
+			? "agent"
+			: "agent · no turn";
+}
+
+export function agentActivityDuration(agent: AgentActivitySnapshot): string {
+	return agent.durationMs === undefined
+		? `registered ${formatDuration(agent.ageMs)} ago`
+		: `${isAgentActivityRunning(agent) ? "elapsed" : "ran"} ${formatDuration(agent.durationMs)}`;
+}
+
 /** Details shared by messaging receipts and job/wait results. */
 export interface CoordinationDetails {
 	meta?: OutputMeta;
@@ -141,6 +170,8 @@ export interface CoordinationDetails {
 	to?: string;
 	/** Session title of a recipient in another omp instance, shown in place of its pid `to`. */
 	toLabel?: string;
+	fromPeer?: AgentPeerMetadata;
+	toPeer?: AgentPeerMetadata;
 	receipts?: IrcDeliveryReceipt[];
 	jobs?: JobSnapshot[];
 	cancelled?: { id: string; status: CancelStatus }[];
@@ -148,6 +179,14 @@ export interface CoordinationDetails {
 	agents?: AgentActivitySnapshot[];
 	/** `wait` was cut short by steering, a peer message, or a completion notice that injects next. */
 	interrupted?: boolean;
+	/**
+	 * How a `wait` that reports no job ended: `elapsed` (its window ran out with
+	 * nothing new), `nothing` (nothing it may wait on), or `settled` (a service or
+	 * Supervisor child finished, or no agent asked can still reply).
+	 */
+	outcome?: "elapsed" | "nothing" | "settled";
+	/** Window an `elapsed` wait blocked for, in ms. */
+	windowMs?: number;
 	/**
 	 * `wait` ran out its idle window with nothing to report (a reply, parent or service wait that
 	 * timed out). Display only: its card shows no body and strikes its icon through.

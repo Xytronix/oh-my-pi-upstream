@@ -8,23 +8,138 @@
  * Every batch that changes stored rows bumps {@link LiveStatus.version}
  * (throttled), so open pages refetch and fill in while parsing is still
  * running; syncs that change nothing leave the version alone.
+ *
+ * Syncs and rollup refreshes run in the ingest worker (see `ingest-worker.ts`),
+ * so the server's thread only reads and answers requests while they run.
  */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getSessionsDir, hasFsCode, isEacces, logger } from "@oh-my-pi/pi-utils";
-import { syncAllSessions } from "./aggregator";
-import { getDataVersion, initDb } from "./db";
+import { getSessionsDir, getStatsDbPath, hasFsCode, isEacces, logger } from "@oh-my-pi/pi-utils";
+import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
+import type { SyncProgress, SyncResult } from "./aggregator";
+import type { IngestWorkerRequest, IngestWorkerResponse } from "./ingest-worker";
 import { isExcludedTranscriptPath } from "./parser";
-import { getRollupStatus, refreshRollups } from "./rollup";
+import { getRollupStatus } from "./rollup";
 import type { LiveStatus, LiveSyncStatus } from "./shared-types";
+
+function createIngestWorker(): Worker {
+	const hostEntry = workerHostEntry();
+	if (hostEntry) return new Worker(hostEntry, { type: "module", argv: ["__omp_worker_stats_ingest"] });
+	return new Worker(new URL("./ingest-worker.ts", import.meta.url).href, { type: "module" });
+}
+
+interface IngestCall {
+	resolve(response: IngestWorkerResponse): void;
+	reject(error: Error): void;
+	onProgress(response: IngestWorkerResponse): void;
+}
+
+/** The ingest worker, spawned on first use and kept for the life of the dashboard. */
+class IngestWorker {
+	#worker: Worker | null = null;
+	#nextId = 0;
+	#calls = new Map<number, IngestCall>();
+
+	sync(options: {
+		files?: string[];
+		journaledGatewayClients?: string;
+		deferPasses: boolean;
+		onProgress(event: SyncProgress): void;
+	}): Promise<{ result: SyncResult; externalWrites: boolean }> {
+		return this.#call(
+			id => ({
+				kind: "sync",
+				id,
+				dbPath: getStatsDbPath(),
+				hostEntry: workerHostEntry(),
+				files: options.files,
+				journaledGatewayClients: options.journaledGatewayClients,
+				deferPasses: options.deferPasses,
+			}),
+			response => {
+				if (response.ok && response.kind === "progress") options.onProgress(response.event);
+			},
+		).then(response => {
+			if (!response.ok || response.kind !== "synced") throw new Error("stats ingest worker: unexpected reply");
+			return { result: response.result, externalWrites: response.externalWrites };
+		});
+	}
+
+	async refresh(onProgress: (remaining: number) => void): Promise<void> {
+		await this.#call(
+			id => ({ kind: "refresh", id, dbPath: getStatsDbPath() }),
+			response => {
+				if (response.ok && response.kind === "refresh-progress") onProgress(response.remaining);
+			},
+		);
+	}
+
+	stop(): void {
+		this.#worker?.terminate();
+		this.#worker = null;
+		this.#fail(new Error("Stats ingest stopped"));
+	}
+
+	#call(
+		request: (id: number) => IngestWorkerRequest,
+		onProgress: (response: IngestWorkerResponse) => void,
+	): Promise<IngestWorkerResponse> {
+		const id = this.#nextId++;
+		const { promise, resolve, reject } = Promise.withResolvers<IngestWorkerResponse>();
+		this.#calls.set(id, { resolve, reject, onProgress });
+		this.#spawned().postMessage(request(id));
+		return promise;
+	}
+
+	#spawned(): Worker {
+		if (this.#worker) return this.#worker;
+		const worker = createIngestWorker();
+		// The server keeps the process alive; a parked ingest thread must not.
+		worker.unref();
+		worker.onmessage = (event: MessageEvent<IngestWorkerResponse>) => {
+			const response = event.data;
+			const id = "id" in response ? response.id : undefined;
+			const call = id === undefined ? undefined : this.#calls.get(id);
+			if (id === undefined || !call) return;
+			if (!response.ok) {
+				this.#calls.delete(id);
+				call.reject(new Error(response.error));
+			} else if (response.kind === "progress" || response.kind === "refresh-progress") {
+				call.onProgress(response);
+			} else {
+				this.#calls.delete(id);
+				call.resolve(response);
+			}
+		};
+		worker.onerror = (event: ErrorEvent) => {
+			// A crashed worker is replaced on the next call; its calls fail now.
+			worker.terminate();
+			if (this.#worker === worker) this.#worker = null;
+			this.#fail(
+				event.error instanceof Error ? event.error : new Error(event.message || "stats ingest worker error"),
+			);
+		};
+		this.#worker = worker;
+		return worker;
+	}
+
+	#fail(error: Error): void {
+		const calls = [...this.#calls.values()];
+		this.#calls.clear();
+		for (const call of calls) call.reject(error);
+	}
+}
 
 /** Wait this long after the last transcript write before syncing it. */
 const WATCH_DEBOUNCE_MS = 800;
 /** Sync pending writes at most this long after the first, even while agents keep writing (the debounce never settles). */
 const WATCH_MAX_WAIT_MS = 5000;
-/** Spacing from the end of one full resync to the start of the next, catching anything the watcher missed. */
-const FULL_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+/**
+ * Spacing from the end of one full resync to the start of the next. A full sync ingests external sources and rescans
+ * every stored row (minutes on a multi-GB database), so it runs rarely; the watcher syncs transcripts in between.
+ */
+const FULL_SYNC_INTERVAL_MS = 30 * 60 * 1000;
 /** Minimum spacing of `version` bumps; each bump makes open pages refetch. */
 const VERSION_THROTTLE_MS = 1000;
 /**
@@ -48,8 +163,7 @@ export class StatsLive {
 	#listeners = new Set<Listener>();
 	/** Last frame sent to listeners; identical statuses are not re-sent. */
 	#lastFrame: string | null = null;
-	/** `PRAGMA data_version` at the last sync; null before the first. */
-	#dataVersion: number | null = null;
+	readonly #ingest = new IngestWorker();
 
 	#started = false;
 	#watcher: fs.FSWatcher | null = null;
@@ -66,6 +180,14 @@ export class StatsLive {
 	#syncing = false;
 	#refreshing = false;
 	#refreshAgain = false;
+	#journaledGatewayClients: string | undefined;
+
+	/** Retain caller-resolved policy for initial, watcher, retry, and periodic syncs. */
+	configure(options: { journaledGatewayClients?: string }): void {
+		if (options.journaledGatewayClients !== undefined) {
+			this.#journaledGatewayClients = options.journaledGatewayClients;
+		}
+	}
 
 	status(): LiveStatus {
 		return { version: this.#version, sync: { ...this.#sync }, indexingHours: this.#indexingHours };
@@ -103,6 +225,8 @@ export class StatsLive {
 		this.#fullSyncTimer = this.#debounceTimer = this.#maxWaitTimer = null;
 		this.#versionTimer = this.#progressTimer = this.#retryTimer = null;
 		this.#queued = null;
+		this.#journaledGatewayClients = undefined;
+		this.#ingest.stop();
 	}
 
 	/**
@@ -144,9 +268,11 @@ export class StatsLive {
 		}
 		let committed = 0;
 		try {
-			await initDb();
-			const result = await syncAllSessions({
+			const { result, externalWrites } = await this.#ingest.sync({
 				files,
+				journaledGatewayClients: this.#journaledGatewayClients,
+				// Watcher syncs ingest transcripts only; full syncs run external sources and the whole-table passes.
+				deferPasses: !visible,
 				onProgress: event => {
 					if (visible) {
 						this.#sync = {
@@ -164,6 +290,9 @@ export class StatsLive {
 					}
 				},
 			});
+			if (result.externalChanges) this.#changed();
+			// Another process may have ingested too; its commits move SQLite's data_version.
+			if (externalWrites) this.#changed();
 			this.#sync = {
 				...this.#sync,
 				phase: "idle",
@@ -185,8 +314,6 @@ export class StatsLive {
 			}
 		}
 		try {
-			// Another process may have ingested too; its commits move SQLite's data_version.
-			if (this.#externalWrites()) this.#changed();
 			// A full sync held its last bump back: show its data now rather than at the end of the throttle.
 			if (visible && this.#versionTimer) this.#advanceVersion();
 			this.#emit();
@@ -204,15 +331,6 @@ export class StatsLive {
 			this.requestSync();
 		}, FULL_SYNC_INTERVAL_MS);
 		this.#fullSyncTimer.unref?.();
-	}
-
-	/** Whether another connection committed since the last check (always true on the first). */
-	#externalWrites(): boolean {
-		const current = getDataVersion();
-		if (current === null) return false;
-		const changed = current !== this.#dataVersion;
-		this.#dataVersion = current;
-		return changed;
 	}
 
 	/** Stored data changed: refresh rollups and (throttled) bump the version. */
@@ -248,13 +366,11 @@ export class StatsLive {
 		try {
 			do {
 				this.#refreshAgain = false;
-				await refreshRollups({
-					onProgress: remaining => {
-						this.#indexingHours = remaining;
-						// Each rolled batch fills in more history for open pages; the rows
-						// themselves are already being rolled, so only the version moves.
-						if (remaining > 0) this.#bumpVersion();
-					},
+				await this.#ingest.refresh(remaining => {
+					this.#indexingHours = remaining;
+					// Each rolled batch fills in more history for open pages; the rows
+					// themselves are already being rolled, so only the version moves.
+					if (remaining > 0) this.#bumpVersion();
 				});
 			} while (this.#refreshAgain);
 		} catch (error) {

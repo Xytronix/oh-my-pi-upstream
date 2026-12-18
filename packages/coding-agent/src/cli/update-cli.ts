@@ -1044,7 +1044,7 @@ async function validateExistingUpdateTarget(targetPath: string): Promise<void> {
 		? "is a shebang script, not an OMP binary"
 		: "does not report an OMP version when run directly";
 	throw new Error(
-		`Refusing to replace ${targetPath}: the resolved foreign symlink target ${reason}. Point PATH directly at the OMP binary you want to update, or reinstall with: ${installerHint()}`,
+		`Refusing to replace ${targetPath}: the resolved foreign symlink target ${reason}. Point PATH directly at the OMP binary you want to update, or reinstall from ${BINARY_RELEASES}`,
 	);
 }
 
@@ -1098,7 +1098,7 @@ async function finishVerifiedUpdate(result: InstalledVersionVerification, expect
 		return;
 	}
 	console.log(chalk.yellow(`\nWarning: ${formatVerificationFailure(result, expectedVersion)}`));
-	console.log(chalk.yellow(`You may need to reinstall: ${installerHint()}`));
+	console.log(chalk.yellow(`You may need to reinstall from ${BINARY_RELEASES}`));
 }
 
 async function unlinkIfExists(filePath: string): Promise<void> {
@@ -1660,9 +1660,7 @@ export async function migrateRenamedInstall(release: ReleaseInfo, steps: RenameM
 		}
 	}
 	if (!verification.ok) {
-		throw new Error(
-			`${formatVerificationFailure(verification, release.version)}; reinstall with: ${installerHint()}`,
-		);
+		throw new Error(`${formatVerificationFailure(verification, release.version)}; reinstall from ${BINARY_RELEASES}`);
 	}
 	await finishVerifiedUpdate(verification, release.version);
 }
@@ -1839,7 +1837,7 @@ export async function updateViaManager(
 	}
 	console.log(
 		chalk.yellow(
-			`This install is no longer managed by ${steps.manager}. Removing the old global package may delete this launcher; if it does, reinstall with: ${installerHint()}`,
+			`This install is no longer managed by ${steps.manager}. Removing the old global package may delete this launcher; if it does, reinstall from ${BINARY_RELEASES}`,
 		),
 	);
 }
@@ -2179,18 +2177,7 @@ export async function updateViaShimTakeover(
 	console.log(chalk.dim(`Restart ${APP_NAME} to use the new version`));
 }
 
-/**
- * Platform-appropriate installer one-liner for recovery instructions.
- *
- * Forces the installer's binary mode (`--binary` / `-Binary`): the default
- * mode prefers a bun-based install whenever bun is present, which would send
- * a user recovering from a binary-only release straight back through bun.
- */
-function installerHint(): string {
-	return process.platform === "win32"
-		? "& ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Binary"
-		: "curl -fsSL https://omp.sh/install | sh -s -- --binary";
-}
+const BINARY_RELEASES = "https://github.com/Xytronix/oh-my-pi-upstream/releases/latest";
 
 /** Persisted channel, or undefined when settings are unavailable (SDK/test embedding without `Settings.init()`). */
 function readPersistedChannel(): UpdateChannel | undefined {
@@ -2350,13 +2337,13 @@ async function updateToStandaloneBinary(
 	const build = await fetchBuild({ channel }, { fromVersion });
 	if (compareVersions(build.version, release.version) < 0 && compareVersions(build.version, VERSION) <= 0) {
 		throw new Error(
-			`${release.version} ships as a standalone binary, but the newest ${channel} build of it published for this platform is ${build.version}; retry in a few minutes once it finishes uploading, or reinstall with: ${installerHint()}`,
+			`${release.version} ships as a standalone binary, but the newest ${channel} build of it published for this platform is ${build.version}; retry in a few minutes once it finishes uploading, or reinstall from ${BINARY_RELEASES}`,
 		);
 	}
 	if (build.version !== release.version) {
 		console.log(chalk.dim(`Installing the newest published ${channel} build, ${build.version}.`));
 	}
-	const unmanaged = `This install is no longer managed by ${manager}. Removing the old global package may delete this launcher; if it does, reinstall with: ${installerHint()}`;
+	const unmanaged = `This install is no longer managed by ${manager}. Removing the old global package may delete this launcher; if it does, reinstall from ${BINARY_RELEASES}`;
 	if (target.method === "binary") {
 		if (target.replacesSymlink) {
 			console.log(chalk.dim("Replacing the package-manager launcher with the standalone binary."));

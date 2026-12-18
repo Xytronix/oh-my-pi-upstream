@@ -325,7 +325,10 @@ function buildAssistantMessage(
  */
 export function adoptReplayedGeminiSignatures(context: Context, model: Model): void {
 	const nativeGemini =
-		model.api === "google-generative-ai" || model.api === "google-vertex" || model.api === "google-interactions";
+		model.api === "google-generative-ai" ||
+		model.api === "google-vertex" ||
+		model.api === "google-gemini-cli" ||
+		model.api === "google-interactions";
 	for (const message of context.messages) {
 		if (message.role !== "assistant") continue;
 		if (!message.content.some(block => block.type === "toolCall" && block.thoughtSignature)) continue;
@@ -497,7 +500,10 @@ function buildUsage(message: AssistantMessage): Record<string, unknown> {
 		prompt_tokens: promptTokens,
 		completion_tokens: message.usage.output,
 		total_tokens: promptTokens + message.usage.output,
-		prompt_tokens_details: { cached_tokens: message.usage.cacheRead },
+		prompt_tokens_details:
+			message.usage.cacheWrite > 0
+				? { cached_tokens: message.usage.cacheRead, cache_write_tokens: message.usage.cacheWrite }
+				: { cached_tokens: message.usage.cacheRead },
 	};
 	if (message.usage.reasoningTokens !== undefined) {
 		usage.completion_tokens_details = { reasoning_tokens: message.usage.reasoningTokens };

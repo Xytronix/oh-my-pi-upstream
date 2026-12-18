@@ -60,7 +60,7 @@ const thinkingOnlyStop = () => thinkingStop("I should inspect the next file.");
 const emptyProviderResponse = (): MockResponse => ({
 	content: [{ type: "thinking", thinking: "I finished reasoning but omitted the final answer." }],
 	stopReason: "error",
-	errorMessage: "Gemini API returned a thought-only response without final output",
+	errorMessage: "Cloud Code Assist API returned a thought-only response without final output",
 });
 const times = (count: number, make: () => MockResponse): MockResponse[] => Array.from({ length: count }, make);
 
@@ -158,7 +158,7 @@ describe("AgentSession empty stop guard", () => {
 		["an empty assistant stop", () => emptyStop()],
 		["a tool-use stop that has no tool call or text", orphanedToolUseStop],
 		["a stop that only contains thinking", thinkingOnlyStop],
-		["a provider empty (thought-only error) response", emptyProviderResponse],
+		["a Cloud Code Assist empty (thought-only error) response", emptyProviderResponse],
 	])("retries %s after a tool result and removes it durably", async (_, blankStop) => {
 		const h = await createHarness([recordCall, blankStop(), reply("finished after retry")]);
 

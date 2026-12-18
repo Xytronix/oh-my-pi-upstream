@@ -1,16 +1,20 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
 	$which,
+	isEnoent,
 	isRecord,
 	logger,
+	normalizePathForComparison,
 	pathIsWithin,
 	pathIsWithinLexical,
 	WhichCachePolicy,
 	type WhichOptions,
 } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
-import type { ClaudePluginRoot } from "../discovery/helpers";
+import { getConfigDirPaths } from "../config";
+import { type ClaudePluginRoot, getProjectDiscoveryCeilings } from "../discovery/helpers";
 import {
 	type ConfigFileAdapter,
 	type ConfigFileSource,
@@ -242,11 +246,159 @@ export function hasRootMarkers(cwd: string, markers: string[]): boolean {
 	return false;
 }
 
+/** A shared directory must not become a language server's indexing scope. */
+export class UnsafeLspRootError extends Error {
+	constructor(root: string) {
+		super(
+			`Refusing LSP workspace root ${JSON.stringify(root)}. Open a project directory or pass a file inside one; filesystem roots, shared temporary-directory roots and home directories without .git are not safe LSP workspaces.`,
+		);
+		this.name = "UnsafeLspRootError";
+	}
+}
+
+function broadLspRoots(): ReadonlySet<string> {
+	// Dotfiles repositories may legitimately use the home directory as their root.
+	return getProjectDiscoveryCeilings({ includeHome: !fs.existsSync(path.join(os.homedir(), ".git")) });
+}
+
+function isBroadLspRoot(root: string, broadRoots: ReadonlySet<string>): boolean {
+	const resolved = path.resolve(root);
+	const normalized = normalizePathForComparison(resolved);
+	return (
+		resolved === path.parse(resolved).root || normalized === path.parse(normalized).root || broadRoots.has(normalized)
+	);
+}
+
+/** Check realpaths for safety without changing the workspace's lexical spelling. */
+export function assertSafeLspRoot(cwd: string): string {
+	const root = path.resolve(cwd);
+	if (isBroadLspRoot(root, broadLspRoots()) || !fs.statSync(root).isDirectory()) {
+		throw new UnsafeLspRootError(cwd);
+	}
+	return root;
+}
+
+/** Workspace additions have the same indexing boundary as initialization. */
+export function assertSafeLspWorkspaceFolders(folders: unknown): void {
+	if (!Array.isArray(folders)) throw new Error("Invalid LSP workspace folders: expected an array");
+	for (const folder of folders) {
+		if (!isRecord(folder) || typeof folder.uri !== "string") {
+			throw new Error("Invalid LSP workspace folder: expected a file URI");
+		}
+		assertSafeLspRoot(Bun.fileURLToPath(folder.uri));
+	}
+}
+
+/** Validate raw requests and notifications before they reach a language server. */
+export function assertSafeLspWorkspaceMessage(method: string, params: unknown): void {
+	if (method === "initialize" && isRecord(params)) {
+		if (typeof params.rootPath === "string") {
+			if (!path.isAbsolute(params.rootPath)) throw new UnsafeLspRootError(params.rootPath);
+			assertSafeLspRoot(params.rootPath);
+		}
+		if (typeof params.rootUri === "string") assertSafeLspRoot(Bun.fileURLToPath(params.rootUri));
+		if (params.workspaceFolders != null) assertSafeLspWorkspaceFolders(params.workspaceFolders);
+	} else if (method === "workspace/didChangeWorkspaceFolders") {
+		if (!isRecord(params) || !isRecord(params.event)) {
+			throw new Error("Invalid LSP workspace folder change: expected event.added");
+		}
+		assertSafeLspWorkspaceFolders(params.event.added);
+	}
+}
+
+/** Only inspect ancestors, stopping at the first repository/worktree or broad root. */
+function lspProjectAncestors(cwd: string): string[] {
+	const ancestors: string[] = [];
+	const broadRoots = broadLspRoots();
+	// Keep workspace roots lexical, matching document URIs; only safety checks resolve symlinks.
+	let dir = path.resolve(cwd);
+	for (let depth = 0; depth < 128 && !isBroadLspRoot(dir, broadRoots); depth++) {
+		ancestors.push(dir);
+		// A gitfile denotes a linked worktree/submodule, not a directory to traverse.
+		if (hasRootMarkers(dir, [".git"])) break;
+		dir = path.dirname(dir);
+	}
+	return ancestors;
+}
+
+const LSP_CONFIG_FILENAMES = ["lsp.json", ".lsp.json", "lsp.yaml", ".lsp.yaml", "lsp.yml", ".lsp.yml"];
+const PROJECT_ROOT_MARKERS = [
+	...new Set(Object.values(DEFAULTS).flatMap(config => config.rootMarkers)),
+	...LSP_CONFIG_FILENAMES,
+];
+
+/**
+ * Resolve a target's nearest language project (including nested packages), then its
+ * repo/worktree. Otherwise use the safe session directory for files inside it,
+ * or a standalone file's own narrow directory.
+ * No descendant/sibling search, and no marker can bless a broad directory.
+ */
+export function resolveLspRoot(cwd: string, targetPath?: string): string {
+	const sessionRoot = path.resolve(cwd);
+	let start = sessionRoot;
+	if (targetPath !== undefined) {
+		const target = path.resolve(cwd, targetPath);
+		try {
+			start = fs.statSync(target).isDirectory() ? target : path.dirname(target);
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+			// Writes can create a file and its parents; retain the lexical path to
+			// the first existing ancestor. Safety comparisons still resolve aliases.
+			start = path.dirname(target);
+			while (true) {
+				try {
+					fs.statSync(start);
+					break;
+				} catch (parentError) {
+					if (!isEnoent(parentError) || path.dirname(start) === start) throw parentError;
+					start = path.dirname(start);
+				}
+			}
+		}
+	} else {
+		assertSafeLspRoot(sessionRoot);
+	}
+	const targetMarkers =
+		targetPath === undefined
+			? []
+			: getServersForFile(loadConfigCandidates(start), targetPath).flatMap(([, config]) =>
+					config.disabled ? [] : config.rootMarkers.filter(marker => marker !== "."),
+				);
+	const markers =
+		targetMarkers.length === 0 ? PROJECT_ROOT_MARKERS : [".git", ...LSP_CONFIG_FILENAMES, ...new Set(targetMarkers)];
+	for (const dir of lspProjectAncestors(start)) {
+		if (hasRootMarkers(dir, markers)) return assertSafeLspRoot(dir);
+		const configDirs = getConfigDirPaths("", { user: false, project: true, cwd: dir });
+		if (configDirs.some(configDir => hasRootMarkers(configDir, LSP_CONFIG_FILENAMES))) return assertSafeLspRoot(dir);
+	}
+	assertSafeLspRoot(sessionRoot);
+	if (pathIsWithin(sessionRoot, start)) return sessionRoot;
+	return assertSafeLspRoot(start);
+}
+
+/**
+ * Keep a safe session workspace stable while other checkouts are added as folders.
+ * A broad launch directory instead needs the targeted file's narrow lexical root.
+ */
+export function resolveLspClientRoot(cwd: string, targetPath?: string): string {
+	try {
+		return resolveLspRoot(cwd);
+	} catch (error) {
+		if (!(error instanceof UnsafeLspRootError) || targetPath === undefined) throw error;
+		return resolveLspRoot(cwd, targetPath);
+	}
+}
+
 /**
  * Check whether any ancestor directory of a file is an LSP project root.
  */
 export function hasRootMarkerAncestor(filePath: string, markers: string[]): boolean {
-	return markers.length > 0 && nearestRootMarkerDir(path.resolve(filePath), markers) !== null;
+	if (markers.length === 0) return false;
+
+	for (const dir of lspProjectAncestors(path.dirname(path.resolve(filePath)))) {
+		if (hasRootMarkers(dir, markers)) return true;
+	}
+	return false;
 }
 
 // =============================================================================
@@ -455,7 +607,34 @@ function marketplaceConfigSource(root: ClaudePluginRoot): ConfigFileSource<Norma
 	};
 }
 
+function loadConfigCandidates(
+	cwd: string,
+	roots = lspProjectAncestors(cwd),
+	policy: LspSourcePolicy = DEFAULT_LSP_SOURCE_POLICY,
+): LspConfig {
+	let mergedServers = coerceServerConfigs(DEFAULTS);
+	// Configuration lookup remains available to independent, file-scoped linters.
+	if (roots.length === 0) roots.push(cwd);
+	const configSources = configFileSources("lsp", cwd, adaptConfig, {
+		pluginRootSource: marketplaceConfigSource,
+		projectRoots: roots,
+		project: policy.projectConfig,
+	}).reverse();
+
+	let idleTimeoutMs: number = DEFAULT_IDLE_TIMEOUT_MS;
+	for (const source of configSources) {
+		const parsed = source.read();
+		if (!parsed) continue;
+		mergedServers = mergeServers(mergedServers, parsed.servers);
+		if (parsed.idleTimeoutMs !== undefined) {
+			idleTimeoutMs = parsed.idleTimeoutMs;
+		}
+	}
+	return { servers: applyRuntimeDefaults(mergedServers), idleTimeoutMs };
+}
+
 /**
+
  * Load LSP configuration.
  *
  * Priority (highest to lowest):
@@ -468,6 +647,8 @@ function marketplaceConfigSource(root: ClaudePluginRoot): ConfigFileSource<Norma
  * Config files are merged from lowest to highest priority; later files override earlier settings.
  * `policy.projectConfig: false` drops sources 1-2 (and project-scoped plugins);
  * `policy.localBinaries: false` resolves server binaries from PATH only.
+ * Project files and config dirs are inherited through the repository/worktree boundary;
+ * nearer project directories override their ancestors without widening the server cwd.
  *
  * Config file format (JSON or YAML):
  * ```json
@@ -515,36 +696,26 @@ function localRootsFor(policy: LspSourcePolicy, roots: readonly string[]): Resol
 }
 
 export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SOURCE_POLICY): LspConfig {
-	let mergedServers = coerceServerConfigs(DEFAULTS);
-
-	const configSources = configFileSources("lsp", cwd, adaptConfig, {
-		pluginRootSource: marketplaceConfigSource,
-		project: policy.projectConfig,
-	}).reverse();
-
-	let idleTimeoutMs: number = DEFAULT_IDLE_TIMEOUT_MS;
-	for (const source of configSources) {
-		const parsed = source.read();
-		if (!parsed) continue;
-		mergedServers = mergeServers(mergedServers, parsed.servers);
-		if (parsed.idleTimeoutMs !== undefined) {
-			idleTimeoutMs = parsed.idleTimeoutMs;
-		}
-	}
+	cwd = path.resolve(cwd);
+	const roots = lspProjectAncestors(cwd);
+	if (roots.length === 0) roots.push(cwd);
+	const { servers: candidates, idleTimeoutMs } = loadConfigCandidates(cwd, roots, policy);
 
 	// Filter to servers whose project markers exist and whose binary resolves (local or $PATH)
 	const servers: Record<string, ServerConfig> = {};
 	const nested: Record<string, ServerConfig> = {};
 	const unresolved: Record<string, ServerConfig> = {};
-	const candidates = applyRuntimeDefaults(mergedServers);
+	const unsafeWorkspace = isBroadLspRoot(cwd, broadLspRoots());
 	for (const name in candidates) {
 		const config = candidates[name];
 		if (config.disabled) continue;
-		if (!hasRootMarkers(cwd, config.rootMarkers)) {
+		// File-scoped custom linters do not initialize an LSP workspace.
+		if (unsafeWorkspace && !config.createClient) continue;
+		if (!roots.some(root => hasRootMarkers(root, config.rootMarkers))) {
 			if (config.rootMarkers.length > 0) nested[name] = config;
 			continue;
 		}
-		const resolved = resolveCommand(config.command, cwd, localRootsFor(policy, [cwd]));
+		const resolved = resolveCommand(config.command, cwd, localRootsFor(policy, roots));
 		if (!resolved) {
 			unresolved[name] = config;
 			continue;
@@ -680,37 +851,78 @@ function policyKey(policy: LspSourcePolicy): string {
 }
 
 /**
- * Config per cwd, then per source policy, to avoid repeated file I/O. Sessions with different
- * operator policies share a cwd without seeing each other's configs; `delete(cwd)` drops every policy's.
+ * Config per LSP root, then per source policy, to avoid repeated file I/O. Sessions with different
+ * operator policies share a root without seeing each other's configs; `delete(root)` drops every policy's.
  */
 export const configCache = new Map<string, Map<string, LspConfig>>();
 
-/** The cached config for `cwd` under `policy` (the calling session's `cfgOperatorLspSources`). */
-export function getConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SOURCE_POLICY): LspConfig {
-	let byPolicy = configCache.get(cwd);
+function cachedConfig(root: string, policy: LspSourcePolicy): LspConfig {
+	let byPolicy = configCache.get(root);
 	if (!byPolicy) {
 		byPolicy = new Map();
-		configCache.set(cwd, byPolicy);
+		configCache.set(root, byPolicy);
 	}
 	const key = policyKey(policy);
 	let config = byPolicy.get(key);
 	if (!config) {
-		config = loadConfig(cwd, policy);
+		config = loadConfig(root, policy);
 		byPolicy.set(key, config);
 	}
 	return config;
 }
 
 /**
+ * The cached config for the LSP root of `cwd` (or of `targetPath`) under `policy`
+ * (the calling session's `cfgOperatorLspSources`).
+ */
+export function getConfig(
+	cwd: string,
+	policy: LspSourcePolicy = DEFAULT_LSP_SOURCE_POLICY,
+	targetPath?: string,
+): LspConfig {
+	const sessionRoot = path.resolve(cwd);
+	// Workspace-only callers already hold a resolved root; reuse its warm configuration.
+	if (targetPath === undefined) {
+		const cached = configCache.get(sessionRoot)?.get(policyKey(policy));
+		if (cached) return cached;
+	}
+	let root: string;
+	try {
+		root = resolveLspRoot(cwd, targetPath);
+	} catch (error) {
+		if (!(error instanceof UnsafeLspRootError)) throw error;
+		// Do not disable non-LSP linters. The client boundary rejects unsafe LSP roots.
+		logger.warn(error.message);
+		root = sessionRoot;
+	}
+	const config = cachedConfig(root, policy);
+	if (targetPath === undefined || root === sessionRoot || pathIsWithin(sessionRoot, root)) return config;
+	// A file in another checkout with no server of its own is served by the session's
+	// servers, which add that checkout as a workspace folder (resolveLspClientRoot).
+	if (getServersForFile(config, targetPath).length > 0) return config;
+	try {
+		assertSafeLspRoot(sessionRoot);
+	} catch (error) {
+		if (error instanceof UnsafeLspRootError) return config;
+		throw error;
+	}
+	return cachedConfig(sessionRoot, policy);
+}
+
+/**
  * Idle timeout for clients rooted at `cwd`. Clients are shared across sessions, so this takes the
  * shortest positive timeout any session's loaded config set; with none loaded, user-level config decides.
+ * Configs are cached per target LSP root, so a client also counts the nested roots it serves.
  */
 export function getIdleTimeoutMs(cwd: string): number | undefined {
-	const byPolicy = configCache.get(cwd);
-	if (!byPolicy || byPolicy.size === 0) return getConfig(cwd, USER_ONLY_SOURCE_POLICY).idleTimeoutMs;
+	const configs: LspConfig[] = [];
+	for (const [root, byPolicy] of configCache) {
+		if (root === cwd || pathIsWithin(cwd, root)) configs.push(...byPolicy.values());
+	}
+	if (configs.length === 0) return getConfig(cwd, USER_ONLY_SOURCE_POLICY).idleTimeoutMs;
 	let shortest: number | undefined;
 	let fallback: number | undefined;
-	for (const config of byPolicy.values()) {
+	for (const config of configs) {
 		const timeoutMs = config.idleTimeoutMs;
 		if (timeoutMs !== undefined && timeoutMs > 0) {
 			if (shortest === undefined || timeoutMs < shortest) shortest = timeoutMs;
@@ -720,7 +932,6 @@ export function getIdleTimeoutMs(cwd: string): number | undefined {
 	}
 	return shortest ?? fallback;
 }
-
 // =============================================================================
 // Server Selection
 // =============================================================================

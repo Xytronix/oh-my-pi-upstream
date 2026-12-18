@@ -19,7 +19,7 @@ import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext, roleOf }
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
-import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { TspCardProps } from "@oh-my-pi/pi-wire";
@@ -186,7 +186,10 @@ function paintUser(node: UiNode, cx: PaintContext): Block {
 
 /**
  * A collapsible synthetic input: its dim one-line summary with the expand
- * hint, and the muted bubble under it while expanded.
+ * hint, and the muted bubble under it while expanded (a `raw` body: its
+ * verbatim dim text instead). A collapsed card with a
+ * preview (`card.preview`) shows it as dim Markdown under the summary, clamped
+ * to the preview's rows.
  */
 function paintSynthetic(node: UiNode, cx: PaintContext): Block {
 	const props = propsOf<TspCardProps>(node);
@@ -194,8 +197,21 @@ function paintSynthetic(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	const summary = `${styledText(theme, props.head)}${theme.symbols.symbol("sep.dot")}${expandKeyLabel(theme)}`;
 	const rows = [` ${theme.fg("dim", truncate(stripEscapes(summary), Math.max(10, cx.width - 1)))}`];
-	const prompt = node.children().find(child => child.kind === "md");
-	if (prompt && !props.collapsed) rows.push(...bubbleRows(cx, prompt, cx.width));
+	const prompt = node.children().find(child => child.kind === "md" || child.kind === "text");
+	if (!prompt) return { rows };
+	if (prompt.kind === "text") {
+		// A raw body (host protocol traffic), verbatim and dim.
+		const raw = (propsOf<{ spans?: readonly { t: string }[] }>(prompt).spans ?? []).map(span => span.t).join("");
+		for (const row of wrap(replaceTabs(stripEscapes(raw)), Math.max(1, cx.width - 1))) {
+			rows.push(` ${theme.fg("dim", row)}`);
+		}
+	} else if (!props.collapsed) {
+		rows.push(...bubbleRows(cx, prompt, cx.width));
+	} else if (props.preview && props.preview !== "auto") {
+		const text = propsOf<{ text: string }>(prompt).text ?? "";
+		const preview = bubbleMarkdown(theme, text, Math.max(1, cx.width - 1), { synthetic: true });
+		for (const row of preview.slice(0, props.preview.lines)) rows.push(` ${row}`);
+	}
 	return { rows };
 }
 

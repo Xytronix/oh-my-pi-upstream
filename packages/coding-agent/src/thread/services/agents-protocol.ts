@@ -40,6 +40,8 @@ export type AgentRegistryProtocol = {
 	setHistory: RpcMethod<[id: string, history: AgentHistorySummary, expectedSessionFile?: string], boolean>;
 	adoptProjectPaths: RpcMethod<[token: string, paths: readonly ProjectPathMove[]], void>;
 	setStatus: RpcMethod<[id: string, status: AgentStatus, expected?: AgentRefExpectation], boolean>;
+	setSessionTitle: RpcMethod<[id: string, title: string | undefined, expected?: AgentRefExpectation], boolean>;
+	markRunStarted: RpcMethod<[id: string, startedAt: number, expected?: AgentRefExpectation], boolean>;
 	markResultAccepted: RpcMethod<[id: string, expected?: AgentRefExpectation, responseAt?: number], boolean>;
 	staleAcceptedRuns: RpcMethod<[], AgentRef[]>;
 	setActivity: RpcMethod<[id: string, activity: string, expected?: AgentRefExpectation], void>;

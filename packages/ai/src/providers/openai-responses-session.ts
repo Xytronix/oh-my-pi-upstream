@@ -267,10 +267,12 @@ export class OpenAIResponsesTransportSessions {
 		let cached = entry?.connection;
 		if (cached && !cached.busy) {
 			clearTimeout(cached.timer);
+			// The User-Agent is left out: a client build version resolved after the socket opened changes it
+			// without changing the credential, routing, or session identity the socket was opened for.
 			const previousHeaders = cached.session.headers;
-			const names = Object.keys(args.headers);
+			const names = Object.keys(args.headers).filter(name => name.toLowerCase() !== "user-agent");
 			const sameHeaders =
-				names.length === Object.keys(previousHeaders).length &&
+				names.length === Object.keys(previousHeaders).filter(name => name.toLowerCase() !== "user-agent").length &&
 				names.every(name => args.headers[name] === previousHeaders[name]);
 			if (!cached.session.reusable || !sameHeaders || !args.retainConnection || entry?.sseOnly) {
 				cached.session.close();

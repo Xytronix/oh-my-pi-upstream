@@ -2,7 +2,20 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { resolveResponsesWebSocketPreference } from "@oh-my-pi/pi-catalog/compat/responses-websocket";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
-import { $flag, cloneJsonTree, isUnexpectedSocketCloseMessage, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import {
+	XAI_GROK_BUILD_BASE_URL,
+	XAI_GROK_BUILD_CLIENT_IDENTIFIER,
+	XAI_GROK_BUILD_TOKEN_AUTH,
+} from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+import {
+	USER_AGENT,
+	VERSION,
+	$flag,
+	cloneJsonTree,
+	isUnexpectedSocketCloseMessage,
+	logger,
+	structuredCloneJSON,
+} from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
 import type {
@@ -469,11 +482,19 @@ export interface OpenAIResponsesProviderSessionState
 	closeCount: number;
 	/** Stateful `previous_response_id` chain baselines, keyed by baseUrl/model/session. */
 	chains: Map<string, OpenAIResponsesChainState>;
+	/** Stable identity and attempt counter for Grok Build requests in this provider session. */
+	grokBuild?: GrokBuildRequestState;
 	/** `configuration_update` effort baselines, keyed by baseUrl/model/session. */
 	effortControls: Map<string, OpenAIEffortControlState<ResponsesStableEffort>>;
 	/** Model scopes whose endpoint rejected `additional_tools` items: they redeclare their tools instead. */
 	additionalToolsRejected: Set<string>;
 	transports?: OpenAIResponsesTransportSessions;
+}
+
+interface GrokBuildRequestState {
+	agentId: string;
+	sessionId: string;
+	nextTurnIndex: number;
 }
 
 /** Wire efforts a `configuration_update` can carry: every real tier, never `none`/null. */
@@ -544,6 +565,7 @@ function createOpenAIResponsesProviderSessionState(
 			state.nativeHistoryReplayWarmed = false;
 			state.closeCount++;
 			state.chains.clear();
+			state.grokBuild = undefined;
 			state.effortControls.clear();
 			state.transports?.close();
 			state.transports = undefined;
@@ -565,6 +587,34 @@ export function getOpenAIResponsesProviderSessionState(
 	const created = createOpenAIResponsesProviderSessionState(model);
 	providerSessionState.set(`${OPENAI_RESPONSES_PROVIDER_SESSION_STATE_PREFIX}${model.provider}`, created);
 	return created;
+}
+
+function getGrokBuildRequestState(state: OpenAIResponsesProviderSessionState): GrokBuildRequestState {
+	state.grokBuild ??= {
+		agentId: crypto.randomUUID(),
+		sessionId: crypto.randomUUID(),
+		nextTurnIndex: 0,
+	};
+	return state.grokBuild;
+}
+
+function createTraceparent(): string {
+	const traceId = crypto.randomUUID().replaceAll("-", "");
+	const spanId = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
+	return `00-${traceId}-${spanId}-01`;
+}
+
+function isGrokBuildProvider(model: Model<"openai-responses">): boolean {
+	return model.provider === "xai-grok-build";
+}
+
+function assertGrokBuildRequestBaseUrl(model: Model<"openai-responses">): void {
+	if (!isGrokBuildProvider(model)) return;
+	if (model.baseUrl !== XAI_GROK_BUILD_BASE_URL) {
+		throw new AIError.ConfigurationError(
+			`xAI Grok Build requests require the canonical base URL ${XAI_GROK_BUILD_BASE_URL}`,
+		);
+	}
 }
 
 /** The state a session's Responses requests to `model`'s provider already created, without creating one. */
@@ -804,6 +854,7 @@ const streamOpenAIResponsesOnce = (
 		const rawSseObserver = openAIRawSseObserver(onSseEvent, model);
 
 		try {
+			assertGrokBuildRequestBaseUrl(model);
 			// Keep transport and continuation state on the fork's session even when
 			// the request headers route it to the parent's cache.
 			const routingSessionId = getOpenAIResponsesRoutingSessionId(options);
@@ -815,7 +866,8 @@ const streamOpenAIResponsesOnce = (
 					extraHeaders: options?.headers,
 					initiatorOverride: options?.initiatorOverride,
 					messages: context.messages,
-					sessionId: options?.sessionId ?? routingSessionId,
+					sessionId: options?.sessionId,
+					inferenceSession: options?.inferenceSession,
 					promptCacheSessionId,
 					// The family affinity key rides only an explicit prompt-cache
 					// identity; the sessionId-derived cache-id fallback never does.
@@ -823,10 +875,9 @@ const streamOpenAIResponsesOnce = (
 					affinitySessionId: resolveCacheAffinitySessionId(options),
 				});
 			const premiumRequestsTotal = copilotPremiumRequests;
-			const providerSessionState = (attemptContext.providerSessionState ??= getOpenAIResponsesProviderSessionState(
-				model,
-				options?.providerSessionState,
-			));
+			const providerSessionState = (attemptContext.providerSessionState ??=
+				getOpenAIResponsesProviderSessionState(model, options?.providerSessionState) ??
+				(isGrokBuildProvider(model) ? createOpenAIResponsesProviderSessionState(model) : undefined));
 			const resolvedBaseUrl = (baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
 			const requestUrl = `${resolvedBaseUrl}/responses`;
 			let transportSessions = providerSessionState?.transports;
@@ -863,6 +914,13 @@ const streamOpenAIResponsesOnce = (
 			}
 			let useWebSocket = attemptContext.mode === "websocket";
 			const closeCountAtStart = providerSessionState?.closeCount;
+			const grokBuildState =
+				providerSessionState && isGrokBuildProvider(model)
+					? getGrokBuildRequestState(providerSessionState)
+					: undefined;
+			const grokBuildConversationId = grokBuildState
+				? (promptCacheSessionId ?? grokBuildState.sessionId)
+				: undefined;
 			const strictToolsScope = getOpenAIStrictToolsScope(model, baseUrl);
 			const promptCacheBreakpointPolicy =
 				resolveCacheRetention(options?.cacheRetention) !== "none" && options?.promptCache?.mode === "explicit"
@@ -884,7 +942,7 @@ const streamOpenAIResponsesOnce = (
 			let pendingReasoningEffortFallback: { key: string; fallback: OpenAIReasoningEffortFallback } | undefined;
 			let activeReasoningEffortFallbackKey: string | undefined;
 			let activeRequestParams: OpenAIResponsesSamplingParams | undefined;
-			const applyReasoningEffortFallbackForRequest = (requestParams: OpenAIResponsesSamplingParams): string => {
+			const applyReasoningEffortFallbackForRequest = (requestParams: OpenAIResponsesSamplingParams): void => {
 				const fallbackKey = createOpenAIReasoningEffortFallbackKey(
 					"responses",
 					resolvedBaseUrl,
@@ -896,7 +954,6 @@ const streamOpenAIResponsesOnce = (
 				if (requestReasoningEffortFallback !== undefined) {
 					applyOpenAIReasoningEffortFallback(requestParams, requestReasoningEffortFallback);
 				}
-				return fallbackKey;
 			};
 			const applyPayloadReplacement = async (requestParams: OpenAIResponsesSamplingParams) => {
 				const replacementPayload = await options?.onPayload?.(requestParams, model);
@@ -997,6 +1054,13 @@ const streamOpenAIResponsesOnce = (
 				body: chained.params,
 			};
 			rawRequestDump = activeRawRequestDump;
+			// Grok Build turn identity matches the official CLI. One turn
+			// index per user turn, shared by every transport attempt and internal
+			// resubmit (strict-tools/effort/transient retries); resubmits carry
+			// x-grok-transient-retry instead of burning fresh indices. Session id
+			// equals the conversation id, as in ACP session_info.
+			let grokTurnIndex: number | undefined;
+			let grokTurnResubmit = false;
 			// The input the latest frame actually sent: a chained WebSocket frame sends only its
 			// delta, so validation errors name positions within it.
 			let sentInput: OpenAIResponsesSamplingParams["input"];
@@ -1044,9 +1108,40 @@ const streamOpenAIResponsesOnce = (
 						headers,
 						options?.omitStainlessTimeoutHeader ? undefined : requestTimeoutMs,
 					);
+					if (grokBuildState) {
+						for (const name of Object.keys(headersWithTimeout)) {
+							const normalized = name.toLowerCase();
+							if (normalized === "x-grok-turn-idx" || normalized === "traceparent") {
+								delete headersWithTimeout[name];
+							}
+						}
+					}
 					const { events, response, requestId } = await postOpenAIStream<ResponseStreamEvent>({
 						url: requestUrl,
 						headers: headersWithTimeout,
+						prepareHeaders: grokBuildState
+							? (attempt: number) => {
+									grokTurnIndex ??= grokBuildState.nextTurnIndex++;
+									const isResubmit = grokTurnResubmit || attempt > 0;
+									grokTurnResubmit = true;
+									const sessionId = grokBuildConversationId ?? grokBuildState.sessionId;
+									return {
+										Authorization: `Bearer ${apiKey}`,
+										"User-Agent": USER_AGENT,
+										"x-grok-client-identifier": XAI_GROK_BUILD_CLIENT_IDENTIFIER,
+										"x-grok-client-version": VERSION,
+										"X-XAI-Token-Auth": XAI_GROK_BUILD_TOKEN_AUTH,
+										"x-grok-model-override": model.id,
+										"x-grok-agent-id": grokBuildState.agentId,
+										"x-grok-session-id": sessionId,
+										"x-grok-conv-id": sessionId,
+										"x-grok-req-id": crypto.randomUUID(),
+										"x-grok-turn-idx": String(grokTurnIndex),
+										traceparent: createTraceparent(),
+										...(isResubmit ? { "x-grok-transient-retry": "true" } : {}),
+									};
+								}
+							: undefined,
 						body: requestParams,
 						signal: requestSignal,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
@@ -1243,11 +1338,12 @@ const streamOpenAIResponsesOnce = (
 								error instanceof Error &&
 								/previous[ _]?response/i.test(error.message) &&
 								/zero[ _-]?data[ _-]?retention/i.test(error.message);
-							// A poisoned chain answers a bare `invalid_prompt`; a usage-policy verdict
-							// judges the prompt, so replaying the full transcript is refused too.
+							// A chain baseline poisoned by replayed control tokens answers a bare
+							// `invalid_prompt` / `Request blocked.`; an explicit prompt-policy refusal
+							// judges the prompt itself, so the full-transcript replay is refused too.
 							const isPromptBlocked =
 								error instanceof Error &&
-								!AIError.isPromptPolicyRefusal(error.message) &&
+								!AIError.isPromptPolicyRefusalError(error) &&
 								((error as { code?: string }).code === "invalid_prompt" ||
 									/invalid_prompt|Request blocked/i.test(error.message));
 							if (!zdrRejection && !isPromptBlocked && !isOpenAIResponsesStalePreviousResponseError(error)) {
@@ -1282,6 +1378,7 @@ const streamOpenAIResponsesOnce = (
 							// breaker only trips when each retry stores and the next turn re-chains.
 							currentParams.store = !zdrRejection;
 							const retryParams = await applyPayloadReplacement(currentParams);
+							if (zdrRejection) retryParams.store = false;
 							chained = { params: retryParams };
 							activeRawRequestDump.body = retryParams;
 							activeParams = currentParams;
@@ -1695,10 +1792,14 @@ const streamOpenAIResponsesOnce = (
  */
 export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model, context, options) => {
 	const attemptContext: ResponsesAttemptContext = { mode: undefined, dropEncryptedReasoning: false };
+	const streamOptions =
+		isGrokBuildProvider(model) && !options?.providerSessionState
+			? { ...options, providerSessionState: new Map<string, ProviderSessionState>() }
+			: options;
 	const stream = withReplaySafeStreamRetry(
 		model,
 		context,
-		options,
+		streamOptions,
 		(attemptModel, attemptContextMessages, attemptOptions) =>
 			streamOpenAIResponsesOnce(attemptModel, attemptContextMessages, attemptOptions, attemptContext),
 		{ retryEmptyCompletion: () => attemptContext.mode === "sse" },
@@ -1902,7 +2003,12 @@ export function buildParams(
 		}
 	}
 
-	const cacheRetention = resolveCacheRetention(options?.cacheRetention);
+	// Fork default: prefer 24h retention on official OpenAI (long where
+	// supported); elsewhere downgrades to implicit automatic caching (no wire change).
+	const cacheRetention = resolveCacheRetention(
+		options?.cacheRetention,
+		model.compat.supportsLongPromptCacheRetention ? "long" : "short",
+	);
 	const promptCacheKey = getOpenAIPromptCacheKey(options);
 	const modelId = applyWireModelIdTransform(
 		model.requestModelId ?? model.id,

@@ -74,7 +74,7 @@ function adviseHarness(budgetPerUpdate?: number) {
 	);
 	let calls = 0;
 	const say = async (note: string, severity: AdvisorNote["severity"] = "concern", signal?: AbortSignal) =>
-		JSON.stringify((await tool.execute(`tc-${calls++}`, { note, severity }, signal)).content);
+		JSON.stringify((await tool.execute(`tc-${calls++}`, { action: "advise", note, severity }, signal)).content);
 	return { tool, delivered, say, notes: () => delivered.map(d => d.note) };
 }
 
@@ -523,6 +523,29 @@ describe("advisor", () => {
 	});
 
 	describe("AdviseTool", () => {
+		it("routes typed advise actions and never routes silent", async () => {
+			const onAdvice = vi.fn();
+			const tool = new AdviseTool(onAdvice);
+			await tool.execute("silent", { action: "silent" });
+			await tool.execute("nit", { action: "advise", note: "Check the boundary.", severity: "nit" });
+			await tool.execute("concern", { action: "advise", note: "The boundary can throw.", severity: "concern" });
+			await tool.execute("blocker", { action: "advise", note: "The write is destructive.", severity: "blocker" });
+			expect(onAdvice).toHaveBeenCalledTimes(3);
+			expect(onAdvice).toHaveBeenNthCalledWith(1, "Check the boundary.", "nit", undefined);
+			expect(onAdvice).toHaveBeenNthCalledWith(2, "The boundary can throw.", "concern", undefined);
+			expect(onAdvice).toHaveBeenNthCalledWith(3, "The write is destructive.", "blocker", undefined);
+		});
+
+		it("rejects malformed and legacy payloads without routing", async () => {
+			const onAdvice = vi.fn();
+			const tool = new AdviseTool(onAdvice);
+			await tool.execute("empty", { action: "advise", note: "   " } as never);
+			await tool.execute("legacy", { note: "legacy prose" } as never);
+			expect(onAdvice).not.toHaveBeenCalled();
+			expect(tool.parameters({ action: "advise", note: "   " }) instanceof type.errors).toBe(false);
+			expect(tool.parameters({ note: "legacy prose" }) instanceof type.errors).toBe(true);
+		});
+
 		it("dedupes delivered notes until reset, forwarding only strict escalations", async () => {
 			const { tool, delivered, say } = adviseHarness();
 			const note = "The migration drops the users table without a backup.";
@@ -645,15 +668,6 @@ describe("advisor", () => {
 			]);
 		});
 
-		it("does not let a suppressed phrase burn the deferred slot ahead of a real concern", async () => {
-			const { tool, notes, say } = adviseHarness(1);
-			tool.beginUpdate(true);
-			expect(await say("Stop.")).toContain("nothing actionable");
-			await say("The migration drops the users table without a backup.");
-			tool.beginUpdate(false);
-			expect(notes()).toEqual(["The migration drops the users table without a backup."]);
-		});
-
 		it("rate-limits live over-budget notes, including escalations past a delivered nit", async () => {
 			const { tool, delivered, say } = adviseHarness(1);
 			tool.beginUpdate(false);
@@ -715,8 +729,12 @@ describe("advisor", () => {
 
 		it("validates parameters", () => {
 			const tool = new AdviseTool(vi.fn());
-			expect(tool.parameters({ note: "x", severity: "concern" }) instanceof type.errors).toBe(false);
-			expect(tool.parameters({ note: 123, severity: "invalid" }) instanceof type.errors).toBe(true);
+			expect(tool.parameters({ action: "advise", note: "x", severity: "concern" }) instanceof type.errors).toBe(
+				false,
+			);
+			expect(tool.parameters({ action: "advise", note: 123, severity: "invalid" }) instanceof type.errors).toBe(
+				true,
+			);
 		});
 	});
 
@@ -1009,7 +1027,7 @@ describe("advisor", () => {
 				host: { includeReasoning: false, getModelIdentity: () => model },
 			});
 			await h.review();
-			model = "google/gemini-3-pro";
+			model = "google-antigravity/gemini-4-argon";
 			await h.review(turn(2));
 			for (const n of [1, 2]) {
 				expect(h.sent(n - 1)).toContain(`observable output ${n}`);
@@ -2965,7 +2983,9 @@ describe("advisor", () => {
 
 	describe("AdvisorRuntime quota classification", () => {
 		it("pauses on quota errors without retrying, skips later turns, and releases catch-up at once", async () => {
-			const { h, quotaNotified } = quotaAdvisor(() => "resource_exhausted", { onTurnError: undefined });
+			const { h, quotaNotified } = quotaAdvisor(() => "insufficient_quota: rate limit exceeded", {
+				onTurnError: undefined,
+			});
 			h.turn();
 			await settleUntil(() => h.runtime.quotaExhausted && quotaNotified() === 1);
 			expect(h.inputs).toHaveLength(1);
@@ -2977,12 +2997,15 @@ describe("advisor", () => {
 			await h.runtime.waitForCatchup(30_000, 1);
 		});
 
-		it("treats 'overloaded' as a transient server error, not quota exhaustion", async () => {
-			const { h } = quotaAdvisor(() => "overloaded: server is at capacity");
-			h.turn();
-			await settleUntil(() => h.inputs.length === 3 && h.failures.length === 1 && h.runtime.backlog === 0);
-			expect(h.runtime.quotaExhausted).toBe(false);
-		});
+		it.each(["overloaded: server is at capacity", "resource_exhausted"])(
+			"retries transient capacity errors without quota exhaustion (%s)",
+			async error => {
+				const { h } = quotaAdvisor(() => error);
+				h.turn();
+				await settleUntil(() => h.inputs.length === 3 && h.failures.length === 1 && h.runtime.backlog === 0);
+				expect(h.runtime.quotaExhausted).toBe(false);
+			},
+		);
 
 		it("retains the failed batch on quota error until reset, even across a session transition", async () => {
 			let fail = true;

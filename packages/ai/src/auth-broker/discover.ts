@@ -24,8 +24,10 @@ import { YAML } from "bun";
 import {
 	type AuthAccountPolicies,
 	type AuthCredentialStore,
+	type AuthPaidOverage,
 	AuthStorage,
 	type AuthStorageOptions,
+	DEFAULT_PAID_OVERAGE,
 	DEFAULT_USAGE_RESERVE_PCT,
 	SqliteAuthCredentialStore,
 } from "../auth-storage";
@@ -48,6 +50,7 @@ export interface PersistedAuthSettings {
 	token?: string;
 	accountPolicies?: unknown;
 	usageReservePct?: unknown;
+	paidOverage?: unknown;
 	encrypt?: boolean;
 }
 
@@ -156,6 +159,7 @@ export function readPersistedAuthSettings(record: Readonly<Record<string, unknow
 		token: readDottedString(record, "auth.broker.token"),
 		accountPolicies: readDottedValue(record, "auth.accountPolicies"),
 		usageReservePct: readDottedValue(record, "retry.usageReservePct"),
+		paidOverage: readDottedValue(record, "auth.paidOverage"),
 		encrypt: typeof encrypt === "boolean" ? encrypt : undefined,
 	};
 }
@@ -257,6 +261,14 @@ function parseUsageReservePct(value: unknown): number {
 	return reservePct;
 }
 
+function parsePaidOverage(value: unknown): AuthPaidOverage {
+	if (value === undefined) return DEFAULT_PAID_OVERAGE;
+	if (value !== "last-resort" && value !== "never") {
+		throw new AIError.ConfigurationError('auth.paidOverage must be "last-resort" or "never"');
+	}
+	return value;
+}
+
 async function readConfigYaml(agentDir: string): Promise<PersistedAuthSettings> {
 	for (const filename of MAIN_CONFIG_FILENAMES) {
 		const configPath = path.join(agentDir, filename);
@@ -287,26 +299,37 @@ async function readConfigYaml(agentDir: string): Promise<PersistedAuthSettings> 
 export interface AuthAccountPolicyConfig {
 	accountPolicies: AuthAccountPolicies;
 	defaultReservePct: number;
+	paidOverage: AuthPaidOverage;
 }
 
 export interface LoadAuthAccountPolicyConfigOptions extends AuthSettingsSource {
 	accountPolicies?: unknown;
 	usageReservePct?: unknown;
+	paidOverage?: unknown;
 }
 
 /** Load and strictly validate account-selection policy configuration, with main-config fallback. */
 export function loadAuthAccountPolicyConfig(
 	options: LoadAuthAccountPolicyConfigOptions = {},
 ): Promise<AuthAccountPolicyConfig> {
-	return resolveAccountPolicies(authSettingsReader(options), options.accountPolicies, options.usageReservePct);
+	return resolveAccountPolicies(
+		authSettingsReader(options),
+		options.accountPolicies,
+		options.usageReservePct,
+		options.paidOverage,
+	);
 }
 
 async function resolveAccountPolicies(
 	readConfig: ReadAuthSettings,
 	accountPolicies: unknown,
 	usageReservePct: unknown,
+	paidOverage: unknown,
 ): Promise<AuthAccountPolicyConfig> {
-	const snapshot = accountPolicies === undefined || usageReservePct === undefined ? await readConfig() : undefined;
+	const snapshot =
+		accountPolicies === undefined || usageReservePct === undefined || paidOverage === undefined
+			? await readConfig()
+			: undefined;
 	return {
 		accountPolicies: parseAuthAccountPolicies(
 			accountPolicies === undefined ? snapshot?.accountPolicies : accountPolicies,
@@ -314,6 +337,7 @@ async function resolveAccountPolicies(
 		defaultReservePct: parseUsageReservePct(
 			usageReservePct === undefined ? snapshot?.usageReservePct : usageReservePct,
 		),
+		paidOverage: parsePaidOverage(paidOverage === undefined ? snapshot?.paidOverage : paidOverage),
 	};
 }
 
@@ -687,10 +711,11 @@ export async function discoverAuthStorageWithConfig(
 	const agentDir = options.agentDir ?? getAgentDir();
 	const readConfig = authSettingsReader({ agentDir, persistedSettings: options.persistedSettings });
 	const brokerConfig = await resolveBrokerConfig(readConfig, options.configValueResolver);
-	const { accountPolicies, defaultReservePct } = await resolveAccountPolicies(
+	const { accountPolicies, defaultReservePct, paidOverage } = await resolveAccountPolicies(
 		readConfig,
 		options.accountPolicies,
 		options.authStorageOptions?.defaultReservePct,
+		options.authStorageOptions?.paidOverage,
 	);
 	const { store, sourceLabel } = await openCredentialStore(
 		{ ...options, brokerConfig, retryUnreachableBroker: options.retryUnreachableBroker ?? true },
@@ -703,6 +728,7 @@ export async function discoverAuthStorageWithConfig(
 		sourceLabel,
 		accountPolicies,
 		defaultReservePct,
+		paidOverage,
 	});
 	await storage.credentials.reload();
 	return { storage, brokerConfig };

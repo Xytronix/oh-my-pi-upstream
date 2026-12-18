@@ -1,5 +1,6 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
-import { initDb, insertMessageStats, insertToolCalls } from "@oh-my-pi/omp-stats/db";
+import { closeDb, initDb, insertMessageStats, insertToolCalls } from "@oh-my-pi/omp-stats/db";
 import {
 	getDailyActivityFromRollup,
 	getOverallStats,
@@ -13,7 +14,8 @@ import {
 	refreshRollups,
 } from "@oh-my-pi/omp-stats/rollup";
 import type { ToolCallStats } from "@oh-my-pi/omp-stats/types";
-import { BASE, HOUR, message, minutes } from "./helpers/ustats2";
+import { getStatsDbPath } from "@oh-my-pi/pi-utils";
+import { BASE, HOUR, message, minutes, USAGE } from "./helpers/ustats2";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
 installStatsTestIsolation("pi-stats-rollup-");
@@ -98,5 +100,28 @@ describe("rollups", () => {
 			if (previousTz === undefined) delete process.env.TZ;
 			else process.env.TZ = previousTz;
 		}
+	});
+
+	it("rebuilds a rollup stamped current that lacks a column this build writes", async () => {
+		await initDb();
+		insertMessageStats([
+			message("a", { usage: { ...USAGE, aiu: { nano: 2_000_000 } } }),
+			message("b", { timestamp: BASE + 2 * HOUR, usage: { ...USAGE, aiu: { nano: 3_000_000 } } }),
+		]);
+		await refreshRollups();
+		closeDb();
+		// The fork's rollup version 4 (purpose/api) predates `aiu_nano`; a merge kept that
+		// version while the table gained the column, so those databases never rebuilt.
+		const raw = new Database(getStatsDbPath());
+		raw.exec(
+			"ALTER TABLE message_rollup DROP COLUMN aiu_nano; UPDATE meta SET value = '4' WHERE key = 'rollup_version'",
+		);
+		raw.close();
+
+		await initDb();
+		expect(getRollupStatus().dirtyHours).toBeGreaterThan(0);
+		await refreshRollups();
+		expect(getRollupStatus().dirtyHours).toBe(0);
+		expect(getOverallStats(null)).toMatchObject({ totalRequests: 2, totalAiuNano: 5_000_000 });
 	});
 });

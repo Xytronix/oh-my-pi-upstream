@@ -12,7 +12,15 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { type TspSpan, type TspTone, toolIntentLabel } from "@oh-my-pi/pi-wire";
+import type { AgentPeerMetadata } from "@oh-my-pi/pi-ai";
 import { splitUrlScheme } from "../../internal-urls/url-scheme";
+import { formatAgentPeer } from "../../irc/irc-types";
+import {
+	type AgentActivitySnapshot,
+	agentActivityDuration,
+	agentActivityLabel,
+	isAgentActivityRunning,
+} from "../../tools/details/wait";
 import { ErrorText } from "./agent-common";
 import type { ToolPresenter, ToolResult, ToolView } from "./contract";
 import { type ReadArgs, registerReadScheme } from "./read";
@@ -27,6 +35,10 @@ export interface ProcJob {
 	readonly durationMs: number;
 	readonly resultText?: string;
 	readonly errorText?: string;
+	/** Peer presentation captured with this job, independent of its address. */
+	readonly peer?: AgentPeerMetadata;
+	/** `agent://` handle when it differs from the job id. */
+	readonly agentUrlId?: string;
 }
 
 /** A service snapshot (a daemon record or a keyed service). */
@@ -48,6 +60,12 @@ export interface ProcAgent {
 	readonly id: string;
 	readonly live?: boolean;
 	readonly ageMs: number;
+	readonly name?: string;
+	readonly sessionTitle?: string;
+	readonly route?: AgentActivitySnapshot["route"];
+	readonly status?: AgentActivitySnapshot["status"];
+	readonly durationMs?: number;
+	readonly activity?: string;
 }
 
 /** `details.proc` of a proc read. */
@@ -144,6 +162,31 @@ export function safeText(value: string): string {
 	return replaceTabs(value).replace(/\r/g, "");
 }
 
+/** A job's address, with its peer name and `agent://` handle when known. */
+export function jobIdentity(job: ProcJob): string {
+	if (!job.peer) return safeText(job.id);
+	const handle = job.agentUrlId ?? job.id;
+	return `${formatAgentPeer(handle, job.peer)}${job.agentUrlId && job.agentUrlId !== job.id ? ` · job ${safeText(job.id)}` : ""}`;
+}
+
+/** A sub-agent row: execution label, peer identity, run duration and activity gist. */
+export function agentRow(agent: ProcAgent): {
+	readonly label: string;
+	readonly running: boolean;
+	readonly identity: string;
+	readonly duration: string;
+	readonly activity?: string;
+} {
+	const snapshot: AgentActivitySnapshot = { ...agent, live: agent.live === true };
+	return {
+		label: agentActivityLabel(snapshot),
+		running: isAgentActivityRunning(snapshot),
+		identity: formatAgentPeer(agent.id, { name: agent.name, title: agent.sessionTitle, route: agent.route }),
+		duration: agentActivityDuration(snapshot),
+		activity: agent.activity ? safeText(agent.activity) : undefined,
+	};
+}
+
 function stateTone(state: string): TspTone {
 	return state === "failed" ? "error" : state === "ready" || state === "running" ? "success" : "warning";
 }
@@ -163,7 +206,7 @@ function JobItem(props: { readonly job: ProcJob }): JSXNode {
 	return (
 		<item
 			key={job.id}
-			label={[{ s: "accent", t: job.type }, { t: " " }, { s: "toolOutput", t: safeText(job.id) }]}
+			label={[{ s: "accent", t: job.type }, { t: " " }, { s: "toolOutput", t: jobIdentity(job) }]}
 			detail={[{ s: "muted", t: safeText(jobLabel(job)) }]}
 			value={[{ s: "muted", t: formatDuration(job.durationMs) }]}
 			tone={jobTone(job.status)}
@@ -294,17 +337,21 @@ function resultView(result: ToolResult<{ proc?: ProcReadDetails }>, now: number,
 						tone={stateTone(service.state)}
 					/>
 				))}
-				{agents.map(agent => (
-					<item
-						key={`agent:${agent.id}`}
-						label={[
-							{ s: agent.live ? "accent" : "warning", t: "agent" },
-							{ t: " " },
-							{ s: "toolOutput", t: safeText(agent.id) },
-						]}
-						value={[{ s: "muted", t: formatDuration(agent.ageMs) }]}
-					/>
-				))}
+				{agents.map(agent => {
+					const row = agentRow(agent);
+					return (
+						<item
+							key={`agent:${agent.id}`}
+							label={[
+								{ s: row.running ? "accent" : "warning", t: row.label },
+								{ t: " " },
+								{ s: "toolOutput", t: row.identity },
+							]}
+							value={[{ s: "muted", t: row.duration }]}
+							detail={row.activity ? [{ s: "toolOutput", t: row.activity }] : undefined}
+						/>
+					);
+				})}
 			</list>
 		),
 		term,

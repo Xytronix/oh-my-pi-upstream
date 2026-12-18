@@ -6,6 +6,7 @@ import type {
 	ModelHubCallbacks,
 	ModelHubRegistry,
 	ModelHubSource,
+	ModelRoleSelectionScope,
 } from "../../../../src/modes/view-model/overlays/model-hub";
 import { ModelHub } from "../../../../src/ui/overlays/pickers/model-hub";
 import { ModelHubState } from "../../../../src/ui/overlays/pickers/model-hub-state";
@@ -34,28 +35,33 @@ const models = [
 const roles: Record<string, string> = { default: "anthropic/claude-sonnet-4-5", smol: "anthropic/claude-haiku" };
 const selectorOf = (model: Model): string => `${model.provider}/${model.id}`;
 
-const source: ModelHubSource = {
-	revision: 0,
-	disabledProviders: [],
-	fallbackChains: { default: ["openai/gpt-5-codex-extremely-long-model-identifier-名前"] },
-	modelRoleStorage: "global",
-	cycleOrder: ["default", "smol"],
-	getProjectModelRole: () => undefined,
-	getGlobalModelRole: role => roles[role],
-	getModelRoleSource: () => "global",
-	defaultThinkingLevel: "high",
-	modelProviderOrder: [],
-	knownRoleIds: ["default", "smol", "slow"],
-	mruOrder: ["anthropic/claude-haiku"],
-	modelPerf: new Map(),
-	getModelRole: role => roles[role],
-	getRoleInfo: role => ({ name: role, section: "chat", accepts: () => true }),
-	defaultRoleChain: () => [],
-	resolveRoleValue: value => ({
-		model: models.find(model => selectorOf(model) === value),
-		explicitThinkingLevel: false,
-	}),
-};
+/** The source the corpus was captured with, in `scope` (Global unless a test picks another). */
+function makeSource(scope: ModelRoleSelectionScope = "global"): ModelHubSource {
+	return {
+		revision: 0,
+		disabledProviders: [],
+		fallbackChains: { default: ["openai/gpt-5-codex-extremely-long-model-identifier-名前"] },
+		modelRoleStorage: "global",
+		cycleOrder: ["default", "smol"],
+		// The hub opens in Global; this source stays in the layer it was made for.
+		selectionScope: scope,
+		setScope: () => {},
+		defaultThinkingLevel: "high",
+		modelProviderOrder: [],
+		knownRoleIds: ["default", "smol", "slow"],
+		mruOrder: ["anthropic/claude-haiku"],
+		modelPerf: new Map(),
+		getModelRole: role => roles[role],
+		getRoleInfo: role => ({ name: role, section: "chat", accepts: () => true }),
+		defaultRoleChain: () => [],
+		resolveRoleValue: value => ({
+			model: models.find(model => selectorOf(model) === value),
+			explicitThinkingLevel: false,
+		}),
+	};
+}
+
+const source = makeSource();
 
 const registry: ModelHubRegistry = {
 	getError: () => undefined,
@@ -135,7 +141,8 @@ describe("model hub flows the corpus does not record", () => {
 	test("Enter on a model offers its roles, assigning one offers its thinking levels", () => {
 		const assigned: string[] = [];
 		const { hub, press, roleStrip } = makeHub(source, models, {
-			onAssign: (_model, role, level, selector) => void assigned.push(`${role}:${selector}:${level}`),
+			onAssign: (_model, role, level, selector, scope) =>
+				void assigned.push(`${role}:${selector}:${level}:${scope}`),
 		});
 		press(ENTER, ENTER); // sidebar → rows, pick the first model
 		expect(roleStrip().chips).toEqual([
@@ -147,10 +154,26 @@ describe("model hub flows the corpus does not record", () => {
 			"fallback",
 		]);
 		press(RIGHT, RIGHT, ENTER); // slow
-		expect(assigned).toEqual(["slow:anthropic/claude-sonnet-4-5:inherit"]);
+		expect(assigned).toEqual(["slow:anthropic/claude-sonnet-4-5:inherit:global"]);
 		expect(hub.strip?.kind).toBe("thinking");
 		press("\x1b");
 		expect(hub.strip).toBeNull();
+		hub.dispose();
+	});
+
+	test("in Session the default chip switches the active model instead of clearing it", () => {
+		const assigned: string[] = [];
+		const { hub, press } = makeHub(makeSource("session"), models, {
+			onAssign: (_model, role, _level, selector, scope) => void assigned.push(`${scope} ${role}=${selector}`),
+		});
+		press(ENTER, ENTER); // sidebar → rows, claude-sonnet-4-5 (the session default)
+		const strip = hub.strip;
+		if (strip?.kind !== "role") throw new Error("expected the role strip");
+		expect(strip.chips.map(chip => chip.label).slice(0, 2)).toEqual(["switch active model", "smol"]);
+		// Already the default: the chip reads as held, yet Enter assigns rather than unassigns.
+		expect(strip.chips[0]).toMatchObject({ action: "assign", assigned: true, scope: "session" });
+		press(ENTER);
+		expect(assigned).toEqual(["session default=anthropic/claude-sonnet-4-5"]);
 		hub.dispose();
 	});
 

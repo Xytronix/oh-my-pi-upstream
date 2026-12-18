@@ -8,7 +8,7 @@ import type {
 	AgentToolContext,
 	AgentToolResult,
 	AgentToolUpdateCallback,
-	ToolTier,
+	ToolApprovalDecision,
 } from "@oh-my-pi/pi-agent-core";
 import { completeSimple, type ImageContent, type TextContent, type UserContentBlock } from "@oh-my-pi/pi-ai";
 import {
@@ -76,6 +76,13 @@ import {
 	webpExclusionForModel,
 } from "../utils/image-input";
 import { askImageQuestion, resolveImageQuestionModel } from "../utils/image-question";
+import {
+	askVideoQuestion,
+	type ResolvedVideoQuestionModel,
+	resolveVideoQuestionModel,
+	splitVideoUrlQuestionTarget,
+	type VideoQuestionSource,
+} from "../utils/video-question";
 import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "../utils/markit";
 import { isSampleProfilePath, renderSampleProfile } from "../utils/sample-profile";
 import { buildDirectoryTree, type DirectoryTree } from "../workspace-tree";
@@ -99,11 +106,14 @@ import {
 import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
+import { fileToolApproval } from "./guard-rules";
+import { approvalRootCandidates } from "./search-approval-targets";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
 import {
 	expandPath,
 	formatPathRelativeToCwd,
+	normalizePathLikeInput,
 	probeLiteralPathExists,
 	resolveReadPath,
 	specialFileKind,
@@ -165,6 +175,7 @@ import {
 	probeVideo,
 	splitVideoReadTarget,
 	videoMimeForPath,
+	type VideoClipRange,
 	type VideoMetadata,
 	type VideoPng,
 } from "../utils/video";
@@ -225,6 +236,7 @@ import {
 	cfgReadRenderMarkdown,
 	cfgReadSummarizeEnabled,
 	cfgReadSummarizeProse,
+	cfgToolsGuardRules,
 } from "./settings";
 import { cfgImagesNoAutoResize } from "../modes/settings";
 
@@ -913,7 +925,7 @@ async function resolveFileTailSelector(
 }
 
 const IMAGE_QUESTION_SELECTOR_ERROR =
-	"The ?q= selector only supports images (raster files, .svg:img, file-backed image URLs, PDF page screenshots).";
+	"The ?q= selector only supports images (raster files, .svg:img, file-backed image URLs, PDF page screenshots) and videos (local video files, YouTube links).";
 
 /** A routed URL located to a local file, read through the filesystem pipeline under the URL's identity. */
 interface LocatedRead {
@@ -979,9 +991,12 @@ export function splitImageQuestionTarget(readPath: string): { path: string; ques
 	return question ? { path: readPath.slice(0, queryIndex), question } : { path: readPath };
 }
 
-/** A `?q=` target whose path before the query names media a vision question applies to, never JSON. */
+/**
+ * A `?q=` target whose path before the query names media a vision question applies to, never JSON.
+ * A video may carry its frame, timestamp or clip-range selector (`clip.mp4:1m-2m?q=`).
+ */
 const MEDIA_QUESTION_TARGET =
-	/(?::img|:page\d+\.png|\.(?:png|jpe?g|gif|webp|bmp|tiff?|svg|heic|heif|avif|ico|mp4|m4v|mov|webm|mkv|avi))$/i;
+	/(?::img|:page\d+\.png|\.(?:png|jpe?g|gif|webp|bmp|tiff?|svg|heic|heif|avif|ico)|\.(?:mp4|m4v|mov|webm|mkv|avi|wmv)(?::[\w.:-]+)?)$/i;
 
 function isMediaQuestionTarget(readPath: string): boolean {
 	const queryIndex = readPath.indexOf("?");
@@ -1554,14 +1569,25 @@ function isSingleWebUrl(readPath: string): boolean {
 export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, FileTouchingTool {
 	readonly name = "read";
 	readonly readsSkillUris = true;
-	readonly approval = (args: unknown): ToolTier => {
+	readonly approval = (args: unknown): ToolApprovalDecision => {
 		let readPath = "";
 		if (args && typeof args === "object" && "path" in args) readPath = String(args.path ?? "");
 		const urlTier = InternalUrlRouter.instance().readTier(readPath);
-		if (urlTier !== "read") return urlTier;
-		readPath = splitImageQuestionTarget(readPath).path;
-		const target = splitPathAndSel(readPath);
-		return target.sel === undefined && splitPdfImageReadPath(readPath) ? "exec" : "read";
+		const filePath = splitImageQuestionTarget(readPath).path;
+		const tier =
+			urlTier !== "read"
+				? urlTier
+				: splitPathAndSel(filePath).sel === undefined && splitPdfImageReadPath(filePath)
+					? "exec"
+					: "read";
+		if (!cfgToolsGuardRules.get(this.session.settings)) return tier;
+		// Execution reads a `;`, `,` or whitespace list part by part, as grep searches its roots, so the
+		// guard rules check every part, not only the whole string. Each is checked trimmed and unquoted:
+		// a list part is, and a missing path with trailing blanks (`.netrc `) is found by suffix match.
+		const targets = approvalRootCandidates(readPath).map(
+			part => splitImageQuestionTarget(normalizePathLikeInput(part)).path,
+		);
+		return fileToolApproval(tier, targets, this.session.cwd);
 	};
 	/**
 	 * `always-ask-cached` key: the file this read targets, with every selector
@@ -1850,13 +1876,18 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		question: string | undefined,
 		signal?: AbortSignal,
 	): Promise<AgentToolResult<ReadToolDetails>> {
-		if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
+		if (question !== undefined) return this.#answerVideoFileQuestion(absolutePath, sel, fileSize, question, signal);
 		const resolvedDisplayPath = formatPathRelativeToCwd(absolutePath, this.session.cwd);
 		const mimeType = videoMimeForPath(absolutePath);
 		const selector = parseVideoSelector(sel);
 		if (selector === null && sel !== undefined) {
 			throw new ToolError(
-				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Use :<frame> (e.g. :412) or :<timestamp> (e.g. :1h5m42s, :90s) to extract a frame, or read without a selector for a preview grid.`,
+				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Use :<frame> (e.g. :412) or :<timestamp> (e.g. :1h5m42s, :90s) to extract a frame, :<start>-<end> (e.g. :1h5m-1h7m) with ?q= to ask about a clip, or read without a selector for a preview grid.`,
+			);
+		}
+		if (selector?.kind === "range") {
+			throw new ToolError(
+				`A clip range (:${selector.raw}) bounds a video question: read '${resolvedDisplayPath}:${selector.raw}?q=<question>', or read :<timestamp> for a single frame.`,
 			);
 		}
 		const applySuffix = (text: string): string =>
@@ -1920,7 +1951,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (!(activeModel?.input.includes("image") ?? true)) {
 			const hint =
 				"\n\nIf you want to see the video, read a frame with " +
-				`${resolvedDisplayPath}:<timestamp> (e.g. :0:05) or ${resolvedDisplayPath}:<frame> (e.g. :412).`;
+				`${resolvedDisplayPath}:<timestamp> (e.g. :0:05) or ${resolvedDisplayPath}:<frame> (e.g. :412), ` +
+				`or ask about it with ${resolvedDisplayPath}?q=<question> (a clip with ${resolvedDisplayPath}:1m-2m?q=<question>).`;
 			return toolResult<ReadToolDetails>({
 				resolvedPath: absolutePath,
 				contentType: mimeType,
@@ -1984,6 +2016,89 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			.content([{ type: "text", text }, image])
 			.sourcePath(absolutePath)
 			.done();
+	}
+
+	/**
+	 * Answer `read <video>?q=`. A clip range or no selector asks a video model
+	 * about the (clipped) video; a frame or timestamp selector asks the vision
+	 * model about that one frame.
+	 */
+	async #answerVideoFileQuestion(
+		absolutePath: string,
+		sel: string | undefined,
+		fileSize: number,
+		question: string,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<ReadToolDetails>> {
+		const resolvedDisplayPath = formatPathRelativeToCwd(absolutePath, this.session.cwd);
+		const selector = parseVideoSelector(sel);
+		if (selector === null && sel !== undefined) {
+			throw new ToolError(
+				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Ask about a clip with :<start>-<end> (e.g. :1h5m-1h7m, :90s-), about one frame with :<timestamp> or :<frame>, or about the whole video without a selector.`,
+			);
+		}
+		const details: ReadToolDetails = {
+			resolvedPath: absolutePath,
+			contentType: videoMimeForPath(absolutePath),
+			fileSize,
+		};
+		try {
+			if (selector && selector.kind !== "range") {
+				const resolved = resolveImageQuestionModel(this.session);
+				const png = await extractVideoFramePng(absolutePath, selector, signal);
+				const answer = await askImageQuestion(
+					this.session,
+					resolved,
+					{
+						resolvedPath: absolutePath,
+						mimeType: png.mimeType,
+						data: png.data,
+						textNote: "",
+						bytes: Buffer.byteLength(png.data, "base64"),
+					},
+					question,
+					signal,
+					this.completeImageRequest,
+				);
+				return toolResult<ReadToolDetails>(details).text(answer.text).sourcePath(absolutePath).done();
+			}
+			const range: VideoClipRange | undefined = selector ?? undefined;
+			const resolved = resolveVideoQuestionModel(this.session);
+			// Duration only steers long unclipped videos to agentic processing; a missing ffprobe just keeps them static.
+			const durationSec = range
+				? undefined
+				: await probeVideo(absolutePath, signal).then(
+						meta => meta.durationSec,
+						error => {
+							if (error instanceof VideoError) return undefined;
+							throw error;
+						},
+					);
+			return await this.#videoQuestionResult(
+				resolved,
+				{ kind: "file", absolutePath, sizeBytes: fileSize, durationSec, ...(range && { range }) },
+				question,
+				details,
+				signal,
+			);
+		} catch (error) {
+			if (error instanceof VideoError) throw new ToolError(error.message);
+			throw error;
+		}
+	}
+
+	async #videoQuestionResult(
+		resolved: ResolvedVideoQuestionModel,
+		source: VideoQuestionSource,
+		question: string,
+		details: ReadToolDetails,
+		signal: AbortSignal | undefined,
+	): Promise<AgentToolResult<ReadToolDetails>> {
+		const answer = await askVideoQuestion(this.session, resolved, source, question, signal, {
+			completeImpl: this.completeImageRequest,
+		});
+		const result = toolResult<ReadToolDetails>(details).text(answer.text);
+		return source.kind === "file" ? result.sourcePath(source.absolutePath).done() : result.done();
 	}
 
 	async #readPdfPageScreenshot(options: PdfPageReadOptions): Promise<AgentToolResult<ReadToolDetails>> {
@@ -2474,6 +2589,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		readPath = imageQuestion.path;
 		const question = imageQuestion.question;
 
+		// `watch?v=ID&q=...` / `youtu.be/ID?q=...`, or an X, TikTok or Reddit post: a video question, not a page fetch.
+		const videoUrlQuestion = splitVideoUrlQuestionTarget(readPath);
+		if (videoUrlQuestion) {
+			if (!cfgFetchEnabled.get(this.session.settings)) {
+				throw new ToolError("URL reads are disabled by settings.");
+			}
+			const resolved = resolveVideoQuestionModel(this.session);
+			return this.#videoQuestionResult(resolved, videoUrlQuestion.source, videoUrlQuestion.question, {}, signal);
+		}
+
 		const parsedUrlTarget = parseReadUrlTarget(readPath);
 		if (parsedUrlTarget) {
 			if (!cfgFetchEnabled.get(this.session.settings)) {
@@ -2648,8 +2773,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		// Protocol reads render Markdown regardless of `read.renderMarkdown`, as their resources always did.
 		if (!details.contentType && isMarkdownPath(located.path)) details.contentType = "text/markdown";
 		details.meta = { ...details.meta, source: { type: "internal", value: located.url } };
+		const skillRead = extractUriScheme(located.url) === "skill";
+		if (skillRead) {
+			const skillUrl = parseInternalUrl(located.url);
+			this.session.recordSkillRead?.(skillUrl.rawHost || skillUrl.hostname);
+		}
 		// Nested skill reads need their own provenance: the outer invocation may belong to another plugin.
-		if (extractUriScheme(located.url) === "skill" && !isRawSelector(parseSel(located.sel))) {
+		if (skillRead && !isRawSelector(parseSel(located.sel))) {
 			const provenance = `[Skill file: ${located.path}]`;
 			const firstText = result.content.find((block): block is TextContent => block.type === "text");
 			// The TUI falls back to this block when no structured display content exists.

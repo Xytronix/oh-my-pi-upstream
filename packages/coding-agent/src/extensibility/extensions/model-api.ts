@@ -20,10 +20,12 @@ export function createExtensionModelQuery(
 	modelRegistry: ModelRegistry,
 	settings: Settings | undefined,
 	getModel: () => Model | undefined,
+	getRole: () => string | undefined = () => undefined,
 ): ExtensionModelQuery {
 	return {
 		list: () => modelRegistry.getAvailable(),
 		current: () => getModel(),
+		currentRole: () => getRole(),
 		// resolveModelRoleValue expands a role alias (`@slow`) to its full configured
 		// priority list and tries each pattern — the same path core selection uses — so a
 		// fallback model lower in the list still resolves. Plain model strings pass through

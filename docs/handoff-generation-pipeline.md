@@ -34,6 +34,13 @@ Does not cover:
 
 `/handoff [focus]` aliases `/compact handoff [focus]`. Both dispatch through the same compaction command handlers. The SDK selects the mode with `session.compact(focus, { mode: "handoff" })`.
 
+`/handoff [model|@role][:level] [focus instructions]` shares `/switch` selector resolution and Tab completion, as do `/model`, `/handback`, and the model argument in `/agents model`. Fuzzy model IDs are accepted; an unknown explicit `@role` is an error, while unresolved path-like text remains focus instructions. With a target, the command refuses while a response is streaming or compaction is active, and warns `Nothing to hand off (no messages yet)` when the journal holds fewer than two messages. Otherwise it runs the same handoff compaction on the current model, then switches to the target, which continues from the handoff document; if the current model fails to write the summary, the target retries it.
+
+For Cursor, `/switch cursor/grok-4.7-500k:high` selects **Grok 4.7 (500K)**; `cursor/grok-4.7-500k-fast:xhigh` selects **Grok 4.7 Fast (500K)** at extra-high effort. Context and Fast are separate catalog lanes; effort is a `:level` suffix. Exact parameterized wire IDs stay internal. Use `/handoff cursor/grok-4.7-500k:xhigh Continue the current task` to compact before switching, or choose a model with Tab. `/handoff @best` uses the configured best role, falling back to slow and then review. The current model writes the summary, then the target continues; `/handback @default` switches back without summarizing. None of these commands launch Cursor cloud agents, whose separate API is not integrated here.
+Saved roles that already contain an exact Cursor wire selector continue to resolve to the same context lane and effort. The public picker stays friendly; no shared-setting rewrite is needed while older services remain held.
+
+Cursor native questions use the host's interactive Ask dialog; clients without a user-prompt channel reject them. Native todo snapshots update local todo state and the session journal. Cursor's native question protocol accepts option IDs only, so free-form answers and notes are returned as explanatory rejections instead of fabricated option IDs.
+
 `/handoff --local` is the no-inference alternative. It saves the active branch's task requests, counts of observed tool outcomes, and paths named by file tools to a local artifact; it does not compact, switch models, or execute anything. Review the file, start `/new` in the same workspace, and attach it. Reattach any needed images and verify the working tree: a named write path is not proof that the write succeeded. After `/clear`, pre-clear tasks are not exported.
 
 ## End-to-end lifecycle

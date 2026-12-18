@@ -1,0 +1,5 @@
+// Public reference provider metadata only; configured routes supply credentials.
+// No login or direct-provider discovery is introduced by the price cards.
+auth "Voyage AI" {
+	name "Voyage AI"
+}

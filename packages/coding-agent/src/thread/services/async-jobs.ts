@@ -158,6 +158,7 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 		errorText: job.errorText,
 		structured: job.structured,
 		progressText: job.progressText,
+		lastProgressAt: job.lastProgressAt,
 		latestDetails: job.latestDetails,
 		ownerId: job.ownerId,
 		agentId: job.agentId,
@@ -166,6 +167,7 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 		foreground: job.foreground,
 		deliveryGroup: job.deliveryGroup,
 		waveHeldUntil: job.waveHeldUntil,
+		deliver: job.deliver,
 		foregroundWindowSpent: job.foregroundWindowSpent,
 		process: process
 			? {
@@ -209,6 +211,7 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 		queued: options?.queued,
 		foreground: options?.foreground,
 		deliveryGroup: options?.deliveryGroup,
+		deliver: options?.deliver,
 		intent: options?.intent,
 		process: feed?.process,
 		widgetInputs: feed?.widgetInputs,
@@ -291,6 +294,8 @@ function serveManager(
 							signal: toWireSignal(ctx.signal),
 							reportProgress: ctx.reportProgress,
 							markRunning: ctx.markRunning,
+							suspendRunning: ctx.suspendRunning,
+							resumeRunning: ctx.resumeRunning,
 							pushFeed: feed ? delta => feed.apply(delta, true) : undefined,
 						};
 						return run(wire);

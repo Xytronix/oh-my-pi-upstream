@@ -24,10 +24,10 @@ async function open(session: RpcOpenSessionSession, params: { sessionDir?: strin
 function sessionOver(manager: SessionManager): { session: RpcOpenSessionSession; transitions: string[] } {
 	const transitions: string[] = [];
 	const session: RpcOpenSessionSession = {
+		sessionManager: manager,
 		get sessionFile() {
 			return manager.getSessionFile();
 		},
-		sessionManager: manager,
 		get messages(): AgentMessage[] {
 			return manager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
 		},

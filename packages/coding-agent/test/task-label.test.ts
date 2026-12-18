@@ -4,6 +4,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { generateTaskLabel } from "@oh-my-pi/pi-coding-agent/task/label";
 import { labelEchoesHandle } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 const settings = Settings.isolated({ modelRoles: { tiny: `${model.provider}/${model.id}` } });
@@ -37,6 +38,36 @@ describe("task label generation", () => {
 
 		expect(requestSignal).toBe(controller.signal);
 		expect(await label).toBeNull();
+	});
+
+	it("correlates a task label with its requesting parent while retaining the spawn handle affinity", async () => {
+		const response = {
+			...createAssistantMessage("<title>Inspect Request Headers</title>"),
+			gatewayRequestId: "label-request",
+		};
+		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(response);
+		const onUsage = vi.fn();
+		const inferenceSession = { id: "parent-requester", projectId: "project", agent: "main" };
+
+		await generateTaskLabel(
+			"Inspect request headers",
+			registry,
+			settings,
+			"HeaderWorker",
+			undefined,
+			undefined,
+			undefined,
+			onUsage,
+			Promise.resolve(inferenceSession),
+		);
+
+		expect(complete.mock.calls[0]?.[2]).toMatchObject({
+			sessionId: "HeaderWorker",
+			inferenceSession: { ...inferenceSession, purpose: "title" },
+			requestPurpose: "title",
+		});
+		expect(onUsage).toHaveBeenCalledTimes(1);
+		expect(onUsage.mock.calls[0]?.[0]).toBe(response);
 	});
 
 	it.each([

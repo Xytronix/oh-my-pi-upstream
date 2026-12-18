@@ -673,6 +673,100 @@ kbd {
 	}
 }
 
+/* The source, host and route filters live in the topbar until they no longer fit beside the range picker. */
+.topbar-sources {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+}
+
+.shell-sources {
+	display: none;
+}
+
+@media (max-width: 1280px) {
+	.topbar-sources {
+		display: none;
+	}
+
+	.shell-sources {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		margin-bottom: 18px;
+		overflow-x: auto;
+	}
+}
+
+.scope-filters {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+}
+
+select.input.scope-select {
+	width: auto;
+	max-width: 180px;
+	font-size: 12.5px;
+	color: var(--ink-2);
+}
+
+select.input.scope-select[data-active="true"] {
+	color: var(--ink-1);
+	border-color: var(--accent-line);
+	background-color: var(--accent-soft);
+}
+
+/* A global filter the visible page cannot apply. */
+.scope-note {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	margin-bottom: 18px;
+	padding: 6px 6px 6px 12px;
+	border-radius: var(--r-control);
+	border: 1px solid var(--line-2);
+	background: var(--warn-soft);
+	color: var(--ink-2);
+	font-size: 12.5px;
+}
+
+/* Server-paginated list footer. */
+.pager {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	width: 100%;
+}
+
+/* Aggregate cost with unpriced / no-usage markers under it. */
+.usage-cost {
+	display: inline-flex;
+	flex-direction: column;
+	align-items: flex-end;
+	gap: 1px;
+}
+
+.usage-cost-markers {
+	display: inline-flex;
+	flex-direction: column;
+	align-items: flex-end;
+	line-height: 1.3;
+	font-size: 11px;
+	color: var(--ink-3);
+	white-space: nowrap;
+}
+
+.usage-cost-marker[data-tone="warn"] {
+	color: var(--warn);
+}
+
+.provenance {
+	display: inline-flex;
+}
+
 /* ==========================================================================
    Page header
    ========================================================================== */
@@ -1123,6 +1217,18 @@ select.input {
 	height: 22px;
 	padding: 0 8px;
 	font-size: 12px;
+}
+
+/* Multi-select variant: every picked option carries its own thumb. */
+.segmented[data-multi="true"] .segmented-option[data-active="true"] {
+	background: var(--raised);
+	box-shadow:
+		inset 0 0 0 1px var(--line-3),
+		0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+.segmented[data-multi="true"] .segmented-option:not([data-active="true"]) .swatch {
+	opacity: 0.45;
 }
 
 /* Tabs: underline style for in-card view switches. */

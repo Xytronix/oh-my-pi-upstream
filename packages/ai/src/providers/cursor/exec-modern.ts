@@ -74,6 +74,7 @@ import type { ToolResultMessage } from "../../types";
  * and their translation are consumed together.
  */
 export {
+	cursorFetchReadPath,
 	cursorExecReadPath,
 	cursorRawReadPath,
 	omitUndefinedArgs,

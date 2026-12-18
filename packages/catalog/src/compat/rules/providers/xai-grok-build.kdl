@@ -1,0 +1,114 @@
+// Provider-wire compat for "xai-grok-build" (fork). Mirrors xai-oauth's first-party
+// xAI Responses dialect: Grok Build hits cli-chat-proxy.grok.com rather than
+// api.x.ai, so URL-based baselines miss it — the provider rule supplies the
+// prompt-cache session header and the shared wire quirks.
+
+provider "xai-grok-build" {
+	default-model "grok-4.5"
+	discovery label="xAI Grok Build" oauth-provider="xai-grok-build"
+	// Grok Build's `/v1/models` is authoritative for the signed-in account: the
+	// seed only has to populate the picker before the first fetch resolves.
+	dynamic-models-authoritative #true
+	// Voice runs on api.x.ai, not cli-chat-proxy: the Build OAuth token (scope
+	// `api:access`) is accepted by `/v1/tts` and `/v1/stt` (verified 2026-11-13)
+	// and by the `/v1/realtime` socket `/live` opens.
+	kind-apis {
+		tts "xai-tts"
+		stt "xai-stt"
+		realtime "xai-realtime"
+	}
+	// The Build login token runs xAI's hosted `web_search`/`x_search` tools on
+	// api.x.ai (verified 2026-12-01: allowed_x_handles and from_date honored), so
+	// Grok Build grounds web search and X reads; the search runner sends it there.
+	web-search "xai"
+
+	// Mirrors the xai-oauth seed shape (maxTokens = context; the openai-responses
+	// wire clamps actual output to min(requested, maxTokens, 64000)). Grok Build
+	// exposes a narrower roster than SuperGrok.
+	seed api="openai-responses" base-url="https://cli-chat-proxy.grok.com/v1" bundle="always" {
+		model "grok-4.5" name="Grok 4.5" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=500000 max-tokens=500000
+		}
+		model "grok-4.6" name="Grok 4.6" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=500000 max-tokens=500000
+		}
+		// 500K context per docs.x.ai/developers/models/grok-4.7.
+		model "grok-4.7" name="Grok 4.7" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=500000 max-tokens=500000
+		}
+		// Cursor's "Composer 2.5 Fast" exposed via Grok Build: non-reasoning,
+		// text-only, 200K context. reasoning:false also hides the effort dial.
+		model "grok-composer-2.5-fast" name="Grok Composer 2.5 Fast" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=200000 max-tokens=200000
+		}
+		// Runner rows pin api.x.ai; the chat proxy's roster lists no audio SKUs.
+		model "grok-tts" name="Grok TTS" api="xai-tts" base-url="https://api.x.ai/v1" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "grok-voice-transcribe-2.0" name="Grok Voice Transcribe 2.0" api="xai-stt" base-url="https://api.x.ai/v1" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		// Catalogued for the live role only: `/live` opens `wss://api.x.ai/v1/realtime` itself.
+		model "grok-voice-latest" name="Grok Voice" api="xai-realtime" base-url="https://api.x.ai/v1" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+	}
+
+	// Replaces the provider-keyed prompt-cache session-header baseline.
+	prompt-cache-session-header "x-grok-conv-id"
+	// Shares the paid validator: leftover root anyOf/oneOf tool schemas 400.
+	reject-root-object-union #true
+	class "xai" {
+		family "grok" {
+			// Which rows take the effort dial is Grok lineage (classes/xai.kdl).
+			filter-reasoning-history #false
+			include-encrypted-reasoning #true
+			supports-image-detail-original #false
+			supports-reasoning-summary #false
+			thinking-mode "effort"
+		}
+	}
+	// residue: the roster carries no per-model type field, so media SKUs are
+	// classified by their published id families. Only the seeded api.x.ai voice
+	// rows are listed; the chat proxy's roster never serves media rows.
+	models "grok-imagine-image*" {
+		kind "image"
+	}
+	models "grok-imagine-video*" {
+		kind "video"
+	}
+	models "grok-stt-*" "grok-voice-transcribe-*" {
+		kind "stt"
+	}
+	// docs.x.ai: these voice agents speak `/v1/realtime`, which `/live` opens itself.
+	models "grok-voice-latest" "grok-voice-think-*" {
+		kind "realtime"
+	}
+	models "grok-tts" {
+		kind "tts"
+	}
+}

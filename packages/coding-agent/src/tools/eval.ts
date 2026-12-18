@@ -60,7 +60,8 @@ import { docTopicsReadable } from "./doc-topics";
 import { FileChanges } from "./file-changes";
 
 import { cfgEvalAutoProvision, cfgEvalToolsEnabled } from "../eval/settings";
-import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
+import { cfgTaskMaxRecursionDepth } from "../task/settings";
+import { modelPolicySelectEnabled } from "../config/model-policy";
 import { getPerCallModelAdvertisement } from "../task/model-approval";
 import { shapeToolResult } from "../spotlight";
 import { cfgToolsMaxTimeout } from "./settings";
@@ -271,7 +272,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			cfgTaskMaxRecursionDepth.get(session.settings),
 			session.taskDepth ?? 0,
 		);
-		const perCallModel = perCallModelEnabled(session.settings, "eval");
+		const perCallModel = modelPolicySelectEnabled(session.settings, "eval");
 		const perCallModelAdvertisement =
 			session.advertisedPerCallModel?.() ??
 			(perCallModel

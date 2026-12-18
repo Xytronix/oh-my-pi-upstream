@@ -1,0 +1,11 @@
+// Catalog entry for "qoder" (fork). Qoder's model list is only served to the
+// CLI's native request signer, so the roster cannot be discovered over plain
+// HTTP: the documented tier rows are bundled from `buildQoderStaticSeed()` in
+// `provider-models/openai-compat.ts` (they are derived from the resolved base
+// URL at runtime, which a static seed row cannot express).
+
+provider "qoder" {
+	default-model "auto"
+	env "QODER_PERSONAL_ACCESS_TOKEN"
+	discovery label="Qoder" oauth-provider="qoder"
+}

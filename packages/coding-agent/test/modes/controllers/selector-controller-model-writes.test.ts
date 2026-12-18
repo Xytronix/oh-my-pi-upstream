@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { parseCloudflareCredential, serializeCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { formatModelStringWithRouting, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { type RawSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
@@ -14,6 +15,7 @@ import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
@@ -59,18 +61,20 @@ describe("SelectorController model selector writes", () => {
 		settings: Settings,
 		initial: Model,
 		scope?: Pick<AgentSessionConfig, "scopedModels" | "scopedModelsFromSettings">,
-	): { controller: SelectorController; showError: () => unknown } {
+		modelRegistry = new ModelRegistry(authStorage),
+	): { controller: SelectorController; showError: () => unknown; overlays: Overlays } {
 		const live = new AgentSession({
 			agent: new Agent({ initialState: { model: initial, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.inMemory(),
 			settings,
-			modelRegistry: new ModelRegistry(authStorage),
+			modelRegistry,
 			obfuscator: new SecretObfuscator([]),
 			...scope,
 		});
 		session = live;
 		const showError = vi.fn();
 		const focused = signal<UiNode | null>(null);
+		const overlays = new Overlays({ focused, focus: node => focused.set(node), fallback: () => null });
 		const ctx = {
 			session: live,
 			viewSession: live,
@@ -80,7 +84,7 @@ describe("SelectorController model selector writes", () => {
 				native: () => false,
 				focus: (node: UiNode | null) => focused.set(node),
 				size: () => ({ columns: 120, rows: 40 }),
-				overlays: new Overlays({ focused, focus: node => focused.set(node), fallback: () => null }),
+				overlays,
 			},
 			keybindings: { keysFor: () => [] },
 			statusLine: { refresh: () => {} },
@@ -91,7 +95,7 @@ describe("SelectorController model selector writes", () => {
 			showError,
 		} as unknown as InteractiveModeContext;
 		const controller = new SelectorController(ctx);
-		return { controller, showError };
+		return { controller, showError, overlays };
 	}
 
 	function openModelHub(controller: SelectorController): modelHubModule.ModelHubProps["callbacks"] {
@@ -131,7 +135,7 @@ describe("SelectorController model selector writes", () => {
 	it("shows and keeps the session's own level on its current model, not its role's", async () => {
 		const sonnet = model("claude-sonnet-4-5");
 		const settings = Settings.isolated({ modelRoles: { default: "anthropic/claude-sonnet-4-5:high" } });
-		const { controller, showError } = start(settings, sonnet);
+		const { controller, showError, overlays } = start(settings, sonnet);
 		session!.setThinkingLevel(Effort.Low);
 		const first = openModelPicker(controller);
 
@@ -142,9 +146,16 @@ describe("SelectorController model selector writes", () => {
 		first.callbacks.onCancel();
 		expect(session!.configuredThinkingLevel()).toBe(Effort.Medium);
 
-		// Picking the current model again with the slider untouched keeps it.
+		// Picking the current model again with the slider untouched asks before its role's level
+		// replaces the session's; declining the sheet keeps it.
 		const second = openModelPicker(controller);
-		await second.callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", {});
+		const picker = overlays.top();
+		const pick = second.callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", {});
+		for (let tick = 0; tick < 50 && overlays.top() === picker; tick++) await Bun.sleep(0);
+		const sheet = overlays.top();
+		expect(sheet).not.toBe(picker);
+		sheet?.close();
+		await pick;
 		expect(session!.configuredThinkingLevel()).toBe(Effort.Medium);
 		expect(showError).not.toHaveBeenCalled();
 	});
@@ -170,15 +181,17 @@ describe("SelectorController model selector writes", () => {
 		expect(showError).not.toHaveBeenCalled();
 	});
 
-	it("carries the session's level to a picked model, clamped to its ladder, over a role's level for it", async () => {
-		const settings = Settings.isolated({ modelRoles: { smol: "anthropic/claude-opus-4-5:low" } });
+	it("carries the session's level to a picked model, clamped to its ladder", async () => {
+		// The fork applies a role's explicit level to a session-only pick of its model and confirms
+		// effort changes (model-switch-effort-warning.test.ts); neither is under test here.
+		const settings = Settings.isolated({ "model.effortChangeWarning": "off" });
 		const { controller, showError } = start(settings, model("claude-opus-4-7"));
 		session!.setThinkingLevel(Effort.Max);
 
 		const { callbacks } = openModelPicker(controller);
 		await callbacks.onPick(model("claude-opus-4-5"), "anthropic/claude-opus-4-5", {});
 
-		// Opus 4.5 tops out at xhigh: the nearest level to max, not the smol role's low.
+		// Opus 4.5 tops out at xhigh: the nearest level to max.
 		expect(session!.model?.id).toBe("claude-opus-4-5");
 		expect(session!.configuredThinkingLevel()).toBe(Effort.XHigh);
 		expect(showError).not.toHaveBeenCalled();
@@ -241,7 +254,7 @@ describe("SelectorController model selector writes", () => {
 		const settings = await projectSettings(undefined, [overlayPath]);
 		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
 
-		openModelHub(controller).onFallbackChainChange?.("slow", ["user/slow-fallback"]);
+		openModelHub(controller).onFallbackChainChange?.("slow", ["user/slow-fallback"], "global");
 		await settings.flush();
 
 		expect(showError).not.toHaveBeenCalled();
@@ -249,23 +262,291 @@ describe("SelectorController model selector writes", () => {
 		expect(saved).toEqual({ retry: { fallbackChains: { slow: ["user/slow-fallback"] } } });
 	});
 
-	// The session moved off the configured default earlier (an in-session pick); the hub shows the
-	// project default as assigned, so picking it sends unassign. A stale settings-derived scope is ignored.
-	it.each([false, true])(
-		"switches the session to the project default when its already-assigned chip is picked (stale scope: %p)",
-		async staleScope => {
-			const settings = await projectSettings({ modelRoles: { default: "anthropic/claude-opus-4-5" } });
-			const sonnet = model("claude-sonnet-4-5");
-			const { controller, showError } = start(
-				settings,
-				sonnet,
-				staleScope ? { scopedModels: [{ model: sonnet }], scopedModelsFromSettings: true } : undefined,
-			);
-			await openModelHub(controller).onUnassign("default");
+	it.each(["project", "global"] as const)(
+		"switches to the remaining persisted default after clearing the %s default",
+		async scope => {
+			const agentDir = tempDir.join("agent");
+			const fallback = "anthropic/claude-opus-4-5:high";
+			const current = "anthropic/claude-sonnet-4-5:low";
+			const globalConfig = {
+				modelRoles: { default: scope === "project" ? fallback : current, smol: current },
+			};
+			const projectConfig = {
+				modelRoles: { default: scope === "project" ? current : fallback, slow: fallback },
+			};
+			await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify(globalConfig));
+			await Bun.write(tempDir.join(".omp", "config.yml"), YAML.stringify(projectConfig));
+			const settings = await Settings.init({ agentDir, cwd: tempDir.path() });
+			settings.overrideModelRoles({ smol: fallback, advisor: null });
+			const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
+			session?.setThinkingLevel(ThinkingLevel.Low);
+
+			await openModelHub(controller).onUnassign("default", scope);
+			await settings.flush();
+
 			expect(showError).not.toHaveBeenCalled();
 			expect(session?.model?.id).toBe("claude-opus-4-5");
+			expect(session?.configuredThinkingLevel()).toBe(ThinkingLevel.High);
+			expect(settings.getModelRole("default")).toBe(fallback);
+			expect(settings.getModelRoleProvenance("default")).toBe(scope === "project" ? "global" : "project");
+			expect(settings.getModelRole("smol")).toBe(fallback);
+			expect(settings.getModelRole("advisor")).toBeUndefined();
+			expect(settings.getModelRoleProvenance("advisor")).toBe("runtime");
+			expect(YAML.parse(await Bun.file(path.join(agentDir, "config.yml")).text())).toEqual(
+				scope === "global" ? { modelRoles: { smol: current } } : globalConfig,
+			);
+			expect(YAML.parse(await Bun.file(tempDir.join(".omp", "config.yml")).text())).toEqual(
+				scope === "project" ? { modelRoles: { default: null, slow: fallback } } : projectConfig,
+			);
 		},
 	);
+
+	it.each([
+		["project", "@slow:low"],
+		["global", "@slow:low"],
+		["project", null],
+		["global", null],
+	] as const)(
+		"%s default clear preserves the runtime selector %s and the live model",
+		async (scope, runtimeDefault) => {
+			const agentDir = tempDir.join("agent");
+			const globalConfig = { modelRoles: { default: "anthropic/claude-opus-4-5:high" } };
+			const projectConfig = { modelRoles: { default: "anthropic/claude-opus-4-5:auto" } };
+			await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify(globalConfig));
+			await Bun.write(tempDir.join(".omp", "config.yml"), YAML.stringify(projectConfig));
+			const settings = await Settings.init({ agentDir, cwd: tempDir.path() });
+			settings.overrideModelRoles({
+				default: runtimeDefault,
+				slow: "anthropic/claude-sonnet-4-5",
+				smol: null,
+			});
+			const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
+			session?.setThinkingLevel(ThinkingLevel.Low);
+
+			await openModelHub(controller).onUnassign("default", scope);
+			await settings.flush();
+
+			expect(showError).not.toHaveBeenCalled();
+			expect(session?.model?.id).toBe("claude-sonnet-4-5");
+			expect(session?.configuredThinkingLevel()).toBe(ThinkingLevel.Low);
+			expect(settings.getModelRole("default")).toBe(runtimeDefault ?? undefined);
+			expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+			expect(settings.getModelRole("slow")).toBe("anthropic/claude-sonnet-4-5");
+			expect(settings.getModelRole("smol")).toBeUndefined();
+			expect(settings.getModelRoleProvenance("smol")).toBe("runtime");
+			expect(YAML.parse(await Bun.file(path.join(agentDir, "config.yml")).text())).toEqual(
+				scope === "global" ? { modelRoles: {} } : globalConfig,
+			);
+			expect(YAML.parse(await Bun.file(tempDir.join(".omp", "config.yml")).text())).toEqual(
+				scope === "project" ? { modelRoles: { default: null } } : projectConfig,
+			);
+		},
+	);
+
+	it("keeps non-default session clears scoped without changing the live default", async () => {
+		const agentDir = tempDir.join("agent");
+		const globalConfig = {
+			modelRoles: { default: "anthropic/claude-opus-4-5", smol: "anthropic/claude-opus-4-5" },
+		};
+		await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify(globalConfig));
+		const settings = await Settings.init({ agentDir, cwd: tempDir.path() });
+		settings.overrideModelRoles({
+			default: "anthropic/claude-sonnet-4-5:low",
+			smol: "anthropic/claude-sonnet-4-5",
+		});
+		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
+		session?.setThinkingLevel(ThinkingLevel.Low);
+
+		await openModelHub(controller).onUnassign("smol", "session");
+		await settings.flush();
+
+		expect(showError).not.toHaveBeenCalled();
+		expect(session?.model?.id).toBe("claude-sonnet-4-5");
+		expect(session?.configuredThinkingLevel()).toBe(ThinkingLevel.Low);
+		expect(settings.getModelRole("default")).toBe("anthropic/claude-sonnet-4-5:low");
+		expect(settings.getModelRole("smol")).toBeUndefined();
+		expect(settings.getModelRoleProvenance("smol")).toBe("runtime");
+		expect(settings.getGlobalModelRole("smol")).toBe("anthropic/claude-opus-4-5");
+		expect(YAML.parse(await Bun.file(path.join(agentDir, "config.yml")).text())).toEqual(globalConfig);
+	});
+
+	it("adds Global native metadata separately from provider credential upserts and assignments", async () => {
+		const settings = await Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path() });
+		const modelsPath = tempDir.join("models.json");
+		const registry = new ModelRegistry(authStorage, modelsPath);
+		await authStorage.credentials.upsert("new-native", { type: "api_key", key: "existing-native-key" });
+		const upsert = vi.spyOn(authStorage.credentials, "upsert");
+		const set = vi.spyOn(authStorage.credentials, "set");
+		const { controller, showError } = start(settings, model("claude-sonnet-4-5"), undefined, registry);
+		const callbacks = openModelHub(controller);
+		const saved = await callbacks.onCreateNativeJudgeRoute!({
+			provider: "new-native",
+			id: "nested/native/judge",
+			api: "openai-decisions",
+			baseUrl: "https://native.example/v1",
+			requestModelId: "native-wire-model",
+			expectedResponseModelId: "native-producer",
+		});
+		expect(saved.kind).toBe("judge");
+		expect(settings.getModelRole("judge")).toBeUndefined();
+		expect(settings.getTrustedGlobal(cfgRetryFallbackChains)).not.toHaveProperty("judge");
+		await callbacks.onSaveNativeJudgeCredential!(saved, { token: "new-native-key" });
+		await callbacks.onSaveNativeJudgeCredential!(saved, { token: "new-native-key" });
+		expect(upsert).toHaveBeenCalledTimes(2);
+		expect(upsert).toHaveBeenCalledWith("new-native", { type: "api_key", key: "new-native-key" });
+		expect(set).not.toHaveBeenCalled();
+		expect(
+			authStorage.credentials
+				.list("new-native")
+				.map(row => (row.credential.type === "api_key" ? row.credential.key : row.credential.type)),
+		).toEqual(expect.arrayContaining(["existing-native-key", "new-native-key"]));
+		expect(authStorage.credentials.list("new-native")).toHaveLength(2);
+		const document = await Bun.file(modelsPath).text();
+		expect(document).not.toContain("existing-native-key");
+		expect(document).not.toContain("new-native-key");
+		const reloaded = new ModelRegistry(authStorage, modelsPath);
+		expect(reloaded.find(saved.provider, saved.id)).toMatchObject({
+			kind: "judge",
+			api: "openai-decisions",
+			requestModelId: "native-wire-model",
+			expectedResponseModelId: "native-producer",
+		});
+		expect(reloaded.getAvailable("all")).toContainEqual(
+			expect.objectContaining({ provider: saved.provider, id: saved.id }),
+		);
+		expect(session?.model?.id).toBe("claude-sonnet-4-5");
+		expect(showError).not.toHaveBeenCalled();
+	});
+
+	it.each(["cloudflare-workers-ai", "native-cloudflare"])(
+		"stores Workers AI structured token/account credentials for %s without writing either to models config",
+		async provider => {
+			const settings = await Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path() });
+			const modelsPath = tempDir.join("models.json");
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await authStorage.credentials.upsert(provider, {
+				type: "api_key",
+				key: serializeCloudflareCredential({ token: "sibling-cloudflare-token", accountId: "sibling-account" }),
+			});
+			const { controller } = start(settings, model("claude-sonnet-4-5"), undefined, registry);
+			const callbacks = openModelHub(controller);
+			const saved = await callbacks.onCreateNativeJudgeRoute!({
+				provider,
+				id: "@cf/native/uncataloged-judge",
+				api: "workers-ai-systemone",
+				baseUrl: "https://api.cloudflare.com/client/v4/accounts/<account>/ai/run",
+			});
+			await callbacks.onSaveNativeJudgeCredential!(saved, {
+				token: "new-cloudflare-token",
+				accountId: "new-cloudflare-account",
+			});
+			await callbacks.onSaveNativeJudgeCredential!(saved, {
+				token: "new-cloudflare-token",
+				accountId: "new-cloudflare-account",
+			});
+			const stored = authStorage.credentials
+				.list(provider)
+				.map(row =>
+					row.credential.type === "api_key" ? parseCloudflareCredential(row.credential.key) : undefined,
+				);
+			expect(stored).toHaveLength(2);
+			expect(stored).toContainEqual({ token: "sibling-cloudflare-token", accountId: "sibling-account" });
+			expect(stored).toContainEqual({ token: "new-cloudflare-token", accountId: "new-cloudflare-account" });
+			await callbacks.onSaveNativeJudgeCredential!(saved, {
+				token: serializeCloudflareCredential({ token: "structured-token", accountId: "embedded-account" }),
+			});
+			expect(
+				authStorage.credentials
+					.list(provider)
+					.some(row =>
+						row.credential.type === "api_key"
+							? parseCloudflareCredential(row.credential.key)?.accountId === "embedded-account"
+							: false,
+					),
+			).toBe(true);
+			const document = await Bun.file(modelsPath).text();
+			for (const secret of [
+				"sibling-cloudflare-token",
+				"sibling-account",
+				"new-cloudflare-token",
+				"new-cloudflare-account",
+				"structured-token",
+				"embedded-account",
+			])
+				expect(document).not.toContain(secret);
+			expect(settings.getModelRole("judge")).toBeUndefined();
+		},
+	);
+
+	it("redacts token/account values when provider credential persistence fails", async () => {
+		const settings = await Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path() });
+		const { controller } = start(settings, model("claude-sonnet-4-5"));
+		const callbacks = openModelHub(controller);
+		const target = getBundledModel("cloudflare-workers-ai", "@cf/cloudflare/clef");
+		if (!target) throw new Error("Expected bundled Workers AI judge");
+		vi.spyOn(authStorage.credentials, "upsert").mockRejectedValue(
+			new Error("Remote store echoed private-token and private-account"),
+		);
+		let failure: unknown;
+		try {
+			await callbacks.onSaveNativeJudgeCredential!(target, { token: "private-token", accountId: "private-account" });
+		} catch (error) {
+			failure = error;
+		}
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toBe("Provider credential storage failed. Retry the masked credential input.");
+		expect((failure as Error).message).not.toContain("private-token");
+		expect((failure as Error).message).not.toContain("private-account");
+	});
+
+	it("names the key that outranks a stored one and refuses to store a token that would be ignored", async () => {
+		const settings = await Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path() });
+		const { controller } = start(settings, model("claude-sonnet-4-5"));
+		const callbacks = openModelHub(controller);
+		const keySource = callbacks.nativeJudgeKeySource!;
+		const originalOpenAiKey = Bun.env.OPENAI_API_KEY;
+		try {
+			Bun.env.OPENAI_API_KEY = "env-key";
+			authStorage.keys.setConfig("config-native", "config-key");
+			await authStorage.credentials.upsert("login-native", { type: "api_key", key: "login-key", source: "login" });
+			await authStorage.credentials.upsert("stored-native", { type: "api_key", key: "stored-key" });
+
+			expect(keySource("anthropic")).toBe("the --api-key flag");
+			expect(keySource("config-native")).toBe("the apiKey configured for config-native in models.yml");
+			expect(keySource("openai")).toBe("the OPENAI_API_KEY environment variable");
+			expect(keySource("login-native")).toBe("the key stored by /login for login-native");
+			// Only a plain stored key (or none) lets a newly stored token take part.
+			expect(keySource("stored-native")).toBeUndefined();
+			expect(keySource("new-native")).toBeUndefined();
+
+			const failure = await callbacks.onSaveNativeJudgeCredential!(model("claude-sonnet-4-5"), {
+				token: "ignored-key",
+			}).then(
+				() => undefined,
+				(error: Error) => error,
+			);
+			expect(failure?.message).toBe("anthropic requests use the --api-key flag; a stored token would be ignored.");
+			expect(authStorage.credentials.list("anthropic")).toEqual([]);
+		} finally {
+			if (originalOpenAiKey === undefined) delete Bun.env.OPENAI_API_KEY;
+			else Bun.env.OPENAI_API_KEY = originalOpenAiKey;
+		}
+	});
+
+	it("ignores a stale settings-derived scope when falling back to the persisted default", async () => {
+		const settings = await projectSettings({ modelRoles: { default: "anthropic/claude-opus-4-5" } });
+		const sonnet = model("claude-sonnet-4-5");
+		const { controller, showError } = start(settings, sonnet, {
+			scopedModels: [{ model: sonnet }],
+			scopedModelsFromSettings: true,
+		});
+
+		// Clearing the global default falls back to the project-persisted one.
+		await openModelHub(controller).onUnassign("default", "global");
+
+		expect(showError).not.toHaveBeenCalled();
+		expect(session?.model?.id).toBe("claude-opus-4-5");
+	});
 
 	it.each(["explicit", "settings"] as const)("keeps the live model on a disallowed %s-scope default", async scope => {
 		authStorage.keys.setRuntime("openrouter", "test-key");
@@ -283,7 +564,8 @@ describe("SelectorController model selector writes", () => {
 			session?.setScopedModels([{ model: routed }]);
 		}
 
-		await openModelHub(controller).onUnassign("default");
+		// Fork hub callbacks always name the selection scope; a cleared global default exposes the project one.
+		await openModelHub(controller).onUnassign("default", "global");
 
 		expect(showError).not.toHaveBeenCalled();
 		expect(session?.model?.id).toBe(initial.id);
@@ -300,7 +582,7 @@ describe("SelectorController model selector writes", () => {
 		if (!initial) throw new Error("Missing live route fixture");
 		const { controller, showError } = start(settings, initial);
 
-		await openModelHub(controller).onUnassign("default");
+		await openModelHub(controller).onUnassign("default", "global");
 
 		expect(showError).not.toHaveBeenCalled();
 		expect(session?.model && formatModelStringWithRouting(session.model)).toBe(fallback);

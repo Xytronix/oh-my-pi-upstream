@@ -298,14 +298,18 @@ describe("context snapshot prompt sources", () => {
 });
 
 describe("context snapshot tool schemas", () => {
-	it("keeps a tool inspectable when its schema is cyclic", () => {
+	it.each(["metadata", "properties"] as const)("keeps a tool inspectable when its %s schema is cyclic", kind => {
 		const broken = tool("cyclic");
-		const schema: Record<string, unknown> = {};
-		schema.self = schema;
+		const schema: Record<string, unknown> = { type: "object" };
+		if (kind === "metadata") schema.self = schema;
+		else schema.properties = { self: schema };
 		broken.parameters = schema as never;
-		const session = sessionWith({ tools: [broken] });
+		const session = sessionWith({ tools: [broken, tool("healthy")] });
 		const data = buildSessionContextView(session);
-		expect(category(data, "custom-tools").entries[0]?.text).toContain("Schema unavailable");
+		const entries = category(data, "custom-tools").entries;
+		expect(entries[0]?.text).toContain("Schema unavailable");
+		expect(entries[1]?.text).toContain('"value"');
+		expect(entries[1]?.text).not.toContain("Schema unavailable");
 	});
 
 	it("charges tool definitions what the usage breakdown charges the roster", () => {

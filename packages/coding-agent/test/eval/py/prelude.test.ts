@@ -1,5 +1,13 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
+import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { ModelRegistry } from "../../../src/config/model-registry";
+import { Settings } from "../../../src/config/settings";
+import { runEvalDecision } from "../../../src/decision/eval-bridge";
+import { releaseJudgmentBatches, runEvalJudgmentBatch } from "../../../src/eval/judgment-batch-bridge";
+import { runEvalJudgment } from "../../../src/eval/judgment-bridge";
+import type { ToolSession } from "../../../src/tools";
+import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 import { runPrelude } from "./run-prelude";
 
 interface BridgeRequest {
@@ -43,6 +51,26 @@ async function withBridge(
 const optionalInt = { anyOf: [{ type: "integer" }, { type: "null" }], default: null };
 
 describe("python prelude", () => {
+	it("forwards per-call model selectors and exact agent effort to the Python bridge", async () => {
+		const result = await runPrelude(
+			[
+				"calls = []",
+				"def record_call(name, args):",
+				"    calls.append({'name': name, 'args': args})",
+				"    return {'id': 'a-1', 'name': 'pool-1', 'agent': 'task', 'limit': 1}",
+				"_bridge_call = record_call",
+				"agent('work', model=['@smol', '@default'], effort='high')",
+				"workpool(model='@review')",
+				"print(json.dumps(calls))",
+			].join("\n"),
+			{},
+		);
+		expect(JSON.parse(result.trim())).toEqual([
+			{ name: "__agent__", args: { prompt: "work", model: ["@smol", "@default"], effort: "high" } },
+			{ name: "__workpool__", args: { op: "create", model: "@review" } },
+		]);
+	});
+
 	it("infers eval tool schemas and replaces definitions by name", async () => {
 		const result = await runPrelude(
 			[
@@ -184,6 +212,249 @@ describe("python prelude", () => {
 			expect(proxyRequests).toBe(0);
 		} finally {
 			proxy.stop(true);
+		}
+	});
+
+	it("forwards decide() and rank() keyword arguments through the real Python bridge", async () => {
+		const requests: unknown[] = [];
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: async request => {
+				requests.push(await request.json());
+				return Response.json({ ok: true, value: { abstained: false, reason: "applied" } });
+			},
+		});
+		try {
+			const result = await runPrelude(
+				[
+					'_ = decide("Which?", ["a", "b"], state={"query": "b"}, kind="choice", instructions="Choose.", deadline_ms=25)',
+					'_ = rank(["a", "b"], query="b", instructions="Order.", top_k=1, deadline_ms=50)',
+				].join("\n"),
+				{
+					PI_TOOL_BRIDGE_URL: server.url.toString(),
+					PI_TOOL_BRIDGE_TOKEN: "test-token",
+					PI_TOOL_BRIDGE_SESSION: "test-session",
+				},
+			);
+			expect(result).toBe("");
+			expect(requests).toEqual([
+				{
+					session: "test-session",
+					run: "run",
+					name: "__decision__",
+					args: {
+						question: "Which?",
+						options: ["a", "b"],
+						config: {
+							state: { query: "b" },
+							kind: "choice",
+							instructions: "Choose.",
+							deadlineMs: 25,
+						},
+					},
+				},
+				{
+					session: "test-session",
+					run: "run",
+					name: "__decision_rank__",
+					args: {
+						items: ["a", "b"],
+						config: { query: "b", instructions: "Order.", top_k: 1, deadlineMs: 50 },
+					},
+				},
+			]);
+		} finally {
+			server.stop(true);
+		}
+	});
+
+	it("forwards separate images alongside native asset and header options", async () => {
+		const image = {
+			type: "image",
+			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jY5kAAAAASUVORK5CYII=",
+			mimeType: "image/png",
+			detail: "original",
+		};
+		const assets = { "<image>": { format: "png", data_base64: image.data } };
+		const headers = { "TypeSafe-Danger-Zone-Images": "true" };
+		const state = { image: "<image>" };
+		const questions = { ok: { type: "bool", instructions: { image: "<image>" } } };
+		const requests: Array<{ name: string; args: Record<string, unknown> }> = [];
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: async request => {
+				const call = (await request.json()) as { name: string; args: Record<string, unknown> };
+				requests.push(call);
+				return Response.json({
+					ok: true,
+					value:
+						call.name === "__judge__"
+							? { answers: { ok: { type: "bool", bool: 1 } }, model: "test/judge" }
+							: { id: "jdgb-options", total: 1, intent: "Judging" },
+				});
+			},
+		});
+		try {
+			const result = await runPrelude(
+				[
+					"async def scenario():",
+					`    image = ${JSON.stringify(image)}`,
+					`    assets = ${JSON.stringify(assets)}`,
+					`    headers = ${JSON.stringify(headers)}`,
+					`    questions = ${JSON.stringify(questions)}`,
+					'    await judge({"image": "<image>"}, questions, images=[image], assets=assets, headers=headers)',
+					'    judge_batch({"one": {"image": "<image>"}}, questions, images={"one": [image]}, assets=assets, headers=headers)',
+					"await scenario()",
+				].join("\n"),
+				{
+					PI_TOOL_BRIDGE_URL: server.url.toString(),
+					PI_TOOL_BRIDGE_TOKEN: "test-token",
+					PI_TOOL_BRIDGE_SESSION: "python-judge-options",
+				},
+			);
+			expect(result).toBe("");
+			expect(requests).toMatchObject([
+				{ name: "__judge__", args: { state, questions, images: [image], assets, headers } },
+				{
+					name: "__judge_batch__",
+					args: { op: "create", items: [{ key: "one", state, images: [image] }], questions, assets, headers },
+				},
+			]);
+			expect(requests[1]?.args).not.toHaveProperty("images");
+		} finally {
+			server.stop(true);
+		}
+	});
+
+	it("retains native Box results and per-item errors through Python judge and decide helpers", async () => {
+		const upstream = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: async request => {
+				if (request.headers.get("TypeSafe-Danger-Zone-Images") !== "true") {
+					return Response.json({ detail: "image requests require explicit opt-in" }, { status: 422 });
+				}
+				const body = (await request.json()) as { state: { case: string } };
+				const manual = body.state.case === "manual";
+				return Response.json({
+					model: "jev-1.14.0",
+					answers: {
+						[manual ? "manual" : "region"]: {
+							type: "box",
+							box:
+								body.state.case === "bad"
+									? { top: 0.8, bottom: 0.2, left: 0, right: 1 }
+									: { top: 0, bottom: 1, left: 0, right: 1 },
+							confidence: 0.03,
+						},
+					},
+				});
+			},
+		});
+		const model = {
+			id: "jev-preview",
+			name: "JEV Preview",
+			api: "typesafe",
+			provider: "typesafe",
+			baseUrl: upstream.url.toString(),
+			kind: "judge",
+			reasoning: false,
+			input: ["text", "image"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 64000,
+			maxTokens: 4096,
+		} as Model<Api>;
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("typesafe", "test-key");
+		const settings = Settings.isolated({
+			modelRoles: { judge: "typesafe/jev-preview" },
+			"retry.fallbackChains": { judge: [] },
+			"decision.backend": "typesafe",
+			"decision.manual.mode": "automatic",
+			"decision.eval.enabled": true,
+		});
+		// Bound to the session settings: the kernel start initializes the global
+		// settings from the host config, whose `disabledProviders` must not leak in.
+		const modelRegistry = new ModelRegistry(authStorage, "/nonexistent/python-box-prelude-models.yml", { settings });
+		const available = vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([model]);
+		const session = {
+			cwd: process.cwd(),
+			hasUI: false,
+			settings,
+			modelRegistry,
+			getSessionId: () => "python-box-prelude",
+			getAgentId: () => "PythonBoxPrelude",
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+		} as unknown as ToolSession;
+		const bridge = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: async request => {
+				const call = (await request.json()) as { name: string; args: unknown };
+				try {
+					let value: unknown;
+					if (call.name === "__judge__") value = await runEvalJudgment(call.args, { session });
+					else if (call.name === "__judge_batch__") value = await runEvalJudgmentBatch(call.args, { session });
+					else if (call.name === "__decision__") value = await runEvalDecision(call.args, { session });
+					else throw new Error(`unexpected bridge call ${call.name}`);
+					return Response.json({ ok: true, value });
+				} catch (error) {
+					return Response.json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+				}
+			},
+		});
+		try {
+			const result = await runPrelude(
+				[
+					"async def scenario():",
+					'    assets = {"<image>": {"format": "png", "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jY5kAAAAASUVORK5CYII="}}',
+					'    headers = {"TypeSafe-Danger-Zone-Images": "true"}',
+					'    questions = {"region": {"type": "box", "instructions": {"target": ["the whole image", None]}}}',
+					'    single = await judge({"image": "<image>", "case": "single"}, questions, assets=assets, headers=headers)',
+					'    batch = judge_batch({"valid": {"image": "<image>", "case": "good"}, "invalid": {"image": "<image>", "case": "bad"}}, questions, assets=assets, headers=headers, concurrency=1, retries=0, min_ok=1, intent="Locating image boundaries")',
+					"    items = []",
+					"    while len(items) < 2:",
+					"        settled = await batch.drain(timeout=5)",
+					"        if not settled: break",
+					"        items.extend(settled)",
+					'    decision = decide("Find the whole image.", [], state={"image": "<image>", "case": "manual"}, kind="box", instructions={"target": ["the image boundary", None]}, assets=assets, headers=headers)',
+					'    print(json.dumps({"single": single, "items": {key: {"ok": item.ok, "answers": item.answers, "error": item.error} for key, item in items}, "decision": decision, "intent": batch.status()["intent"]}))',
+					"    batch.close()",
+					"await scenario()",
+				].join("\n"),
+				{
+					PI_TOOL_BRIDGE_URL: bridge.url.toString(),
+					PI_TOOL_BRIDGE_TOKEN: "test-token",
+					PI_TOOL_BRIDGE_SESSION: "python-box-prelude",
+				},
+			);
+			const output = JSON.parse(result.trim());
+			const box = { top: 0, bottom: 1, left: 0, right: 1 };
+			expect(output.single).toEqual({ region: { type: "box", box, confidence: 0.03 } });
+			expect(output.items.valid).toMatchObject({
+				ok: true,
+				answers: { region: { type: "box", box, confidence: 0.03 } },
+			});
+			expect(output.items.invalid.ok).toBe(false);
+			expect(output.items.invalid.error).toContain('invalid "box" answer');
+			expect(output.intent).toBe("Locating image boundaries");
+			expect(output.decision).toMatchObject({
+				box,
+				confidence: 0.03,
+				confidenceKind: "native",
+				abstained: false,
+				reason: "applied",
+				provenance: { backend: "typesafe", modelVersion: "jev-1.14.0" },
+			});
+			expect(output.decision).not.toHaveProperty("probabilities");
+		} finally {
+			releaseJudgmentBatches("PythonBoxPrelude");
+			available.mockRestore();
+			bridge.stop(true);
+			upstream.stop(true);
 		}
 	});
 

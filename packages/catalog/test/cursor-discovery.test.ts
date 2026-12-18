@@ -9,6 +9,7 @@ import { collapseBuiltVariants, getVariantAliasSources, resolveVariantSelector }
 // Import from source, not the package specifier: the workspace `node_modules`
 // copy resolves to the primary checkout, not this worktree.
 import { fetchCursorUsableModels } from "../src/discovery/cursor";
+import { cursorModelSelections } from "../src/discovery/cursor-parameters";
 import {
 	type AvailableModelsResponse_ModelDetails,
 	AvailableModelsRequestSchema,
@@ -32,9 +33,11 @@ import {
 import { create, fromBinary, toBinary } from "../src/discovery/protobuf";
 import { Effort } from "../src/effort";
 import { resolveProviderModels } from "../src/model-manager";
+import { resolveWireModelId } from "../src/model-thinking";
 import { calculateUncachedInputCost, getModelPricingStatus } from "../src/models";
 import { cursorModelManagerOptions } from "../src/provider-models/special";
 import type { ModelSpec } from "../src/types";
+import availableModelsFixture from "./cursor-available-models.fixture.json";
 import { card, modelSpec } from "./helpers/tcatalog2";
 
 const USABLE = "/agent.v1.AgentService/GetUsableModels";
@@ -161,6 +164,49 @@ function requireTcpPort(address: string | net.AddressInfo | null): number {
 	return address.port;
 }
 
+/** h2c stub serving the recorded JSON `AvailableModels` parameterized catalog to a well-formed CLI request. */
+async function startAvailableModelsServer(): Promise<string> {
+	const server = http2.createServer();
+	stops.push(() => server.close());
+	server.on("stream", (stream: http2.ServerHttp2Stream, headers: http2.IncomingHttpHeaders) => {
+		const chunks: Buffer[] = [];
+		stream.on("data", (chunk: Buffer) => chunks.push(chunk));
+		stream.on("end", () => {
+			let request: {
+				useModelParameters?: unknown;
+				doNotUseMarkdown?: unknown;
+				variantsWillBeShownInExplodedList?: unknown;
+			};
+			try {
+				request = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+			} catch {
+				stream.respond({ ":status": 400 });
+				stream.end();
+				return;
+			}
+			if (
+				headers[":path"] !== AVAILABLE ||
+				headers.authorization !== "Bearer test-token" ||
+				headers["connect-protocol-version"] !== "1" ||
+				headers["x-cursor-client-type"] !== "cli" ||
+				request.useModelParameters !== true ||
+				request.doNotUseMarkdown !== true ||
+				request.variantsWillBeShownInExplodedList !== false
+			) {
+				stream.respond({ ":status": 400 });
+				stream.end();
+				return;
+			}
+			stream.respond({ ":status": 200, "content-type": "application/json" });
+			stream.end(JSON.stringify(availableModelsFixture));
+		});
+	});
+	const listening = Promise.withResolvers<void>();
+	server.listen(0, "127.0.0.1", () => listening.resolve());
+	await listening.promise;
+	return `http://127.0.0.1:${requireTcpPort(server.address())}`;
+}
+
 describe("cursor discovery over the HTTP/2 Connect fallback (issue #4726)", () => {
 	let server: http2.Http2Server;
 	let byId: Map<string, CursorSpec>;
@@ -276,7 +322,6 @@ describe("cursor discovery over the HTTP/2 Connect fallback (issue #4726)", () =
 			api: "cursor-agent",
 			contextWindow: 200_000,
 			maxTokens: 64_000,
-			cost: ZERO_COST,
 		});
 	});
 });
@@ -443,16 +488,26 @@ describe("fetchCursorUsableModels", () => {
 			[DEFAULT]: defaultBody("default"),
 		});
 		const models = await fetchCursorUsableModels({ apiKey: "account-token", baseUrl, timeoutMs: 1_000 });
-		expect(requests.map(request => request.path).sort()).toEqual([DEFAULT, USABLE, AVAILABLE].sort());
+		// AvailableModels is asked twice: as JSON for the parameterized catalog, then as protobuf for rich discovery.
+		expect(requests.map(request => request.path).sort()).toEqual([DEFAULT, USABLE, AVAILABLE, AVAILABLE].sort());
 		for (const { headers } of requests) {
 			expect(headers.get("connect-protocol-version")).toBe("1");
 			expect(headers.get("x-cursor-client-type")).toBe("cli");
 			expect(headers.get("x-request-id")).toBeTruthy();
 		}
-		const availableRequest = requests.find(request => request.path === AVAILABLE)!;
-		expect(fromBinary(AvailableModelsRequestSchema, availableRequest.body)).toMatchObject({
+		const isJson = (headers: Headers) => headers.get("content-type")?.includes("application/json") === true;
+		const availableRequests = requests.filter(request => request.path === AVAILABLE);
+		const protoRequest = availableRequests.find(request => !isJson(request.headers))!;
+		expect(fromBinary(AvailableModelsRequestSchema, protoRequest.body)).toMatchObject({
 			useModelParameters: true,
 			doNotUseMarkdown: true,
+		});
+		// The protobuf body is not a parameterized catalog, so rich protobuf discovery still runs.
+		const jsonRequest = availableRequests.find(request => isJson(request.headers))!;
+		expect(JSON.parse(Buffer.from(jsonRequest.body).toString("utf8"))).toMatchObject({
+			useModelParameters: true,
+			doNotUseMarkdown: true,
+			variantsWillBeShownInExplodedList: false,
 		});
 		expect(models).toEqual([
 			expect.objectContaining({ id: "default", contextWindow: 123_456, input: ["text", "image"], cost: ZERO_COST }),
@@ -496,7 +551,7 @@ describe("fetchCursorUsableModels", () => {
 		const at = (window: number, ...ids: string[]) => Object.fromEntries(ids.map(id => [id, window]));
 		const discovered = {
 			...at(1_000_000, "claude-opus-5-high", "gpt-5.5-high", "gpt-5.6-sol-medium", "claude-4.5-sonnet"),
-			...at(1_000_000, "kimi-k3-max", "glm-5.2-max", "glm-5.10-high", "glm-6-max"),
+			...at(1_000_000, "glm-5.2-max", "glm-5.10-high", "glm-6-max"),
 			...at(1_000_000, "claude-opus-4-8-high-fast"),
 			...at(200_000, "glm-5.1-high", "glm-5.2-flash", "k3-256k", "cursor-composer-max", "claude-opus-9-high"),
 			...at(200_000, "claude-opus-5-preview"),
@@ -505,9 +560,10 @@ describe("fetchCursorUsableModels", () => {
 			...at(272_000, "gpt-5.6-sol-fast"),
 		};
 		expect(windows(Object.keys(discovered), spec => spec.contextWindow)).toEqual(discovered);
-		// The bare-`k3` spellings and Claude previews are rule-owned floors reached once the spec is built.
+		// The K3 spellings (the fork bundles no `kimi-k3-max` reference) and Claude previews are
+		// rule-owned floors reached once the spec is built.
 		const built = {
-			...at(1_000_000, "k3", "kimi/k3", "moonshotai/kimi-k3", "glm-5.2-max"),
+			...at(1_000_000, "kimi-k3-max", "k3", "kimi/k3", "moonshotai/kimi-k3", "glm-5.2-max"),
 			...at(300_000, "claude-opus-5-preview"),
 			...at(272_000, "gpt-5.6-sol-fast"),
 		};
@@ -611,7 +667,8 @@ describe("cursor rich discovery review regressions", () => {
 			fastLane("gpt-5.4", "gpt-5.4-high", { tooltip: "3x more expensive" }),
 			// A lane priced from a sibling slug's card keeps that card's dated schedule, scaled by the multiplier.
 			fastLane("gemini-4-argon", "gemini-4-argon"),
-			lane({ name: "kimi-k2.5" }),
+			// A provider-specific preview absent from Cursor's curated rate card never borrows a matching OpenAI price.
+			lane({ name: "cursor-private-preview" }),
 		]);
 		const costs = Object.fromEntries(
 			[...specs.values()].map(spec => {
@@ -632,11 +689,11 @@ describe("cursor rich discovery review regressions", () => {
 			"gpt-5.4": card(2.5, 15, 0.25),
 			"gpt-5.4-fast": card(5, 30, 0.5),
 			// Not on the card: left unpriced rather than borrowing another provider's card.
-			"kimi-k2.5": ZERO_COST,
+			"cursor-private-preview": ZERO_COST,
 		});
 		// Cursor rows default to unknown pricing; a reviewed rate card makes the row fixed-priced.
 		expect(getModelPricingStatus(buildModel(specs.get("composer-2.5")!))).toBe("fixed");
-		expect(getModelPricingStatus(buildModel(specs.get("kimi-k2.5")!))).toBe("unknown");
+		expect(getModelPricingStatus(buildModel(specs.get("cursor-private-preview")!))).toBe("unknown");
 		const argonSwitch = Date.parse("2026-12-01T08:00:00Z");
 		for (const [id, multiplier] of [
 			["gemini-4-argon", 1],
@@ -780,5 +837,190 @@ describe("cursor rich discovery review regressions", () => {
 		// Grok 4.7 lanes were always unprefixed; they must not be re-keyed.
 		expect(resolveVariantSelector("cursor", "grok-4.7")).toBeUndefined();
 		expect(getVariantAliasSources("cursor", "cursor-grok-4.7")).not.toContain("grok-4.7");
+	});
+});
+
+describe("Cursor parameterized catalog", () => {
+	it("never crosses into max mode when selecting another effort in a normal-context lane", () => {
+		const selections = cursorModelSelections({
+			name: "cursor-example",
+			contextTokenLimit: 256_000,
+			contextTokenLimitForMaxMode: 1_000_000,
+			supportsThinking: true,
+			supportsNonMaxMode: true,
+			variants: [
+				{
+					legacySlug: "cursor-example-low",
+					variantStringRepresentation: "cursor-example[effort=low]",
+					parameterValues: [{ id: "effort", value: "low" }],
+					isDefaultNonMaxConfig: true,
+				},
+				{
+					legacySlug: "cursor-example-high-max",
+					variantStringRepresentation: "cursor-example[effort=high,max=true]",
+					parameterValues: [{ id: "effort", value: "high" }],
+					isMaxMode: true,
+					isDefaultMaxConfig: true,
+				},
+			],
+		});
+		const normal = selections.find(model => model.id === "cursor-example-low")!;
+		expect(normal.contextWindow).toBe(256_000);
+		expect(normal.thinking?.efforts).toEqual([Effort.Low]);
+		expect(Object.values(normal.cursorRequestedModels).every(route => !route.maxMode)).toBe(true);
+		const extended = selections.find(model =>
+			Object.values(model.cursorRequestedModels).some(route => route.maxMode),
+		)!;
+		expect(extended.contextWindow).toBe(1_000_000);
+		expect(extended.thinking?.efforts).toEqual([Effort.High]);
+		expect(extended.cursorRequestedModels[extended.thinking!.effortRouting![Effort.High]!]).toMatchObject({
+			maxMode: true,
+			parameters: [{ id: "effort", value: "high" }],
+		});
+	});
+
+	it("keeps sanitized lane-ID collisions distinct and routes each original tuple", () => {
+		const record = {
+			name: "cursor-collision",
+			clientDisplayName: "Collision Model",
+			supportsThinking: true,
+			supportsNonMaxMode: false,
+			variants: [
+				{
+					variantStringRepresentation: "wire-one",
+					parameterValues: [
+						{ id: "context", value: "500k" },
+						{ id: "lane_kind", value: "bar baz" },
+						{ id: "reasoning_effort", value: "high" },
+					],
+					isDefaultMaxConfig: true,
+				},
+				{
+					variantStringRepresentation: "wire-two",
+					parameterValues: [
+						{ id: "context", value: "500k" },
+						{ id: "lane_kind", value: "bar-baz" },
+						{ id: "reasoning_effort", value: "high" },
+					],
+					isDefaultMaxConfig: true,
+				},
+			],
+		};
+		const first = cursorModelSelections(record);
+		const second = cursorModelSelections({ ...record, variants: record.variants.toReversed() });
+		const lanePrefix = "cursor-collision-500k-lane-kind-bar-baz";
+		const lanes = first.filter(model => model.id.startsWith(lanePrefix));
+		expect(lanes.map(model => model.id)).toEqual(
+			second.filter(model => model.id.startsWith(lanePrefix)).map(model => model.id),
+		);
+		expect(lanes.map(model => model.id)).toEqual([
+			"cursor-collision-500k-lane-kind-bar-baz",
+			"cursor-collision-500k-lane-kind-bar-baz-2",
+		]);
+		expect(lanes.map(model => model.name)).toEqual([
+			"Collision Model (500K, Lane Kind: bar baz)",
+			"Collision Model (500K, Lane Kind: bar-baz)",
+		]);
+		expect(lanes[0]?.cursorRequestedModels["wire-one"]).toEqual({
+			modelId: "cursor-collision",
+			maxMode: true,
+			parameters: [
+				{ id: "context", value: "500k" },
+				{ id: "lane_kind", value: "bar baz" },
+				{ id: "reasoning_effort", value: "high" },
+			],
+		});
+		expect(lanes[1]?.cursorRequestedModels["wire-two"]).toEqual({
+			modelId: "cursor-collision",
+			maxMode: true,
+			parameters: [
+				{ id: "context", value: "500k" },
+				{ id: "lane_kind", value: "bar-baz" },
+				{ id: "reasoning_effort", value: "high" },
+			],
+		});
+	});
+	it("publishes friendly context lanes while routing exact max-context tuples", async () => {
+		const baseUrl = await startAvailableModelsServer();
+		const discovered = await fetchCursorUsableModels({ apiKey: "test-token", baseUrl });
+		if (!discovered) throw new Error("AvailableModels discovery failed");
+		const models = collapseBuiltVariants(discovered.map(buildModel));
+		const normal = models.find(model => model.id === "grok-4.7");
+		const fast = models.find(model => model.id === "grok-4.7-fast");
+		const extended = models.find(model => model.id === "grok-4.7-500k");
+		const extendedFast = models.find(model => model.id === "grok-4.7-500k-fast");
+		if (!normal || !fast || !extended || !extendedFast) throw new Error("Cursor lanes were lost during collapse");
+		expect(extended.name).toBe("Grok 4.7 (500K)");
+		expect(extendedFast.name).toBe("Grok 4.7 Fast (500K)");
+		expect(normal.contextWindow).toBe(256_000);
+		expect(normal.maxContextWindow).toBeUndefined();
+		expect(normal.input).toEqual(["text"]);
+		expect(normal.thinking?.defaultLevel).toBe(Effort.High);
+		expect(resolveWireModelId(normal, undefined)).toBe("grok-4.7-high");
+		expect(normal.cursorRequestedModels?.[resolveWireModelId(normal, Effort.XHigh)]).toEqual({
+			modelId: "grok-4.7",
+			maxMode: false,
+			parameters: [
+				{ id: "context", value: "256k" },
+				{ id: "reasoning_effort", value: "xhigh" },
+				{ id: "fast", value: "false" },
+			],
+		});
+		expect(fast.cursorRequestedModels?.[resolveWireModelId(fast, Effort.Low)]?.parameters).toContainEqual({
+			id: "fast",
+			value: "true",
+		});
+		expect(extendedFast.contextWindow).toBe(500_000);
+		expect(extendedFast.cursorRequestedModels?.[resolveWireModelId(extendedFast, Effort.Medium)]).toEqual({
+			modelId: "grok-4.7",
+			maxMode: true,
+			parameters: [
+				{ id: "context", value: "500k" },
+				{ id: "reasoning_effort", value: "medium" },
+				{ id: "fast", value: "true" },
+			],
+		});
+		expect(extended.contextWindow).toBe(500_000);
+		expect(extended.cursorRequestedModels?.[resolveWireModelId(extended, Effort.Medium)]).toEqual({
+			modelId: "grok-4.7",
+			maxMode: true,
+			parameters: [
+				{ id: "context", value: "500k" },
+				{ id: "reasoning_effort", value: "medium" },
+				{ id: "fast", value: "false" },
+			],
+		});
+		const oldIdentity = models.find(model => model.id === "cursor-grok-4.6");
+		if (!oldIdentity) throw new Error("Legacy Cursor identity was lost");
+		expect(oldIdentity.cursorRequestedModels?.[resolveWireModelId(oldIdentity, Effort.XHigh)]?.modelId).toBe(
+			"grok-4.6",
+		);
+		const composer = models.find(model => model.id === "composer-2.5");
+		expect(composer?.reasoning).toBe(false);
+		expect(composer?.thinking).toBeUndefined();
+		expect(composer?.input).toEqual(["text"]);
+	});
+
+	it("retains exact routes and false capabilities after bundled merge and an offline cache reload", async () => {
+		const baseUrl = await startAvailableModelsServer();
+		const cacheDbPath = await createTempCachePath();
+		const options = {
+			...cursorModelManagerOptions({ apiKey: "test-token", baseUrl }),
+			cacheDbPath,
+		};
+		await resolveProviderModels(options, "online");
+		const cached = await resolveProviderModels(options, "offline");
+		const normal = cached.models.find(model => model.id === "grok-4.7");
+		const composer = cached.models.find(model => model.id === "composer-2.5");
+		if (!normal || !composer) throw new Error("Cursor models were not cached");
+		expect(normal.contextWindow).toBe(256_000);
+		expect(normal.cursorRequestedModels?.["grok-4.7-xhigh"]?.maxMode).toBe(false);
+		expect(normal.cursorRequestedModels?.["grok-4.7-xhigh"]?.parameters).toContainEqual({
+			id: "context",
+			value: "256k",
+		});
+		expect(normal.input).toEqual(["text"]);
+		expect(composer.reasoning).toBe(false);
+		expect(composer.input).toEqual(["text"]);
 	});
 });

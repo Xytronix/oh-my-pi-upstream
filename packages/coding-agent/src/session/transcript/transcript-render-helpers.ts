@@ -61,6 +61,28 @@ export function splitAssistantMessageToolTimeline(message: AssistantAgentMessage
 	hasToolCalls: boolean;
 	lastToolCallId?: string;
 } {
+	// Chat Completions streams prose and tool calls as separate channels, so text after a
+	// tool call is the continuation of the same sentence, not post-tool progress: keep it
+	// whole (adjacent text blocks joined) in the leading block.
+	if (message.api === "openai-completions" && message.content.some(block => block.type === "toolCall")) {
+		const content: AssistantAgentMessage["content"] = [];
+		for (const block of message.content) {
+			if (block.type === "toolCall") continue;
+			const previous = content.at(-1);
+			if (block.type === "text" && previous?.type === "text") {
+				content[content.length - 1] = { ...previous, text: previous.text + block.text };
+			} else {
+				content.push(block);
+			}
+		}
+		return {
+			beforeTools: { ...message, content, stopReason: "stop", errorMessage: undefined, retryRecovery: undefined },
+			afterToolCalls: new Map<string, AssistantAgentMessage>(),
+			contentOffsets: new Map<string, number>(),
+			hasToolCalls: true,
+			lastToolCallId: message.content.findLast(block => block.type === "toolCall")?.id,
+		};
+	}
 	const beforeTools: AssistantAgentMessage["content"] = [];
 	const afterToolCalls = new Map<string, AssistantAgentMessage>();
 	const contentOffsets = new Map<string, number>();

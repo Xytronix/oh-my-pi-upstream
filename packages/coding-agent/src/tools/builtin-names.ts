@@ -22,8 +22,12 @@ export const BUILTIN_TOOL_NAMES = [
 	"security_scan",
 	"task",
 	"wait",
+	"remote",
 	"todo",
 	"web_search",
+	"deep_research",
+	"lookup",
+	"monitor",
 	"write",
 	"memory_edit",
 	"retain",
@@ -31,6 +35,7 @@ export const BUILTIN_TOOL_NAMES = [
 	"reflect",
 	"learn",
 	"manage_skill",
+	"decide",
 ] as const;
 
 export type BuiltinToolName = (typeof BUILTIN_TOOL_NAMES)[number];
@@ -59,6 +64,11 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	todo: { summary: "Track a todo list", defaultState: "on" },
 	ask: { summary: "Ask the user questions (interactive mode only)", defaultState: "on" },
 	web_search: { summary: "Search the web", defaultState: "on" },
+	deep_research: { summary: "Commission a multi-source research report", defaultState: "on" },
+	lookup: {
+		summary: "Find places, products, flights, hotels, images, entities, jobs, events, news, and trends",
+		defaultState: "off",
+	},
 	lsp: { summary: "Language server queries (code intelligence)", defaultState: "on" },
 	ast_edit: { summary: "Rewrite code with AST patterns", defaultState: "on" },
 	debug: { summary: "Debug a running process over DAP", defaultState: "on" },
@@ -76,6 +86,17 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	learn: { summary: "Capture reusable lessons in long-term memory", defaultState: "off" },
 	manage_skill: { summary: "Create, update, or delete managed skills", defaultState: "off" },
 	security_scan: { summary: "Run security scans", defaultState: "off" },
+	decide: {
+		summary: "Evaluate one bounded advisory decision with the judge",
+		defaultState: "detected",
+		detectedWhen: "decision.tool.enabled is on",
+	},
+	remote: {
+		summary: "Spawn and steer agents on Supervisor hosts",
+		defaultState: "detected",
+		detectedWhen: "supervisor.mcpUrl is set",
+	},
+	monitor: { summary: "Create, list, poll and delete recurring web monitors", defaultState: "off" },
 };
 
 export const HIDDEN_TOOL_NAMES = ["yield", "goal", "think", "video_read"] as const;
@@ -139,7 +160,7 @@ export function toolWireName(registry: ReadonlyMap<string, AgentTool>, name: str
 	return typeof tool?.customWireName === "string" ? tool.customWireName : name;
 }
 
-/** MCP tool names carry the `mcp__<server>_<tool>` prefix minted by `createMCPToolName`. */
+/** MCP tool names carry the `mcp__<server>__<tool>` prefix minted by `createMCPToolName`. */
 export function isMCPToolName(name: string): boolean {
 	return name.startsWith("mcp__");
 }

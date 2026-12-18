@@ -22,13 +22,17 @@
  */
 import * as os from "node:os";
 import * as path from "node:path";
-import type { UsageReport } from "@oh-my-pi/pi-ai";
+import type { Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { getNextTimeBasedPricingTransition, getTimeBasedPricingPeriod } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
+import { formatModelStringWithRouting } from "../../config/model-resolver";
+import { MAX_THINKING_SUFFIX_OPTIONS, parseThinkingSuffix } from "../../config/model-selector";
+import type { AgentRecordLike } from "../../registry/agent-hub-types";
 import type { AgentViewSession } from "../../session/agent-session-handle";
+import type { ServingModel } from "../../session/retry-fallback-chains";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
 import {
@@ -36,6 +40,7 @@ import {
 	type StatusContext,
 	type StatusFacts,
 	type StatusLineSettings,
+	type StatusServingFallback,
 	statusModel,
 } from "../../ui/status/facts";
 import { effectiveStatusSettings } from "../../ui/status/segments";
@@ -73,6 +78,26 @@ function linkedWorktreeNames(
 
 /** Short machine name, resolved once (`os.hostname()` is a syscall). */
 let shortHostname: string | undefined;
+
+/**
+ * The serving model while retry fallback routing, not the configured model, owns the turns, and it is
+ * the session's current model. Attribution moves only once a model settles a turn, so after `/model` or
+ * a primary restore it still names the fallback while the session model is already the newly selected
+ * one. A selector without a recorded identity is the routed id plus an optional thinking suffix; the
+ * suffix is stripped only after the id matches, since ids can end in a level word (`ollama/phi3:medium`).
+ */
+function servingFallbackFacts(
+	serving: ServingModel | undefined,
+	model: Model | undefined,
+): StatusServingFallback | undefined {
+	if (!serving?.isFallback || !model) return undefined;
+	const identity = formatModelStringWithRouting(model);
+	if (serving.modelIdentity !== undefined) return serving.modelIdentity === identity ? { identity } : undefined;
+	if (serving.selector === identity) return { identity };
+	if (!serving.selector.startsWith(`${identity}:`)) return undefined;
+	const suffix = serving.selector.slice(identity.length + 1);
+	return parseThinkingSuffix(suffix, MAX_THINKING_SUFFIX_OPTIONS) !== undefined ? { identity } : undefined;
+}
 
 /** Session members the facts read beyond {@link AgentViewSession}; optional so collab replicas still draw. */
 interface StatusSessionExtras {
@@ -149,6 +174,8 @@ export class SessionStatusLine implements StatusLineModel {
 
 	#session: StatusSession;
 	#focusedAgentId: string | undefined;
+	/** A focused worker shown from its execution snapshot instead of a local session ({@link setWorker}). */
+	readonly #worker = signal<AgentRecordLike | undefined>(undefined);
 	#unsubscribe: (() => void) | undefined;
 	#bumpQueued: "session" | "tool" | undefined;
 	#streamBump: NodeJS.Timeout | undefined;
@@ -228,7 +255,8 @@ export class SessionStatusLine implements StatusLineModel {
 		const subagents = this.#subagents();
 		let jobs = 0;
 		for (const job of this.#session.getAsyncJobSnapshot({ recentLimit: 0 })?.running ?? []) {
-			if (job.type !== "task" || job.agentId === undefined || !subagents.has(job.agentId)) jobs++;
+			// A job that runs a listed agent (a task, an external agent) counts as that agent only.
+			if (job.agentId === undefined || !subagents.has(job.agentId)) jobs++;
 		}
 		const jobGlance = jobs > 0 ? latestJobWidget(this.#session.getRunningJobWidgets?.() ?? [])?.view : undefined;
 		return previous?.jobs === jobs && previous.jobGlance === jobGlance
@@ -280,6 +308,8 @@ export class SessionStatusLine implements StatusLineModel {
 	});
 
 	readonly facts: Accessor<StatusFacts> = computed(() => {
+		const worker = this.#worker();
+		if (worker) return this.#workerFacts(worker, this.#sessionFacts());
 		const sessionFacts = this.#sessionFacts();
 		const context = this.#context();
 		const boundaries = this.#boundaries();
@@ -375,6 +405,8 @@ export class SessionStatusLine implements StatusLineModel {
 	}
 
 	markActivityStart(): void {
+		// A worker snapshot reports its own execution time; no local turn runs behind it.
+		if (this.#worker.peek()) return;
 		const session = this.#session;
 		const meter = this.#meter();
 		if (meter.since !== undefined) return;
@@ -387,6 +419,7 @@ export class SessionStatusLine implements StatusLineModel {
 	}
 
 	markActivityEnd(): void {
+		if (this.#worker.peek()) return;
 		this.#clearOpenMeterWatcher(this.#session);
 		const meter = this.#meter();
 		if (meter.since === undefined) return;
@@ -495,6 +528,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 	setSession(session: AgentViewSession, focusedAgentId?: string): void {
 		this.#focusedAgentId = focusedAgentId;
+		this.#worker.set(undefined);
 		if (session !== this.#session) {
 			this.#session = session;
 			this.#startupContext = undefined;
@@ -508,6 +542,72 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#syncClock();
 		}
 		this.refresh();
+	}
+
+	setWorker(worker: AgentRecordLike): void {
+		this.#focusedAgentId = worker.id;
+		this.#worker.set(worker);
+		this.refresh();
+	}
+
+	/**
+	 * Facts for a worker shown from its execution snapshot: its model, activity, metrics and
+	 * execution time. The viewed local session does not run it, so nothing session-derived that
+	 * would misattribute main's state shows (usage, rate, cache, compaction, checkout, badges).
+	 */
+	#workerFacts(worker: AgentRecordLike, base: SessionFacts): StatusFacts {
+		const execution = worker.execution;
+		const metrics = worker.history?.metrics;
+		const rawModel = execution?.model ?? worker.history?.resolvedModel;
+		const slash = rawModel?.lastIndexOf("/") ?? -1;
+		const modelId = rawModel ? rawModel.slice(slash + 1) : undefined;
+		const provider = rawModel && slash > 0 ? rawModel.slice(0, slash) : undefined;
+		const durationMs =
+			execution?.durationMs ?? (metrics?.durationKind === "unknown" ? undefined : metrics?.durationMs);
+		const turnStartedAt =
+			worker.status === "running" && execution?.durationMs !== undefined
+				? base.now - execution.durationMs
+				: undefined;
+		const activity = worker.activity?.trim();
+		const status = execution?.connection === "disconnected" ? "disconnected" : (execution?.status ?? worker.status);
+		return {
+			worker: { name: worker.displayName, status, ...(execution?.machine ? { machine: execution.machine } : {}) },
+			...(modelId
+				? { model: { id: modelId, ...(provider ? { provider } : {}), thinking: execution?.thinking !== undefined } }
+				: {}),
+			...(execution?.thinking ? { thinkingLevel: execution.thinking } : {}),
+			...(activity ? { sessionName: activity } : {}),
+			focusedAgentId: worker.id,
+			...(base.profile ? { profile: base.profile } : {}),
+			usage: {
+				input: metrics?.tokens ?? 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				premiumRequests: 0,
+				cost: metrics?.cost ?? 0,
+			},
+			usingSubscription: false,
+			tokensPerSecond: null,
+			context: {
+				tokens: metrics?.contextTokens ?? 0,
+				window: metrics?.contextWindow ?? 0,
+				percent: null,
+			},
+			autoCompact: false,
+			speculation: "idle",
+			cwd: base.cwd,
+			...(base.home ? { home: base.home } : {}),
+			...(base.hostname ? { hostname: base.hostname } : {}),
+			now: base.now,
+			...(base.vim ? { vim: base.vim } : {}),
+			...(base.collab ? { collab: base.collab } : {}),
+			subagents: 0,
+			jobs: 0,
+			activeMs: durationMs ?? 0,
+			...(turnStartedAt !== undefined ? { turnStartedAt } : {}),
+			hooks: [],
+		};
 	}
 
 	previewSettings(settings: Partial<StatusLineSettings> | undefined): void {
@@ -733,9 +833,11 @@ export class SessionStatusLine implements StatusLineModel {
 			{ nano: stats.aiuNano ?? 0, unknownCalls: stats.aiuUnknownCalls ?? 0 },
 			this.#focusedAgentId === undefined ? modes.subagentTreeAiu : undefined,
 		);
-		const vcsFacts = this.#vcsFacts(segments);
+		// A worker snapshot shows no checkout: skip the git/jj reads it would not draw.
+		const vcsFacts = this.#worker() ? {} : this.#vcsFacts(segments);
 		const goal = modes.goal ? session.getGoalModeState()?.goal : undefined;
 		const thinkingLevel = session.state.thinkingLevel;
+		const servingFallback = servingFallbackFacts(session.servingModel, model);
 		const sessionManager = session.sessionManager;
 		const forkBaseline = sessionManager.getForkBaseline();
 		const subagents = this.#subagents();
@@ -751,6 +853,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 		return {
 			...(model ? { model: statusModel(model) } : {}),
+			...(servingFallback ? { servingFallback } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
 			...(session.isAutoThinking ? { autoThinking: true } : {}),
 			...(session.isAutoThinking && session.autoResolvedThinkingLevel()

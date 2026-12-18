@@ -304,7 +304,7 @@ describe("Cursor request action encoding", () => {
 	it("sends Cursor max-mode metadata, also with foreign history when switching providers mid-conversation", async () => {
 		const maxModel = buildCursorModel("cursor-composer-2.5-max", true);
 		const fresh = await captureCursorPayload({ messages: [user("continue")] }, maxModel);
-		expect(fresh.modelDetails?.maxMode).toBe(true);
+		// Fork: max mode rides on requestedModel; modelDetails is legacy and omitted for declared routes.
 		expect(fresh.requestedModel).toMatchObject({ modelId: "cursor-composer-2.5-max", maxMode: true });
 
 		const switched = await captureCursorPayload(
@@ -317,7 +317,6 @@ describe("Cursor request action encoding", () => {
 			},
 			maxModel,
 		);
-		expect(switched.modelDetails?.maxMode).toBe(true);
 		expect(switched.requestedModel?.maxMode).toBe(true);
 		// History from the other provider is carried into the fresh Cursor conversation.
 		expect(switched.conversationState?.turns.length).toBeGreaterThan(0);

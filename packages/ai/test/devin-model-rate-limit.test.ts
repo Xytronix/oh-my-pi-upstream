@@ -6,7 +6,7 @@ import type { UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 const PROVIDER = "devin";
 const PROVIDER_KEY = "devin:oauth";
 const LIMITED_MODEL = "gemini-4-neon";
-const OTHER_MODEL = "swe-2";
+const OTHER_MODEL = "swe-2-1";
 const HOUR_MS = 60 * 60_000;
 
 // Devin's end-of-stream Connect trailer for a model-specific limit: no HTTP
@@ -130,6 +130,8 @@ describe("Devin model-specific rate limits", () => {
 		await rotate("login-b", LIMITED_MODEL, PER_MODEL_ERROR);
 		expect(await health(LIMITED_MODEL)).toBe("depleted");
 		expect(await health(OTHER_MODEL)).toBe("healthy");
+		expect(storage.isModelUsageDepleted(PROVIDER, { modelId: LIMITED_MODEL })).toBe(true);
+		expect(storage.isModelUsageDepleted(PROVIDER, { modelId: OTHER_MODEL })).toBe(false);
 		expect(await storage.keys.get(PROVIDER, "other-session", { modelId: OTHER_MODEL })).toMatch(/^login-[ab]$/);
 	});
 
@@ -139,6 +141,7 @@ describe("Devin model-specific rate limits", () => {
 
 		expect(blocks("login-a").map(block => block.blockScope)).toEqual([""]);
 		expect(await health(OTHER_MODEL)).toBe("depleted");
+		expect(storage.isModelUsageDepleted(PROVIDER, { modelId: OTHER_MODEL })).toBe(true);
 	});
 
 	it("keeps the stated reset instead of stretching the block to an account usage window", async () => {

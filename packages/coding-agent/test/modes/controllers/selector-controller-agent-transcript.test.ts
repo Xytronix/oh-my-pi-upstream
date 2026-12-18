@@ -15,6 +15,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
+import type { TspNode } from "@oh-my-pi/pi-wire";
 import { Shell } from "../../../src/ui/shell/shell";
 import { initTheme } from "../../../src/ui/theme/service";
 import { nativeShell } from "../../helpers/native-shell";
@@ -31,14 +32,24 @@ const KEYS: Record<string, string[]> = {
 
 const reply = assistantMessage([{ type: "text", text: "Hello from the worker." }], { timestamp: PROMPT_AT + 100 });
 reply.usage = { ...reply.usage, input: 1_000, output: 78, totalTokens: 1_078 };
-/** A subagent's session as the host serves it: its assignment (agent-attributed), then its reply. */
+/** A human follow-up typed into the subagent's session after its reply. */
+const FOLLOW_UP_AT = PROMPT_AT + 60_000;
+
+/** A subagent's session as the host serves it: its assignment (agent-attributed), its reply, then a human follow-up. */
 const TRANSCRIPT = `${[
 	{ role: "user", content: "Reply with a greeting.", attribution: "agent", timestamp: PROMPT_AT },
 	{ ...reply, completedAt: PROMPT_AT + 900 },
+	{ role: "user", content: "Now say goodbye.", timestamp: FOLLOW_UP_AT },
 ]
 	.map((message, index) => {
-		const timestamp = new Date(PROMPT_AT + index * 900).toISOString();
-		return JSON.stringify({ type: "message", id: `m${index}`, parentId: index ? "m0" : null, timestamp, message });
+		const timestamp = new Date("completedAt" in message ? message.completedAt : message.timestamp).toISOString();
+		return JSON.stringify({
+			type: "message",
+			id: `m${index}`,
+			parentId: index ? `m${index - 1}` : null,
+			timestamp,
+			message,
+		});
 	})
 	.join("\n")}\n`;
 
@@ -131,7 +142,20 @@ describe("the Agent Hub's transcript viewer in Tern", () => {
 		const { ui, acted, openViewer } = ctx;
 		await openViewer();
 
-		// The prompt: a hold menu, and Copy, Edit & resend and the time sent under it.
+		// The agent-attributed assignment is host traffic, not an editable human prompt:
+		// a collapsed `Agent input` card with no prompt controls.
+		const userCards: { role: unknown; head: string }[] = [];
+		const visit = (node: TspNode): void => {
+			const props = node.p as { role?: string; head?: unknown } | undefined;
+			if (props?.role === "omp.user" || props?.role === "omp.user.synthetic")
+				userCards.push({ role: props.role, head: JSON.stringify(props.head ?? null) });
+			for (const child of node.c ?? []) visit(child);
+		};
+		visit(ui.tree(ui.surface().main[0]!.id));
+		expect(userCards.map(card => card.role)).toEqual(["omp.user.synthetic", "omp.user"]);
+		expect(userCards[0]!.head).toContain("Agent input");
+
+		// The human prompt: a hold menu, and Copy, Edit & resend and the time sent under it.
 		const tools = ui.node("row", "tools");
 		const prompt = ui.get(tools.parent!);
 		expect(prompt.p.role).toBe("omp.user");
@@ -144,11 +168,13 @@ describe("the Agent Hub's transcript viewer in Tern", () => {
 			"rewind-turn",
 			"fork-turn",
 		]);
-		ui.click("icon", "copy");
-		ui.click("icon", "edit");
+		// The reply's usage row has a Copy icon too: click the prompt's own tools.
+		for (const icon of [ui.get(tools.c[0]!), ui.get(tools.c[1]!)]) {
+			ui.send({ ev: "action", sf: ui.sf, id: icon.id, act: (icon.p.actions as { click: string }).click });
+		}
 		expect(acted.prompts).toEqual([
-			["copy-message", "Reply with a greeting.", PROMPT_AT],
-			["edit-turn", "Reply with a greeting.", PROMPT_AT],
+			["copy-message", "Now say goodbye.", FOLLOW_UP_AT],
+			["edit-turn", "Now say goodbye.", FOLLOW_UP_AT],
 		]);
 
 		// The reply: an agent-attributed assignment starts no turn clock, so the usage line has no duration.

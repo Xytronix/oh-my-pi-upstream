@@ -43,11 +43,15 @@ describe("settings search selection", () => {
 	it("clamps a row that a longer query drops to its previous index, not the first row", () => {
 		const term = mountSettingsWindow();
 		term.type("comp");
-		expect(selectedRow(term)).toContain("Omit Thinking summaries");
-		// `Omit Thinking summaries` leaves the `compo` results; the released rule
-		// falls to its previous (last) index instead of restarting at the top.
+		// Walk up to a row deep in the `comp` results; which row typing lands on
+		// depends on the registered settings, so navigate instead of assuming it.
+		for (let i = 0; i < 60 && !selectedRow(term).includes("Speech-to-Text Submit Trigger"); i++) term.press("up");
+		expect(selectedRow(term)).toContain("Speech-to-Text Submit Trigger");
+		// `Speech-to-Text Submit Trigger` leaves the `compo` results; the released rule
+		// falls to its previous index, clamped to the shorter list's last row, instead
+		// of restarting at the top.
 		term.type("o");
-		expect(selectedRow(term)).toContain("Cache Bridge Compaction Tokens");
+		expect(selectedRow(term)).toContain("Cache Bridge Compaction Percent");
 		expect(highlightedTab(term)).toContain("Providers");
 	});
 

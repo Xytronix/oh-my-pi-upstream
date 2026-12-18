@@ -70,7 +70,10 @@ describe("Scaleway provider support", () => {
 			return (await resolveProviderModels(options, "online")).models;
 		});
 
-		expect(calls).toMatchObject([{ url: "https://api.scaleway.ai/v1/models", authorization: "Bearer scw-key" }]);
+		// The shared models.dev reference lookup also goes through this fetch; assert only the keyed roster request.
+		expect(calls.filter(call => call.url.startsWith("https://api.scaleway.ai/"))).toMatchObject([
+			{ url: "https://api.scaleway.ai/v1/models", authorization: "Bearer scw-key" },
+		]);
 		expect(models.map(model => model.id).sort()).toEqual(["glm-5.3", "llama-3.3-70b-instruct"]);
 		// The bare live row keeps the bundled row's documented contract and the Scaleway ladder.
 		const { name, cost, contextWindow, maxTokens } = getBundledModel("scaleway", "glm-5.3");

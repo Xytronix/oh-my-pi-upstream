@@ -17,9 +17,13 @@ import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { For, type JSXNode } from "@oh-my-pi/pi-tui";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
+import { formatUsageBlock } from "../../../config/model-selector";
 import {
+	ARTIFICIAL_ANALYSIS_URL,
+	catalogMetricAttribution,
 	formatCostDetail,
 	heldRoles,
+	intelligenceMetricName,
 	isFreeModel,
 	type ModelBrowserItem,
 	nextCreditRateNote,
@@ -76,7 +80,9 @@ function ModelItem(props: { browser: ModelBrowserState; item: ModelBrowserItem }
 	const metrics = (): string => {
 		const view = row();
 		return [
-			view.intelligence === undefined ? "" : `${glyph("icon.intelligence")} ${view.intelligence}`,
+			view.intelligence === undefined
+				? ""
+				: `${glyph("icon.intelligence")} ${view.intelligence}${view.intelligenceAttributed ? " AA" : ""}`,
 			view.perf.full,
 			view.ctx === undefined ? "" : `${view.ctx} ${glyph("icon.context")}`,
 			view.cost,
@@ -90,10 +96,30 @@ function ModelItem(props: { browser: ModelBrowserState; item: ModelBrowserItem }
 			label={() => itemLabel(browser, item, browser.showProvider)}
 			value={() => [{ s: "dim", t: metrics() }]}
 			detail={() => {
-				const over = row().overContext;
-				return over ? [{ s: "warning", t: `${glyph("status.disabled")} context>${over}` }] : undefined;
+				const view = row();
+				if (view.overContext)
+					return [{ s: "warning", t: `${glyph("status.disabled")} context>${view.overContext}` }];
+				// Usage-exhausted models stay listed and pickable (an explicit pick switches with a warning).
+				return view.usageBlock
+					? [{ s: "warning", t: `${glyph("status.disabled")} ${view.usageBlock}` }]
+					: undefined;
 			}}
-			tone={() => (row().overContext ? "muted" : undefined)}
+			tone={() => (row().overContext || row().usageBlock ? "muted" : undefined)}
+		/>
+	);
+}
+
+/** The Artificial Analysis credit for the benchmark facts shown (`catalogSpeed`: no local measurement replaces the catalog's speed). */
+function attributionNode(model: ModelBrowserItem["model"], catalogSpeed: boolean): JSXNode | null {
+	const attribution = catalogMetricAttribution(model, catalogSpeed);
+	if (!attribution) return null;
+	return (
+		<text
+			spans={[
+				{ s: "link", t: "Artificial Analysis", href: ARTIFICIAL_ANALYSIS_URL },
+				{ s: "dim", t: ` · ${attribution}` },
+			]}
+			wrap="word"
 		/>
 	);
 }
@@ -115,6 +141,8 @@ function detailChildren(browser: ModelBrowserState): JSXNode[] {
 			wrap="word"
 		/>,
 	];
+	const source = attributionNode(model, !browser.measured(selected));
+	if (source) children.push(source);
 	const description = flatDescription(model.description);
 	if (description) children.push(<text spans={[{ s: "dim", t: description }]} wrap="word" lines={2} />);
 	if (browser.isOverContext(selected)) {
@@ -221,6 +249,14 @@ export function modelPreview(
 		/>
 	) : null;
 	const held = heldRoles(model, browser.roles, browser.source);
+	const measured = browser.measured(item);
+	const source = attributionNode(model, !measured);
+	const usage = item.usageBlock ? (
+		<text
+			spans={[{ s: "warning", t: `${formatUsageBlock(item.usageBlock)} · picking it switches this session anyway` }]}
+			wrap="word"
+		/>
+	) : null;
 	if (mode === "compact") {
 		const facts: { k: TspText; v: TspText }[] = [];
 		if (ctx > 0) facts.push({ k: "ctx", v: tokenCount(ctx) });
@@ -234,6 +270,8 @@ export function modelPreview(
 		for (const { role, assignment } of held) chips.push(roleBadge(browser, role, assignment));
 		return [
 			<kv items={facts} layout="inline" />,
+			source,
+			usage,
 			chips.length > 0 ? (
 				<row gap="xs" wrap>
 					{chips}
@@ -249,7 +287,6 @@ export function modelPreview(
 	if (model.isRecommended) badges.push(<badge text="recommended" tone="success" />);
 	if (model.reasoning) badges.push(<badge text="reasoning" />);
 	if (model.input.includes("image")) badges.push(<badge text="vision" />);
-	const measured = browser.measured(item);
 	const speed: string[] = [];
 	if (measured) {
 		speed.push(`${formatTps(measured.perf.tps).replace("t/s", " t/s")}${measured.tier ? ` ${measured.tier}` : ""}`);
@@ -280,7 +317,7 @@ export function modelPreview(
 	fact("Max output", out > 0 ? out.toLocaleString("en-US") : undefined);
 	fact("Price", previewPrice(model));
 	fact("Speed", speed.length > 0 ? speed.join(" · ") : undefined);
-	fact("Intelligence", intelligenceOf(model) === undefined ? undefined : String(intelligenceOf(model)));
+	fact(intelligenceMetricName(model), intelligenceOf(model) === undefined ? undefined : String(intelligenceOf(model)));
 	fact("Input", model.input.join(" · "));
 	fact("Reasoning", model.reasoning ? "yes" : "no");
 	const heldBy = new Map(held.map(entry => [entry.role, entry.assignment]));
@@ -305,6 +342,8 @@ export function modelPreview(
 			</row>
 		) : null,
 		<kv items={facts} />,
+		source,
+		usage,
 		warning,
 		roles.length > 0 ? (
 			<section head="Roles">

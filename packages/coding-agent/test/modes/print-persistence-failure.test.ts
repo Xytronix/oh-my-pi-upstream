@@ -81,6 +81,7 @@ function session(manager: SessionManager, overrides: Partial<AgentSession> = {})
 		waitForIdle: async () => {},
 		setTextOutputCommitted: () => {},
 		waitForAdvisorCatchup: async () => true,
+		getModelReport: () => ({ switches: [] }),
 		prompt: async () => {
 			append(manager);
 		},

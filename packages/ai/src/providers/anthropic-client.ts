@@ -277,6 +277,10 @@ export class AnthropicHttpClient {
 			try {
 				response = await this.#fetchOnce(fetchFn, url, method, headers, body, timeoutMs, callerSignal);
 			} catch (error) {
+				const errorId = AIError.classify(error);
+				if (AIError.is(errorId, AIError.Flag.Abort) || AIError.is(errorId, AIError.Flag.UserInterrupt)) {
+					throw error;
+				}
 				if (callerSignal?.aborted) throw createAbortError();
 				if (attempt < maxRetries) {
 					await this.#backoff(attempt, undefined, callerSignal);

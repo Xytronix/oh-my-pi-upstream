@@ -7,6 +7,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import {
+	isSqliteFile,
 	listTables,
 	parseSqlitePathCandidates,
 	parseSqliteSelector,
@@ -16,7 +17,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/sqlite-reader";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { openSqliteReader, removeWithRetries } from "@oh-my-pi/pi-utils";
 
 function createSession(cwd: string, overrides: Partial<ToolSession> = {}): ToolSession {
 	return {
@@ -221,6 +222,76 @@ describe("SQLite tool support", () => {
 		expect(await read(walPath)).toContain("entries (1 rows)");
 		await expect(read(`${walPath}?q=INSERT+INTO+entries+(value)+VALUES+('mutated')`)).rejects.toThrow();
 		expect(await read(`${walPath}?q=SELECT+COUNT(*)+AS+count+FROM+entries`)).toContain("| 1");
+	});
+
+	it.each(["detection", "exclusive detection", "connection", "read tool"] as const)(
+		"preserves a live writer's lock during SQLite %s",
+		async operation => {
+			const dbPath = await stampFreshDb(`writer-lock-${operation.replaceAll(" ", "-")}.sqlite`);
+			const writer = new Database(dbPath);
+			try {
+				writer.run(operation === "exclusive detection" ? "BEGIN EXCLUSIVE" : "BEGIN IMMEDIATE");
+				writer.query("INSERT INTO notes (body) VALUES (?)").run("uncommitted");
+				if (operation.endsWith("detection")) {
+					expect(await isSqliteFile(dbPath)).toBe(true);
+				} else if (operation === "connection") {
+					const reader = openSqliteReader(dbPath);
+					try {
+						expect(reader.query("SELECT count(*) AS count FROM notes").get()).toEqual({ count: 3 });
+					} finally {
+						reader.close();
+					}
+				} else {
+					expect(await read(dbPath)).toContain("notes (3 rows)");
+				}
+
+				// A separate process must still be unable to acquire the reserved lock.
+				// A same-process connection cannot expose a raw close() cancelling POSIX locks.
+				const contender = Bun.spawnSync(
+					[
+						process.execPath,
+						"--no-env-file",
+						"-e",
+						`
+							import { Database } from "bun:sqlite";
+							const db = new Database(Bun.argv.at(-1), { readwrite: true, create: false });
+							try {
+								db.run("PRAGMA busy_timeout = 0");
+								try {
+									db.run("BEGIN IMMEDIATE");
+									db.run("ROLLBACK");
+									process.stdout.write("acquired");
+								} catch (error) {
+									if (typeof error.code !== "string" || !error.code.startsWith("SQLITE_BUSY")) throw error;
+									process.stdout.write("blocked");
+								}
+							} finally {
+								db.close();
+							}
+						`,
+						dbPath,
+					],
+					{ stdout: "pipe", stderr: "pipe" },
+				);
+				expect(contender.exitCode).toBe(0);
+				expect(contender.stdout.toString()).toBe("blocked");
+			} finally {
+				writer.run("ROLLBACK");
+				writer.close();
+			}
+		},
+		10_000,
+	);
+
+	it("does not recognize or create empty and missing database files", async () => {
+		const emptyPath = path.join(tmpDir, "empty.db");
+		const missingPath = path.join(tmpDir, "missing.db");
+		await fs.writeFile(emptyPath, "");
+
+		expect(await isSqliteFile(emptyPath)).toBe(false);
+		expect(await isSqliteFile(missingPath)).toBe(false);
+		expect((await fs.stat(emptyPath)).size).toBe(0);
+		expect(await Bun.file(missingPath).exists()).toBe(false);
 	});
 
 	// Issue #15586: any in-process close of a live database or its `-shm` released the

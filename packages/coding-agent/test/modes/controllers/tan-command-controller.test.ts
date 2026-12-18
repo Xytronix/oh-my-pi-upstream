@@ -14,6 +14,7 @@ import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import * as artifacts from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { EvalBridgeSnapshot } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
 import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { isWaitingOnOwnWork } from "@oh-my-pi/pi-coding-agent/task/task-details";
@@ -129,6 +130,7 @@ interface ContextOptions {
 	parentPromptCacheKey?: string;
 	activeToolNames?: string[];
 	enabledToolNames?: string[];
+	evalBridgeSnapshot?: EvalBridgeSnapshot;
 	preparedExtensions?: unknown;
 	effectiveExtensionRoots?: unknown;
 	extensionPaths?: unknown;
@@ -163,6 +165,14 @@ function createContext(overrides: ContextOptions = {}) {
 		getActiveToolNames: vi.fn(() => activeToolNames),
 		getEnabledToolNames: vi.fn(() => overrides.enabledToolNames ?? activeToolNames),
 		getMountedToolCommandNames: vi.fn(() => []),
+		getEvalBridgeSnapshot: vi.fn(
+			(): EvalBridgeSnapshot =>
+				overrides?.evalBridgeSnapshot ?? {
+					toolNames: overrides?.enabledToolNames ?? overrides?.activeToolNames ?? ["read", "bash"],
+					discoveryAllowed: true,
+					excludedToolNames: [],
+				},
+		),
 		modelRegistry: { authStorage: { marker: "auth" } },
 		preparedExtensions: overrides.preparedExtensions,
 		effectiveExtensionRoots: overrides.effectiveExtensionRoots,
@@ -606,9 +616,14 @@ describe("TanCommandController", () => {
 
 	it("copies and persists the full enabled tool set and its mounted tool commands", async () => {
 		const enabledToolNames = ["eval", "read", "bash", "ast_grep"];
+		const evalBridgeSnapshot: EvalBridgeSnapshot = {
+			toolNames: [...enabledToolNames, "init_experiment", "mcp__fixture_hidden"],
+			discoveryAllowed: true,
+			excludedToolNames: ["mcp__fixture_disabled"],
+		};
 		const appendSessionInit = vi.fn();
 		const tan = await dispatch("preserve bridge tools", {
-			context: { activeToolNames: ["eval"], enabledToolNames },
+			context: { activeToolNames: ["eval"], enabledToolNames, evalBridgeSnapshot },
 			clone: {
 				sessionManager: { appendSessionInit },
 				activeToolNames: ["eval"],
@@ -616,8 +631,15 @@ describe("TanCommandController", () => {
 				mountedToolNames: ["ast_grep"],
 			},
 		});
+		// Fork: the eval bridge snapshot is captured at dispatch, not when the background job runs.
+		vi.spyOn(tan.harness.session, "getEvalBridgeSnapshot").mockReturnValue({
+			toolNames: ["later"],
+			discoveryAllowed: false,
+			excludedToolNames: [],
+		});
 		await tan.run();
 		expect(tan.created()?.toolNames).toEqual(enabledToolNames);
+		expect(tan.created()?.evalBridgeSnapshot).toEqual(evalBridgeSnapshot);
 		expect(appendSessionInit).toHaveBeenCalledWith(
 			expect.objectContaining({ tools: enabledToolNames, mountedTools: ["ast_grep"] }),
 		);

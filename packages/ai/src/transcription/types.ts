@@ -1,4 +1,5 @@
 import type { Usage } from "@oh-my-pi/pi-catalog/types";
+import type { MediaGatewayResult } from "../images/gateway-request";
 
 export type TranscriptionResponseFormat = "json" | "verbose_json";
 export type TranscriptionTimestampGranularity = "word" | "segment";
@@ -35,7 +36,7 @@ export interface TranscriptionWord {
 	[key: string]: unknown;
 }
 
-export interface TranscriptionResult {
+export interface TranscriptionResult extends MediaGatewayResult {
 	text: string;
 	language?: string;
 	duration?: number;

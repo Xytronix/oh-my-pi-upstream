@@ -94,9 +94,16 @@ import {
 	runningJobWidgets,
 } from "../session/async-job-views";
 import { BlobStore, type BlobPutOptions, type BlobPutResult, lazyImageDataSync } from "../session/blob-store";
+import { installLazyShellTraces, installLazyShellTracesInMessages } from "../session/session-persistence";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
-import { resolveRoleModelCycle, serviceTierForModel } from "../session/model-controls";
+import {
+	type ModelSwitchEffortOptions,
+	type ModelSwitchEffortResolution,
+	resolveRoleModelCycle,
+	roleThinkingLevelForModel,
+	serviceTierForModel,
+} from "../session/model-controls";
 import { computeOwnerWake, hasOwnerWake } from "../session/owner-wake";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import {
@@ -228,9 +235,12 @@ function emptyViewState(): SessionViewState {
 		retryAttempt: 0,
 		isTtsrAbortPending: false,
 		hasInterruptibleInput: false,
+		loopStreaming: false,
+		isAborting: false,
 		autoResolvedThinkingLevel: undefined,
 		configuredThinkingLevel: undefined,
 		availableEffortSelectors: [],
+		scopedModels: [],
 		serviceTierByFamily: {},
 		fastModeActive: false,
 		anthropicSlowModeLabel: undefined,
@@ -265,10 +275,14 @@ export interface RemoteAgentSessionInit {
 	readonly retainHome?: () => () => void;
 }
 
-/** Content-addressed blob store shared by every session of this process (the worker writes to the same directory). */
+/**
+ * Content-addressed blob store shared by every session of this process (the worker writes to the same
+ * directory), rebound when the agent directory changes.
+ */
 let sharedBlobs: BlobStore | undefined;
 function blobs(): BlobStore {
-	sharedBlobs ??= new BlobStore(getBlobsDir());
+	const dir = getBlobsDir();
+	if (sharedBlobs?.dir !== dir) sharedBlobs = new BlobStore(dir);
 	return sharedBlobs;
 }
 
@@ -347,6 +361,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#state = init.state;
 		this.#pendingToolCalls = new Set(init.state.pendingToolCalls);
 		this.#messages = init.messages;
+		installLazyShellTracesInMessages(this.#messages, blobs());
 		if (!init.host) this.#closed = "never opened on its worker";
 		this.tokenRate = new TokenRateMirror(text => this.#countTokens(text));
 		this.#reseedTokenRate();
@@ -360,6 +375,9 @@ export class RemoteAgentSession implements AgentViewSession {
 			},
 			get pendingToolCalls(): Set<string> {
 				return mirror.#pendingToolCalls;
+			},
+			get isStreaming(): boolean {
+				return mirror.#view.loopStreaming;
 			},
 			get tools() {
 				return mirror.#view.tools;
@@ -566,6 +584,14 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#view.hasInterruptibleInput;
 	}
 
+	get isAborting(): boolean {
+		return this.#view.isAborting;
+	}
+
+	get scopedModels(): ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }> {
+		return this.#view.scopedModels;
+	}
+
 	/**
 	 * The worker session's statistics, with its AI credits summed here as `AgentSession.getSessionAiu`
 	 * does there: its own recorded calls plus its subagent tree's, read from main's registry.
@@ -666,10 +692,22 @@ export class RemoteAgentSession implements AgentViewSession {
 		return next;
 	}
 
+	resolveTemporaryModelThinkingLevel(model: Model): ConfiguredThinkingLevel | undefined {
+		return roleThinkingLevelForModel(this.settings, this.modelRegistry.getAvailable(), model);
+	}
+
+	resolveModelSwitchEffort(
+		model: Model,
+		requested?: ConfiguredThinkingLevel,
+		options?: ModelSwitchEffortOptions,
+	): Promise<ModelSwitchEffortResolution> {
+		return this.#command("resolveModelSwitchEffort", toWireData(model), requested, options);
+	}
+
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: { ephemeral?: boolean; allowExhaustedUsage?: boolean },
 	): Promise<void> {
 		return this.#command("setModelTemporary", toWireData(model), thinkingLevel, options);
 	}
@@ -701,6 +739,11 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	isFastModeActive(): boolean {
 		return this.#view.fastModeActive;
+	}
+
+	/** Warms the connection of the home worker, which sends the session's requests. */
+	prewarmModelConnection(): void {
+		this.#notify("prewarmModelConnection");
 	}
 
 	getAnthropicSlowModeLabel(): string | undefined {
@@ -1007,6 +1050,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: apply a message-list change in place (the array identity is stable). */
 	applyMessages(delta: SessionMessagesDelta): void {
 		if (this.#closed !== undefined) return;
+		installLazyShellTracesInMessages(delta.messages, blobs());
 		if (delta.kind === "replace") this.#messages.length = 0;
 		for (const message of delta.messages) this.#messages.push(message);
 	}
@@ -1047,6 +1091,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: apply an entry-list change; locally appended entries give way to the worker's. */
 	applyEntries(delta: SessionEntriesDelta): void {
 		if (this.#closed !== undefined) return;
+		installLazyShellTraces(delta.entries, blobs());
 		if (delta.kind === "append" && this.#provisional.size === 0) {
 			for (const entry of delta.entries) {
 				this.#entries.push(entry);
@@ -1124,6 +1169,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			pendingWake: false,
 			streamMessage: null,
 		};
+		this.#view = { ...this.#view, loopStreaming: false, isAborting: false };
 		if (wasRunning) this.applyRunState("idle");
 		this.#closed = reason;
 		this.requests.dispose();

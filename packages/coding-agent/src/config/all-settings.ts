@@ -7,6 +7,9 @@ import { all, type AnySetting, Setting } from "./registry";
 import * as modesSettings from "../modes/settings";
 import * as sessionSettings from "../session/settings";
 import * as advisorSettings from "../advisor/settings";
+import * as judgmentSettings from "../judgment/settings";
+import * as decisionSettings from "../decision/settings";
+import * as forkSettings from "./fork-settings";
 import * as configModelSettings from "./model-settings";
 import * as sessionContextSettings from "../session/context-settings";
 import * as memoryBackendSettings from "../memory-backend/settings";
@@ -23,6 +26,7 @@ import * as lspSettings from "../lsp/settings";
 import * as execSettings from "../exec/settings";
 import * as evalSettings from "../eval/settings";
 import * as taskSettings from "../task/settings";
+import * as modelPolicySettings from "./model-policy";
 import * as planModeSettings from "../plan-mode/settings";
 import * as goalsSettings from "../goals/settings";
 import * as titleSettings from "../utils/title-settings";
@@ -55,6 +59,9 @@ const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
 	sessionSettings,
 	telemetrySettings,
 	advisorSettings,
+	judgmentSettings,
+	decisionSettings,
+	forkSettings,
 	sessionContextSettings,
 	memoryBackendSettings,
 	memoriesSettings,
@@ -70,6 +77,7 @@ const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
 	execSettings,
 	evalSettings,
 	taskSettings,
+	modelPolicySettings,
 	planModeSettings,
 	goalsSettings,
 	titleSettings,

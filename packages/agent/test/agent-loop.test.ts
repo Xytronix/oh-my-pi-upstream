@@ -960,6 +960,44 @@ describe("agentLoop with AgentMessage", () => {
 			expect(end.isError).toBe(true);
 			expect(end.result.details).toMatchObject(marker);
 		});
+
+		it("prefers the stable classification stub in placeholders when present (fork)", async () => {
+			const { messages } = await runLoop({
+				tools: [echoTool()],
+				responses: [
+					{
+						content: [echoCall],
+						stopReason: "error",
+						errorMessage:
+							"Response blocked by Amazon Bedrock guardrail (stop reason: guardrail_intervened). trace-id: abc-123 retry-after: 7s",
+						errorClassificationMessage: "Bedrock guardrail intervened.",
+					},
+				],
+			});
+
+			const text = textOf(toolResults(messages)[0]);
+			expect(text).toContain("Bedrock guardrail intervened.");
+			expect(text).not.toContain("trace-id");
+		});
+
+		it("prefixes policy-refusal placeholders with the issuing model (fork)", async () => {
+			const { messages } = await runLoop({
+				tools: [echoTool()],
+				responses: [
+					{
+						content: [echoCall],
+						stopReason: "error",
+						stopDetails: { type: "refusal", category: "cyber", explanation: "Declined." },
+						errorMessage: "Refusal (cyber): Declined.",
+					},
+				],
+			});
+
+			const text = textOf(toolResults(messages)[0]);
+			// A second model reading this must see whose flag system fired, not its own.
+			expect(text).toContain("provider refusal");
+			expect(text).toContain("Refusal (cyber): Declined.");
+		});
 	});
 
 	describe("fallback tool resolution", () => {

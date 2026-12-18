@@ -18,6 +18,7 @@ provider "openai" {
 		embedding "openai-embeddings"
 		image "openai-responses"
 		stt "openai-transcriptions"
+		realtime "openai-realtime"
 	}
 
 	// Daybreak models are approval-gated first-party Responses models that are
@@ -106,6 +107,15 @@ provider "openai" {
 			limits context=8192
 			supports-tools #false
 		}
+		// Catalogued for the live role only: `/live` opens `/v1/realtime` itself.
+		// models.dev omits it, so this row replaces the stale Responses snapshot row.
+		model "gpt-realtime-2.1" name="GPT Realtime 2.1" api="openai-realtime" base-url="https://api.openai.com/v1" {
+			reasoning #false
+			input "text"
+			cost input=4 output=24 cache-read=0.4 cache-write=0
+			limits context=128000 max-tokens=32000
+			supports-tools #false
+		}
 		// Decisions API (`POST /v1/decisions`, public beta,
 		// developers.openai.com/api/docs/guides/decisions) answers typed questions
 		// with GPT-6 Luna. The wire id is the chat row's `gpt-6-luna`, so the judge
@@ -126,6 +136,11 @@ provider "openai" {
 	models "gpt-transcribe" "whisper-1" "gpt-4o-transcribe" "gpt-4o-mini-transcribe" {
 		kind "stt"
 	}
+	// Realtime voice models speak `/v1/realtime`, which `/live` opens itself;
+	// they are catalogued for the live role, never as chat rows.
+	models "gpt-realtime*" {
+		kind "realtime"
+	}
 	models "text-embedding-3-small" "text-embedding-3-large" "text-embedding-ada-002" {
 		kind "embedding"
 	}
@@ -145,7 +160,7 @@ provider "openai" {
 		}
 	}
 	// residue: taxonomy ranks and exact globs do not isolate these models.
-	models "codex-mini-latest" "gpt-realtime-2.1" {
+	models "codex-mini-latest" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
 	}
 	// residue: taxonomy ranks and exact globs do not isolate these models.

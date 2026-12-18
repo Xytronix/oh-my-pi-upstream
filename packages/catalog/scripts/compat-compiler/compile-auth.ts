@@ -118,7 +118,7 @@ function authValue(node: KdlNodeView, extraProps: readonly string[] = []): Compi
 	if (hook !== undefined) {
 		if (!SLUG.test(hook) || node.args.length > 0) malformed(node);
 		result.hook = hook;
-	} else {
+	} else if (node.args.length > 0 || !propString(node, "env")) {
 		result.value = singleString(node);
 	}
 	const encoding = propString(node, "encoding");
@@ -724,6 +724,9 @@ function refreshNode(node: KdlNodeView, login: CompiledLogin | undefined): Compi
 				leaf(child, ["hook"]);
 				refresh.afterRefresh = hookName(child, "hook");
 				break;
+			case "on-use-only":
+				refresh.onUseOnly = singleBool(child);
+				break;
 			case "headers-hook":
 				leaf(child, []);
 				refresh.headersHook = singleString(child);
@@ -822,6 +825,13 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 				result.logo = singleString(child);
 				if (!SLUG.test(result.logo) || result.logo === id) malformed(child);
 				break;
+			case "model-logos": {
+				leaf(child, []);
+				const value = singleString(child);
+				if (value !== "maker" && value !== "model-id") malformed(child);
+				result.modelLogos = value;
+				break;
+			}
 			case "connected-name":
 				leaf(child, []);
 				result.connectedName = singleString(child);
@@ -907,7 +917,9 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 		throw new CompatCompileError(node.file, node.line, `auth "${id}" declares an OAuth login but no \`refresh\``);
 	}
 	if (login?.kind === "oauth-code") {
-		if (result.callbackPort === undefined) result.callbackPort = login.callback.port;
+		// `auth-broker login --via` forwards this port over SSH; an OS-picked
+		// port (`port=0`) is unknown until bind time and cannot be forwarded.
+		if (result.callbackPort === undefined && login.callback.port !== 0) result.callbackPort = login.callback.port;
 		result.pasteCode ??= true;
 	}
 	if (!login && result.refresh) {

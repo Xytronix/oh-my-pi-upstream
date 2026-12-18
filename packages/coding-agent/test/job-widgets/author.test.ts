@@ -1,5 +1,16 @@
-import { describe, expect, it } from "bun:test";
-import { buildPromptSources, redactWidgetSample, renderJobWidgetPrompt } from "../../src/job-widgets";
+import { describe, expect, it, spyOn } from "bun:test";
+import * as agentCore from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	buildPromptSources,
+	createModelJobCaptionWriter,
+	createModelJobWidgetAuthor,
+	type ModelJobWidgetAuthorOptions,
+	redactWidgetSample,
+	renderJobWidgetPrompt,
+} from "../../src/job-widgets";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
 
 const TOKEN = "ghp_Abcdefghijklmnopqrstuvwxyz0123456789AB";
 
@@ -66,5 +77,91 @@ describe("job widget author prompt", () => {
 		// The busy source's share ends on its newest line; the quiet source still gets all of its lines.
 		expect(sources[0].tail.at(-1)?.startsWith("tail 59 ")).toBe(true);
 		expect(sources[1].head).toEqual(["a", "b", "c"]);
+	});
+
+	it("threads requester context and preserves gateway ids in its usage callback", async () => {
+		const model = getBundledModel("anthropic", "claude-haiku-4-5");
+		if (!model) throw new Error("Expected bundled widget model");
+		const response = {
+			...createAssistantMessage('{"version":1}'),
+			gatewayRequestId: "widget-final",
+			gatewayRequestIds: ["widget-first", "widget-final"],
+		};
+		const complete = spyOn(agentCore, "instrumentedCompleteSimple").mockResolvedValue(response);
+		const inferenceSession = { id: "requester", parentId: "parent", projectId: "project", agent: "main" };
+		const usage: unknown[] = [];
+		try {
+			const author = createModelJobWidgetAuthor({
+				settings: Settings.isolated({ modelRoles: { widget: `${model.provider}/${model.id}` } }),
+				modelRegistry: {
+					getAvailable: () => [model],
+					getApiKey: async () => "test-key",
+					resolver: () => async () => "test-key",
+				} as never,
+				sessionId: () => inferenceSession.id,
+				inferenceSession: async () => inferenceSession,
+				onUsage: message => usage.push(message),
+			});
+			await author(
+				{ jobId: "bg_1", brief: { kind: "bash", command: "bench" }, sources: [] },
+				new AbortController().signal,
+			);
+			expect(complete.mock.calls[0]?.[2]).toMatchObject({
+				sessionId: inferenceSession.id,
+				inferenceSession,
+				requestPurpose: "job-widget",
+			});
+			expect(usage).toEqual([response]);
+		} finally {
+			complete.mockRestore();
+		}
+	});
+
+	it("falls through to the next widget model when a route replies with an error", async () => {
+		const primary = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const fallback = getBundledModel("anthropic", "claude-haiku-4-5");
+		if (!primary || !fallback) throw new Error("Expected bundled widget models");
+		const failure = (id: string) => ({
+			...createAssistantMessage(""),
+			content: [],
+			stopReason: "error" as const,
+			errorMessage: `${id} overloaded`,
+		});
+		const complete = spyOn(agentCore, "instrumentedCompleteSimple").mockImplementation(async model =>
+			model.id === primary.id ? failure(model.id) : createAssistantMessage('{"version":1}'),
+		);
+		const usage: unknown[] = [];
+		const options: ModelJobWidgetAuthorOptions = {
+			// The role picks the primary; `retry.fallbackChains.widget` names the fallback.
+			settings: Settings.isolated({
+				modelRoles: { widget: `${primary.provider}/${primary.id}` },
+				"retry.fallbackChains": { widget: [`${fallback.provider}/${fallback.id}`] },
+			}),
+			modelRegistry: {
+				getAvailable: () => [primary, fallback],
+				getApiKey: async () => "test-key",
+				resolver: () => async () => "test-key",
+			} as never,
+			sessionId: () => "sess",
+			onUsage: message => usage.push(message),
+		};
+		const request = { jobId: "bg_1", brief: { kind: "bash" as const, command: "bench" }, sources: [] };
+		try {
+			const author = createModelJobWidgetAuthor(options);
+			expect(await author(request, new AbortController().signal)).toEqual({ version: 1 });
+			expect(complete.mock.calls.map(call => call[0].id)).toEqual([primary.id, fallback.id]);
+			expect(usage).toHaveLength(2);
+
+			complete.mockImplementation(async model =>
+				model.id === primary.id ? failure(model.id) : createAssistantMessage("Runs the benchmark"),
+			);
+			const caption = createModelJobCaptionWriter(options);
+			expect(await caption(request.brief, new AbortController().signal)).toBe("Runs the benchmark");
+
+			complete.mockImplementation(async model => failure(model.id));
+			await expect(author(request, new AbortController().signal)).rejects.toThrow(`${fallback.id} overloaded`);
+		} finally {
+			complete.mockRestore();
+		}
 	});
 });

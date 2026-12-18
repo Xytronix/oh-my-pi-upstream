@@ -80,6 +80,7 @@ function formatBatches(model: Model<Api>): readonly (readonly ThinkingProbeForma
 			return [["anthropic-adaptive"], ["anthropic-budget"]];
 		case "google-generative-ai":
 		case "google-vertex":
+		case "google-gemini-cli":
 			return [["google-level"], ["google-budget"]];
 		default:
 			return [];
@@ -137,6 +138,9 @@ async function probeRequest<TApi extends Api>(
 			apiKey: options.apiKey,
 			credentialId: options.credentialId,
 			oauthIdentity: options.oauthIdentity,
+			// Gateway-only correlation: probe traffic stays attributed to the session that caused it.
+			inferenceSession: options.inferenceSession,
+			requestPurpose: "probe",
 			headers: options.headers,
 			fetch: probeFetch,
 			signal,

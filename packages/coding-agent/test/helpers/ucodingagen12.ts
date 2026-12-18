@@ -179,7 +179,7 @@ export function guestContext(overrides: ContextOverrides = {}): InteractiveModeC
 			resetTranscriptAnchors: () => {},
 		},
 		syncRunningSubagentBadge: () => {},
-		resetObserverRegistry: () => {},
+		resetObserverRegistry: () => Promise.resolve(),
 		setCollabGuest: guest => {
 			Object.assign(ctx, { collabGuest: guest });
 		},

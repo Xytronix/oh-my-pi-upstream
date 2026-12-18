@@ -5,8 +5,15 @@ import { Effort } from "../effort";
 import { getBundledModel, getBundledModels } from "../models";
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch, isRecord, parseServiceTierIds } from "../utils";
-import { CODEX_BASE_URL, isOfficialCodexApiUrl, OPENAI_HEADER_VALUES, OPENAI_HEADERS } from "../wire/codex";
-import { getCodexClientVersion } from "../wire/codex-version";
+import {
+	CODEX_BASE_URL,
+	codexUserAgent,
+	ensureCodexClientVersion,
+	getCodexClientVersion,
+	isOfficialCodexApiUrl,
+	OPENAI_HEADER_VALUES,
+	OPENAI_HEADERS,
+} from "../wire/codex";
 
 const OFFICIAL_MODEL_LIST_PATHS = ["/codex/models"] as const;
 const CUSTOM_MODEL_LIST_PATHS = ["/codex/models", "/models"] as const;
@@ -19,14 +26,6 @@ const DEFAULT_MAX_TOKENS = 128_000;
  */
 const GPT_5_6_CONTEXT_WINDOW = 372_000;
 /**
- * OpenAI enabled a 1M-token window for subscription Codex on GPT-5.6
- * luna/sol/terra (2026-08-16), but the Codex model registry still reports the
- * stale 272000 — so the reported value must be floored, not just defaulted
- * (openai/codex#38917; Codex CLI override `model_context_window = 1000000`).
- */
-const GPT_5_6_1M_CONTEXT_WINDOW = 1_000_000;
-const CODEX_GPT_5_6_1M_SLUGS: ReadonlySet<string> = new Set(["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra"]);
-/**
  * Codex advertises worker-mode SKUs under a `-wm` suffix (`gpt-5.6-luna-wm`).
  *
  * Those rows route through the same Codex backend as their plain SKU, but an
@@ -36,7 +35,7 @@ const CODEX_GPT_5_6_1M_SLUGS: ReadonlySet<string> = new Set(["gpt-5.6-luna", "gp
  * ChatGPT account rejects. The compatibility rule, scoped to Codex discovery:
  * a `-wm` slug whose plain counterpart exists in the bundled Codex catalog is
  * ALSO registered under its plain id. Both listings derive their base-model
- * metadata (1M-window floor, daybreak pricing, context fallback) from the
+ * metadata (context ceiling, daybreak pricing, context fallback) from the
  * canonical plain slug — the suffix is a routing variant, not a different
  * model, so the `-wm` row no longer keeps stale backend-parsed capability
  * values while its plain listing is enriched.
@@ -61,6 +60,8 @@ const codexModelEntrySchema = type({
 	"display_name?": "unknown",
 	"context_window?": "unknown",
 	"max_context_window?": "unknown",
+	"support_verbosity?": "unknown",
+	"default_verbosity?": "unknown",
 	"default_reasoning_level?": "unknown",
 	"supported_reasoning_levels?": "unknown",
 	"model_messages?": "unknown",
@@ -82,6 +83,11 @@ type CodexModelEntry = typeof codexModelEntrySchema.infer;
 interface NormalizedCodexModel {
 	model: ModelSpec<"openai-codex-responses">;
 	priority: number;
+}
+interface BundledCodexMetadata {
+	contextWindow: number;
+	/** Bundled ceiling (codex-rs registry `max_context_window`), when curated. */
+	maxContextWindow?: number;
 }
 
 /**
@@ -127,11 +133,15 @@ export interface CodexModelDiscoveryResult {
  * Returns `{ models: [] }` when a route succeeds but yields no usable models.
  */
 export async function fetchCodexModels(options: CodexModelDiscoveryOptions): Promise<CodexModelDiscoveryResult | null> {
+	const explicitClientVersion = normalizeClientVersion(options.clientVersion);
+	// The backend filters the roster by client version; ask with the current release.
+	// The npm registry is not Codex: the injected transport only carries provider requests.
+	if (!explicitClientVersion) await ensureCodexClientVersion(fetch, options.signal);
 	const fetchFn = discoveryFetch(options.fetchFn);
 	const baseUrl = normalizeBaseUrl(options.baseUrl);
 	const paths = normalizePaths(options.paths, baseUrl);
-	const clientVersion = normalizeClientVersion(options.clientVersion) ?? getCodexClientVersion();
-	const headers = buildCodexHeaders(options, clientVersion);
+	const clientVersion = explicitClientVersion ?? getCodexClientVersion();
+	const headers = buildCodexHeaders(options);
 
 	let sawSuccessfulResponse = false;
 	for (const path of paths) {
@@ -212,15 +222,19 @@ function buildModelsUrl(baseUrl: string, path: string, clientVersion: string | u
 	return url.toString();
 }
 
-function buildCodexHeaders(options: CodexModelDiscoveryOptions, clientVersion: string): Headers {
+function buildCodexHeaders(options: CodexModelDiscoveryOptions): Headers {
 	const headers = new Headers(options.headers);
 	headers.set("Authorization", `Bearer ${options.accessToken}`);
 	if (options.accountId && options.accountId.trim().length > 0) {
 		headers.set(OPENAI_HEADERS.ACCOUNT_ID, options.accountId);
 	}
+	// codex-rs asks for models through its default client, which carries the
+	// `originator`/`User-Agent` pair and nothing else; the client version rides
+	// in the `client_version` query parameter, never a header.
 	headers.set(OPENAI_HEADERS.ORIGINATOR, OPENAI_HEADER_VALUES.ORIGINATOR_CODEX);
-	headers.set(OPENAI_HEADERS.VERSION, clientVersion);
-	headers.set("accept", "application/json");
+	headers.set("User-Agent", codexUserAgent());
+	// codex-rs leaves `Accept` to its HTTP client, which sends `*/*`.
+	headers.set("accept", "*/*");
 	return headers;
 }
 
@@ -258,10 +272,19 @@ function normalizeCodexModels(
 	// catalog ships the plain SKU (the "safe" precondition); the backend's own
 	// plain slug wins over any synthesized clone, and unknown `-wm` SKUs stay
 	// verbatim. Both listings of a safe `-wm` model carry the same base-model
-	// metadata (context-window floor, daybreak pricing) derived from the
+	// metadata (context window and ceiling, daybreak pricing) derived from the
 	// canonical plain slug — the suffix is a routing variant, not a different
 	// model.
 	const advertisedSlugs = new Set(parsedEntries.map(parsed => parsed.slug));
+	const bundledCodexModels = new Map<string, BundledCodexMetadata>();
+	for (const model of getBundledModels("openai-codex")) {
+		if (model.contextWindow !== null) {
+			bundledCodexModels.set(model.id, {
+				contextWindow: model.contextWindow,
+				...(model.maxContextWindow !== undefined ? { maxContextWindow: model.maxContextWindow } : {}),
+			});
+		}
+	}
 	// Codex's `display_name` is a title-cased slug (`GPT-6.2-Sol`); the same
 	// model's first-party OpenAI row carries the spelling every other surface
 	// uses (`GPT-6.2 Sol`). `keep-bundled-names` only covers ids already in the
@@ -269,14 +292,15 @@ function normalizeCodexModels(
 	const referenceNames = new Map(getBundledModels("openai").map(model => [model.id, model.name]));
 	const normalized: NormalizedCodexModel[] = [];
 	for (const parsed of parsedEntries) {
-		const canonicalSlug = plainCounterpartForWorkerSlug(parsed.slug) ?? parsed.slug;
+		const canonicalSlug = plainCounterpartForWorkerSlug(parsed.slug, bundledCodexModels) ?? parsed.slug;
+		const bundled = bundledCodexModels.get(canonicalSlug);
 		normalized.push(
-			buildNormalizedCodexModel(parsed, parsed.slug, canonicalSlug, baseUrl, accountId, referenceNames),
+			buildNormalizedCodexModel(parsed, parsed.slug, canonicalSlug, baseUrl, bundled, accountId, referenceNames),
 		);
 		const plainSlug = canonicalSlug !== parsed.slug ? canonicalSlug : null;
 		if (plainSlug && !advertisedSlugs.has(plainSlug)) {
 			normalized.push(
-				buildNormalizedCodexModel(parsed, plainSlug, canonicalSlug, baseUrl, accountId, referenceNames),
+				buildNormalizedCodexModel(parsed, plainSlug, canonicalSlug, baseUrl, bundled, accountId, referenceNames),
 			);
 		}
 	}
@@ -296,12 +320,15 @@ function normalizeCodexModels(
  * catalog registers that plain SKU. Returns `null` for non-worker slugs and
  * for `-wm` slugs without a safe plain counterpart.
  */
-function plainCounterpartForWorkerSlug(slug: string): string | null {
+function plainCounterpartForWorkerSlug(
+	slug: string,
+	bundledCodexModels: ReadonlyMap<string, BundledCodexMetadata>,
+): string | null {
 	if (!slug.endsWith(CODEX_WORKER_SUFFIX)) {
 		return null;
 	}
 	const plain = slug.slice(0, -CODEX_WORKER_SUFFIX.length);
-	return plain.length > 0 && getBundledModel("openai-codex", plain) ? plain : null;
+	return plain.length > 0 && bundledCodexModels.has(plain) ? plain : null;
 }
 
 interface ParsedCodexModelEntry {
@@ -310,6 +337,7 @@ interface ParsedCodexModelEntry {
 	name: string;
 	contextWindow: number | null;
 	maxContextWindow: number | null;
+	verbosity: "low" | "medium" | "high" | null;
 	reasoning: boolean | undefined;
 	supportsPersistentThinking?: boolean;
 	persistentTurnBudget: ModelSpec["persistentTurnBudget"];
@@ -358,6 +386,7 @@ function parseCodexModelEntry(entry: unknown): ParsedCodexModelEntry | null {
 		name: toNonEmptyString(payload.display_name) ?? slug,
 		contextWindow: toPositiveInt(payload.context_window),
 		maxContextWindow: toPositiveInt(payload.max_context_window),
+		verbosity: normalizeVerbosity(payload.support_verbosity, payload.default_verbosity),
 		...parseReasoning(payload.default_reasoning_level, payload.supported_reasoning_levels),
 		persistentTurnBudget: parsePersistentTurnBudget(payload.model_messages),
 		input: normalizeInputModalities(payload.input_modalities),
@@ -382,28 +411,32 @@ function buildNormalizedCodexModel(
 	slug: string,
 	canonicalSlug: string,
 	baseUrl: string,
+	bundled: BundledCodexMetadata | undefined,
 	accountId: string | undefined,
 	referenceNames: ReadonlyMap<string, string>,
 ): NormalizedCodexModel {
-	// Codex discovery historically omitted `context_window` for GPT-5.6-family
-	// SKUs (#5705); luna/sol/terra additionally floor the reported value because
-	// the registry still declares the pre-1M 272000 window. Keyed on the
-	// canonical slug so a safe `gpt-5.6-luna-wm` row gets the same floor as its
-	// plain listing.
+	// Codex discovery can omit `context_window` or its actual ceiling,
+	// `max_context_window`. The bundled catalog comes from codex-rs' registry,
+	// so its window is the authoritative fallback when the live endpoint only
+	// reports a conservative default, and a larger live report always wins.
+	// GPT-5.6 SKUs (curated Daybreak aliases included) run at their ceiling —
+	// the live maximum, else the bundled one. Every other model keeps its
+	// default window; its ceiling stays a separate `maxContextWindow`, reached
+	// only through extended context. Keyed on the canonical slug so a safe
+	// worker-mode alias reports the same window as its plain listing.
 	const identity = classifyModel("openai-codex", canonicalSlug, { lenient: true });
 	const revision = identity.revision === undefined ? undefined : parseRevision(identity.revision);
 	const gpt56 = parseRevision("5.6");
-	const fallbackContextWindow =
+	const isGpt56 =
 		identity.class === "openai" &&
 		revision !== undefined &&
 		gpt56 !== undefined &&
-		compareRevision(revision, gpt56) === 0
-			? GPT_5_6_CONTEXT_WINDOW
-			: DEFAULT_CONTEXT_WINDOW;
-	const reportedContextWindow = parsed.contextWindow ?? fallbackContextWindow;
-	const contextWindow = CODEX_GPT_5_6_1M_SLUGS.has(canonicalSlug)
-		? Math.max(reportedContextWindow, GPT_5_6_1M_CONTEXT_WINDOW)
-		: reportedContextWindow;
+		compareRevision(revision, gpt56) === 0;
+	const reportedContextWindow = parsed.contextWindow ?? (isGpt56 ? GPT_5_6_CONTEXT_WINDOW : DEFAULT_CONTEXT_WINDOW);
+	const defaultContextWindow = Math.max(reportedContextWindow, bundled?.contextWindow ?? 0);
+	const contextWindow = isGpt56
+		? Math.max(defaultContextWindow, parsed.maxContextWindow ?? bundled?.maxContextWindow ?? 0)
+		: defaultContextWindow;
 	const maxTokens = Math.min(DEFAULT_MAX_TOKENS, contextWindow);
 	return {
 		priority: parsed.priority,
@@ -431,13 +464,14 @@ function buildNormalizedCodexModel(
 			input: parsed.input,
 			// Codex discovery omits pricing; documented subscription credit-equivalent
 			// rates are rule-owned (`providers/openai-codex.kdl`) and applied at build time.
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true },
 			remoteCompaction: CODEX_REMOTE_COMPACTION,
 			contextWindow,
 			...(parsed.maxContextWindow !== null ? { maxContextWindow: parsed.maxContextWindow } : {}),
 			maxTokens,
 			...(parsed.preferWebsockets ? { preferWebsockets: true } : {}),
 			...(parsed.useResponsesLite ? { useResponsesLite: true } : {}),
+			...(parsed.verbosity ? { defaultVerbosity: parsed.verbosity } : {}),
 			...(parsed.serviceTiers !== undefined ? { serviceTiers: parsed.serviceTiers } : {}),
 			...(parsed.priority !== Number.MAX_SAFE_INTEGER ? { priority: parsed.priority } : {}),
 		},
@@ -461,6 +495,18 @@ function parseReasoning(
 	}
 
 	return { reasoning, supportsPersistentThinking: false };
+}
+
+/**
+ * Verbosity Codex applies when the caller sends none: `default_verbosity`,
+ * honoured only for SKUs that advertise `support_verbosity`. Codex omits
+ * `support_verbosity` on nothing today, so a missing flag is treated as
+ * supported and only an explicit `false` suppresses the default.
+ */
+function normalizeVerbosity(supportVerbosity: unknown, defaultVerbosity: unknown): "low" | "medium" | "high" | null {
+	if (toBoolean(supportVerbosity) === false) return null;
+	const verbosity = toNonEmptyString(defaultVerbosity)?.toLowerCase();
+	return verbosity === "low" || verbosity === "medium" || verbosity === "high" ? verbosity : null;
 }
 
 function isPositiveU32(value: unknown): value is number {

@@ -17,6 +17,7 @@ import type {
 	RememberFacadeOptions,
 	RememberInput,
 } from "@oh-my-pi/pi-mnemopi";
+import type { ResolvedMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import type { RpcMethod } from "../thread/rpc";
 
 /** Exported-class kind of a bank the worker opened. */
@@ -68,21 +69,37 @@ export type MnemopiStoreApi = {
 /** Main serves nothing by name; the worker reaches main only through callbacks passed in bank options. */
 export type MnemopiStoreHostApi = Record<string, never>;
 
+/**
+ * The caller a bank operation runs for: main's `getInferenceSessionContext` of the session that
+ * asked, crossing as a remote function. The worker runs the operation under it, so the gateway
+ * headers of the embedding requests it makes name that session, not the bank's owner.
+ */
+export type MnemopiRequester = NonNullable<ResolvedMnemopiRuntimeOptions["getInferenceSessionContext"]>;
+
 /** Operations on one open bank, each a method of Mnemopi (or its Beam store) on the worker. */
 export type MnemopiBankProtocol = {
-	remember: RpcMethod<[memory: string | RememberInput, options: RememberFacadeOptions], string>;
+	remember: RpcMethod<
+		[memory: string | RememberInput, options: RememberFacadeOptions, requester: MnemopiRequester | undefined],
+		string
+	>;
 	get: RpcMethod<[id: string], MnemopiStoredMemoryRow | null>;
-	update: RpcMethod<[id: string, content: string | null, importance: number | null], boolean>;
+	update: RpcMethod<
+		[id: string, content: string | null, importance: number | null, requester: MnemopiRequester | undefined],
+		boolean
+	>;
 	forget: RpcMethod<[id: string], boolean>;
 	invalidate: RpcMethod<[id: string, replacementId: string | null], boolean>;
-	recallEnhanced: RpcMethod<[query: string, limit: number, options: MnemopiRecallOptions], RecallResult[]>;
-	embedQuery: RpcMethod<[query: string], number[] | null>;
+	recallEnhanced: RpcMethod<
+		[query: string, limit: number, options: MnemopiRecallOptions, requester: MnemopiRequester | undefined],
+		RecallResult[]
+	>;
+	embedQuery: RpcMethod<[query: string, requester: MnemopiRequester | undefined], number[] | null>;
 	formatContext: RpcMethod<[results: readonly RecallResult[], format: "bullet" | "json"], string>;
 	getStats: RpcMethod<[], MemoryFacadeStats>;
 	retentionCursorRows: RpcMethod<[sessionId: string], MnemopiRetentionCursorRow[]>;
 	setBusyTimeout: RpcMethod<[timeoutMs: number], void>;
 	/** Consolidates this session's eligible working memory, or every session's with `allSessions`. */
-	sleep: RpcMethod<[allSessions: boolean], void>;
+	sleep: RpcMethod<[allSessions: boolean, requester: MnemopiRequester | undefined], void>;
 	flushExtractions: RpcMethod<[], void>;
 	close: RpcMethod<[], void>;
 };

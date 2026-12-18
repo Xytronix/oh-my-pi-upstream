@@ -2536,6 +2536,34 @@ describe("ExtensionRunner", () => {
 			expect(executed).toEqual([]);
 		});
 
+		it("marks input the user approved in this call's ACP dialog as prompted, not a remembered answer", async () => {
+			const { runner } = await setup({});
+			const guarded: { args: unknown; prompted: boolean | undefined }[] = [];
+			runner.setToolGuard({
+				// Like the real guard: its harm judge skips a prompted call.
+				check: async call => {
+					guarded.push({ args: call.args, prompted: call.prompted });
+					return call.prompted ? undefined : "refused by the guard";
+				},
+			});
+			const executed: unknown[] = [];
+			const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+			const args = { command: "echo approved" };
+
+			await exec(bashTool(executed), runner, args, { settings, acpApprovedArgs: args, acpPrompted: true } as never);
+			expect(executed).toEqual([args]);
+			expect(guarded).toEqual([{ args, prompted: true }]);
+
+			// A remembered Always allow is judged like a native session grant.
+			await expect(
+				exec(bashTool(executed), runner, args, { settings, acpApprovedArgs: args } as never),
+			).rejects.toThrow("refused by the guard");
+			expect(guarded).toEqual([
+				{ args, prompted: true },
+				{ args, prompted: false },
+			]);
+		});
+
 		it("reports the effective tier after a tool_call handler revises the input", async () => {
 			const { runner } = await setup({ "tier.ts": revise("echo revised") });
 			const executed: unknown[] = [];
@@ -3037,12 +3065,28 @@ describe("ExtensionRunner", () => {
 			let body: MessageCreateParams | undefined;
 			const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
 				body = JSON.parse(requestBodyText(init) ?? "{}") as MessageCreateParams;
+				// A complete successful stream, so the capture proves the request was accepted end to end.
+				const events = [
+					{
+						type: "message_start",
+						message: { id: "msg_cache_probe", usage: { input_tokens: 10, output_tokens: 0 } },
+					},
+					{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+					{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "captured" } },
+					{ type: "content_block_stop", index: 0 },
+					{
+						type: "message_delta",
+						delta: { stop_reason: "end_turn" },
+						usage: { input_tokens: 10, output_tokens: 1 },
+					},
+					{ type: "message_stop" },
+				];
 				return new Response(
-					JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "captured" } }),
-					{ status: 400, headers: { "Content-Type": "application/json" } },
+					`${events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}`).join("\n\n")}\n\n`,
+					{ status: 200, headers: { "Content-Type": "text/event-stream" } },
 				);
 			}) as typeof fetch;
-			await streamAnthropic(
+			const response = await streamAnthropic(
 				anthropicModel(),
 				{
 					systemPrompt: ["system"],
@@ -3056,9 +3100,9 @@ describe("ExtensionRunner", () => {
 					],
 				},
 				{ apiKey: "sk-ant-api-test", fetch: fetchMock },
-			)
-				.result()
-				.catch(() => undefined);
+			).result();
+			expect(response.errorMessage).toBeUndefined();
+			expect(response.stopReason).toBe("stop");
 			if (!body) throw new Error("Expected Anthropic wire body");
 			return body;
 		};
@@ -3106,6 +3150,8 @@ describe("ExtensionRunner", () => {
 				assistant([{ type: "text", text: "persisted assistant" }], 2),
 			]);
 			const body = await captureAnthropicBody(transformed);
+			expect(JSON.stringify(body.messages)).toContain("<probe-a>");
+			expect(JSON.stringify(body.messages)).toContain("<probe-b>");
 			const cachedTexts = body.messages.flatMap(message =>
 				Array.isArray(message.content)
 					? message.content.flatMap(block =>

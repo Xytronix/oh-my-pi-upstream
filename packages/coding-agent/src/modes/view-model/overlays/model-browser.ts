@@ -14,9 +14,11 @@ import {
 	modelsAreEqual,
 } from "@oh-my-pi/pi-catalog/models";
 import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
+import { formatModelPrice } from "@oh-my-pi/pi-catalog/utils";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspPickerColumn, TspPickerMark } from "@oh-my-pi/pi-wire";
-import { configuredProviderIcon, logoIcon } from "../../../config/provider-icons";
+import type { ModelUsageBlock } from "../../../config/model-selector";
+import { configuredProviderIcon, logoIcon, type MarkedModel, modelMarkProvider } from "../../../config/provider-icons";
 import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } from "../../../thinking/levels";
 import { type FuzzyFilterResult, type FuzzyMatch, FuzzyQuery, FuzzyText, fuzzyRank } from "../../../utils/fuzzy";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
@@ -28,6 +30,7 @@ export type ModelRole =
 	| "smol"
 	| "slow"
 	| "vision"
+	| "video"
 	| "plan"
 	| "commit"
 	| "tiny"
@@ -39,13 +42,16 @@ export type ModelRole =
 	| "web"
 	| "speech"
 	| "dictation"
-	| "judge";
+	| "live"
+	| "judge"
+	| "rerank";
 
 export const MODEL_ROLE_IDS: ModelRole[] = [
 	"default",
 	"smol",
 	"slow",
 	"vision",
+	"video",
 	"plan",
 	"commit",
 	"tiny",
@@ -57,7 +63,9 @@ export const MODEL_ROLE_IDS: ModelRole[] = [
 	"web",
 	"speech",
 	"dictation",
+	"live",
 	"judge",
+	"rerank",
 ];
 
 export const CHAT_MODEL_ROLE_IDS: ModelRole[] = [
@@ -65,6 +73,7 @@ export const CHAT_MODEL_ROLE_IDS: ModelRole[] = [
 	"smol",
 	"slow",
 	"vision",
+	"video",
 	"plan",
 	"commit",
 	"tiny",
@@ -74,7 +83,7 @@ export const CHAT_MODEL_ROLE_IDS: ModelRole[] = [
 	"widget",
 ];
 
-export const KIND_ROLE_IDS: ModelRole[] = ["image", "web", "speech", "dictation", "judge"];
+export const KIND_ROLE_IDS: ModelRole[] = ["image", "web", "speech", "dictation", "live", "judge", "rerank"];
 
 /** Role lookup used for scoped model resolution. */
 export interface ModelRoleLookup {
@@ -121,6 +130,8 @@ export interface ModelBrowserSource extends ModelRoleLookup {
 	 */
 	readonly preferences?: object;
 	readonly defaultThinkingLevel: string;
+	/** Presence in the same configuration layer as defaultThinkingLevel. */
+	readonly defaultThinkingLevelConfigured?: boolean;
 	readonly modelProviderOrder: readonly string[];
 	readonly knownRoleIds: readonly string[];
 	readonly mruOrder: readonly string[];
@@ -142,6 +153,8 @@ export interface ModelBrowserItem {
 	selector: string;
 	/** Theme color of the row label (quick-role rows take their ctrl+p segment's). */
 	labelColor?: string;
+	/** Set while the model's usage is exhausted: the row stays listed and pickable, marked. */
+	usageBlock?: ModelUsageBlock;
 }
 
 /** Where auto-compaction triggers for one model, as the model hub's preview shows it (edited from the Roles view). */
@@ -163,6 +176,10 @@ export interface ModelBrowserRegistry {
 	getError(): unknown;
 	getAvailable(kind?: ModelKind | "all"): Model[];
 	getAll(kind?: ModelKind | "all"): Model[];
+	/** Whether `model` is billed through a subscription/OAuth login. */
+	isUsingOAuth?(model: Model): boolean;
+	/** Why the model is unusable now (usage exhausted or a cooldown); `undefined` while it is usable. */
+	getModelUsageBlock?(model: Model): ModelUsageBlock | undefined;
 }
 
 /** Resolved role assignment as displayed by the browser and the hub. */
@@ -171,6 +188,8 @@ export interface RoleAssignment {
 	thinkingLevel: ConfiguredThinkingLevel;
 	/** True when the role has no configured value and fell back to auto-selection. */
 	autoSelected: boolean;
+	/** A selector suffix, not a displayed schema/model default. */
+	explicitThinkingLevel?: boolean;
 }
 
 /** Map of role id to its resolved assignment (absent roles are unresolved). */
@@ -298,6 +317,12 @@ function* roleAssignmentsWork(
 	): ConfiguredThinkingLevel => {
 		if (resolved.explicitThinkingLevel && resolved.thinkingLevel !== undefined) return resolved.thinkingLevel;
 		if (role === "default") {
+			// A model with unverified effort control takes no unconfigured default level.
+			if (
+				(resolved.model?.reasoningEffortSupport === "unknown" || resolved.model?.thinking?.unverified) &&
+				settings.defaultThinkingLevelConfigured === false
+			)
+				return ThinkingLevel.Inherit;
 			const level = parseConfiguredThinkingLevel(settings.defaultThinkingLevel);
 			return automaticThinkingLevel(resolved.model, level) ?? ThinkingLevel.Inherit;
 		}
@@ -312,7 +337,12 @@ function* roleAssignmentsWork(
 		configured.add(role);
 		const resolved = settings.resolveRoleValue(value, eligible(allModels, settings.getRoleInfo(role).accepts));
 		if (resolved.model)
-			roles[role] = { model: resolved.model, thinkingLevel: levelOf(role, resolved), autoSelected: false };
+			roles[role] = {
+				model: resolved.model,
+				thinkingLevel: levelOf(role, resolved),
+				autoSelected: false,
+				explicitThinkingLevel: resolved.explicitThinkingLevel,
+			};
 		yield;
 	}
 	if (autoCandidates.length > 0) {
@@ -343,14 +373,21 @@ export function scopedRolePool(scoped: ReadonlyArray<Model>, registry: ModelBrow
 	return pool;
 }
 
-/** Wrap raw models into browser items. */
-export function buildBrowserItems(models: ReadonlyArray<Model>): ModelBrowserItem[] {
-	return models.map(model => ({
-		provider: model.provider,
-		id: model.id,
-		model,
-		selector: `${model.provider}/${model.id}`,
-	}));
+/** Wrap raw models into browser items, marking those `usageBlocks` holds. */
+export function buildBrowserItems(
+	models: ReadonlyArray<Model>,
+	usageBlocks?: ReadonlyMap<Model, ModelUsageBlock>,
+): ModelBrowserItem[] {
+	return models.map(model => {
+		const usageBlock = usageBlocks?.get(model);
+		return {
+			provider: model.provider,
+			id: model.id,
+			model,
+			selector: `${model.provider}/${model.id}`,
+			...(usageBlock ? { usageBlock } : {}),
+		};
+	});
 }
 
 /** A role's chip text: its tag, else its name, lowercased. */
@@ -571,15 +608,47 @@ interface SessionModelScopeInputs {
 	/** Available models of every kind unconfigured roles auto-select from. */
 	roleModels: ReadonlyArray<Model>;
 	error: string | undefined;
+	/** Listed models whose usage is exhausted, in row order; keys {@link usageBlocks} for cache checks. */
+	blocked: ReadonlyArray<Model>;
+	usageBlocks: ReadonlyMap<Model, ModelUsageBlock>;
+}
+
+/** Exhausted models stay listed (marked) as picker rows: read each one's block. */
+function readUsageBlocks(
+	registry: ModelBrowserRegistry,
+	models: ReadonlyArray<Model>,
+): Pick<SessionModelScopeInputs, "blocked" | "usageBlocks"> {
+	const blocked: Model[] = [];
+	const usageBlocks = new Map<Model, ModelUsageBlock>();
+	if (!registry.getModelUsageBlock) return { blocked, usageBlocks };
+	for (const model of models) {
+		const block = registry.getModelUsageBlock(model);
+		if (!block) continue;
+		blocked.push(model);
+		usageBlocks.set(model, block);
+	}
+	return { blocked, usageBlocks };
 }
 
 function readScopeInputs(registry: ModelBrowserRegistry, scopedModels: ReadonlyArray<Model>): SessionModelScopeInputs {
 	if (scopedModels.length > 0) {
 		try {
 			const pool = scopedRolePool(scopedModels, registry);
-			return { scoped: scopedModels, allModels: pool, roleModels: pool, error: undefined };
+			return {
+				scoped: scopedModels,
+				allModels: pool,
+				roleModels: pool,
+				error: undefined,
+				...readUsageBlocks(registry, pool),
+			};
 		} catch (cause) {
-			return { scoped: scopedModels, allModels: scopedModels, roleModels: scopedModels, error: errorMessage(cause) };
+			return {
+				scoped: scopedModels,
+				allModels: scopedModels,
+				roleModels: scopedModels,
+				error: errorMessage(cause),
+				...readUsageBlocks(registry, scopedModels),
+			};
 		}
 	}
 	const loadError = registry.getError();
@@ -594,16 +663,16 @@ function readScopeInputs(registry: ModelBrowserRegistry, scopedModels: ReadonlyA
 		error = errorMessage(cause);
 		roleModels = [];
 	}
-	return { scoped: undefined, allModels, roleModels, error };
+	return { scoped: undefined, allModels, roleModels, error, ...readUsageBlocks(registry, roleModels) };
 }
 
 function* scopeFromInputs(
 	settings: ModelBrowserSource,
 	inputs: SessionModelScopeKey,
 ): Generator<void, SessionModelScope, undefined> {
-	const { allModels, roleModels, scoped, mruOrder, error } = inputs;
+	const { allModels, roleModels, scoped, mruOrder, error, usageBlocks } = inputs;
 	const roles = yield* roleAssignmentsWork(settings, allModels, roleModels);
-	const availableItems = buildBrowserItems(roleModels);
+	const availableItems = buildBrowserItems(roleModels, usageBlocks);
 	yield;
 	sortModelItems(availableItems, { roles, mruOrder });
 	let items = availableItems;
@@ -660,6 +729,7 @@ function cachedSessionModelScope(
 		(!key.scoped || sameItems(last.scoped!, key.scoped)) &&
 		(key.scoped || key.catalogRevision || sameItems(last.allModels, key.allModels)) &&
 		sameItems(last.roleModels, key.roleModels) &&
+		sameItems(last.blocked, key.blocked) &&
 		sameItems(last.mruOrder, key.mruOrder)
 		? cached.scope
 		: undefined;
@@ -982,7 +1052,7 @@ function declaredPricingStatus(model: Model): Exclude<ModelPricingStatus, "fixed
 	return model.cost && getModelPricingStatus(model) === "fixed" ? undefined : declared;
 }
 
-/** No token price and no subscription-credit charge (unless a pricing state is declared). */
+/** Zero known token rates and no subscription-credit charge, unless a declared pricing state says otherwise. */
 export function isFreeModel(model: Model): boolean {
 	const declared = declaredPricingStatus(model);
 	return declared === undefined ? hasFreeRates(model) : declared === "free";
@@ -991,12 +1061,21 @@ export function isFreeModel(model: Model): boolean {
 function hasFreeRates(model: Model): boolean {
 	const cost = model.cost ? getEffectiveTokenCost(model.cost) : undefined;
 	const credits = getFactoryDroidCreditRate(model)?.rate;
-	return (!cost || (cost.input === 0 && cost.output === 0)) && (credits === undefined || credits === 0);
+	return (
+		!(
+			cost === undefined ||
+			cost.unknown === true ||
+			(cost.unknownLegs?.length ?? 0) > 0 ||
+			cost.input !== 0 ||
+			cost.output !== 0
+		) &&
+		(credits === undefined || credits === 0)
+	);
 }
 
 /** One per-million price leg: `3`, `0.25`, `12.5`; `?` when unknown. */
-export function formatCostLeg(n: number): string {
-	if (!Number.isFinite(n) || n < 0) return "?";
+export function formatCostLeg(n: number, unknown = false): string {
+	if (unknown || !Number.isFinite(n) || n < 0) return "?";
 	if (n > 0 && n < 0.01) return n.toLocaleString("en-US", { useGrouping: false, maximumFractionDigits: 20 });
 	const s = n >= 100 ? String(Math.round(n)) : n >= 10 ? n.toFixed(1) : n.toFixed(2);
 	return s.includes(".") ? s.replace(/\.?0+$/, "") : s;
@@ -1013,8 +1092,8 @@ function withCreditBadge(model: Model, price: string): string {
 	const credits = getFactoryDroidCreditRate(model);
 	if (credits === undefined) return price;
 	const badge = `${formatCostLeg(credits.rate)}×`;
-	const cost = getEffectiveTokenCost(model.cost);
-	return cost.input !== 0 || cost.output !== 0 ? `${price} ${badge}` : badge;
+	const cost = model.cost ? getEffectiveTokenCost(model.cost) : undefined;
+	return cost && (cost.input !== 0 || cost.output !== 0) ? `${price} ${badge}` : badge;
 }
 
 const PRICING_LABELS: Record<Exclude<ModelPricingStatus, "fixed">, { short: string; detail: string }> = {
@@ -1024,24 +1103,30 @@ const PRICING_LABELS: Record<Exclude<ModelPricingStatus, "fixed">, { short: stri
 	unknown: { short: "unknown", detail: "pricing unknown" },
 };
 
-/** The price in `sep`-joined legs (`$3/15`, `$3·15`); `free`; a declared pricing state. */
-function priceWith(model: Model, sep: string): string {
+/** The dollar pair through the catalog formatter (`$3/$15`, `?` for an unknown leg, `—` without rates). */
+function catalogPrice(model: Model): string {
+	return formatModelPrice(model.cost ? getEffectiveTokenCost(model.cost) : undefined, false);
+}
+
+/** List/detail dollar pair with any credit badge. Declared states and free cards stay words; numeric cards use the catalog formatter. */
+export function formatCostPair(model: Model): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].short;
 	if (hasFreeRates(model)) return "free";
-	const cost = getEffectiveTokenCost(model.cost);
-	return withCreditBadge(model, `$${formatCostLeg(cost.input)}${sep}${formatCostLeg(cost.output)}`);
+	return withCreditBadge(model, catalogPrice(model));
 }
 
-/** `$3/15` per-million price column. */
-export function formatCostPair(model: Model): string {
-	return priceWith(model, "/");
-}
-
-/** `$3/15 per M`, or the declared pricing state in words. */
+/** Detail price fact: catalog `$in/$out per M`, `free per M`, or the declared pricing state. */
 export function formatCostDetail(model: Model): string {
 	const declared = declaredPricingStatus(model);
-	return declared !== undefined ? PRICING_LABELS[declared].detail : `${formatCostPair(model)} per M`;
+	if (declared !== undefined) return PRICING_LABELS[declared].detail;
+	if (isFreeModel(model)) return "free per M";
+	return `${withCreditBadge(model, catalogPrice(model))} per M`;
+}
+
+/** Row price: subscription billing stays `(sub)`; otherwise the shared cost pair. */
+export function rowPrice(model: Model, subscription: boolean): string {
+	return subscription ? formatModelPrice(model.cost, true) : formatCostPair(model);
 }
 
 /**
@@ -1061,9 +1146,17 @@ export function nextPriceChange(model: Model): number {
 	return next;
 }
 
-/** `$3·15` price fact of a picker row. */
+/** `$3·15` price fact of a picker row; `—` without known rates, `?` for an unknown leg. */
 export function pickerPrice(model: Model): string {
-	return priceWith(model, "·");
+	const declared = declaredPricingStatus(model);
+	if (declared !== undefined) return PRICING_LABELS[declared].short;
+	if (isFreeModel(model)) return "free";
+	const cost = model.cost ? getEffectiveTokenCost(model.cost) : undefined;
+	if (!cost || cost.unknown) return "—";
+	return withCreditBadge(
+		model,
+		`$${formatCostLeg(cost.input, cost.unknownLegs?.includes("input"))}·${formatCostLeg(cost.output, cost.unknownLegs?.includes("output"))}`,
+	);
 }
 
 /** Per-million token rates, or a non-rate pricing label without units. */
@@ -1071,12 +1164,43 @@ export function previewPrice(model: Model): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].detail;
 	if (hasFreeRates(model)) return "free";
-	const cost = getEffectiveTokenCost(model.cost);
-	const parts = [`$${formatCostLeg(cost.input)} in`, `$${formatCostLeg(cost.output)} out`];
+	const cost = model.cost ? getEffectiveTokenCost(model.cost) : undefined;
+	if (!cost || cost.unknown) return "—";
+	const parts = [
+		`$${formatCostLeg(cost.input, cost.unknownLegs?.includes("input"))} in`,
+		`$${formatCostLeg(cost.output, cost.unknownLegs?.includes("output"))} out`,
+	];
 	if (cost.cacheRead > 0) parts.push(`$${formatCostLeg(cost.cacheRead)} cache`);
 	const priced = withCreditBadge(model, parts.join(" · "));
 	const note = nextCreditRateNote(model);
 	return note ? `${priced} (${note}) per M` : `${priced} per M`;
+}
+
+/** Where the catalog's benchmark metrics (`int`, catalog `tps`) come from. */
+export const ARTIFICIAL_ANALYSIS_URL = "https://artificialanalysis.ai/";
+
+/** The intelligence score's name: `Coding` for a coding-index score, else `Intelligence`. */
+export function intelligenceMetricName(model: Model): string {
+	return model.catalogMetricSources?.int?.metric === "coding" ? "Coding" : "Intelligence";
+}
+
+/**
+ * The Artificial Analysis attribution of the benchmark fields actually shown
+ * (`Intelligence v4 · output speed`), not local performance or unrelated catalog
+ * scores; undefined when none is shown. `catalogSpeed` is set when the catalog's
+ * speed shows (no local measurement replaces it).
+ */
+export function catalogMetricAttribution(model: Model, catalogSpeed: boolean): string | undefined {
+	const fields: string[] = [];
+	const intelligence = model.catalogMetricSources?.int;
+	if (intelligence && model.int != null && Number.isFinite(model.int)) {
+		fields.push(`${intelligenceMetricName(model)} v${intelligence.intelligenceIndexVersion}`);
+	}
+	const speed = model.catalogMetricSources?.tps;
+	if (catalogSpeed && speed && model.tps != null && Number.isFinite(model.tps) && model.tps > 0) {
+		fields.push("output speed");
+	}
+	return fields.length > 0 ? fields.join(" · ") : undefined;
 }
 
 /** Fact columns of a model picker; the lowest priority hides first. */
@@ -1098,6 +1222,11 @@ export function providerMark(providerId: string): TspPickerMark {
 	const mark = defaultProviderMark(providerId);
 	const configured = configuredProviderIcon(providerId);
 	return configured ? { ...mark, ...configured } : mark;
+}
+
+/** A model row's picker mark (reactive): the mark of the provider {@link modelMarkProvider} picks for it. */
+export function modelMark(model: MarkedModel): TspPickerMark {
+	return providerMark(modelMarkProvider(model));
 }
 
 /** A provider's built-in picker mark: the terminal's logo, else its initials (`amazon-bedrock` → `AB`, `anthropic` → `An`). */

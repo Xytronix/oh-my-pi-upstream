@@ -14,6 +14,10 @@ const googleModel = testModel("google-generative-ai", "google", "gemini-2.5-pro"
 	baseUrl: "https://generativelanguage.googleapis.com",
 	reasoning: false,
 });
+const googleCliModel = testModel("google-gemini-cli", "google-gemini-cli", "gemini-2.5-pro", {
+	baseUrl: "https://cloudcode-pa.googleapis.com",
+	reasoning: false,
+});
 
 const user = (content: string): Message => ({ role: "user", content, timestamp: 0 });
 const call = (id: string, name: string): ToolCall => ({ type: "toolCall", id, name, arguments: {} });
@@ -29,7 +33,10 @@ function callTurn(calls: ToolCall[]): Message[] {
 	];
 }
 
-function survivors(messages: Message[], target: Model<"anthropic-messages" | "google-generative-ai"> = model) {
+function survivors(
+	messages: Message[],
+	target: Model<"anthropic-messages" | "google-generative-ai" | "google-gemini-cli"> = model,
+) {
 	const transformed = transformMessages(messages, target);
 	return {
 		transformed,
@@ -81,6 +88,20 @@ describe("transformMessages drops malformed tool calls", () => {
 		expect(transformed.map(m => m.role)).toEqual(["user", "user"]);
 	});
 
+	it("drops provider-polluted oversized names and their paired results while retaining valid tools", () => {
+		const { callIds, results } = survivors(
+			callTurn([call("call_polluted", `read ${"argument ".repeat(1000)}`), call("call_valid", "read")]),
+		);
+		expect(callIds).toEqual(["call_valid"]);
+		expect(results.map(r => r.toolCallId)).toEqual(["call_valid"]);
+	});
+
+	it("drops invocation text names even when they are below the provider length limit", () => {
+		const { callIds, results } = survivors(callTurn([call("call_injected", 'bash command="ls"')]));
+		expect(callIds).toEqual([]);
+		expect(results).toEqual([]);
+	});
+
 	it("drops calls whose name carries invocation text or exceeds 128 chars, with their paired results", () => {
 		const { callIds, results } = survivors(
 			callTurn([
@@ -114,13 +135,16 @@ describe("transformMessages drops malformed tool calls", () => {
 		expect(strict.results.map(r => r.toolCallId)).toEqual(["call_digit"]);
 	});
 
-	it("keeps function names only within the Google function-name length limit", () => {
+	it("keeps function names only within the selected Google endpoint's length limit", () => {
 		const messages = callTurn([
 			call("call_64", "t".repeat(64)),
 			call("call_65", "t".repeat(65)),
 			call("call_129", "t".repeat(129)),
 		]);
 		expect(survivors(messages, googleModel).callIds).toEqual(["call_64", "call_65"]);
+		const cli = survivors(messages, googleCliModel);
+		expect(cli.callIds).toEqual(["call_64"]);
+		expect(cli.results.map(r => r.toolCallId)).toEqual(["call_64"]);
 	});
 
 	// A Gemini call cut off as `malformed_tool_call` persists as its parse

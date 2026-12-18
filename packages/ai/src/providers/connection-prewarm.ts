@@ -24,9 +24,10 @@ const prewarmedAt = new Map<string, number>();
  * from `baseUrl`; before its first request there is nothing to warm. That
  * origin must also be the provider's own endpoint: a custom provider, or a
  * catalog provider id routed to a gateway, proxy, or local server, is never
- * probed.
+ * probed. Google Antigravity also skips connection warm-up.
  */
 function resolvePrewarmTarget(model: Model<Api>): { url: string; origin: string; init: RequestInit } | undefined {
+	if (model.provider === "google-antigravity") return undefined;
 	if (model.provider === "anthropic") {
 		const target = resolveAnthropicPrewarmTarget(model);
 		return target && { url: target.url, origin: new URL(target.url).origin, init: target.init };

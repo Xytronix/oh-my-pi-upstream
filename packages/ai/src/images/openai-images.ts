@@ -1,6 +1,9 @@
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
+import { isBifrostGateway } from "../providers/inference-headers";
 import { resolveXaiBaseUrl } from "../providers/xai-base-url";
+import { createMediaGatewayRequest } from "./gateway-request";
 import {
 	decodeImageResponse,
 	imageBaseUrl,
@@ -23,13 +26,21 @@ export async function generateOpenAIImage(
 	request: ImageGenerationRequest,
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
-	const fetchImpl = options.fetch ?? fetch;
+	const gateway = createMediaGatewayRequest(model, options, "image");
+	const fetchImpl = gateway.fetch;
 	const size = resolveOpenAIImageSize(request.aspectRatio, request.imageSize);
 	const count = request.count ?? 1;
 	const wireModelId = model.requestModelId ?? model.id;
 	// Hand-built image models (SDK callers, tests) may skip `buildModel` and carry no identity.
 	const isGptImage = model.identity?.family === "gpt-image";
 	const isXAI = model.provider === "xai" || model.provider === "xai-oauth";
+	// OpenAI's Images API has no effort field; Bifrost merges `extra_params` into the upstream
+	// request verbatim, but only when the request opts in with its passthrough header.
+	const gatewayEffort =
+		request.effort !== undefined && isBifrostGateway(model) && getSupportedEfforts(model).includes(request.effort)
+			? request.effort
+			: undefined;
+	const headers = gatewayEffort ? { "x-bf-passthrough-extra-params": "true" } : undefined;
 	// Provider-specific body params (e.g. `watermark: false` for SenseNova) ride the
 	// same `compat.extraBody` knob chat transports honor.
 	// Hand-built models may carry no resolved compat.
@@ -50,6 +61,7 @@ export async function generateOpenAIImage(
 					n: count,
 					...(isGptImage ? {} : { response_format: "b64_json" }),
 					...(size ? { size } : {}),
+					...(gatewayEffort ? { extra_params: { reasoning_effort: gatewayEffort } } : {}),
 				}),
 		...extraBody,
 	};
@@ -72,8 +84,9 @@ export async function generateOpenAIImage(
 			url: endpoint("/images/generations"),
 			body: generationBody,
 			apiKey: options.apiKey,
-			fetch: fetchImpl,
+			gatewayRequest: gateway,
 			signal: options.signal,
+			headers,
 		});
 	} else {
 		// Data URLs copy every multi-MB reference, so only the JSON routes build
@@ -118,7 +131,7 @@ export async function generateOpenAIImage(
 					url: endpoint("/images/edits"),
 					body: form,
 					apiKey: options.apiKey,
-					fetch: fetchImpl,
+					gatewayRequest: gateway,
 					signal: options.signal,
 				});
 			} else {
@@ -128,8 +141,9 @@ export async function generateOpenAIImage(
 					url: endpoint("/images/edits"),
 					body: editBody,
 					apiKey: options.apiKey,
-					fetch: fetchImpl,
+					gatewayRequest: gateway,
 					signal: options.signal,
+					headers,
 				});
 			}
 		} catch (error) {
@@ -139,10 +153,11 @@ export async function generateOpenAIImage(
 				url: endpoint("/images/generations"),
 				body: editBody ?? buildEditBody(),
 				apiKey: options.apiKey,
-				fetch: fetchImpl,
+				gatewayRequest: gateway,
 				signal: options.signal,
+				headers,
 			});
 		}
 	}
-	return decodeImageResponse(response, fetchImpl, options.signal);
+	return gateway.result(await decodeImageResponse(model, response, fetchImpl, options.signal));
 }

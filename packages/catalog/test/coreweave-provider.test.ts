@@ -26,14 +26,14 @@ describe("CoreWeave Serverless Inference provider support", () => {
 		const models = await discoverById(options);
 
 		expect(options.providerId).toBe("coreweave");
-		expect(calls).toMatchObject([
-			{ url: "https://api.inference.wandb.ai/v1/models", authorization: "Bearer coreweave-test-key" },
-		]);
-		expect(new Headers(calls[0]?.init?.headers).get("openai-project")).toBe("team/project");
+		// Fork discovery may also issue a models.dev gap-fill fetch.
+		const listCall = calls.find(call => call.url === "https://api.inference.wandb.ai/v1/models");
+		expect(listCall?.authorization).toBe("Bearer coreweave-test-key");
+		expect(new Headers(listCall?.init?.headers).get("openai-project")).toBe("team/project");
 		expect(models.get("openai/gpt-oss-120b")).toMatchObject(COREWEAVE_ROW);
 	});
 
-	test("maps stencil.so wandb metadata; the effort ladder comes from the gpt-oss class rules", () => {
+	test("maps models.dev wandb metadata; the effort ladder comes from the gpt-oss class rules", () => {
 		const model = {
 			name: "GPT OSS 120B",
 			tool_call: true,

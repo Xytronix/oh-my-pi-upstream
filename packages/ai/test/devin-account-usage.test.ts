@@ -4,6 +4,7 @@ import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-sto
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageFetchParams, UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { devinUsageProvider } from "@oh-my-pi/pi-ai/usage/devin";
+import { DEVIN_CLI_VERSION } from "@oh-my-pi/pi-catalog/wire/devin";
 import {
 	BillingStrategy,
 	DevinPlanInfoSchema,
@@ -144,8 +145,8 @@ describe("Devin account usage", () => {
 			ideName: "devin-cli",
 			ideType: "chisel",
 			extensionName: "chisel",
-			ideVersion: "3000.12.57",
-			extensionVersion: "3000.12.57",
+			ideVersion: DEVIN_CLI_VERSION,
+			extensionVersion: DEVIN_CLI_VERSION,
 			locale: "en",
 			os: EXPECTED_OS,
 		});

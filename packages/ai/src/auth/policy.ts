@@ -5,10 +5,11 @@ import type {
 	AuthAccountPolicy,
 	AuthAccountSelector,
 	AuthCredential,
+	AuthPaidOverage,
 	OAuthAccountIdentity,
 	OAuthCredential,
 } from "./types";
-import { DEFAULT_USAGE_RESERVE_PCT } from "./types";
+import { DEFAULT_PAID_OVERAGE, DEFAULT_USAGE_RESERVE_PCT } from "./types";
 
 /** Whether every identity field set on `selector` matches `identity`. */
 export function matchesAuthAccountSelector(selector: AuthAccountSelector, identity: OAuthAccountIdentity): boolean {
@@ -20,14 +21,19 @@ export function matchesAuthAccountSelector(selector: AuthAccountSelector, identi
 	);
 }
 
-/** Validated per-account routing policies (priority/reserve) plus the global reserve fallback. */
+/** Validated per-account routing policies (priority/reserve) plus the global reserve and paid-overage policy. */
 export class AccountPolicies {
 	#accountPolicies: AuthAccountPolicies;
 	#defaultReservePct: number;
+	#paidOverage: AuthPaidOverage;
 	/** Indexes of policies already warned as unmatched; validation runs on every selection. */
 	#warnedUnmatched = new Set<number>();
 
-	constructor(policies: AuthAccountPolicies, defaultReservePct: number | undefined) {
+	constructor(
+		policies: AuthAccountPolicies,
+		defaultReservePct: number | undefined,
+		paidOverage: AuthPaidOverage = DEFAULT_PAID_OVERAGE,
+	) {
 		const effectiveDefaultReservePct =
 			typeof defaultReservePct === "number" && Number.isFinite(defaultReservePct)
 				? Math.max(0, Math.min(100, defaultReservePct))
@@ -35,6 +41,7 @@ export class AccountPolicies {
 		AccountPolicies.#validateAccountPolicyConfiguration(policies, effectiveDefaultReservePct);
 		this.#accountPolicies = policies;
 		this.#defaultReservePct = effectiveDefaultReservePct;
+		this.#paidOverage = paidOverage;
 	}
 
 	/** Global usage reserve (0–100) for accounts without a per-account `reservePct`. */
@@ -42,20 +49,27 @@ export class AccountPolicies {
 		return this.#defaultReservePct;
 	}
 
+	/** `auth.paidOverage`: whether an allowance-spent account may still serve on paid overage. */
+	get paidOverage(): AuthPaidOverage {
+		return this.#paidOverage;
+	}
+
 	/**
-	 * Replace the policy set and global reserve in place (live settings change).
-	 * Validates the configuration and every provider in `storedCredentials` before
-	 * committing; on error the previous policies stay active.
+	 * Replace the policy set, global reserve and paid-overage policy in place
+	 * (live settings change). Validates the configuration and every provider in
+	 * `storedCredentials` before committing; on error the previous policies stay active.
 	 */
 	replace(
 		policies: AuthAccountPolicies,
 		defaultReservePct: number | undefined,
+		paidOverage: AuthPaidOverage | undefined,
 		storedCredentials: ReadonlyMap<string, readonly AuthCredential[]> = new Map(),
 	): void {
-		const next = new AccountPolicies(policies, defaultReservePct);
+		const next = new AccountPolicies(policies, defaultReservePct, paidOverage);
 		for (const [provider, credentials] of storedCredentials) next.validateFor(provider, credentials);
 		this.#accountPolicies = next.#accountPolicies;
 		this.#defaultReservePct = next.#defaultReservePct;
+		this.#paidOverage = next.#paidOverage;
 		this.#warnedUnmatched = next.#warnedUnmatched;
 	}
 

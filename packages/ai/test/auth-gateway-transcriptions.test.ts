@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
+import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import { transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { type Gateway, GW_TOKEN, startGateway } from "./helpers/tai7";
@@ -127,6 +130,152 @@ describe("auth-gateway POST /v1/audio/transcriptions", () => {
 		expect(observed).toMatchObject([
 			{ provider: "openai", model: "whisper-1", costUsd: 0.0025, client: { app: "dictation-client" } },
 		]);
+	});
+
+	it("preserves native transcription wire identity, private headers, bytes, and usage over real HTTP", async () => {
+		const calls: Array<{
+			path: string;
+			headers: Headers;
+			fields: Array<[string, string]>;
+			file: { name: string; type: string; bytes: Uint8Array };
+		}> = [];
+		const upstream = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(req) {
+				const path = new URL(req.url).pathname;
+				if (path !== "/bf/v1/audio/transcriptions")
+					return new Response("wrong transcription endpoint", { status: 404 });
+				const form = await req.formData();
+				const file = form.get("file");
+				if (!(file instanceof File)) return new Response("missing audio file", { status: 400 });
+				calls.push({
+					path,
+					headers: req.headers,
+					fields: [...form.entries()].filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+					file: { name: file.name, type: file.type, bytes: new Uint8Array(await file.arrayBuffer()) },
+				});
+				return Response.json(UPSTREAM_RESULT);
+			},
+		});
+		let headerResolutions = 0;
+		const nativeModel: Model<Api> = {
+			...transcriptionModel("bifrost", "catalog-transcription", "openai-transcriptions"),
+			requestModelId: "openai/whisper-1",
+			baseUrl: `http://127.0.0.1:${upstream.port}/bf/v1/`,
+			headers: { "x-stale-private": "do-not-replay" },
+			resolveHeaders: async signal => {
+				expect(signal).toBeInstanceOf(AbortSignal);
+				headerResolutions++;
+				return {
+					"x-provider-private": "transcription-provider-secret",
+					"x-model-private": `transcription-secret-${headerResolutions}`,
+					authorization: "Bearer $$BEARERTOKEN_8GD63EUAINKJ:L$$",
+					"Content-Type": "application/json",
+				};
+			},
+		};
+		const storage = await AuthStorage.create(":memory:");
+		storage.keys.setRuntime("bifrost", "bf-transcription-key");
+		const gateway = startAuthGateway({
+			bind: "127.0.0.1:0",
+			bearerTokens: ["media-gateway-token"],
+			storage,
+			resolveModel: id => (id === "bifrost/catalog-transcription" ? nativeModel : undefined),
+			version: "test",
+		});
+		const observed: Parameters<AuthStorage["usage"]["observe"]>[0][] = [];
+		const observe = vi.spyOn(storage.usage, "observe").mockImplementation(entry => observed.push(entry));
+		try {
+			const form = new FormData();
+			form.set("model", "bifrost/catalog-transcription");
+			form.set("file", new File([AUDIO], "speech.wav", { type: "audio/wav" }));
+			form.set("response_format", "verbose_json");
+			form.set("language", "en");
+			form.set("prompt", "Capitalized names.");
+			form.set("temperature", "0.2");
+			form.append("timestamp_granularities[]", "word");
+			const response = await fetch(`${gateway.url}/v1/audio/transcriptions`, {
+				method: "POST",
+				headers: {
+					Authorization: "Bearer media-gateway-token",
+					"x-omp-app": "bf-dictation-client",
+					"x-client-private": "caller-only-secret",
+				},
+				body: form,
+			});
+			expect(response.status).toBe(200);
+			expect(await response.json()).toEqual(UPSTREAM_RESULT);
+			expect(response.headers.get("x-provider-private")).toBeNull();
+			expect(response.headers.get("x-model-private")).toBeNull();
+			expect(response.headers.get("x-litellm-response-cost")).toBe("0.0025");
+			const consumer: Model<Api> = {
+				...nativeModel,
+				provider: "caller",
+				id: "transcription-alias",
+				requestModelId: "bifrost/catalog-transcription",
+				baseUrl: `${gateway.url}/v1`,
+				headers: { "x-omp-app": "bf-dictation-client" },
+				resolveHeaders: undefined,
+			};
+			const result = await transcribeAudio(
+				consumer,
+				{
+					audio: AUDIO,
+					fileName: "speech.wav",
+					mimeType: "audio/wav",
+					responseFormat: "verbose_json",
+					language: "en",
+					prompt: "Capitalized names.",
+					temperature: 0.2,
+					timestampGranularities: ["word"],
+				},
+				{ apiKey: "media-gateway-token" },
+			);
+			expect(result).toMatchObject({
+				text: UPSTREAM_RESULT.text,
+				language: "en",
+				duration: 4.25,
+				segments: UPSTREAM_RESULT.segments,
+				words: UPSTREAM_RESULT.words,
+				seconds: 4.25,
+				usage: { input: 8, output: 3, totalTokens: 11, cost: { total: 0.0025 } },
+			});
+			expect(calls).toHaveLength(2);
+			for (const [index, call] of calls.entries()) {
+				expect(call.path).toBe("/bf/v1/audio/transcriptions");
+				expect(call.headers.get("content-type")).toStartWith("multipart/form-data;");
+				expect(call.headers.get("authorization")).toBe("Bearer bf-transcription-key");
+				expect(call.headers.get("x-provider-private")).toBe("transcription-provider-secret");
+				expect(call.headers.get("x-model-private")).toBe(`transcription-secret-${index + 1}`);
+				expect(call.headers.get("x-stale-private")).toBeNull();
+				expect(call.headers.get("x-client-private")).toBeNull();
+				expect(Object.fromEntries(call.fields)).toEqual({
+					model: "openai/whisper-1",
+					response_format: "verbose_json",
+					language: "en",
+					prompt: "Capitalized names.",
+					temperature: "0.2",
+					"timestamp_granularities[]": "word",
+				});
+				expect(call.file).toEqual({ name: "speech.wav", type: "audio/x-wav", bytes: AUDIO });
+			}
+			expect(headerResolutions).toBe(2);
+			expect(observed).toHaveLength(2);
+			for (const entry of observed) {
+				expect(entry).toMatchObject({
+					provider: "bifrost",
+					model: "catalog-transcription",
+					costUsd: 0.0025,
+					client: { app: "bf-dictation-client" },
+				});
+			}
+		} finally {
+			observe.mockRestore();
+			await gateway.close();
+			storage.close();
+			upstream.stop(true);
+		}
 	});
 
 	it("translates OpenRouter base64 JSON into the same upstream multipart contract", async () => {

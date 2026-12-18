@@ -25,12 +25,27 @@ export interface LspParams {
 	payload?: string;
 }
 
+/** One diagnostic as the language server reported it (LSP `Diagnostic`, 0-based positions). */
+export interface LspToolDiagnostic {
+	range: { start: { line: number; character: number }; end: { line: number; character: number } };
+	severity?: number;
+	code?: string | number;
+	source?: string;
+	message: string;
+}
+
 /** Details accompanying an LSP tool response. */
 export interface LspToolDetails {
 	serverName?: string;
 	action: string;
 	success: boolean;
 	request?: LspParams;
+	/**
+	 * Deduplicated diagnostics of a single-file `diagnostics` request whose
+	 * reporting servers are all verified; empty when the file is clean. Unset
+	 * for workspace/glob requests, server failure, or any unverified/no-report result.
+	 */
+	diagnostics?: LspToolDiagnostic[];
 }
 
 /** Diagnostics and formatting status for one file. */

@@ -1074,6 +1074,8 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		await sessionManager.ensureOnDisk();
 
 		session.setTodoPhases([]);
+		// Switching sessions re-resolves the session model, which refuses a provider with no auth.
+		grantAuth("openai");
 		expect(await session.switchSession(session.sessionFile!)).toBe(true);
 		expect(session.getTodoPhases()).toMatchObject([
 			{ name: "Worker flow", tasks: [{ content: "Reconcile worker result", status: "completed" }] },

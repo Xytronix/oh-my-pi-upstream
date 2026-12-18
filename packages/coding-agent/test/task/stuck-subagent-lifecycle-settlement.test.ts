@@ -139,6 +139,7 @@ describe("subagent lifecycle settlement and running-state accuracy", () => {
 				configuredThinkingLevel: () => undefined,
 				thinkingLevel: undefined,
 				getAdvisorCost: () => 0,
+				getModelReport: () => ({ switches: [] }),
 			} as unknown as AgentSession;
 
 			attachIrcWakeTurnMonitor(session, {

@@ -1,15 +1,17 @@
 import { providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import { getProviderDefinition, PASTE_CODE_LOGIN_PROVIDERS } from "../registry";
+import { getProviderDefinition, isOAuthOnlyProvider, PASTE_CODE_LOGIN_PROVIDERS } from "../registry";
 import { assertProviderEnabled, getOAuthProvider, loginRiskWarning } from "../registry/oauth";
 import type { OAuthProviderId } from "../registry/oauth/types";
+import { wrapFetchForProxy } from "../utils/proxy";
 import { type CredentialBlocks, providerTypeKey } from "./blocks";
 import type { SessionAffinity } from "./affinity";
 import type { KeyOverrides } from "./cascade";
 import type { AccountPolicies } from "./policy";
 import type { CredentialPool } from "./pool";
 import type { OAuthRefresher } from "./refresh";
+import type { ProviderCooldowns } from "./provider-cooldown";
 import type { CredentialSelector } from "./select";
 import type {
 	AuthAccountPolicy,
@@ -43,6 +45,8 @@ export interface OAuthAccountsDeps {
 	overrides: KeyOverrides;
 	policies: AccountPolicies;
 	selector: CredentialSelector;
+	/** Provider-wide pauses checked before a request credential is handed out. */
+	cooldowns: ProviderCooldowns;
 	affinity: SessionAffinity;
 	refresher: OAuthRefresher;
 }
@@ -102,7 +106,11 @@ export class OAuthAccounts implements OAuthApi {
 			onManualCodeInput: ctrl.onManualCodeInput ?? manualCodeInput,
 			onBrowserSession: ctrl.onBrowserSession,
 			signal: ctrl.signal,
-			fetch: ctrl.fetch,
+			// Fork: xAI OAuth family shares PI_PROXY_XAI, not PI_PROXY_XAI_OAUTH.
+			fetch:
+				provider === "xai" || provider === "xai-oauth" || provider === "xai-grok-build"
+					? wrapFetchForProxy(ctrl.fetch ?? fetch, "xai")
+					: ctrl.fetch,
 		});
 		if (typeof result === "string") {
 			// Some flows (e.g. ollama) return "" to signal that no key was entered.
@@ -179,11 +187,19 @@ export class OAuthAccounts implements OAuthApi {
 	async access(provider: string, sessionId?: string, options?: AuthApiKeyOptions): Promise<OAuthAccess | undefined> {
 		// Runtime / config overrides intentionally short-circuit OAuth: when the
 		// user has pinned an API key, they expect the OAuth identity to be
-		// suppressed (same contract as account identity lookup). A session
-		// restricted to an account pool never uses a runtime key.
-		if (this.#deps.overrides.suppressesOAuth(provider, this.#deps.affinity.isRestricted(provider, sessionId))) {
+		// suppressed (same contract as account identity lookup). OAuth-only
+		// providers ignore overrides; restricted sessions skip runtime keys but
+		// never send pooled OAuth tokens past a configured endpoint key. Callers
+		// targeting a fixed endpoint of their own may opt out with
+		// `ignoreGenericOverride`; the selector's session account restriction
+		// still applies to whichever rows it then picks.
+		if (
+			!options?.ignoreGenericOverride &&
+			this.#deps.overrides.suppressesOAuth(provider, this.#deps.affinity.isRestricted(provider, sessionId))
+		) {
 			return undefined;
 		}
+		this.#deps.cooldowns.assertReady(provider);
 		const resolved = await this.#deps.selector.resolveOAuth(provider, sessionId, options);
 		if (!resolved) return undefined;
 		const { credential, credentialId } = resolved;
@@ -193,6 +209,7 @@ export class OAuthAccounts implements OAuthApi {
 			accountId: credential.accountId,
 			email: credential.email,
 			projectId: credential.projectId,
+			userTier: credential.userTier,
 			enterpriseUrl: credential.enterpriseUrl,
 			apiEndpoint: credential.apiEndpoint,
 			orgId: credential.orgId,
@@ -234,25 +251,35 @@ export class OAuthAccounts implements OAuthApi {
 				index = this.#deps.pool.entries(provider).findIndex(entry => entry.id === selection.credentialId);
 				if (index === -1) throw new Error(`OAuth credential ${selection.credentialId} was removed during refresh`);
 			}
+			let refreshSkipped = false;
 			const resolved = await this.#deps.selector.tryOAuth(
 				provider,
 				{ credential: selection.credential, index },
 				providerKey,
 				undefined,
 				options,
-				{ checkUsage: false, allowBlocked: true, allowFallback: false },
+				{
+					checkUsage: false,
+					allowBlocked: true,
+					allowFallback: false,
+					onRefreshSkipped: () => {
+						refreshSkipped = true;
+					},
+				},
 			);
 			if (!resolved) {
 				return {
 					ok: false,
+					...(refreshSkipped ? { skipped: "expired" as const } : {}),
 					credentialId: selection.credentialId,
 					accountId: selection.credential.accountId,
 					email: selection.credential.email,
 					projectId: selection.credential.projectId,
+					userTier: selection.credential.userTier,
 					enterpriseUrl: selection.credential.enterpriseUrl,
 					orgId: selection.credential.orgId,
 					orgName: selection.credential.orgName,
-					error: "OAuth access unavailable",
+					error: refreshSkipped ? "OAuth access token needs a refresh" : "OAuth access unavailable",
 				};
 			}
 			const { credential, apiKey } = resolved;
@@ -264,6 +291,7 @@ export class OAuthAccounts implements OAuthApi {
 				accountId: credential.accountId,
 				email: credential.email,
 				projectId: credential.projectId,
+				userTier: credential.userTier,
 				enterpriseUrl: credential.enterpriseUrl,
 				orgId: credential.orgId,
 				orgName: credential.orgName,
@@ -277,6 +305,7 @@ export class OAuthAccounts implements OAuthApi {
 				accountId: selection.credential.accountId,
 				email: selection.credential.email,
 				projectId: selection.credential.projectId,
+				userTier: selection.credential.userTier,
 				enterpriseUrl: selection.credential.enterpriseUrl,
 				orgId: selection.credential.orgId,
 				orgName: selection.credential.orgName,
@@ -312,6 +341,7 @@ export class OAuthAccounts implements OAuthApi {
 				accountId: selection.credential.accountId,
 				email: selection.credential.email,
 				projectId: selection.credential.projectId,
+				userTier: selection.credential.userTier,
 				enterpriseUrl: selection.credential.enterpriseUrl,
 				orgId: selection.credential.orgId,
 				orgName: selection.credential.orgName,
@@ -327,10 +357,11 @@ export class OAuthAccounts implements OAuthApi {
 	 * Refreshes credentials through the same broker/local path as
 	 * {@link OAuthAccounts.access}, but does not rank, round-robin, or
 	 * stop after the first usable account. Intended for diagnostics that must
-	 * exercise each stored account exactly once.
+	 * exercise each stored account exactly once. With `refresh: "valid-only"`
+	 * no account is refreshed; one that would need it is reported as skipped.
 	 */
 	async accessAll(provider: string, options?: AuthApiKeyOptions): Promise<OAuthAccessResolution[]> {
-		if (this.#deps.overrides.has(provider)) {
+		if (!isOAuthOnlyProvider(provider) && this.#deps.overrides.has(provider)) {
 			return [];
 		}
 		const providerKey = providerTypeKey(provider, "oauth");
@@ -358,9 +389,10 @@ export class OAuthAccounts implements OAuthApi {
 		credentialId: number,
 		options?: AuthApiKeyOptions,
 	): Promise<OAuthAccessResolution | undefined> {
-		if (this.#deps.overrides.has(provider)) {
+		if (!isOAuthOnlyProvider(provider) && this.#deps.overrides.has(provider)) {
 			return undefined;
 		}
+		if (options?.respectCooldown) this.#deps.cooldowns.assertReady(provider);
 		const selection = this.#getStoredOAuthSelections(provider).find(
 			candidate => candidate.credentialId === credentialId,
 		);

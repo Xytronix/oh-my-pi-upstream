@@ -15,7 +15,7 @@ import { resolveOpenAICompatPolicy } from "@oh-my-pi/pi-ai/providers/openai-shar
 import { fixtureModel } from "./helpers/ucatalog1";
 
 const ORIGINAL_LITELLM_BASE_URL = Bun.env.LITELLM_BASE_URL;
-const MODELS_DEV_URL = "https://catalog.stencil.so/models.json.zstd";
+const MODELS_DEV_URL = "https://models.dev/api.json";
 const BASE = "http://primary:4000";
 const MODELS = "/v1/models";
 const GROUP = "/model_group/info";
@@ -24,6 +24,8 @@ const INFO = "/model/info";
 const V1_INFO = "/v1/model/info";
 const RICH_PATHS = [GROUP, V2, INFO, V1_INFO];
 const FREE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+/** A discovered row nothing prices: zero legs, flagged unknown rather than free. */
+const UNPRICED = { ...FREE, unknown: true as const };
 
 /** Path (with query) → response: a number is an HTTP status, anything else a JSON body; unrouted paths 404. */
 type Routes = Record<string, unknown>;
@@ -112,7 +114,8 @@ describe("LiteLLM provider discovery", () => {
 		expect(model.name).toBe("GPT-6 Sol");
 		expect(`${model.provider}/${model.id}`).toBe("litellm/team/gpt-6-sol");
 		expect(model.compat).toMatchObject({ wireModelIdMode: "raw" });
-		expect(spec).toMatchObject({ cost: FREE, contextWindow: 196_000, maxTokens: 24_000 });
+		expect(spec).toMatchObject({ contextWindow: 196_000, maxTokens: 24_000 });
+		expect(spec?.cost).toEqual(UNPRICED);
 	});
 
 	test.each([
@@ -153,7 +156,7 @@ describe("LiteLLM provider discovery", () => {
 				expect(model).not.toHaveProperty("requestModelId");
 				expect(model.headers).toBeUndefined();
 				expect(model.thinking).toBeUndefined();
-				expect(model.cost).toEqual(FREE);
+				expect(model.cost).toEqual(UNPRICED);
 			}
 		},
 	);
@@ -294,7 +297,7 @@ describe("LiteLLM provider discovery", () => {
 			{ [GROUP]: rows({ model_group: "kimi-k3.1-pro:tee", model_info: { max_input_tokens: 200_000 } }) },
 			{ referenceResolver: id => resolveReference(id) as ModelSpec<Api> | undefined },
 		);
-		expect(models?.[0]?.cost).toEqual(FREE);
+		expect(models?.[0]?.cost).toEqual(UNPRICED);
 	});
 
 	test("preserves generic effort support when rich metadata and references omit it", async () => {
@@ -810,7 +813,7 @@ describe("LiteLLM provider discovery", () => {
 	test.each([
 		["rich", { [GROUP]: rows({ model_group: "glm-5.2", model_name: "GLM-5.2" }) }],
 		["/v1/models fallback", {}],
-	])("enriches %s entries missing from stencil.so with bundled reasoning metadata", async (_, routes) => {
+	])("enriches %s entries missing from models.dev with bundled reasoning metadata", async (_, routes) => {
 		const { models } = await discover({ ...routes, [MODELS]: ids("glm-5.2") });
 		expect(models).toMatchObject([
 			{
@@ -942,29 +945,37 @@ describe("LiteLLM declared model capabilities", () => {
 	const ID = "deepseek-v4.1-flash";
 	const limits = { max_input_tokens: 1_048_576, max_output_tokens: 384_000, supports_reasoning: true };
 	const deepseekCatalog = catalogOf("deepseek", { [ID]: { name: "DeepSeek V4.1 Flash", reasoning: true } });
-	const declared = async (groupInfo: Record<string, unknown>, modelInfo: Record<string, unknown>, catalog = {}) => {
-		const info = rows({ model_name: ID, model_info: modelInfo });
+	const declared = async (
+		groupInfo: Record<string, unknown>,
+		modelInfo: Record<string, unknown>,
+		catalog = {},
+		id = ID,
+	) => {
+		const info = rows({ model_name: id, model_info: modelInfo });
 		const { byId } = await discover(
 			{
-				[MODELS]: ids(ID),
-				[GROUP]: rows({ model_name: ID, model_info: groupInfo }),
+				[MODELS]: ids(id),
+				[GROUP]: rows({ model_name: id, model_info: groupInfo }),
 				[V2]: info,
 				[INFO]: info,
 				[V1_INFO]: info,
 			},
 			{ catalog },
 		);
-		const spec = byId(ID);
+		const spec = byId(id);
 		const compat = spec?.compat as { stripImageInput?: boolean; supportsReasoningEffort?: boolean } | undefined;
 		return { spec, compat };
 	};
 
 	test.each([
-		[true, false],
-		[false, undefined],
-	])("honours a later endpoint's supports_vision=%p (stripImageInput=%p)", async (vision, strip) => {
+		[ID, true, false],
+		[ID, false, undefined],
+		// A provider-prefixed group still reaches the DeepSeek class guard.
+		[`deepseek/${ID}`, true, false],
+		[`deepseek/${ID}`, false, undefined],
+	])("honours %s's later supports_vision=%p (stripImageInput=%p)", async (id, vision, strip) => {
 		// `/model_group/info` gives no vision verdict, so discovery continues to `/model/info`.
-		const { spec, compat } = await declared(limits, { ...limits, supports_vision: vision });
+		const { spec, compat } = await declared(limits, { ...limits, supports_vision: vision }, {}, id);
 		expect(compat?.stripImageInput).toBe(strip);
 		expect(sendsImageInputOnWire(buildModel(spec as ModelSpec<"openai-completions">))).toBe(vision);
 	});

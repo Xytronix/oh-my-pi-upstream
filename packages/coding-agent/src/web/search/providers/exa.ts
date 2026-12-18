@@ -1,10 +1,12 @@
 /**
  * Exa Web Search Provider
  *
- * High-quality neural search via Exa Search API.
- * Returns structured search results with optional content extraction.
- * Requests per-result summaries via `contents.summary` and synthesizes
- * them into a combined `answer` string on the SearchResponse.
+ * Searches through the Exa Search API. By default (`exa.searchMode: lite`) it
+ * uses the low-latency `lite` type and asks for per-result `highlights`
+ * (query-relevant passages served from the index) as snippets; per-result LLM
+ * `summary` contents bill per page and add seconds of latency. `full` mode
+ * sends `auto` with `contents.summary` and synthesizes the summaries into a
+ * combined `answer` string on the SearchResponse.
  */
 import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
 import { $env, asRecord } from "@oh-my-pi/pi-utils";
@@ -25,6 +27,8 @@ const EXA_API_URL = "https://api.exa.ai/search";
 const EXA_MCP_URL = "https://mcp.exa.ai/mcp";
 const EXA_MCP_SOURCE = "oh-my-pi";
 const MAX_EXA_SNIPPET_CHARS = 500;
+/** Exa's documented upper bound for the `objective` request field. */
+const MAX_EXA_OBJECTIVE_CHARS = 4096;
 const DEFAULT_EXA_SEARCH_DELAY_MS = cfgExaSearchDelayMs.default;
 
 let nextExaSearchRequestAt = 0;
@@ -113,6 +117,8 @@ export interface ExaSearchParams {
 	num_results?: number;
 	/** `lite` (default): low-latency search, highlights as snippets. `full`: `auto` with billed per-result summaries. */
 	mode?: "lite" | "full";
+	/** Ranking goal beyond the query, sent as Exa `objective` (truncated to 4096 characters). */
+	objective?: string;
 	include_domains?: string[];
 	exclude_domains?: string[];
 	start_published_date?: string;
@@ -244,6 +250,10 @@ export function buildExaRequestBody(params: ExaSearchParams): Record<string, unk
 			? { type: "auto", contents: { summary: { query: params.query } } }
 			: { type: "lite", contents: { highlights: { maxCharacters: MAX_EXA_SNIPPET_CHARS } } }),
 	};
+	const objective = params.objective?.trim();
+	if (objective) {
+		body.objective = objective.slice(0, MAX_EXA_OBJECTIVE_CHARS);
+	}
 
 	if (params.include_domains?.length) {
 		body.includeDomains = params.include_domains;
@@ -471,6 +481,7 @@ export class ExaProvider extends SearchProvider {
 			authStorage: params.authStorage,
 			sessionId: params.sessionId,
 			fetch: params.fetch,
+			objective: params.objective,
 		});
 	}
 }
@@ -479,8 +490,8 @@ export class ExaProvider extends SearchProvider {
  * Map parsed query directives onto Exa's native request parameters:
  * `site:` → includeDomains, `-site:` → excludeDomains (bare hosts; path parts
  * are enforced by the central constraint filter), `after:`/`before:` →
- * start/endPublishedDate (ISO 8601). Exa's neural search prefers natural
- * language, so the query itself is re-emitted with quoted phrases only.
+ * start/endPublishedDate (ISO 8601). Exa search prefers natural language,
+ * so the query itself is re-emitted with quoted phrases only.
  * Directive-free queries pass through byte-identical.
  */
 function directiveParams(

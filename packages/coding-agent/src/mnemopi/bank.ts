@@ -16,6 +16,7 @@ import type {
 	RememberFacadeOptions,
 	RememberInput,
 } from "@oh-my-pi/pi-mnemopi";
+import { getMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { logger } from "@oh-my-pi/pi-utils";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { MNEMOPI_STORE_WORKER_ARG } from "../cli/worker-selectors";
@@ -24,6 +25,7 @@ import {
 	MNEMOPI_BANK_KIND,
 	type MnemopiBankProtocol,
 	type MnemopiRecallOptions,
+	type MnemopiRequester,
 	type MnemopiRetentionCursorRow,
 	type MnemopiStoreApi,
 	type MnemopiStoreHostApi,
@@ -32,6 +34,14 @@ import {
 } from "./store-protocol";
 
 const SMOKE_TEST_TIMEOUT_MS = 30_000;
+
+/**
+ * The session the calling scope runs for (`withMnemopiInferenceSession`), read before the first await;
+ * the worker runs the operation under it. Undefined outside such a scope.
+ */
+function currentRequester(): MnemopiRequester | undefined {
+	return getMnemopiRuntimeOptions()?.getInferenceSessionContext;
+}
 
 /** A bank the store worker opened, as main sees it. */
 class RemoteMnemopiBank extends remoteClass<MnemopiBankProtocol>()({
@@ -173,7 +183,8 @@ export class MnemopiBank {
 	}
 
 	remember(memory: string | RememberInput, options: RememberFacadeOptions = {}): Promise<string> {
-		return this.#run(bank => bank.remember(memory, options));
+		const requester = currentRequester();
+		return this.#run(bank => bank.remember(memory, options, requester));
 	}
 
 	get(id: string): Promise<MnemopiStoredMemoryRow | null> {
@@ -181,7 +192,8 @@ export class MnemopiBank {
 	}
 
 	update(id: string, content: string | null, importance: number | null): Promise<boolean> {
-		return this.#run(bank => bank.update(id, content, importance));
+		const requester = currentRequester();
+		return this.#run(bank => bank.update(id, content, importance, requester));
 	}
 
 	forget(id: string): Promise<boolean> {
@@ -193,12 +205,14 @@ export class MnemopiBank {
 	}
 
 	recallEnhanced(query: string, limit: number, options: MnemopiRecallOptions = {}): Promise<RecallResult[]> {
-		return this.#run(bank => bank.recallEnhanced(query, limit, options));
+		const requester = currentRequester();
+		return this.#run(bank => bank.recallEnhanced(query, limit, options, requester));
 	}
 
 	/** The query vector recall would derive; null when embeddings are off or failed. */
 	embedQuery(query: string): Promise<number[] | null> {
-		return this.#run(bank => bank.embedQuery(query));
+		const requester = currentRequester();
+		return this.#run(bank => bank.embedQuery(query, requester));
 	}
 
 	formatContext(results: readonly RecallResult[], format: "bullet" | "json"): Promise<string> {
@@ -221,7 +235,8 @@ export class MnemopiBank {
 
 	/** Consolidates age-eligible working memory of the bank's session, or of every session. */
 	sleep(options: { allSessions?: boolean } = {}): Promise<void> {
-		return this.#run(bank => bank.sleep(options.allSessions === true));
+		const requester = currentRequester();
+		return this.#run(bank => bank.sleep(options.allSessions === true, requester));
 	}
 
 	/** Waits for the bank's background fact extraction. */

@@ -3,15 +3,11 @@ import { feedback } from "../modes/view-model/chrome/status-notice";
 import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
+import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
-import {
-	formatModelString,
-	getModelMatchPreferences,
-	type ResolveCliModelResult,
-	resolveCliModel,
-	splitCliModelSpeed,
-} from "../config/model-resolver";
+import { formatUsageBlock } from "../config/model-selector";
+import { formatModelString, type ResolveCliModelResult, splitCliModelSpeed } from "../config/model-resolver";
 import {
 	MODEL_SPEED_TIERS,
 	type ModelSpeed,
@@ -40,7 +36,8 @@ import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
-import { parseSubcommand, usage } from "./helpers/parse";
+import { commandConsumed, parseSubcommand, usage } from "./helpers/parse";
+import { HANDBACK_BUSY_MESSAGE, HANDBACK_CONTINUE_PROMPT, resolveSessionModelSelector } from "./helpers/model-handback";
 import { handleSecurityCommand } from "./helpers/security";
 import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
 import { buildArgumentCompletions, buildEffortArgumentCompletions } from "./builtin-completions";
@@ -54,40 +51,22 @@ import { cfgGoalEnabled } from "../goals/settings";
 import { cfgPlanEnabled } from "../plan-mode/settings";
 import { formatKeyHint } from "../ui/keys/hints";
 
-/**
- * Resolve a `/model` / `/switch` / `/prewalk` selector the way `omp bench` and
- * `--model` do: exact `provider/id`, fuzzy ids (`opus`), role aliases (`@smol`,
- * `smol`), and `:level` thinking suffixes. A leading `^` (the composer's model
- * mention completion) is accepted. Unqualified selectors prefer the session's
- * `--models` scope, else the authenticated set, before the full catalog.
- */
-function resolveSessionModelSelector(
-	selector: string,
-	session: AgentSession,
-	settings: Settings,
-): ResolveCliModelResult {
-	const scoped = session.scopedModels.map(entry => entry.model);
-	return resolveCliModel({
-		cliModel: modelMentionSelector(selector),
-		modelRegistry: session.modelRegistry,
-		availableModels: scoped.length > 0 ? scoped : undefined,
-		settings,
-		preferences: getModelMatchPreferences(settings),
-	});
-}
-
 /** A `/model` or `/switch` selection: the resolved model plus its `:<speed>` suffix, if any. */
 type ModelSwitch = ResolveCliModelResult & { speed?: ModelSpeed };
 
 /** Resolve a `/model` / `/switch` selector, splitting a `:<speed>` suffix off it as `--model` does (`opus:high:fast`). */
-function resolveModelSwitch(selector: string, session: AgentSession, settings: Settings): ModelSwitch {
+function resolveModelSwitch(
+	selector: string,
+	session: Parameters<typeof resolveSessionModelSelector>[1],
+	settings: Settings,
+): ModelSwitch {
 	const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), session.modelRegistry.getAll());
 	return { ...resolveSessionModelSelector(base, session, settings), speed };
 }
 
-/** TUI `/model <selector>` and `/switch <selector>`: a session-only switch, like a pick in either picker. */
+/** TUI `/switch <selector>`: a session-only switch of the viewed session, like a pick in either picker. */
 async function switchModelTui(selector: string, ctx: InteractiveModeContext): Promise<void> {
-	const { model, thinkingLevel, speed, warning } = resolveModelSwitch(selector, ctx.session, ctx.settings);
+	const { model, thinkingLevel, speed, warning } = resolveModelSwitch(selector, ctx.viewSession, ctx.settings);
 	if (!model) {
 		ctx.showError(`Unknown model: ${selector}`);
 		return;
@@ -463,8 +442,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "model",
 		description: "Switch model for this session",
 		acpDescription: "Show current model selection",
-		inlineHint: "[model]",
 		allowArgs: true,
+		inlineHint: "[model|@role][:level][:speed]",
 		modelArgument: true,
 		getTuiAutocompleteDescription: modelAutocompleteDescription,
 		handle: async (command, runtime) => {
@@ -491,9 +470,35 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 		handleTui: async (command, runtime) => {
 			clearSubmittedText(runtime);
+			const { ctx } = runtime;
 			const selector = command.args.trim();
-			if (selector) await switchModelTui(selector, runtime.ctx);
-			else runtime.ctx.showModelSelector();
+			if (!selector) {
+				ctx.showModelSelector();
+				return;
+			}
+			const resolved = resolveModelSwitch(selector, ctx.viewSession, ctx.settings);
+			if (!resolved.model) {
+				ctx.showError(resolved.error ?? `Unknown model: ${selector}`);
+				return;
+			}
+			const speedError = resolved.speed && modelSpeedError(resolved.model, resolved.speed);
+			if (speedError) {
+				ctx.showError(speedError);
+				return;
+			}
+			try {
+				if (ctx.focusedAgentId) {
+					await ctx.switchSessionModel(resolved.model, resolved.thinkingLevel, resolved.speed);
+				} else {
+					await ctx.session.setModel(resolved.model);
+					if (resolved.thinkingLevel !== undefined) ctx.session.setThinkingLevel(resolved.thinkingLevel);
+					if (resolved.speed) ctx.session.setModelSpeed(resolved.speed);
+				}
+				if (resolved.warning) ctx.showStatus(resolved.warning);
+				ctx.statusLine.refresh();
+			} catch (error) {
+				ctx.showError(`Failed to set model: ${errorMessage(error)}`);
+			}
 		},
 	},
 	{
@@ -520,9 +525,18 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const speedError = speed && modelSpeedError(model, speed);
 			if (speedError) return usage(speedError, runtime);
 			return changeModel(runtime, "Failed to switch model", async () => {
-				await runtime.session.setModelTemporary(model, thinkingLevel);
+				// An explicit pick of a usage-exhausted model switches anyway, with a warning.
+				const usageBlock = runtime.session.modelRegistry.getModelUsageBlock(model);
+				if (usageBlock) {
+					await runtime.session.setModelTemporary(model, thinkingLevel, { allowExhaustedUsage: true });
+				} else {
+					await runtime.session.setModelTemporary(model, thinkingLevel);
+				}
 				if (speed) runtime.session.setModelSpeed(speed);
-				return `Session-only model: ${formatModelString(model)}.`;
+				const label = formatModelString(model);
+				return usageBlock
+					? `Session-only model: ${label}. Warning: ${formatUsageBlock(usageBlock)}; requests may fail until then.`
+					: `Session-only model: ${label}.`;
 			});
 		},
 		handleTui: async (command, runtime) => {
@@ -530,6 +544,71 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const selector = command.args.trim();
 			if (selector) await switchModelTui(selector, runtime.ctx);
 			else runtime.ctx.showModelSelector({ temporaryOnly: true });
+		},
+	},
+	{
+		// Fork: hand the (interrupted) work to another model and keep going, e.g.
+		// back to the primary after a refusal/fallback. No argument = @default.
+		name: "handback",
+		icon: "redo",
+		description:
+			"Switch this session to a model or @role (default: @default) and continue working: retries an interrupted turn, else continues the task",
+		acpDescription: "Switch model for this session and continue working",
+		acpInputHint: "[model|@role]",
+		inlineHint: "[model|@role]",
+		allowArgs: true,
+		handle: async (command, runtime) => {
+			if (runtime.session.isStreaming) {
+				return usage("Wait for the current response to finish or abort it before handing back.", runtime);
+			}
+			const selector = command.args.trim() || "@default";
+			const resolved = resolveSessionModelSelector(selector, runtime.session, runtime.settings);
+			if (!resolved.model) return usage(`Unknown model: ${selector}`, runtime);
+			try {
+				await runtime.session.setModelTemporary(resolved.model, resolved.thinkingLevel);
+			} catch (err) {
+				return usage(`Failed to switch model: ${errorMessage(err)}`, runtime);
+			}
+			await runtime.notifyTitleChanged?.();
+			await runtime.notifyConfigChanged?.();
+			const outcome = await runtime.session.continueWork();
+			if (outcome === "busy") return usage(HANDBACK_BUSY_MESSAGE, runtime);
+			if (!outcome) return { prompt: HANDBACK_CONTINUE_PROMPT };
+			await runtime.output(`Handed back to ${formatModelString(resolved.model)}; continuing.`);
+			// Same as /retry: the continuation is scheduled, not awaited — ACP must
+			// keep its prompt turn open or the continued turn's output is dropped.
+			await runtime.keepTurnOpenUntilIdle?.();
+			return commandConsumed({ agentInvoked: true });
+		},
+		handleTui: async (command, runtime) => {
+			clearSubmittedText(runtime);
+			const session = runtime.ctx.session;
+			if (session.isStreaming) {
+				runtime.ctx.showStatus("Wait for the current response to finish or abort it before handing back.");
+				return;
+			}
+			const selector = command.args.trim() || "@default";
+			const resolved = resolveSessionModelSelector(selector, session, runtime.ctx.settings);
+			if (!resolved.model) {
+				runtime.ctx.showError(`Unknown model: ${selector}`);
+				return;
+			}
+			if (resolved.warning) runtime.ctx.showStatus(resolved.warning);
+			const target = resolved.model;
+			if (!modelsAreEqual(session.model, target)) {
+				await runtime.ctx.switchSessionModel(target, resolved.thinkingLevel, undefined, { handback: "skip" });
+				// Declined effort warning, failed compaction or usage block: no switch, no continue.
+				if (!modelsAreEqual(session.model, target)) return;
+			} else if (resolved.thinkingLevel !== undefined) {
+				session.setThinkingLevel(resolved.thinkingLevel);
+			}
+			const outcome = await session.continueWork();
+			if (outcome === "busy") {
+				runtime.ctx.showStatus(HANDBACK_BUSY_MESSAGE);
+				return;
+			}
+			if (!outcome) return { prompt: HANDBACK_CONTINUE_PROMPT };
+			runtime.ctx.showStatus(`Handed back to ${target.provider}/${target.id}; continuing.`);
 		},
 	},
 	speedToggle("fast", "Toggle fast service (priority tier)"),
@@ -635,16 +714,26 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			// Same delivery as /guided-goal: the kickoff is a hidden developer message queued behind
 			// any in-flight run; the agent's batched `ask` is the first thing the user sees.
 			const images = runtime.input?.images?.length ? runtime.input.images : undefined;
-			if (session.isStreaming) {
-				await session.followUp(armed.kickoff, images, { synthetic: true });
+			const delivery = {
+				synthetic: true,
+				...(runtime.input?.queuedInputId ? { queuedInputId: runtime.input.queuedInputId } : {}),
+			};
+			if (session.isStreaming && !runtime.input?.queueOnly) {
+				await session.followUp(armed.kickoff, images, delivery);
+				runtime.onPromptSubmitted?.();
 				return;
 			}
 			try {
-				await session.prompt(armed.kickoff, images ? { synthetic: true, images } : { synthetic: true });
+				await session.prompt(armed.kickoff, {
+					...delivery,
+					...(images ? { images } : {}),
+					...(runtime.input?.queueOnly ? { queueOnly: true } : {}),
+				});
 			} catch (error) {
 				if (!(error instanceof AgentBusyError)) throw error;
-				await session.followUp(armed.kickoff, images, { synthetic: true });
+				await session.followUp(armed.kickoff, images, delivery);
 			}
+			runtime.onPromptSubmitted?.();
 		},
 	},
 	{
@@ -814,6 +903,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "effort",
+		aliases: ["thinking"],
 		inline: true,
 		inlineArgumentCompleter: buildEffortArgumentCompletions,
 		icon: "gauge",

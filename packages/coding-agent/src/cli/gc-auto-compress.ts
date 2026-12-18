@@ -31,9 +31,10 @@ export const GC_AUTO_COMPRESS_LOG = "gc-auto-compress.log";
 
 /**
  * Start a detached `omp gc --compress --apply` for `agentDir` when the last
- * background run is at least a day old and the sessions directory sits on a
- * volume with transparent compression (APFS, NTFS). Returns the child, or
- * undefined when no run was due or possible, or another launch is claiming it.
+ * background run is at least a day old and the sessions directory supports
+ * in-place compression (APFS, NTFS, or a writable directory on Linux).
+ * Returns the child, or undefined when no run was due or possible, or another
+ * launch is claiming it.
  * The child outlives this process.
  */
 export async function scheduleGcAutoCompress(agentDir: string): Promise<Subprocess | undefined> {
@@ -47,7 +48,7 @@ export async function scheduleGcAutoCompress(agentDir: string): Promise<Subproce
 		const { compressMethod } = require("./gc-compress") as typeof GcCompress;
 		if ((await compressMethod(getSessionsDir(agentDir))) === undefined) {
 			// Stamps the interval, so the volume check also runs once a day.
-			await Bun.write(logPath, "compress skipped: unsupported on this filesystem (APFS or NTFS only)\n");
+			await Bun.write(logPath, "compress skipped: unsupported here (APFS, NTFS, or Linux only)\n");
 			return undefined;
 		}
 

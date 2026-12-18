@@ -45,7 +45,7 @@ const TS = 1_700_000_000_000;
 const MARKERS = {
 	cacheInvalidation: { reprocessedTokens: 50000 },
 	servedModelMismatch: { requested: "a", served: "b", provider: "p" },
-	turnUsage: { elapsedMs: 12400, input: 19000, output: 500, cost: 0 },
+	turnUsage: { elapsedMs: 12400, input: 19000, cacheRead: 0, output: 500, cost: 0 },
 };
 
 function assistant(content: Content[], out: number, extra: Partial<AssistantMessage> = {}): AssistantMessage {
@@ -365,6 +365,47 @@ test("Tern appends consecutive reasoning summaries to one live timeline and sett
 	expect(sections().map(node => node.id)).toEqual([section.id]);
 	expect(ui.get(section.id).p).toMatchObject({ role: "omp.thinking", collapsed: true, took: 2050 });
 	expect(ui.get(body.id).p.stream).toBeFalsy();
+});
+
+test("Tern folds settled thinking to its heading, keeps the body searchable and lets the global expand supersede a click", async () => {
+	await using ui = await nativeShell();
+	const thought: Content = { type: "thinking", thinking: "**Comparing the options**\n\nSynthetic reasoning body." };
+	const message = signal(assistant([thought], 10));
+	const finalized = signal(false);
+	const expandThinking = signal(false);
+	let now = 0;
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, transient: true, finalized, expandThinking, now: () => now }} />
+	));
+	const section = ui.node("section");
+	const body = ui.node("md", "body");
+	expect(ui.get(section.id).p).toMatchObject({ role: "omp.thinking.live", collapsed: false });
+
+	now = 900;
+	message.set(
+		assistant(
+			[
+				{ ...thought, duration: 900 },
+				{ type: "text", text: "Done." },
+			],
+			20,
+		),
+	);
+	finalized.set(true);
+	expect(ui.get(section.id).p).toMatchObject({ role: "omp.thinking", collapsed: true });
+	// Folded, the reasoning stays in the tree for transcript search.
+	expect(ui.get(body.id).p.text).toContain("Synthetic reasoning body.");
+
+	ui.send({ ev: "toggle", sf: ui.sf, id: section.id, collapsed: false });
+	expect(ui.get(section.id).p.collapsed).toBe(false);
+	expandThinking.set(true);
+	expect(ui.get(section.id).p.collapsed).toBe(false);
+	ui.send({ ev: "toggle", sf: ui.sf, id: section.id, collapsed: true });
+	expect(ui.get(section.id).p.collapsed).toBe(true);
+	expandThinking.set(false);
+	expect(ui.get(section.id).p.collapsed).toBe(true);
+	expandThinking.set(true);
+	expect(ui.get(section.id).p.collapsed).toBe(false);
 });
 
 test("replayed thinking joins across item boundaries but stops at answers, tools and images", async () => {

@@ -84,6 +84,19 @@ describe("eval js agent() handle", () => {
 		expect(await run('agent("emit").then(h => h.wait())')).toBe('{"k":1}');
 	});
 
+	it("forwards per-call selectors on agents and pools, with exact agent effort", async () => {
+		const { calls, run } = prelude({
+			__agent__: agentReply(),
+			__workpool__: () => ({ name: "pool-1", agent: "task", limit: 1 }),
+		});
+		await run('agent("work", { model: ["@smol", "@default"], effort: "high" })');
+		await run('workpool(undefined, { model: "@review" })');
+		expect(calls).toEqual([
+			{ name: "__agent__", args: { prompt: "work", model: ["@smol", "@default"], effort: "high" } },
+			{ name: "__workpool__", args: { op: "create", model: "@review" } },
+		]);
+	});
+
 	// #10986: factories return immediately, so `const h = completion(...); await h.wait()` works un-awaited.
 	it("exposes handle methods on the un-awaited factory result and waits on it as one handle", async () => {
 		const { run } = prelude({

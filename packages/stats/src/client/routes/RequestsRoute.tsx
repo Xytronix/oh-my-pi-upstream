@@ -7,12 +7,24 @@ import {
 	formatEstimatedCost,
 	formatFolder,
 	formatInteger,
+	formatMessageCost,
 	formatRelativeTime,
 	formatTimestamp,
 } from "../data/formatters";
 import { useQuery } from "../data/query";
 import { rangeMeta } from "../data/range";
-import { type RequestStatus, requestStatus, summarizeRequests } from "../data/view-models";
+import { provenanceTitle } from "../data/pricing";
+import { formatRoute, type RouteSelection } from "../data/routes";
+import { describeSources, type SourceSelection } from "../data/sources";
+import {
+	promptBreakdownTitle,
+	type RequestStatus,
+	requestStatus,
+	summarizeRequests,
+	sumUsagePromptTokens,
+	TOTAL_PROMPT_TITLE,
+	usagePromptStats,
+} from "../data/view-models";
 import { REQUEST_STATUS } from "../ui/RequestDrawer";
 import { REQUEST_COST_COLUMN, RequestTable } from "../ui/RequestTable";
 import type { MessageStats, TimeRange } from "../types";
@@ -27,6 +39,7 @@ import {
 	SearchInput,
 	Segmented,
 	Skeleton,
+	SourceTag,
 	Stat,
 	StatGrid,
 	TableSkeleton,
@@ -35,6 +48,9 @@ import {
 export interface RequestsRouteProps {
 	active: boolean;
 	range: TimeRange;
+	sources: SourceSelection;
+	/** Global gateway route filter; the server scopes the log, so older matching requests still load. */
+	route: RouteSelection;
 	onRequestClick: (id: number) => void;
 }
 
@@ -43,12 +59,16 @@ const LOAD_STEPS = [500, 2_000, 10_000] as const;
 
 type StatusFilter = "all" | RequestStatus;
 
-export function RequestsRoute({ active, range, onRequestClick }: RequestsRouteProps) {
+export function RequestsRoute({ active, range, sources, route, onRequestClick }: RequestsRouteProps) {
 	const [step, setStep] = useState(0);
 	const limit = LOAD_STEPS[step];
-	const log = useQuery(["requests-log", limit], ({ signal }) => getRecentRequests(limit, signal), { enabled: active });
 	const [search, setSearch] = useState("");
 	const [status, setStatus] = useState<StatusFilter>("all");
+	const log = useQuery(
+		["requests-log", sources, limit, route],
+		({ signal }) => getRecentRequests(limit, sources, route, signal),
+		{ enabled: active },
+	);
 	const meta = rangeMeta(range);
 
 	const view = useMemo(() => {
@@ -61,7 +81,13 @@ export function RequestsRoute({ active, range, onRequestClick }: RequestsRoutePr
 		const complete = !log.stale && (rows.length < limit || (cutoff !== null && inRange.length < rows.length));
 		const counts: Record<StatusFilter, number> = { all: inRange.length, ok: 0, aborted: 0, failed: 0 };
 		for (const row of inRange) counts[requestStatus(row)]++;
-		return { loaded: rows.length, inRange, complete, counts, summary: summarizeRequests(inRange) };
+		return {
+			loaded: rows.length,
+			inRange,
+			complete,
+			counts,
+			summary: summarizeRequests(inRange),
+		};
 	}, [log.data, log.stale, limit, meta.spanMs]);
 
 	const filtered = useMemo(() => {
@@ -72,6 +98,8 @@ export function RequestsRoute({ active, range, onRequestClick }: RequestsRoutePr
 				(needle === "" ||
 					row.model.toLowerCase().includes(needle) ||
 					row.provider.toLowerCase().includes(needle) ||
+					(row.route ?? "").toLowerCase().includes(needle) ||
+					(row.rawModel ?? "").toLowerCase().includes(needle) ||
 					row.folder.toLowerCase().includes(needle)),
 		);
 	}, [view.inRange, search, status]);
@@ -105,7 +133,7 @@ export function RequestsRoute({ active, range, onRequestClick }: RequestsRoutePr
 		<div className="page">
 			<PageHeader
 				title="Requests"
-				description={`Every model call omp made in ${meta.windowLabel}, newest first. Open a row for its full payload.`}
+				description={`Every model call ${sources === null ? "" : `from ${describeSources(sources)} `}${route === null ? "" : `via ${formatRoute(route)} `}in ${meta.windowLabel}, newest first. Open a row for its full payload.`}
 			/>
 
 			<QueryView query={log} skeleton={<Skeleton height={96} style={{ borderRadius: 12 }} />}>
@@ -130,6 +158,12 @@ export function RequestsRoute({ active, range, onRequestClick }: RequestsRoutePr
 								label="Tokens"
 								title="Total tokens across these requests"
 								value={formatCompact(summary.tokens)}
+							/>
+							<Stat
+								label="Total prompt"
+								title={TOTAL_PROMPT_TITLE}
+								value={formatCompact(summary.promptTokens)}
+								hint="uncached + cache read + write"
 							/>
 							<Stat
 								label="API-equivalent cost"
@@ -164,7 +198,7 @@ export function RequestsRoute({ active, range, onRequestClick }: RequestsRoutePr
 				}
 				actions={
 					<>
-						<SearchInput value={search} onChange={setSearch} placeholder="Model, provider or project" />
+						<SearchInput value={search} onChange={setSearch} placeholder="Model, provider, route or project" />
 						<Segmented
 							size="sm"
 							aria-label="Status"
@@ -198,8 +232,18 @@ export function RequestsRoute({ active, range, onRequestClick }: RequestsRoutePr
 							onRequestClick={onRequestClick}
 							empty={
 								<EmptyState
-									title={summary.requests === 0 ? `No requests in ${meta.windowLabel}` : "No requests match"}
-									hint={summary.requests === 0 ? undefined : "Clear the search or status filter."}
+									title={
+										summary.requests === 0
+											? `No requests ${route === null ? "" : `via ${formatRoute(route)} `}in ${meta.windowLabel}`
+											: "No requests match"
+									}
+									hint={
+										summary.requests === 0
+											? route === null
+												? undefined
+												: "Pick another route in the top bar."
+											: "Clear the search or status filter."
+									}
 								/>
 							}
 						/>
@@ -215,7 +259,16 @@ const REQUEST_COLUMNS: readonly Column<MessageStats>[] = [
 		key: "model",
 		header: "Model",
 		sort: row => row.model,
-		render: row => <LabelCell primary={<span className="mono">{row.model}</span>} secondary={row.provider} />,
+		render: row => (
+			<LabelCell
+				primary={
+					<span className="mono" title={rawIdentityTitle(row)}>
+						{row.model}
+					</span>
+				}
+				secondary={row.provider}
+			/>
+		),
 	},
 	{
 		key: "time",
@@ -238,9 +291,34 @@ const REQUEST_COLUMNS: readonly Column<MessageStats>[] = [
 		),
 	},
 	{
+		key: "source",
+		header: "Source",
+		sort: row => row.source ?? "omp",
+		render: row => <SourceTag source={row.source ?? "omp"} />,
+	},
+	{
+		key: "route",
+		header: "Route",
+		title: "Gateway hops the request crossed",
+		sort: row => row.route ?? "",
+		render: row => <span className="mono muted">{formatRoute(row.route)}</span>,
+	},
+	{
+		key: "prompt",
+		header: "Total prompt",
+		title: TOTAL_PROMPT_TITLE,
+		align: "right",
+		sort: row => sumUsagePromptTokens(row.usage),
+		render: row => (
+			<span className="num" title={promptBreakdownTitle(usagePromptStats(row.usage))}>
+				{formatCompact(sumUsagePromptTokens(row.usage))}
+			</span>
+		),
+	},
+	{
 		key: "input",
-		header: "Input",
-		title: "Uncached input tokens",
+		header: "Uncached input",
+		title: "Uncached input tokens; cache reads and writes are separate",
 		align: "right",
 		sort: row => row.usage.input,
 		render: row => <span className="num">{formatCompact(row.usage.input)}</span>,
@@ -264,7 +342,17 @@ const REQUEST_COLUMNS: readonly Column<MessageStats>[] = [
 		sort: row => row.usage.output,
 		render: row => <span className="num">{formatCompact(row.usage.output)}</span>,
 	},
-	REQUEST_COST_COLUMN,
+	{
+		...REQUEST_COST_COLUMN,
+		render: row => (
+			<span
+				className="num"
+				title={row.costProvenance ? provenanceTitle(row.costProvenance, row.pricingReason) : undefined}
+			>
+				{formatMessageCost(row, 4)}
+			</span>
+		),
+	},
 	{
 		key: "duration",
 		header: "Duration",
@@ -298,3 +386,11 @@ const REQUEST_COLUMNS: readonly Column<MessageStats>[] = [
 		},
 	},
 ];
+
+/** Recorded provider/model when canonicalization changed them, so the original identity stays inspectable. */
+function rawIdentityTitle(row: MessageStats): string | undefined {
+	const rawProvider = row.rawProvider ?? row.provider;
+	const rawModel = row.rawModel ?? row.model;
+	if (rawProvider === row.provider && rawModel === row.model) return undefined;
+	return `Recorded as ${rawProvider} / ${rawModel}`;
+}

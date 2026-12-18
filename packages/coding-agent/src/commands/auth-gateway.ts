@@ -33,6 +33,12 @@ export default class AuthGateway extends Command {
 		"trust-proxy-headers": Flags.boolean({
 			description: "Trust forwarded peer IP headers from a reverse proxy (serve); off by default.",
 		}),
+		"config-provider": Flags.string({
+			description:
+				"Trust a local models.yml upstream for serve's own judgment calls; never listed or routed for clients (repeatable; broker overrides stay excluded)",
+			options: ["bifrost"],
+			multiple: true,
+		}),
 		clients: Flags.string({
 			description:
 				"JSON file of scoped client tokens (serve), each limited to its own models and broker accounts; re-read while serving",
@@ -49,6 +55,7 @@ export default class AuthGateway extends Command {
 		"# Boot on a non-default port\n  omp auth-gateway serve --bind=127.0.0.1:4000",
 		'# Call a configured role (`modelRoles.smol`) through a running serve gateway\n  curl http://127.0.0.1:4000/v1/chat/completions -H \'Content-Type: application/json\' -d \'{"model":"@smol","messages":[{"role":"user","content":"hi"}]}\'',
 		"# Trust client IP headers from a trusted reverse proxy\n  omp auth-gateway serve --trust-proxy-headers",
+		"# Let the gateway's own judge use a trusted Bifrost upstream (never served to clients)\n  omp auth-gateway serve --config-provider=bifrost",
 		"# Print the gateway bearer token (creates one on first run)\n  omp auth-gateway token",
 		"# Rotate the gateway bearer token\n  omp auth-gateway token --regenerate",
 		"# Run on loopback without any bearer (anyone on this host can call)\n  omp auth-gateway serve --no-auth",
@@ -73,6 +80,7 @@ export default class AuthGateway extends Command {
 				regenerate: flags.regenerate,
 				noAuth: flags["no-auth"],
 				trustProxyHeaders: flags["trust-proxy-headers"],
+				configProviders: flags["config-provider"],
 				strict: flags.strict,
 				clients: flags.clients,
 			},

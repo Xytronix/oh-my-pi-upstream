@@ -1,4 +1,5 @@
 class "mimo" {
+    logo "xiaomi"
     bounded "mimo"
     // Venice spells MiMo ids with the vendor prefix (`xiaomi-mimo-v2-5`).
     bounded "xiaomi-mimo"

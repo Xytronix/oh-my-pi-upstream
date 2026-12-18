@@ -3,7 +3,19 @@
  */
 
 import * as os from "node:os";
+import { nativeAddonProvenance } from "@oh-my-pi/pi-natives/provenance";
 import { formatBytes, getProjectDir, VERSION } from "@oh-my-pi/pi-utils";
+
+/** The loaded native addon: where it came from and which fork capabilities it carries. */
+export interface NativeAddonInfo {
+	path: string;
+	/** Release stamp, `null` when the addon reports none. */
+	version: string | null;
+	/** Declared fork capabilities, `null` without a manifest (an upstream build). */
+	capabilities: string[] | null;
+	/** Expected fork capabilities the addon lacks. */
+	missingCapabilities: string[];
+}
 
 export interface SystemInfo {
 	os: string;
@@ -21,6 +33,8 @@ export interface SystemInfo {
 	cwd: string;
 	shell: string;
 	terminal: string | undefined;
+	/** `null` when no addon loaded. */
+	native: NativeAddonInfo | null;
 }
 
 /** Map Darwin kernel major version to macOS marketing name. */
@@ -57,6 +71,7 @@ export async function collectSystemInfo(): Promise<SystemInfo> {
 		if (name) osStr = `${osStr} ${name}`;
 	}
 
+	const addon = nativeAddonProvenance();
 	return {
 		os: osStr,
 		arch: os.arch(),
@@ -73,6 +88,12 @@ export async function collectSystemInfo(): Promise<SystemInfo> {
 		cwd: getProjectDir(),
 		shell,
 		terminal,
+		native: addon && {
+			path: addon.path,
+			version: addon.version,
+			capabilities: addon.capabilities,
+			missingCapabilities: addon.missingCapabilities,
+		},
 	};
 }
 
@@ -94,7 +115,21 @@ export function formatSystemInfo(info: SystemInfo): string {
 	if (info.terminal) {
 		lines.push(`Terminal: ${info.terminal}`);
 	}
+	lines.push(...formatNativeAddonInfo(info.native));
 	return lines.join("\n");
+}
+
+/** System-info lines for the native addon: path, release, fork capability provenance. */
+export function formatNativeAddonInfo(native: NativeAddonInfo | null): string[] {
+	if (!native) return ["Natives: not loaded"];
+	const provenance = native.capabilities
+		? `fork build [${native.capabilities.join(", ") || "no capabilities"}]`
+		: "no capability manifest (upstream build, or a fork build predating it)";
+	const lines = [`Natives: ${native.path} (${native.version ?? "unstamped"})`, `         ${provenance}`];
+	if (native.missingCapabilities.length > 0) {
+		lines.push(`         MISSING fork capabilities: ${native.missingCapabilities.join(", ")}`);
+	}
+	return lines;
 }
 
 /** Sanitize environment variables by redacting sensitive values */

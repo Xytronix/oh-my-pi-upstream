@@ -6,6 +6,7 @@ import { syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
 import { closeDb } from "@oh-my-pi/omp-stats/db";
 import { computeWrappedReport } from "@oh-my-pi/omp-stats/wrapped";
 import type { WrappedReport } from "@oh-my-pi/omp-stats/shared-types";
+import { cfgStatsJournaledGatewayClients } from "../config/fork-settings";
 import { settings } from "../config/settings";
 import { withStandaloneShell } from "../ui/apps/fullscreen";
 import { defaultWrappedYear, isWrappedEligible, notEnoughActivityMessage, spendWrappedOffer } from "../wrapped/offer";
@@ -39,7 +40,10 @@ export async function runWrappedCommand(year: number | undefined): Promise<void>
 async function loadReport(year: number): Promise<WrappedReport | null> {
 	const progress = createSyncProgressReporter();
 	try {
-		await syncAllSessions({ onProgress: progress.onProgress });
+		await syncAllSessions({
+			onProgress: progress.onProgress,
+			journaledGatewayClients: cfgStatsJournaledGatewayClients.get(settings),
+		});
 		return await computeWrappedReport(year);
 	} finally {
 		progress.finish();

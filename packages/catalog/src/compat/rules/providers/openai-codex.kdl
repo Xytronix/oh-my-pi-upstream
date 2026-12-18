@@ -56,10 +56,28 @@ provider "openai-codex" {
 			limits
 			supports-tools #false
 		}
+		model "gpt-5.5" name="GPT-5.5" {
+			reasoning #true
+			input "text" "image"
+			cost input=5 output=30 cache-read=0.5 cache-write=0
+			limits context=272000 max-tokens=128000
+		}
+		// Catalogued for the live role only: `/live` signals Codex's WebRTC call itself, and the auth
+		// gateway relays it (`POST /v1/realtime/calls`) for clients without a Codex login.
+		model "live" name="Codex Live" api="openai-realtime" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
 	}
 
 	models "gpt-image-2" {
 		kind "image"
+	}
+	models "live" {
+		kind "realtime"
 	}
 
 	// Replaces the Codex provider's handwritten flex/priority pricing fallback.
@@ -329,11 +347,6 @@ provider "openai-codex" {
 			cache-read 0.4
 			cache-write 5.0
 		}
-	}
-	// OpenAI enabled a 1M window for subscription Codex GPT-5.6 (2026-08-16);
-	// the Codex model registry still reports the stale 272000 figure.
-	models "gpt-5.6-luna" "gpt-5.6-sol" "gpt-5.6-terra" {
-		context-window-floor 1000000
 	}
 }
 

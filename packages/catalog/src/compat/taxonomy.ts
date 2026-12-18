@@ -552,3 +552,11 @@ export function collapseVocabulary() {
 export function discoveryVocabulary() {
 	return rules.taxonomy.discovery;
 }
+
+const classLogos = new Map<string, string>();
+for (const cls of rules.taxonomy.classes as readonly CompiledClass[]) if (cls.logo) classLogos.set(cls.id, cls.logo);
+
+/** The provider whose brand logo models of class `classId` show (`logo "<id>"`), if the class declares one. */
+export function classLogo(classId: string): string | undefined {
+	return classLogos.get(classId);
+}

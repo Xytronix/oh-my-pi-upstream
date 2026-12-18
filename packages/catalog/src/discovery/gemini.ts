@@ -232,7 +232,7 @@ function normalizeModel(
 		baseUrl,
 		reasoning: inferReasoningFromIdentity(id),
 		input: inferInputFromIdentity(id),
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true },
 		contextWindow,
 		maxTokens,
 		compat,

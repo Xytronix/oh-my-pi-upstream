@@ -8,6 +8,7 @@ import { BUILTIN_COLLABORATION_SLASH_COMMANDS } from "./builtin-collaboration";
 import { BUILTIN_COMMIT_SLASH_COMMANDS } from "./builtin-commit";
 import {
 	buildArgumentCompletions,
+	buildAgentModelCompletions,
 	buildCompactArgumentCompletions,
 	buildCompactInlineHint,
 	buildDirectoryArgumentCompletions,
@@ -17,16 +18,18 @@ import {
 	buildMcpArgumentCompletions,
 	buildReloadArgumentCompletions,
 	buildModelRoleCompletions,
+	buildModelSelectorCompletions,
 	buildStaticInlineHint,
 	buildSubcommandInlineHint,
 } from "./builtin-completions";
 import { BUILTIN_CONTROL_SLASH_COMMANDS } from "./builtin-control";
+import { BUILTIN_DECISION_SLASH_COMMANDS } from "./builtin-decision";
 import { BUILTIN_LIFECYCLE_SLASH_COMMANDS } from "./builtin-lifecycle";
 import { BUILTIN_MARKETPLACE_SLASH_COMMANDS, reloadTuiPluginState } from "./builtin-marketplace";
 import { BUILTIN_MODE_SLASH_COMMANDS } from "./builtin-modes";
 import { BUILTIN_SESSION_SLASH_COMMANDS } from "./builtin-session";
 import { BUILTIN_SKILLS_SLASH_COMMANDS } from "./builtin-skills";
-import { parseSlashCommand } from "./helpers/parse";
+import { parseSlashCommand, parseSubcommand } from "./helpers/parse";
 import { isSubagentCommand } from "./subagent-commands";
 import type {
 	BuiltinSlashCommand,
@@ -58,6 +61,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	...BUILTIN_MARKETPLACE_SLASH_COMMANDS,
 	...BUILTIN_SKILLS_SLASH_COMMANDS,
 	...BUILTIN_CONTROL_SLASH_COMMANDS,
+	...BUILTIN_DECISION_SLASH_COMMANDS,
 ];
 
 const BUILTIN_SLASH_COMMAND_LOOKUP = new Map<string, SlashCommandSpec>();
@@ -86,8 +90,12 @@ export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BU
 		subcommandOptional: command.subcommandOptional,
 		inlineHint: command.inlineHint,
 		getTuiAutocompleteDescription: command.getTuiAutocompleteDescription,
+		queueClass: command.queueClass,
 	}),
 );
+
+/** Commands whose argument completes to a model selector. */
+const MODEL_SELECTOR_COMMANDS: Record<string, true> = { switch: true, handback: true, handoff: true, model: true };
 
 function materializeTuiBuiltinSlashCommand(
 	cmd: BuiltinSlashCommand,
@@ -97,7 +105,10 @@ function materializeTuiBuiltinSlashCommand(
 	const { subcommands, inlineHint } = cmd;
 	// `/mcp`, `/effort`, and `/compact` narrow their declarative lists to live
 	// session state so the dropdown never offers a value the session cannot use.
-	if (subcommands && runtime && cmd.name === "mcp") {
+	if (subcommands && runtime && cmd.name === "agents") {
+		materialized.getArgumentCompletions = buildAgentModelCompletions(runtime);
+		materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
+	} else if (subcommands && runtime && cmd.name === "mcp") {
 		materialized.getArgumentCompletions = buildMcpArgumentCompletions(subcommands, runtime);
 		materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
 	} else if (subcommands && runtime && cmd.name === "effort") {
@@ -121,7 +132,9 @@ function materializeTuiBuiltinSlashCommand(
 					? buildLocalFileArgumentCompletions(runtime)
 					: runtime && cmd.modelArgument
 						? buildModelRoleCompletions(runtime)
-						: undefined;
+						: runtime && MODEL_SELECTOR_COMMANDS[cmd.name] === true
+							? buildModelSelectorCompletions(runtime)
+							: undefined;
 		if (complete) materialized.getArgumentCompletions = complete;
 		if (inlineHint) materialized.getInlineHint = buildStaticInlineHint(inlineHint);
 	}
@@ -185,6 +198,26 @@ export function buildTuiBuiltinSlashCommands(
  * ACP dispatcher requires `handle` and skips TUI-only entries.
  */
 export const BUILTIN_SLASH_COMMANDS_INTERNAL: ReadonlyArray<SlashCommandSpec> = BUILTIN_SLASH_COMMAND_REGISTRY;
+
+const TERMINAL_SESSION_COMMANDS: Record<string, true> = {
+	new: true,
+	fresh: true,
+	clear: true,
+	delete: true,
+	resume: true,
+	tree: true,
+	branch: true,
+	fork: true,
+	handoff: true,
+	exit: true,
+	quit: true,
+	restart: true,
+};
+
+/** These terminal commands can replace or close the originating input journal during dispatch. */
+export function consumesPendingInputBeforeDispatch(name: string, args = ""): boolean {
+	return TERMINAL_SESSION_COMMANDS[name] === true || (name === "session" && parseSubcommand(args).verb === "delete");
+}
 
 /**
  * Execute a builtin slash command in the interactive TUI.
@@ -251,6 +284,9 @@ async function dispatchBuiltinSlashCommand(
 		return true;
 	}
 	// A focused view runs the same handler as main; session-scoped handlers act on the viewed session.
+	if ((command.handleTui || command.handle) && consumesPendingInputBeforeDispatch(command.name, parsed.args)) {
+		await runtime.onSessionCommandConsumed?.();
+	}
 	if (command.handleTui) return promptOrConsumed(await command.handleTui(parsed, runtime));
 	if (command.handle) {
 		// No TUI-specific override: adapt the text-mode `handle`, routing output

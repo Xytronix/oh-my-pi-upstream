@@ -236,14 +236,14 @@ describe("renderUsageReports content", () => {
 		expect(output).not.toContain("accts");
 	});
 
-	it("renders each marked shared quota once in expanded details", () => {
+	it("renders each marked Antigravity shared quota once in expanded details", () => {
 		const quota = (counter: "google" | "anthropic" | "openai", windowId: "5h" | "weekly"): Limit => {
 			const google = counter === "google";
 			return {
-				id: `google:${counter}:default:${google ? "gemini" : "3p"}-${windowId}`,
+				id: `google-antigravity:${counter}:default:${google ? "gemini" : "3p"}-${windowId}`,
 				label: google ? "Gemini" : "Claude & GPT (shared)",
 				scope: {
-					provider: "google",
+					provider: "google-antigravity",
 					accountId: "account",
 					windowId,
 					...(google ? {} : { shared: true, sharedGroup: `3p-${windowId}` }),
@@ -260,14 +260,7 @@ describe("renderUsageReports content", () => {
 			(["google", "anthropic", "openai"] as const).map(counter => quota(counter, windowId)),
 		);
 		const output = render(
-			[
-				{
-					provider: "google",
-					fetchedAt: Date.now(),
-					limits,
-					metadata: { email: "user@example.test" },
-				},
-			],
+			[{ provider: "google-antigravity", fetchedAt: Date.now(), limits, metadata: { email: "user@example.test" } }],
 			Date.now(),
 			120,
 		);

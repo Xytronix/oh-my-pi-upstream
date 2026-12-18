@@ -11,6 +11,7 @@
  */
 import { formatCompactAge, sanitizeText } from "@oh-my-pi/pi-utils";
 import { PREVIEW_LIMITS, sanitizeDisplayLines } from "../../utils/render-utils";
+import { SEARCH_PROVIDER_LABELS } from "../../web/search/types";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
@@ -53,6 +54,8 @@ export interface WebSearchResponse {
 export interface WebSearchDetails {
 	readonly response?: WebSearchResponse;
 	readonly error?: string;
+	/** Present when the call fanned out: the providers that answered. */
+	readonly fanout?: { readonly providers: readonly string[] };
 }
 
 /** A source as the terminal lists it. */
@@ -103,6 +106,8 @@ const PROVIDER_NAMES: Readonly<Record<string, string>> = {
 	tavily: "Tavily",
 };
 
+const SEARCH_LABELS: Readonly<Record<string, string>> = SEARCH_PROVIDER_LABELS;
+
 const AUTH_MODES: Readonly<Record<string, string>> = { api_key: "API", oauth: "OAuth" };
 
 const EXCERPT_LINES = PREVIEW_LIMITS.COLLAPSED_LINES;
@@ -122,7 +127,7 @@ function excerptLines(snippet: string | undefined): string[] | undefined {
 /** A provider id as people read it. */
 export function providerName(provider: string | undefined): string {
 	if (!provider) return "Web";
-	return PROVIDER_NAMES[provider] ?? `${provider[0]!.toUpperCase()}${provider.slice(1)}`;
+	return PROVIDER_NAMES[provider] ?? SEARCH_LABELS[provider] ?? `${provider[0]!.toUpperCase()}${provider.slice(1)}`;
 }
 
 /** A source's age: `5m`, `3h`, `2d`, `1w`, `4mo`, `2y`; none when fresh. */
@@ -184,7 +189,8 @@ export const webSearchPresenter: ToolPresenter<WebSearchArgs, WebSearchDetails> 
 				} satisfies WebSearchTerm,
 			};
 		}
-		const provider = providerName(response.provider);
+		const fanout = result.details?.fanout?.providers;
+		const provider = fanout ? fanout.map(providerName).join(" + ") : providerName(response.provider);
 		const error = result.details?.error;
 		if (error) {
 			const message = flatText(error);

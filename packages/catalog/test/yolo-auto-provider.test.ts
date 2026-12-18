@@ -19,7 +19,11 @@ describe("Yolo-Auto provider discovery", () => {
 		const { fetch, calls } = listFetch([{ id: "qwen3.8-27b" }, { id: "deepseek-v4-pro" }, { id: "gpt-4o" }]);
 		const models = await discoverById(yoloAutoModelManagerOptions({ apiKey: "yolo-test-key", fetch }));
 
-		expect(calls).toMatchObject([{ url: "https://yolo-auto.com/v1/models", authorization: "Bearer yolo-test-key" }]);
+		// The provider's own endpoint must be called with its credential. The full outbound list is incidental:
+		// discovery also consults the vendor catalog for effort ladders this endpoint does not advertise.
+		expect(calls.filter(call => call.url.startsWith("https://yolo-auto.com"))).toMatchObject([
+			{ url: "https://yolo-auto.com/v1/models", authorization: "Bearer yolo-test-key" },
+		]);
 		// The documented wire surface flows from the bundled reference: Qwen chat-template thinking and effort steering.
 		expect(models.get("qwen3.8-27b")).toMatchObject({
 			provider: "yolo-auto",

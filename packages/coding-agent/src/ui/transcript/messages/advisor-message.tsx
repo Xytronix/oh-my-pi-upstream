@@ -80,7 +80,10 @@ export function AdvisorMessage(props: {
 	onToggle?: (expanded: boolean) => void;
 	/** Most note rows the terminal shows under a collapsed card's head; 0 or absent: no cap. */
 	collapsedLines?: Reactive<number>;
+	/** The card's title when no single named advisor heads it (default `Advisor`; `Progress` for a stop screen). */
+	title?: string;
 }): JSXNode {
+	const title = props.title ?? "Advisor";
 	const notes = props.details?.notes ?? [];
 	const { expanded, toggle } = cardExpansion(props.expanded, props.onToggle);
 	const look = RANK_LOOK[RANKS.find(rank => notes.some(note => rankOf(note) === rank)) ?? "note"];
@@ -100,13 +103,16 @@ export function AdvisorMessage(props: {
 			collapsible={collapsible}
 			collapsed={() => (collapsible ? !expanded() : undefined)}
 			preview={collapsible ? "auto" : undefined}
-			term={() => ({ notes, expanded: expanded(), collapsedLines: read(props.collapsedLines) })}
+			term={() => ({ notes, expanded: expanded(), collapsedLines: read(props.collapsedLines), title })}
 			onToggle={toggle}
 		>
 			<row key="head" gap="sm" align="center" role="omp.advisor.head">
 				<icon name={look.icon} tone={look.tone} />
 				<text spans={tally(notes)} grow={1} />
-				<text role="omp.advisor.source" spans={[{ t: sources.size === 1 && sole ? sole : "Advisor", s: "dim" }]} />
+				<text
+					role="omp.advisor.source"
+					spans={[{ t: props.title ?? (sources.size === 1 && sole ? sole : title), s: "dim" }]}
+				/>
 			</row>
 			{notes.map((note, index) => {
 				if (notes.length === 1) {

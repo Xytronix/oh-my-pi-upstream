@@ -8,8 +8,9 @@ import { timingSafeEqual as nodeTimingSafeEqual } from "node:crypto";
 import * as os from "node:os";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getInstallId } from "@oh-my-pi/pi-utils";
+import type { GatewayErrorClassification } from "../error/gateway";
 import { extractClaudeMetadataSessionId } from "../providers/anthropic-identity";
-import type { Api, Model, ServiceTier } from "../types";
+import type { Api, Model, ServiceTier, StreamOptions } from "../types";
 import type { ClientUsageIdentity } from "../usage";
 
 const JSON_HEADERS = {
@@ -40,6 +41,16 @@ export function codedErrorResponse(status: number, type: string, message: string
 /** Error body of the pi-native and SystemOne routes: `{ error: { type, message } }`. */
 export function noStoreErrorResponse(status: number, type: string, message: string): Response {
 	return new Response(JSON.stringify({ error: { type, message } }), { status, headers: NO_STORE_JSON_HEADERS });
+}
+
+/**
+ * Stamps `x-should-retry: false` on a classified upstream failure no client or
+ * relaying proxy may replay (an explicit prompt-policy refusal), the verdict
+ * OpenAI-style clients honour before their status-based retry.
+ */
+export function withGatewayRetryVerdict(response: Response, classified: GatewayErrorClassification): Response {
+	if (classified.shouldRetry === false) response.headers.set("x-should-retry", "false");
+	return response;
 }
 
 /**
@@ -123,8 +134,9 @@ export function openAIErrorResponse(status: number, type: string, message: strin
  * Diagnostic response headers for translated inference requests, mirroring the
  * names existing gateway-aware clients already parse: `x-request-id` /
  * `request-id` (surfaced as `_request_id` by the OpenAI and Anthropic SDKs,
- * matches the gateway log line), LiteLLM's model-resolution and cost headers,
- * and OpenAI's `openai-processing-ms`. Model/request-id headers are always
+ * matches the gateway log line), a dedicated `x-omp-gateway-request-id` that
+ * distinguishes this hop through nested proxies, LiteLLM's model-resolution
+ * and cost headers, and OpenAI's `openai-processing-ms`. Identity headers are always
  * present; `costUsd` — known only once a non-streaming response has settled —
  * adds the computed cost, and `startedAt` the wall time. Streaming responses
  * send headers before usage exists, so they carry only the identity headers.
@@ -136,6 +148,7 @@ export function gatewayResponseHeaders(
 	const headers: Record<string, string> = {
 		"x-request-id": info.requestId,
 		"request-id": info.requestId,
+		"x-omp-gateway-request-id": info.requestId,
 		"x-litellm-model-id": model.id,
 	};
 	if (model.baseUrl) headers["x-litellm-model-api-base"] = model.baseUrl;
@@ -245,6 +258,9 @@ const PASSTHROUGH_HEADER_NAMES: Record<string, true> = {
 	"openai-organization": true,
 	"openai-project": true,
 	"openai-beta": true,
+	// Experimental System One features stay explicit per request; never forward gateway auth.
+	"typesafe-danger-zone-images": true,
+	"typesafe-danger-zone-long-context": true,
 	// Codex / ChatGPT-OAuth backend headers (see @oh-my-pi/pi-catalog/wire/codex).
 	// `session-id` / `thread-id` (codex-rs since 2026-05) and the underscored
 	// `session_id` / `conversation_id` (older Codex clients) thread the upstream
@@ -305,6 +321,30 @@ export function resolveClientIdentity(headers: Headers): ClientUsageIdentity {
 		return { installId: getInstallId(), hostname: os.hostname(), app: app ?? "gateway" };
 	}
 	return { installId, hostname: read("x-omp-hostname"), app: app ?? "gateway" };
+}
+
+export type GatewayInferenceContext = Pick<StreamOptions, "sessionId" | "inferenceSession" | "requestPurpose">;
+
+/**
+ * Forward explicit requester provenance, never the gateway's credential or cache affinity.
+ * OpenCode's `X-Session-Id` may identify the parent, so it cannot identify this requester.
+ */
+export function resolveGatewayInferenceContext(headers: Headers): GatewayInferenceContext {
+	const read = (name: string): string | undefined => headers.get(name)?.trim() || undefined;
+	const sessionId = read("x-bf-session-id") ?? read("x-opencode-session-id");
+	return {
+		sessionId,
+		inferenceSession: sessionId
+			? {
+					id: sessionId,
+					parentId:
+						read("x-bf-lh-parent-session") ?? read("x-opencode-parent-session-id") ?? read("x-parent-session-id"),
+					projectId: read("x-bf-lh-project") ?? read("x-opencode-project"),
+					agent: read("x-bf-lh-agent"),
+				}
+			: undefined,
+		requestPurpose: read("x-bf-lh-purpose") ?? "main",
+	};
 }
 
 /**
@@ -394,7 +434,7 @@ const CORS_HEADERS: Record<string, string> = {
 	"Access-Control-Allow-Headers":
 		"authorization, content-type, anthropic-version, anthropic-beta, anthropic-user-profile-id, openai-organization, openai-project, x-stainless-*, x-api-key",
 	"Access-Control-Expose-Headers":
-		"x-request-id, request-id, x-litellm-model-id, x-litellm-model-api-base, x-litellm-response-cost, x-litellm-response-duration-ms, openai-processing-ms",
+		"x-request-id, request-id, x-omp-gateway-request-id, x-litellm-model-id, x-litellm-model-api-base, x-litellm-response-cost, x-litellm-response-duration-ms, openai-processing-ms",
 	"Access-Control-Max-Age": "86400",
 };
 

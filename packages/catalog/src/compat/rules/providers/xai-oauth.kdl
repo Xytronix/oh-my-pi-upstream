@@ -8,6 +8,7 @@ provider "xai-oauth" {
 		image "openai-images"
 		tts "xai-tts"
 		stt "xai-stt"
+		realtime "xai-realtime"
 	}
 	web-search "xai"
 	// api.x.ai rejects a body over 50 MiB and counts images only against the
@@ -119,6 +120,14 @@ provider "xai-oauth" {
 			limits
 			supports-tools #false
 		}
+		// Catalogued for the live role only: `/live` opens `wss://api.x.ai/v1/realtime` itself.
+		model "grok-voice-latest" name="Grok Voice" api="xai-realtime" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
 		model "grok-imagine-image" name="Grok Imagine Image" api="openai-images" {
 			reasoning #false
 			input "text" "image"
@@ -128,8 +137,21 @@ provider "xai-oauth" {
 		}
 	}
 
-	models "grok-imagine-image" {
+	// residue: xAI's /v1/models roster carries no per-model type field, so its
+	// media SKUs are classified by their published id families; only kinds with
+	// a declared `kind-apis` runner are listed.
+	models "grok-imagine-image*" {
 		kind "image"
+	}
+	models "grok-imagine-video*" {
+		kind "video"
+	}
+	models "grok-stt-*" "grok-voice-transcribe-*" {
+		kind "stt"
+	}
+	// docs.x.ai: these voice agents speak `/v1/realtime`, which `/live` opens itself.
+	models "grok-voice-latest" "grok-voice-think-*" {
+		kind "realtime"
 	}
 	models "grok-tts" {
 		kind "tts"

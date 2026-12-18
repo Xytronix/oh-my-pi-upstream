@@ -1,4 +1,4 @@
-import { jsonContainerEnd, peekFile, peekFileSync, tryParseJson } from "@oh-my-pi/pi-utils";
+import { jsonContainerEnd, peekFile, peekFileInflatedSync, tryParseJson } from "@oh-my-pi/pi-utils";
 import type { FileEntry, SessionHeader } from "./session-entries";
 import { parseTitleSlotLine } from "./session-title-slot";
 
@@ -41,16 +41,23 @@ export function sessionHeaderFromPrefix(prefix: Uint8Array): SessionHeaderPrefix
 	return isValidSessionHeader(header) ? { header, start: offset, end: offset + Buffer.byteLength(json) } : undefined;
 }
 
-/** Read just the first record and its byte range; retry with a larger window for large headers. */
-export async function readSessionHeaderPrefix(file: string): Promise<SessionHeaderPrefix | undefined> {
-	const header = await peekFile(
+/**
+ * Read just the first record and its byte range; retry with a larger window for large headers.
+ * `peek` defaults to raw bytes (the range is a file offset); pass `peekFileInflated` to also read
+ * gzip-content transcripts, where the range is an offset into the inflated content.
+ */
+export async function readSessionHeaderPrefix(
+	file: string,
+	peek: <T>(filePath: string, maxBytes: number, op: (prefix: Uint8Array) => T) => Promise<T> = peekFile,
+): Promise<SessionHeaderPrefix | undefined> {
+	const header = await peek(
 		file,
 		SESSION_HEADER_FIRST_READ,
 		prefix =>
 			sessionHeaderFromPrefix(prefix) ??
 			(prefix.length === SESSION_HEADER_FIRST_READ ? HEADER_INCOMPLETE : undefined),
 	);
-	return header === HEADER_INCOMPLETE ? peekFile(file, SESSION_HEADER_READ_LIMIT, sessionHeaderFromPrefix) : header;
+	return header === HEADER_INCOMPLETE ? peek(file, SESSION_HEADER_READ_LIMIT, sessionHeaderFromPrefix) : header;
 }
 
 /** The session id in a bounded file prefix, past the optional title slot. */
@@ -79,7 +86,7 @@ export function sessionIdFromContent(content: string): string | undefined {
  */
 export function readSessionHeaderIdSync(filePath: string): string | undefined {
 	try {
-		return peekFileSync(filePath, SESSION_HEADER_READ_LIMIT, sessionHeaderIdFromPrefix);
+		return peekFileInflatedSync(filePath, SESSION_HEADER_READ_LIMIT, sessionHeaderIdFromPrefix);
 	} catch {
 		return undefined;
 	}

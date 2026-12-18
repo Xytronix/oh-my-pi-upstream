@@ -14,11 +14,16 @@ import adviseDescription from "../prompts/advisor/advise-tool.md" with { type: "
 import { AdvisorEmissionGuard, type AdvisorSuppressionReason, normalizeAdvisorNote } from "./emission-guard";
 
 const adviseSchema = type({
+	action: type("'advise'"),
 	note: type("string").describe(
 		"One concrete piece of advice for the agent you are watching. Terse, specific, actionable.",
 	),
 	"severity?": type("'nit' | 'concern' | 'blocker'").describe("How strongly to weigh this. Omit for a plain nit."),
-});
+}).or(
+	type({
+		action: type("'silent'").describe("Explicitly report that there is nothing actionable; do not include a note."),
+	}),
+);
 
 export type AdviseParams = typeof adviseSchema.infer;
 
@@ -197,7 +202,6 @@ const ADVISOR_ACK_CANCELLED = "Dropped: this review was cancelled.";
 /** A suppressed note is never described as recorded or queued. */
 const ADVISOR_ACK_SUPPRESSED: Record<AdvisorSuppressionReason, string> = {
 	empty: "Dropped: empty note.",
-	noise: "Dropped: nothing actionable.",
 	duplicate: "Dropped: already raised.",
 	"rate-limit": "Dropped: this update's advice budget is spent.",
 };
@@ -235,7 +239,7 @@ export class AdviseTool implements AgentTool<typeof adviseSchema, AdviseDetails>
 	/**
 	 * @param onAdvice Route an admitted note to the primary (channel selection +
 	 *   delivery). Never re-filters — the note already cleared the guard.
-	 * @param guard The admission authority: noise/empty/dedupe filter, rank-aware
+	 * @param guard The admission authority: empty/dedupe filter, rank-aware
 	 *   escalation, and the per-update non-blocker budget, decided the moment a
 	 *   note is emitted (live or deferred). Defaults to a stock
 	 *   {@link AdvisorEmissionGuard} (default budget
@@ -295,16 +299,17 @@ export class AdviseTool implements AgentTool<typeof adviseSchema, AdviseDetails>
 	): Promise<AgentToolResult<AdviseDetails>> {
 		// A cancelled review emits nothing: its output describes superseded work.
 		if (signal?.aborted) return this.#result(ADVISOR_ACK_CANCELLED, args);
+		// The typed schema admits only the two explicit actions. Keep this guard
+		// defensive for callers that bypass validation (MCP bridges/tests).
+		if (args.action === "silent") return this.#result("No advice.", args);
+		if (args.action !== "advise" || typeof args.note !== "string" || args.note.trim().length === 0) {
+			return this.#result("Dropped: malformed advice.", args);
+		}
 		const rank = advisorSeverityRank(args.severity);
 		const key = advisorNoteDedupeKey(args.note);
 		if (this.#inProgressUpdate && args.severity !== "blocker") {
-			// Withheld, not delivered: reserve for the deterministic flush at the
-			// completed-update transition / terminal boundary.
 			const pending = this.#deferredNotes.find(item => item.key === key);
 			if (pending) {
-				// Re-raise of a still-queued note is not a new admission: escalate
-				// severity in place (never a second slot) and keep the dedupe rank
-				// coherent so equal/lower repeats of the text stay suppressed.
 				if (rank > advisorSeverityRank(pending.severity)) {
 					pending.severity = args.severity;
 					this.#guard.escalatePending(args.note, rank);
@@ -313,9 +318,6 @@ export class AdviseTool implements AgentTool<typeof adviseSchema, AdviseDetails>
 			}
 			const decision = this.#guard.admit(args.note, { rank, pending: true });
 			if (!decision.accepted) return this.#suppressed(args, decision.reason);
-			// The guard centrally names the still-pending note displaced by this
-			// strictly-higher-severity admission; only same-update pending notes
-			// can be displaced, so the backlog lookup is a drop, not a policy.
 			if (decision.displacedKey !== undefined) {
 				const displacedIndex = this.#deferredNotes.findIndex(item => item.key === decision.displacedKey);
 				if (displacedIndex !== -1) this.#deferredNotes.splice(displacedIndex, 1);
@@ -323,11 +325,6 @@ export class AdviseTool implements AgentTool<typeof adviseSchema, AdviseDetails>
 			this.#deferredNotes.push({ key, note: args.note, severity: args.severity, turn: this.#coveredTurn });
 			return this.#result(ADVISOR_ACK_DEFERRED, args);
 		}
-		// Live path (completed update, or a blocker that must interrupt now). A
-		// blocker re-raise of a still-queued note pulls the reservation first:
-		// the guard admits it as a rank escalation (nit/concern → blocker), so
-		// it interrupts at blocker severity now instead of arriving late at the
-		// lower deferred severity.
 		const reservedIndex = this.#deferredNotes.findIndex(item => item.key === key);
 		if (reservedIndex !== -1) this.#deferredNotes.splice(reservedIndex, 1);
 		const decision = this.#guard.admit(args.note, { rank, pending: false });
@@ -336,9 +333,7 @@ export class AdviseTool implements AgentTool<typeof adviseSchema, AdviseDetails>
 		return this.#result(ADVISOR_ACK_SENT, args);
 	}
 
-	/** Route every withheld note, oldest first, without re-admission — each was
-	 *  admitted when emitted. Routed notes are marked so their originating
-	 *  update's slots stay charged and can no longer be displaced. */
+	/** Route every withheld note, oldest first, without re-admission. */
 	#flushDeferred(): void {
 		if (this.#deferredNotes.length === 0) return;
 		const pending = this.#deferredNotes;
@@ -349,17 +344,22 @@ export class AdviseTool implements AgentTool<typeof adviseSchema, AdviseDetails>
 		}
 	}
 
-	/** Truthful suppression acknowledgment keyed by the guard's reason: a
-	 *  rejected note is never described as recorded, queued, or delivered. */
+	/** Truthful suppression acknowledgment keyed by the guard's reason. */
 	#suppressed(args: AdviseParams, reason: AdvisorSuppressionReason | undefined): AgentToolResult<AdviseDetails> {
-		logger.debug("advisor advice suppressed by emission guard", { reason, severity: args.severity });
+		logger.debug("advisor advice suppressed by emission guard", {
+			reason,
+			severity: args.action === "advise" ? args.severity : undefined,
+		});
 		return this.#result(ADVISOR_ACK_SUPPRESSED[reason ?? "duplicate"], args);
 	}
 
 	#result(text: string, args: AdviseParams): AgentToolResult<AdviseDetails> {
 		return {
 			content: [{ type: "text", text }],
-			details: { note: args.note, severity: args.severity },
+			details: {
+				note: args.action === "advise" && typeof args.note === "string" ? args.note : "",
+				severity: args.action === "advise" ? args.severity : undefined,
+			},
 			useless: true,
 		};
 	}

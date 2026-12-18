@@ -8,7 +8,9 @@ import { cfgModelProviderOrder } from "../../../config/model-settings";
 import type { Settings } from "../../../config/settings";
 import type { XAIHttpTransport } from "../../../lib/xai-http";
 import { resolveConfiguredModelTarget } from "../../../session/role-models";
+import { resolveGatewayConfig } from "../../gateway/bifrost-mcp";
 import { isXHost, xHandle } from "../../x";
+import { isSearchProviderExcluded } from "../provider";
 import type { SearchCitation, SearchResponse, SearchSource, SearchUsage } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatQuery, parseSearchQuery, type QuerySyntax, type StructuredQuery } from "../query";
@@ -167,15 +169,44 @@ export function targetsX(parsed: StructuredQuery): boolean {
 	return xHandleFilter(parsed).allowed.length > 0 || (parsed.sites.length > 0 && parsed.sites.every(isXSite));
 }
 
-/** Providers serving xAI models; a Set because `getAvailableForProviders` takes one. */
-const XAI_PROVIDERS: ReadonlySet<string> = new Set(["xai", "xai-oauth"]);
+/**
+ * Providers serving xAI models; a Set because `getAvailableForProviders` takes
+ * one. A Grok Build login reaches the hosted `web_search`/`x_search` tools too.
+ */
+const XAI_PROVIDERS: ReadonlySet<string> = new Set(["xai", "xai-oauth", "xai-grok-build"]);
+
+/** Whether `provider` serves xAI's Responses API with hosted search tools. */
+export function isXAIProvider(provider: string): boolean {
+	return XAI_PROVIDERS.has(provider);
+}
 
 /**
- * Whether X search can run: an xAI-grounded model with credentials exists.
- * Gates the X operators in the `web_search` tool description.
+ * Endpoint for an xAI search or X read on `model` with `bearer`. Grok Build's
+ * chat proxy gates requests on the current CLI version (426 once it drifts),
+ * while its login token is also accepted by the bundled api.x.ai endpoint, so
+ * that provider searches there; `XAI_BASE_URL` never receives that token. An
+ * official xAI OAuth credential stays on the model's endpoint.
+ */
+export function xaiSearchBaseUrl(model: Model<Api>, bearer: string, officialOAuthCredential: boolean): string {
+	if (model.provider === "xai-grok-build") return XAI_DEFAULT_BASE_URL;
+	if (officialOAuthCredential) return model.baseUrl;
+	return resolveXaiBaseUrl(model.provider, model.baseUrl, bearer) ?? model.baseUrl;
+}
+
+/**
+ * Whether native X search can run: an xAI-grounded model with credentials exists.
  */
 export function xSearchAvailable(modelRegistry: ModelRegistry): boolean {
 	return modelRegistry.getAvailableForProviders(XAI_PROVIDERS).some(model => model.webSearch === "xai");
+}
+
+/**
+ * Whether any engine reaches X posts: native X search ({@link xSearchAvailable})
+ * or the gateway `x` engine X-only queries route to. Gates the X operators in
+ * the `web_search` tool description.
+ */
+export function xSearchReachable(modelRegistry: ModelRegistry): boolean {
+	return xSearchAvailable(modelRegistry) || (resolveGatewayConfig() !== null && !isSearchProviderExcluded("x"));
 }
 
 /** UTC start date (`YYYY-MM-DD`) of a `recency` window ending now. */
@@ -538,7 +569,7 @@ async function requestXAIResponses(
 	body: Record<string, unknown>,
 ): Promise<{ response: XAIResponsesResponse; authMode: "api_key" | "oauth" }> {
 	const { model, modelRegistry } = request;
-	if (model.provider !== "xai" && model.provider !== "xai-oauth") {
+	if (!isXAIProvider(model.provider)) {
 		throw new SearchProviderError("xai", `Selected model ${model.provider}/${model.id} is not an xAI model`, 400);
 	}
 	const customEndpoint = model.baseUrl.replace(/\/+$/, "") !== XAI_DEFAULT_BASE_URL;
@@ -560,9 +591,7 @@ async function requestXAIResponses(
 			const transport: XAIHttpTransport = {
 				// XAI_BASE_URL never receives official OAuth credentials: neither an OAuth-origin
 				// credential nor an OAuth access-token bearer leaves the bundled endpoint.
-				baseURL: officialOAuthCredential
-					? model.baseUrl
-					: (resolveXaiBaseUrl(model.provider, model.baseUrl, key) ?? model.baseUrl),
+				baseURL: xaiSearchBaseUrl(model, key, officialOAuthCredential),
 				headers: await modelRegistry.resolveModelHeaders(model, request.signal),
 			};
 			return callXAIResponses(key, request, body, transport);
@@ -572,8 +601,9 @@ async function requestXAIResponses(
 			missingKeyMessage: `xAI credentials not found for selected provider "${model.provider}".`,
 		},
 	);
+	const subscriptionLogin = model.provider === "xai-oauth" || model.provider === "xai-grok-build";
 	const authMode =
-		model.provider === "xai-oauth" && (credentialOrigin?.kind === "oauth" || credentialOrigin?.kind === "env")
+		subscriptionLogin && (credentialOrigin?.kind === "oauth" || credentialOrigin?.kind === "env")
 			? "oauth"
 			: "api_key";
 	return { response, authMode };

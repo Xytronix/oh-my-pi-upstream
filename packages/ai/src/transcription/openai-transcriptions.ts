@@ -3,10 +3,11 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { createMediaGatewayRequest, type MediaGatewayContext } from "../images/gateway-request";
 import { readOpenAIErrorEnvelope } from "../utils/openai-http";
 import type { TranscriptionRequest, TranscriptionResult, TranscriptionSegment, TranscriptionWord } from "./types";
 
-export interface TranscriptionOptions {
+export interface TranscriptionOptions extends MediaGatewayContext {
 	apiKey: ApiKey;
 	fetch?: FetchImpl;
 	signal?: AbortSignal;
@@ -83,7 +84,7 @@ export async function transcribeOpenAI(
 	const form = new FormData();
 	const fileName = request.fileName?.trim() || "audio";
 	form.append("file", new File([request.audio], fileName, { type: request.mimeType }));
-	form.append("model", model.id);
+	form.append("model", model.requestModelId ?? model.id);
 	form.append("response_format", request.responseFormat);
 	if (request.language !== undefined) form.append("language", request.language);
 	if (request.prompt !== undefined) form.append("prompt", request.prompt);
@@ -92,13 +93,19 @@ export async function transcribeOpenAI(
 		form.append("timestamp_granularities[]", granularity);
 	}
 
-	const fetchImpl = options.fetch ?? fetch;
+	const gateway = createMediaGatewayRequest(model, options, "transcription");
+	const fetchImpl = gateway.fetch;
 	const response = await withAuth(
 		options.apiKey,
 		async key => {
+			const configuredHeaders = model.resolveHeaders ? await model.resolveHeaders(options.signal) : model.headers;
+			const headers = new Headers(configuredHeaders);
+			headers.set("Authorization", `Bearer ${key}`);
+			headers.set("Accept", "application/json");
+			headers.delete("Content-Type");
 			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/audio/transcriptions`, {
 				method: "POST",
-				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+				headers,
 				body: form,
 				signal: options.signal,
 			});
@@ -108,7 +115,11 @@ export async function transcribeOpenAI(
 		{ signal: options.signal },
 	);
 
-	const body: unknown = await response.json();
+	return gateway.result(decodeTranscriptionResponse(model, await response.json()));
+}
+
+/** Decode an OpenAI-shaped transcription body (`{ text, language?, duration?, segments?, words?, usage? }`). */
+export function decodeTranscriptionResponse(model: Model<Api>, body: unknown): TranscriptionResult {
 	const parsed = upstreamResponseSchema(body);
 	if (parsed instanceof type.errors) {
 		throw new AIError.ProviderResponseError(

@@ -1,10 +1,10 @@
 import type { AssistantMessage, ServiceTier, ServiceTierByFamily, StopReason, Usage } from "@oh-my-pi/pi-ai";
-import type { AgentType } from "./shared-types";
+import type { AgentType, CostProvenance, StatsSource } from "./shared-types";
 
 export * from "./shared-types";
 
 /**
- * Extracted stats from an assistant message.
+ * Extracted stats from an assistant message or a payload-free model_usage journal entry.
  */
 export interface MessageStats {
 	/** Database ID */
@@ -15,9 +15,9 @@ export interface MessageStats {
 	entryId: string;
 	/** Folder/project path (extracted from session filename) */
 	folder: string;
-	/** Model ID */
+	/** Canonical model ID, without provider or route prefix. */
 	model: string;
-	/** Provider name */
+	/** Canonical upstream provider that served the request (never a gateway name). */
 	provider: string;
 	/** API type */
 	api: string;
@@ -54,24 +54,64 @@ export interface MessageStats {
 	 */
 	serviceTier?: ServiceTier | null;
 	/**
-	 * Ingest refused to price this request: a scheduled (time-based) card with no
-	 * recoverable request timestamp, so `usage.cost.total` of 0 is unknown spend
-	 * rather than a free request. Always written by `rowToMessageStats`; optional
-	 * only because session fixtures that stand in for ingest input are typed as
-	 * `MessageStats` too.
+	 * Pricing found no exact cost for this request, so `usage.cost.total` of 0 is
+	 * unknown spend rather than a free request. Set whenever no nonzero source
+	 * cost, exact priced catalog card, or explicit catalog-free entry applies —
+	 * including incomplete token counters and scheduled cards with no
+	 * recoverable request timestamp. Always written by `rowToMessageStats`;
+	 * optional only because session fixtures that stand in for ingest input are
+	 * typed as `MessageStats` too.
 	 */
 	costUnpriced?: boolean;
+	/** Canonical request origin; absent only in legacy ingest fixtures. */
+	source?: StatsSource;
+	/** Whether this entry is a payload-free model_usage journal record, not an assistant turn. */
+	isModelUsage?: boolean;
+	/** Whether canonical usage was recovered from a paired gateway observation. Computed by reconciliation. */
+	tokensFromGateway?: boolean;
+	/** Raw gateway outcome for a paired native journal; local stop/error identity stays authoritative. */
+	gatewayStatus?: string | null;
+	/** Whether token usage was supplied, rather than unknown zero-valued storage buckets. */
+	tokensKnown?: boolean;
+	/** Whether imported usage/cost is estimated rather than recorded. */
+	estimated?: boolean;
+	/** Result-producing Bifrost logs.id (not the provider's response identifier). */
+	gatewayRequestId?: string;
+	/** All attempts, including nonadditive retry observations. */
+	gatewayRequestIds?: string[];
+	/** Recorded requested selector, independent from the answered serving model. */
+	modelSelector?: string;
+	/*
+	 * Canonical identity and pricing provenance. Storage always serializes these
+	 * on rows it returns; they are optional only because legacy session fixtures
+	 * that stand in for ingest input are typed as `MessageStats` too.
+	 */
+	/** Ordered gateway hops the request crossed (`direct`, `bifrost`, `bifrost→team-gateway`). */
+	route?: string;
+	/** Provider exactly as recorded by the source, before canonicalization. */
+	rawProvider?: string;
+	/** Model exactly as recorded by the source, before canonicalization. */
+	rawModel?: string;
+	/** Where `usage.cost` came from; `unpriced` means its zero is unknown spend. */
+	costProvenance?: CostProvenance;
+	/** Why pricing chose its provenance or refused to price; null when unremarkable. */
+	pricingReason?: string | null;
 }
 
 /**
  * Session-recorded token usage before pricing: counters are coerced to numbers
  * because their columns are NOT NULL, but `cost` is only present when the
- * session entry actually recorded one. Absence is meaningful — `resolveStoredCost`
- * estimates a request with no recorded price, whereas a recorded zero is a real
- * charge that scheduled cards freeze. `costUnpriced` is omitted because it is a
- * decision of the ingest path, not something the parser or a caller supplies.
+ * session entry actually recorded one. Storage keeps that distinction: an
+ * absent cost and a recorded zero are retained separately as source cost
+ * evidence. Only a nonzero recorded cost wins outright; a recorded zero on a
+ * paid model is a missing price, not a charge, so it is priced from the public
+ * catalog or marked unpriced. `costUnpriced`, `tokensFromGateway`, and
+ * `gatewayStatus` are computed ingest/reconciliation fields, not caller settings.
  */
-export interface MessageStatsInput extends Omit<MessageStats, "usage" | "costUnpriced"> {
+export interface MessageStatsInput extends Omit<
+	MessageStats,
+	"usage" | "costUnpriced" | "tokensFromGateway" | "gatewayStatus"
+> {
 	usage: Omit<Usage, "cost"> & { cost?: Partial<Usage["cost"]> };
 }
 
@@ -103,6 +143,11 @@ export interface SessionHeader {
 	parentSession?: string;
 	/** Last entry a reset fork copied from its parent; model calls at or before it are the parent's. */
 	inheritedThroughEntryId?: string;
+	inferenceParentId?: string;
+	agent?: string;
+	gitRoot?: string;
+	gitRemote?: string;
+	inferenceProject?: { id: string; cwd: string };
 }
 
 export interface SessionMessageEntry {
@@ -134,6 +179,10 @@ export interface SessionModelUsageEntry {
 	usage: Usage;
 	stopReason?: StopReason;
 	errorMessage?: string;
+	gatewayRequestId?: string;
+	gatewayRequestIds?: string[];
+	modelSelector?: string;
+	model_selector?: string;
 	/** Wall time of the request in milliseconds; absent on older entries. */
 	duration?: number;
 	/** Milliseconds until the first token; absent on older entries. */

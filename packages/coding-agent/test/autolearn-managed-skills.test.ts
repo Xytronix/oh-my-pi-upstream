@@ -223,6 +223,90 @@ describe("managed-skills primitives", () => {
 			await expect(write("update", "missing")).rejects.toThrow(/does not exist/);
 		});
 
+		it("strips a frontmatter block the body leads with, keeping the explicit name and description", async () => {
+			const body = "---\nname: other-name\ndescription: From the body.\n---\n\n# Foo\n\nSteps.";
+			await write("create", "foo", body, "Explicit.");
+			const content = await Bun.file(skillFile("foo")).text();
+			expect(content.match(/^---$/gm)).toHaveLength(2);
+			const parsed = parseFrontmatter(content, { source: "test" });
+			// Provenance rides alongside; the body's own name/description never leak in.
+			const { xOmpProvenance: _provenance, ...fields } = parsed.frontmatter;
+			expect(fields).toEqual({ name: "foo", description: "Explicit." });
+			expect(parsed.body).toBe("# Foo\n\nSteps.");
+		});
+
+		it("never takes the description from a stripped body block", async () => {
+			const origin: ManagedSkillOrigin = { generator: "manage_skill" };
+			const body = "---\ndescription: From the body.\n---\nnew";
+			await expect(writeManagedSkill({ origin, action: "create", name: "foo", body })).rejects.toThrow(
+				/requires both/,
+			);
+			expect(await exists(skillFile("foo"))).toBe(false);
+
+			await write("create", "foo", body, "Stored.");
+			// A body-only update strips the block but keeps the stored description.
+			await writeManagedSkill({
+				origin,
+				action: "update",
+				name: "foo",
+				body: "---\nname: foo\ndescription: Replaced.\n---\nnewer",
+			});
+			const parsed = await parseSkill("foo");
+			expect(parsed.frontmatter.description).toBe("Stored.");
+			expect(parsed.body).toBe("newer");
+		});
+
+		it("keeps a leading horizontal rule, including one followed by a colon-bearing Setext heading", async () => {
+			const origin: ManagedSkillOrigin = { generator: "manage_skill" };
+			await write("create", "foo", "old", "Old.");
+			await writeManagedSkill({ origin, action: "update", name: "foo", body: "---\n\nAfter a rule." });
+			let parsed = await parseSkill("foo");
+			expect(parsed.body).toBe("---\n\nAfter a rule.");
+
+			const setext = "---\n\nStatus: ready\n---\n\n# Steps";
+			await writeManagedSkill({ origin, action: "update", name: "foo", body: setext });
+			parsed = await parseSkill("foo");
+			expect(parsed.frontmatter.description).toBe("Old.");
+			expect(parsed.body).toBe(setext);
+
+			await write("create", "bar", setext, "Bar.");
+			parsed = await parseSkill("bar");
+			expect(parsed.body).toBe(setext);
+		});
+
+		it("a description-only update keeps the stored body's CRLF line endings", async () => {
+			const origin: ManagedSkillOrigin = { generator: "manage_skill" };
+			const body = "# Foo\r\n\r\nStep one.\r\nStep two.";
+			await write("create", "foo", body, "Old.");
+			expect(await Bun.file(skillFile("foo")).text()).toEndWith(`\n${body}\n`);
+
+			await writeManagedSkill({ origin, action: "update", name: "foo", description: "New." });
+			const raw = await Bun.file(skillFile("foo")).text();
+			expect(raw).toEndWith(`\n${body}\n`);
+			expect(parseFrontmatter(raw, { source: "test" }).frontmatter.description).toBe("New.");
+		});
+
+		it("partial updates keep the stored field and round-trip unchanged content", async () => {
+			const origin: ManagedSkillOrigin = { generator: "manage_skill" };
+			await write("create", "foo", "# Foo\nv1", "When to foo.");
+			// Every write restamps provenance `updated`; everything else must round-trip.
+			const withoutUpdated = (text: string) => text.replace(/^(\s+updated: ).*$/m, "$1<stamp>");
+			const original = withoutUpdated(await Bun.file(skillFile("foo")).text());
+
+			await writeManagedSkill({ origin, action: "update", name: "foo", description: "When to foo." });
+			expect(withoutUpdated(await Bun.file(skillFile("foo")).text())).toBe(original);
+
+			await writeManagedSkill({ origin, action: "update", name: "foo", body: "# Foo\nv2" });
+			const parsed = await parseSkill("foo");
+			expect(parsed.frontmatter.description).toBe("When to foo.");
+			expect(parsed.body).toBe("# Foo\nv2");
+
+			await expect(writeManagedSkill({ origin, action: "update", name: "foo" })).rejects.toThrow(/requires/);
+			await expect(writeManagedSkill({ origin, action: "update", name: "missing", body: "b" })).rejects.toThrow(
+				/does not exist/,
+			);
+		});
+
 		it.each([
 			{ label: "oversized body", name: "big", body: "a".repeat(MAX_MANAGED_SKILL_BYTES + 1), error: /limit/ },
 			// 33000 'é' = 33000 UTF-16 units (< cap) but 66000 UTF-8 bytes (> cap).

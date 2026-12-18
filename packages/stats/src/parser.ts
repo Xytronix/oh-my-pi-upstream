@@ -14,7 +14,15 @@ import {
 	type Usage,
 } from "@oh-my-pi/pi-ai";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
-import { getSessionsDir, isEnoent, readLines } from "@oh-my-pi/pi-utils";
+import {
+	getSessionsDir,
+	inflateGzipContent,
+	inflateStreamIfGzip,
+	isEnoent,
+	isGzipContent,
+	readFileInflated,
+	readLines,
+} from "@oh-my-pi/pi-utils";
 import type {
 	AgentType,
 	MessageStatsInput,
@@ -30,6 +38,7 @@ import type {
 	UserMessageLink,
 	UserMessageStats,
 } from "./types";
+import { gatewayRequestIds, sessionMetadata, type SourceRecord, text } from "./sources/records";
 import {
 	emptySpotlightRows,
 	emptySpotlightState,
@@ -65,17 +74,11 @@ export function classifyAgentType(sessionPath: string): AgentType {
 	return rel.split(path.sep).length <= 2 ? "main" : "subagent";
 }
 
-/**
- * Extract folder name from session filename.
- * Session files are named like: --work--pi--/timestamp_uuid.jsonl
- * The folder part uses -- as path separator.
- */
+/** Encoded directory names are lossy; only a real session header can supply cwd. */
 export function extractFolderFromPath(sessionPath: string): string {
 	const sessionsDir = getSessionsDir();
 	const rel = path.relative(sessionsDir, sessionPath);
-	const projectDir = rel.split(path.sep)[0];
-	// Convert --work--pi-- to /work/pi
-	return projectDir.replace(/^--/, "/").replace(/--/g, "/");
+	return rel.split(path.sep)[0];
 }
 
 /**
@@ -270,7 +273,7 @@ function isFiniteCount(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value);
 }
 
-function finiteTokenCount(value: unknown): number {
+export function finiteTokenCount(value: unknown): number {
 	return isFiniteCount(value) ? value : 0;
 }
 
@@ -374,9 +377,9 @@ function extractStats(
 					// A present finite provider total stays authoritative; a missing
 					// or malformed one (absent, string, NaN) is derived from the buckets.
 					totalTokens: resolveUsageTotal(rawUsage),
-					// An omitted `cost` must stay omitted: `resolveStoredCost` reads
-					// absence as "no recorded price" and estimates the request, while
-					// a zero would read as an explicitly free request.
+					// Preserve original source pricing inputs separately from estimates.
+					// Missing prices and paid subscription zeros both use the shared
+					// catalog resolver, but remain distinguishable during repricing.
 					cost: rawUsage.cost,
 					premiumRequests: derived,
 				};
@@ -397,7 +400,18 @@ function extractStats(
 		errorMessage: msg.errorMessage ?? null,
 		usage,
 		agentType,
+		isModelUsage: false,
+		tokensKnown:
+			isFiniteCount(rawUsage.input) && rawUsage.input >= 0 && isFiniteCount(rawUsage.output) && rawUsage.output >= 0,
 		serviceTier: servedTier ?? null,
+		gatewayRequestId: text((msg as AssistantMessage & { gatewayRequestId?: unknown }).gatewayRequestId) ?? undefined,
+		gatewayRequestIds: gatewayRequestIds(
+			(msg as AssistantMessage & { gatewayRequestIds?: unknown }).gatewayRequestIds,
+		),
+		modelSelector:
+			text((msg as AssistantMessage & { modelSelector?: unknown }).modelSelector) ??
+			text((msg as AssistantMessage & { model_selector?: unknown }).model_selector) ??
+			undefined,
 	};
 }
 
@@ -445,7 +459,11 @@ function extractModelUsageStats(
 		agentType,
 	);
 	if (!stats) return null;
+	stats.isModelUsage = true;
 	stats.purpose = typeof entry.purpose === "string" && entry.purpose.length > 0 ? entry.purpose : UNKNOWN_PURPOSE;
+	stats.gatewayRequestId = text(entry.gatewayRequestId) ?? undefined;
+	stats.gatewayRequestIds = gatewayRequestIds(entry.gatewayRequestIds);
+	stats.modelSelector = text(entry.modelSelector) ?? text(entry.model_selector) ?? undefined;
 	return stats;
 }
 
@@ -531,11 +549,27 @@ function sanitizeToolName(name: string): string | null {
 	return candidate.length > 0 ? candidate : null;
 }
 
-/** A call the agent loop skipped carries a synthetic `executed: false` result: it never ran, so it is no tool error. */
-function isToolExecutionError(message: { isError?: unknown; details?: unknown }): boolean {
+/** Provider pairing placeholders and intentional interrupt wakes are not local tool failures. */
+export function isToolExecutionError(message: { isError?: unknown; details?: unknown }): boolean {
 	if (message.isError !== true) return false;
-	const details = message.details as { __synthetic?: unknown; executed?: unknown } | null | undefined;
-	return !(details?.__synthetic === true && details.executed === false);
+	const details = message.details;
+	if (!details || typeof details !== "object") return true;
+	if (
+		"__synthetic" in details &&
+		details.__synthetic === true &&
+		"executed" in details &&
+		details.executed === false
+	) {
+		return false;
+	}
+	return !(
+		"__interrupted" in details &&
+		details.__interrupted === true &&
+		"source" in details &&
+		details.source === "interrupt_skipped" &&
+		"execution" in details &&
+		details.execution === "started"
+	);
 }
 
 /**
@@ -656,21 +690,10 @@ class ReplyTracker {
 	}
 }
 
-/** Rebuild the cursor state of `bytes` (a transcript prefix): the last service tier, the awaited replies and the Spotlight state. */
-function scanPrefixState(
-	bytes: Uint8Array,
-	spotlight: SpotlightCollector,
-	replies: ReplyTracker,
-	inherited: InheritedPrefix,
-): ServiceTierByFamily | undefined {
-	let currentServiceTier: ServiceTierByFamily | undefined;
-	visitSessionEntriesLenient(bytes, entry => {
-		replies.visit(entry);
-		const inheritedEntry = inherited.visit(entry);
-		if (isServiceTierChange(entry)) currentServiceTier = coerceServiceTierByFamily(entry.serviceTier);
-		else spotlight.visit(entry, inheritedEntry);
-	});
-	return currentServiceTier;
+/** Payload-free metadata captured during the existing transcript read. */
+export interface LocalSessionMetadata {
+	header: SourceRecord;
+	title: string | null;
 }
 
 /** `TAN_FORK_BOUNDARY_CUSTOM_TYPE` of coding-agent's session entries: a `/tan` clone's end-of-copy marker. */
@@ -731,7 +754,7 @@ export interface ResetForkHeader {
 export async function readResetFork(sessionPath: string): Promise<ResetForkHeader | null> {
 	try {
 		let header: SessionEntry | null = null;
-		for await (const line of readLines(Bun.file(sessionPath).stream())) {
+		for await (const line of readLines(inflateStreamIfGzip(Bun.file(sessionPath).stream()))) {
 			header = parseJsonLine(line, 0, line.length);
 			// `SessionManager` writes a fixed-width title slot ahead of the header line.
 			if (header?.type !== "title") break;
@@ -742,7 +765,7 @@ export async function readResetFork(sessionPath: string): Promise<ResetForkHeade
 			"parentSession" in header && typeof header.parentSession === "string" ? header.parentSession : undefined;
 		let resetFork = "inheritedThroughEntryId" in header && typeof header.inheritedThroughEntryId === "string";
 		if (!resetFork && parentSession !== undefined) {
-			const bytes = await Bun.file(sessionPath).bytes();
+			const bytes = await readFileInflated(sessionPath);
 			resetFork =
 				Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).indexOf(TAN_FORK_BOUNDARY_BYTES) >= 0;
 		}
@@ -783,6 +806,12 @@ export interface SessionParserState {
 	mtimeMs: number;
 	checkpoint: string;
 	serviceTier: ServiceTierByFamily | null;
+	modelSelector?: string | null;
+	initialModelSelector?: string | null;
+	modelSelectors?: string[];
+	roleModelSelectors?: Record<string, string>;
+	agentName?: string | null;
+	localMetadata?: LocalSessionMetadata;
 	/** This cursor was unreadable during reconciliation; retry from byte zero even if the file is unchanged. */
 	replayPending?: true;
 	/** Absent in cursors persisted before the Spotlight tables; such a tail parse starts from an empty state. */
@@ -843,7 +872,9 @@ export async function parseSessionFile(
 	let info: nodeFs.Stats;
 	let checkpoint: string;
 	let read: number;
-	const folder = extractFolderFromPath(sessionPath);
+	// Spotlight rows keep the transcript directory's folder; session metadata may move `folder` to the cwd.
+	const sessionFolder = extractFolderFromPath(sessionPath);
+	let folder = sessionFolder;
 	const agentType = classifyAgentType(sessionPath);
 	const stats: MessageStatsInput[] = [];
 	const userStats: UserMessageStats[] = [];
@@ -852,9 +883,59 @@ export async function parseSessionFile(
 	const toolResults: ToolResultLink[] = [];
 	const approvalsById = new Map<string, ToolApprovalStats>();
 	const snapcompactCompactions: SnapcompactCompactionStats[] = [];
+	let modelSelector: string | undefined;
+	let initialModelSelector: string | undefined;
+	let agentName: string | undefined;
+	let modelSelectors = new Set<string>();
+	let roleModelSelectors: Record<string, string> = Object.create(null);
+	let localMetadata: LocalSessionMetadata = { header: {}, title: null };
+	const captureMetadata = (entry: SessionEntry): boolean => {
+		const row = entry as unknown as SourceRecord;
+		if (entry.type === "title" || entry.type === "title_change") {
+			localMetadata.title = text(row.title)?.slice(0, 200) ?? null;
+			return true;
+		}
+		if (entry.type !== "session") return false;
+		const header: SourceRecord = {};
+		for (const key of [
+			"id",
+			"timestamp",
+			"cwd",
+			"title",
+			"agent",
+			"parentSession",
+			"inferenceParentId",
+			"gitRoot",
+			"gitRemote",
+			"project",
+			"endedAt",
+		] as const) {
+			if (typeof row[key] === "string" || typeof row[key] === "number") header[key] = row[key];
+		}
+		if (row.inferenceProject && typeof row.inferenceProject === "object") {
+			const project = row.inferenceProject as SourceRecord;
+			header.inferenceProject = { id: text(project.id), cwd: text(project.cwd) };
+		}
+		header.metadata = sessionMetadata(row.metadata);
+		localMetadata.header = header;
+		folder = text(header.cwd) ?? folder;
+		return true;
+	};
+	const selectModel = (entry: SessionEntry): void => {
+		const row = entry as unknown as Record<string, unknown>;
+		if (entry.type !== "session_init" && entry.type !== "model_change") return;
+		const selector = text(entry.type === "session_init" ? row.resolvedModel : row.model);
+		if (entry.type === "session_init") agentName = text(row.agent) ?? agentName;
+		if (!selector) return;
+		modelSelector = selector;
+		initialModelSelector ??= selector;
+		modelSelectors.add(selector);
+		const role = text(entry.type === "session_init" ? row.modelRole : row.role) ?? "default";
+		roleModelSelectors[role] = selector;
+	};
 	// First call per id: the row `INSERT OR IGNORE` keeps, so it can be written with its result.
 	const callsById = new Map<string, ToolCallStats>();
-	let spotlight = new SpotlightCollector(sessionPath, folder, emptySpotlightState());
+	let spotlight = new SpotlightCollector(sessionPath, sessionFolder, emptySpotlightState());
 	let replies = new ReplyTracker();
 	let inherited = new InheritedPrefix();
 
@@ -864,6 +945,11 @@ export async function parseSessionFile(
 		// The parent's copied calls bill to the parent, whichever transcript syncs first.
 		const inheritedCall = inherited.visit(entry);
 		spotlight.visit(entry, inheritedCall);
+		if (captureMetadata(entry)) return;
+		if (entry.type === "session_init" || entry.type === "model_change") {
+			selectModel(entry);
+			return;
+		}
 		if (isServiceTierChange(entry)) {
 			currentServiceTier = coerceServiceTierByFamily(entry.serviceTier);
 			return;
@@ -911,14 +997,22 @@ export async function parseSessionFile(
 		}
 		if (isModelUsage(entry)) {
 			const modelUsageStats = inheritedCall ? null : extractModelUsageStats(sessionPath, folder, entry, agentType);
-			if (modelUsageStats) stats.push(modelUsageStats);
+			if (modelUsageStats) {
+				modelUsageStats.modelSelector ??= entry.role
+					? (text(roleModelSelectors[entry.role]) ?? undefined)
+					: undefined;
+				stats.push(modelUsageStats);
+			}
 			return;
 		}
 		if (isAssistantMessage(entry)) {
 			const msgStats = inheritedCall
 				? null
 				: extractStats(sessionPath, folder, entry, currentServiceTier, agentType);
-			if (msgStats) stats.push(msgStats);
+			if (msgStats) {
+				msgStats.modelSelector ??= modelSelector;
+				stats.push(msgStats);
+			}
 			// The copied calls are the parent's too, joined to its request rows by entry id.
 			if (inheritedCall) return;
 			for (const call of extractToolCalls(sessionPath, folder, entry, agentType)) {
@@ -943,6 +1037,8 @@ export async function parseSessionFile(
 		try {
 			info = await handle.stat();
 			const file = Bun.file(handle.fd);
+			// The whole content, when the cursor check already read it from byte zero.
+			let content: Uint8Array | undefined;
 			let resume = state?.version === 1 && state.offset === fromOffset;
 			if (resume && state) {
 				reset =
@@ -952,24 +1048,65 @@ export async function parseSessionFile(
 				if (!reset) {
 					const previous = await readCheckpoint(handle, fromOffset);
 					reset = Bun.hash(previous).toString(16) !== state.checkpoint;
+					if (reset) {
+						// A reset reads from byte zero anyway. A gzip-content file's cursor and checkpoint
+						// are content offsets, so it is checked again against the inflated content.
+						content = await file.slice(0, info.size).bytes();
+						if (isGzipContent(content)) {
+							content = await inflateGzipContent(content);
+							const checkpointStart = Math.max(0, fromOffset - CHECKPOINT_BYTES);
+							reset =
+								fromOffset > content.byteLength ||
+								Bun.hash(content.subarray(checkpointStart, fromOffset)).toString(16) !== state.checkpoint;
+						}
+					}
 				}
 				// A cursor written before replies were tracked rebuilds its state from the prefix instead.
 				resume = !reset && state.pendingReplies !== undefined;
 			}
-			if (fromOffset > info.size) reset = true;
 			if (replay) resume = false;
+			const readStart = resume && !content ? Math.max(0, fromOffset) : 0;
+			let contentBytes = info.size;
+			if (content) {
+				bytes = content;
+				contentBytes = content.byteLength;
+			} else {
+				bytes = await file.slice(readStart, info.size).bytes();
+				// Offsets into a gzip-content file are offsets into its inflated content.
+				if (readStart === 0 && isGzipContent(bytes)) {
+					bytes = await inflateGzipContent(bytes);
+					contentBytes = bytes.byteLength;
+				}
+			}
+			if (fromOffset > contentBytes) reset = true;
 			start = reset || replay ? 0 : Math.max(0, fromOffset);
-			const readStart = resume ? start : 0;
-			bytes = await file.slice(readStart, info.size).bytes();
 			if (resume) {
 				currentServiceTier = state?.serviceTier ?? undefined;
-				spotlight = new SpotlightCollector(sessionPath, folder, state?.spotlight ?? emptySpotlightState());
+				modelSelector = state?.modelSelector ?? undefined;
+				initialModelSelector = state?.initialModelSelector ?? undefined;
+				modelSelectors = new Set(state?.modelSelectors);
+				roleModelSelectors = Object.assign(Object.create(null), state?.roleModelSelectors);
+				agentName = state?.agentName ?? undefined;
+				if (state?.localMetadata) {
+					localMetadata = { header: state.localMetadata.header, title: state.localMetadata.title };
+					folder = text(localMetadata.header.cwd) ?? folder;
+				}
+				spotlight = new SpotlightCollector(sessionPath, sessionFolder, state?.spotlight ?? emptySpotlightState());
 				replies = new ReplyTracker(state?.pendingReplies);
 			} else {
-				const prefix = new SpotlightCollector(sessionPath, folder, emptySpotlightState(), false);
+				// Rebuild the cursor state of the prefix: service tier, model selection,
+				// session metadata, awaited replies, the inherited prefix and the Spotlight state.
+				const prefix = new SpotlightCollector(sessionPath, sessionFolder, emptySpotlightState(), false);
 				inherited = new InheritedPrefix(inheritedPrefixEnd(bytes));
-				currentServiceTier = scanPrefixState(bytes.subarray(0, start), prefix, replies, inherited);
-				spotlight = new SpotlightCollector(sessionPath, folder, prefix.state);
+				visitSessionEntriesLenient(bytes.subarray(0, start), entry => {
+					replies.visit(entry);
+					const inheritedEntry = inherited.visit(entry);
+					if (isServiceTierChange(entry)) currentServiceTier = coerceServiceTierByFamily(entry.serviceTier);
+					else prefix.visit(entry, inheritedEntry);
+					selectModel(entry);
+					captureMetadata(entry);
+				});
+				spotlight = new SpotlightCollector(sessionPath, sessionFolder, prefix.state);
 			}
 			read = visitSessionEntriesLenient(bytes.subarray(start - readStart), visit);
 			const newOffset = start + read;
@@ -1020,6 +1157,12 @@ export async function parseSessionFile(
 			mtimeMs: info.mtimeMs,
 			checkpoint,
 			serviceTier: currentServiceTier ?? null,
+			modelSelector: modelSelector ?? null,
+			initialModelSelector: initialModelSelector ?? null,
+			modelSelectors: [...modelSelectors],
+			roleModelSelectors,
+			agentName: agentName ?? null,
+			localMetadata,
 			spotlight: spotlight.state,
 			pendingReplies: replies.state,
 		},
@@ -1126,7 +1269,7 @@ export async function listAllSessionFiles(): Promise<string[]> {
  */
 export async function getSessionEntry(sessionPath: string, entryId: string): Promise<SessionEntry | null> {
 	try {
-		for await (const line of readLines(Bun.file(sessionPath).stream())) {
+		for await (const line of readLines(inflateStreamIfGzip(Bun.file(sessionPath).stream()))) {
 			const entry = parseJsonLine(line, 0, line.length);
 			if (entry && "id" in entry && entry.id === entryId) {
 				return entry;

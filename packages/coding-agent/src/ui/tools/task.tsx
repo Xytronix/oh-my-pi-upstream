@@ -197,7 +197,8 @@ function progressAgent(progress: AgentProgress, state: DescribeState, depth: num
 			badges={state.background && !state.frozen ? [{ text: "background" }] : undefined}
 			depth={depth > 0 ? depth : undefined}
 			collapsible
-			collapsed={!state.expanded && !thread}
+			// An agent whose auto-retry gave up stays open so its error shows without unfolding it.
+			collapsed={!state.expanded && !thread && (running || !failure)}
 			open={thread ? true : undefined}
 			propReveal={thread && thread.reveal > 0 ? thread.reveal : undefined}
 			hovercard={assignment}
@@ -256,7 +257,8 @@ function resultAgent(result: SingleResult, state: DescribeState, depth: number):
 			badges={badges.length > 0 ? badges : undefined}
 			depth={depth > 0 ? depth : undefined}
 			collapsible
-			collapsed={!state.expanded && !thread}
+			// Only a clean result folds to its head: an error, abort or missing yield stays in view.
+			collapsed={!state.expanded && !thread && success && !outcome.missingYield}
 			open={thread ? true : undefined}
 			propReveal={thread && thread.reveal > 0 ? thread.reveal : undefined}
 			hovercard={assignment}
@@ -400,7 +402,7 @@ function resultView(
 			meta: summary.length > 0 ? [summary.join(" · ")] : undefined,
 			badges: !describe.frozen && describe.background ? [{ text: "background" }] : undefined,
 		},
-		tone: tally.aborted + tally.failed > 0 ? "error" : undefined,
+		tone: result.isError === true || tally.aborted + tally.failed > 0 ? "error" : undefined,
 		preview: "none",
 		body: [
 			<ContextLine args={args} />,
@@ -412,6 +414,19 @@ function resultView(
 		],
 		term,
 	};
+}
+
+/**
+ * Whether a task result holds an outcome a transcript fold must leave in view: an agent that
+ * failed, aborted, failed to merge or ended without yielding, or a background run that failed.
+ */
+export function taskResultNeedsAttention(details: unknown): boolean {
+	if (!isTaskToolDetails(details)) return false;
+	if (details.async?.state === "failed") return true;
+	return details.results.some(result => {
+		const outcome = resultOutcome(result);
+		return !outcome.success || outcome.missingYield !== undefined;
+	});
 }
 
 export const taskPresenter: ToolPresenter<Partial<TaskParams>, TaskToolDetails> = {

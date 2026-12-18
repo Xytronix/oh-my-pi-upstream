@@ -1,4 +1,4 @@
-import type { ApiKeyResolver } from "@oh-my-pi/pi-ai";
+import type { ApiKeyResolver, InferenceSessionContext } from "@oh-my-pi/pi-ai";
 import { isTranscriptionApi, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { openMicrophone } from "../utils/microphone";
@@ -67,6 +67,7 @@ export interface STTControllerDependencies {
 	settings: Settings;
 	registry: SttRegistry;
 	getSessionId?: () => string;
+	getInferenceSessionContext?: () => InferenceSessionContext | Promise<InferenceSessionContext>;
 	getSessionProvider?: () => string | undefined;
 }
 
@@ -85,6 +86,7 @@ export class STTController {
 	readonly #settings: Settings;
 	readonly #registry: SttRegistry | undefined;
 	readonly #getSessionId: (() => string) | undefined;
+	readonly #getInferenceSessionContext: STTControllerDependencies["getInferenceSessionContext"];
 	readonly #getSessionProvider: (() => string | undefined) | undefined;
 
 	// Live streaming capture.
@@ -116,12 +118,14 @@ export class STTController {
 			this.#settings = dependencies?.settings ?? settings;
 			this.#registry = dependencies?.registry;
 			this.#getSessionId = dependencies?.getSessionId;
+			this.#getInferenceSessionContext = dependencies?.getInferenceSessionContext;
 			this.#getSessionProvider = dependencies?.getSessionProvider;
 		} else {
 			this.#createCapture = openMicrophone;
 			this.#settings = createCaptureOrDependencies?.settings ?? settings;
 			this.#registry = createCaptureOrDependencies?.registry;
 			this.#getSessionId = createCaptureOrDependencies?.getSessionId;
+			this.#getInferenceSessionContext = createCaptureOrDependencies?.getInferenceSessionContext;
 			this.#getSessionProvider = createCaptureOrDependencies?.getSessionProvider;
 		}
 	}
@@ -390,12 +394,15 @@ export class STTController {
 		await this.#settleTranscript(
 			options,
 			"cloud",
-			() => {
+			async () => {
 				if (cfgOffline.get(this.#settings) && model.provider !== this.#getSessionProvider?.()) {
 					throw new Error("Dictation is unavailable: the active session provider changed in offline mode.");
 				}
 				const language = cfgSttLanguage.get(this.#settings);
-				return transcribeAudio(
+				const sessionId = this.#getSessionId?.();
+				const inferenceSession = await this.#getInferenceSessionContext?.();
+				abort.signal.throwIfAborted();
+				const result = await transcribeAudio(
 					model,
 					{
 						audio: encodePcm16Wav(this.#cloudAudio),
@@ -405,10 +412,14 @@ export class STTController {
 						...(language && { language }),
 					},
 					{
-						apiKey: registry.resolver(model, this.#getSessionId?.()),
+						apiKey: registry.resolver(model, sessionId),
 						signal: abort.signal,
+						sessionId,
+						inferenceSession,
+						requestPurpose: inferenceSession?.purpose ?? "main",
 					},
-				).then(result => result.text);
+				);
+				return result.text;
 			},
 			() => this.#cleanupCloud(),
 		);

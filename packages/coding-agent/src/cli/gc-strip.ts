@@ -24,7 +24,9 @@
  *   compaction's stored summary is a placeholder for its encrypted history).
  *
  * A rewrite keeps every line without replay data byte for byte (the title slot
- * included) and the transcript's timestamps.
+ * included) and the transcript's timestamps. A transcript stored gzip-content
+ * (`omp gc --compress` on Linux) is read through its content and stored
+ * gzip-content again, so stripping never undoes its compression.
  */
 import type { BigIntStats } from "node:fs";
 import * as fsSync from "node:fs";
@@ -35,12 +37,21 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ProviderPayload } from "@oh-my-pi/pi-ai";
 import { isReplayTurnBoundary, isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { isReasoningSourceSignature, parseReasoningDetailsSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
-import { isRecord, readLines, tryParseJson } from "@oh-my-pi/pi-utils";
+import {
+	encodeGzipContent,
+	inflateStreamIfGzip,
+	isGzipContent,
+	isRecord,
+	peekFile,
+	readLines,
+	tryParseJson,
+} from "@oh-my-pi/pi-utils";
 import { convertMessagesForContextView } from "../session/messages";
 import { buildSessionContext } from "../session/session-context";
 import type { FileEntry, RawFileEntry, SessionEntry } from "../session/session-entries";
 import { migrateToCurrentVersion } from "../session/session-migrations";
 import { type FileSessionStorage, sessionStagingPath } from "../session/session-storage";
+import { utimeSeconds } from "./gc-compress";
 
 const GZIP_SUFFIX = ".gz";
 /** Keys only replay data uses: a line without one has nothing to strip. */
@@ -62,8 +73,10 @@ export interface StripPlan {
 	strip: ReadonlySet<number>;
 	/** Records that lose replay data. */
 	records: number;
-	/** JSONL bytes removed; uncompressed for an archived `.jsonl.gz`. */
+	/** JSONL bytes removed; uncompressed for an archived `.jsonl.gz` or a gzip-content transcript. */
 	bytes: number;
+	/** The transcript is stored gzip-content, so its rewrite is stored that way too. */
+	gzipContent: boolean;
 }
 
 /**
@@ -219,11 +232,16 @@ function protectedTurnLines(entries: SessionEntry[]): Set<number> | undefined {
 	return keep;
 }
 
-/** Decoded lines of a transcript, gunzipped for an archived `.jsonl.gz`. */
+/**
+ * Decoded lines of a transcript, gunzipped for an archived `.jsonl.gz` and
+ * inflated for a gzip-content transcript.
+ */
 async function* transcriptLines(file: string): AsyncGenerator<{ bytes: Uint8Array; text: string }> {
 	const decoder = new TextDecoder();
 	const source = Bun.file(file).stream();
-	const stream = file.endsWith(GZIP_SUFFIX) ? source.pipeThrough(new DecompressionStream("gzip")) : source;
+	const stream = file.endsWith(GZIP_SUFFIX)
+		? source.pipeThrough(new DecompressionStream("gzip"))
+		: inflateStreamIfGzip(source);
 	for await (const bytes of readLines(stream)) yield { bytes, text: decoder.decode(bytes) };
 }
 
@@ -256,7 +274,8 @@ export async function planStrip(file: string, idleBeforeMs: number): Promise<Str
 	if (!keep) return undefined;
 
 	const strip = new Set<number>();
-	const plan: StripPlan = { file, stat, strip, records: 0, bytes: 0 };
+	const gzipContent = !file.endsWith(GZIP_SUFFIX) && (await peekFile(file, 2, isGzipContent));
+	const plan: StripPlan = { file, stat, strip, records: 0, bytes: 0, gzipContent };
 	for (const { index: lineIndex, byteLength, record } of candidates) {
 		if (keep.has(lineIndex) || !stripRecord(record)) continue;
 		strip.add(lineIndex);
@@ -285,6 +304,16 @@ async function* strippedChunks(plan: StripPlan): AsyncGenerator<Buffer> {
 	if (size > 0) yield Buffer.concat(parts, size);
 }
 
+/**
+ * The planned gzip-content transcript, stripped and encoded as gzip content.
+ * The encoding indexes the content's length and tail, so it is built whole.
+ */
+async function* gzipContentChunks(plan: StripPlan): AsyncGenerator<Buffer> {
+	const chunks: Buffer[] = [];
+	for await (const chunk of strippedChunks(plan)) chunks.push(chunk);
+	yield encodeGzipContent(Buffer.concat(chunks));
+}
+
 /** The planned file is still the one scanned: same inode, size, and mtime, and still its only link. */
 function unchangedSincePlan(plan: StripPlan): boolean {
 	const current = fsSync.lstatSync(plan.file, { bigint: true });
@@ -295,11 +324,6 @@ function unchangedSincePlan(plan: StripPlan): boolean {
 		current.mtimeNs === plan.stat.mtimeNs &&
 		current.mode === plan.stat.mode
 	);
-}
-
-/** `fs.utimes` seconds for a nanosecond timestamp, to the microsecond. */
-function utimeSeconds(ns: bigint): number {
-	return Number(ns / 1000n) / 1e6;
 }
 
 /**
@@ -323,6 +347,7 @@ export async function applyStrip(plan: StripPlan, storage: FileSessionStorage): 
 		}
 		const sink = handle.createWriteStream();
 		if (plan.file.endsWith(GZIP_SUFFIX)) await pipeline(strippedChunks(plan), createGzip({ level: 9 }), sink);
+		else if (plan.gzipContent) await pipeline(gzipContentChunks(plan), sink);
 		else await pipeline(strippedChunks(plan), sink);
 		await fs.utimes(staged, utimeSeconds(plan.stat.atimeNs), utimeSeconds(plan.stat.mtimeNs));
 		if (!plan.file.endsWith(GZIP_SUFFIX)) {

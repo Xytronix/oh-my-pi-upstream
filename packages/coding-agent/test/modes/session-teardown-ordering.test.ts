@@ -6,6 +6,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { Extension, ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -215,14 +216,23 @@ describe("session teardown ordering", () => {
 			}
 			expect(await Bun.file(targetPath).exists()).toBe(true);
 
-			const { promise: revivePromise, resolve: resolveRevive } = Promise.withResolvers<typeof h.session>();
-			spyOn(AgentLifecycleManager.global(), "ensureLive").mockImplementation(() => revivePromise);
+			// Focus inspects a parked worker through its transcript instead of reviving it; /resume lands mid-read.
+			AgentRegistry.global().register({
+				id: "subagent-1",
+				displayName: "subagent-1",
+				kind: "sub",
+				parentId: MAIN_AGENT_ID,
+				session: null,
+				sessionFile: targetPath,
+				status: "parked",
+			});
+			const ensureLive = spyOn(AgentLifecycleManager.global(), "ensureLive");
 			const pendingFocus = h.mode.focusAgentSession("subagent-1");
 			expect(h.mode.focusedAgentId).toBeUndefined();
 
 			await h.mode.handleResumeSession(targetPath);
-			resolveRevive(h.session);
 			await pendingFocus;
+			expect(ensureLive).not.toHaveBeenCalled();
 
 			expect(h.mode.focusedAgentId).toBeUndefined();
 			expect(h.session.messages.map(m => m.role)).toEqual(["user", "assistant"]);
@@ -230,6 +240,7 @@ describe("session teardown ordering", () => {
 			h.term.type("x");
 			expect(oldSeen).toEqual([]);
 		} finally {
+			AgentRegistry.global().unregister("subagent-1");
 			await h.dispose();
 		}
 	});

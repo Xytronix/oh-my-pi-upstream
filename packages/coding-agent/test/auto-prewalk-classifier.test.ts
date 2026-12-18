@@ -110,7 +110,9 @@ describe("classifyAutoPrewalk decision", () => {
 		expect(requests).toHaveLength(1);
 		expect(Object.keys(requests[0]!.questions)).toEqual(["route"]);
 		expect(Object.keys(requests[0]!.questions.route!.criteria).sort()).toEqual(["direct", "prewalk", "primary"]);
-		expect(onUsage).toHaveBeenCalledWith(expect.objectContaining({ purpose: "auto-prewalk", role: "typesafe" }));
+		expect(onUsage).toHaveBeenCalledWith(
+			expect.objectContaining({ purpose: "auto-prewalk", role: "judge", provider: "typesafe" }),
+		);
 	});
 
 	it.each([
@@ -137,7 +139,7 @@ describe("classifyAutoPrewalk decision", () => {
 		};
 	}
 
-	it("never executes a prompted model when the cached chain predates a native login", async () => {
+	it("dispatches a newly available native judge instead of the cached non-native chain", async () => {
 		vi.spyOn(Date, "now").mockReturnValue(Date.now());
 		const { registry } = nativeJudgeDeps();
 		const stale = Settings.isolated({
@@ -147,12 +149,15 @@ describe("classifyAutoPrewalk decision", () => {
 		const available = vi.spyOn(registry, "getAvailable").mockReturnValue([LOCAL]);
 		resolveJudge({ settings: stale, registry, purpose: "seed" }).primaryModel();
 		available.mockReturnValue([JEV_PREVIEW, LOCAL]);
-		const noJudgeCall = assertNoJudgeCall();
+		const complete = vi.spyOn(tinyModelClient, "complete").mockResolvedValue("prewalk");
+		const requests = serveJudge(answer(0.8, 0.1, 0.1));
 
 		expect(hasNativeJudge(stale, registry)).toBe(true);
-		await expect(classify({}, { settings: stale, registry })).rejects.toThrow("native");
-
-		noJudgeCall();
+		const result = await classifyAutoPrewalk({ request: REQUEST, history: [] }, { settings: stale, registry });
+		expect(result).toMatchObject({ route: "prewalk", arm: true });
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.state.request).toBe(REQUEST);
+		expect(complete).not.toHaveBeenCalled();
 	});
 
 	it("never falls back to a prompted model when the judge role has no native backend", async () => {

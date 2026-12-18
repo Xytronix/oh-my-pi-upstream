@@ -18,9 +18,18 @@ import {
 import {
 	CompactionCancelledError,
 	generateHandoffFromContext,
+	type NumberCheckReport,
 	renderHandoffPrompt,
+	SummaryNumberCheck,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	Context,
+	InferenceSessionContext,
+	Message,
+	Model,
+	SimpleStreamOptions,
+} from "@oh-my-pi/pi-ai";
 import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
@@ -28,8 +37,12 @@ import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
 import { obfuscateProviderContext } from "../../secrets/message-transform";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
-import { cfgCompactionHandoffSaveToDisk, cfgCompactionHandoffTimeoutSeconds } from "../context-settings";
-import { journalCompletion } from "../model-usage-journal";
+import { appendCoverageNote } from "../compaction-coverage";
+import {
+	cfgCompactionHandoffSaveToDisk,
+	cfgCompactionHandoffTimeoutSeconds,
+	cfgCompactionNumberCheck,
+} from "../context-settings";
 import type { SessionManager } from "../session-manager";
 
 function createHandoffFileName(date = new Date()): string {
@@ -58,6 +71,13 @@ export interface HandoffGenerationOptions {
 	onAttempt?: (message: AssistantMessage) => void;
 }
 
+/** A generated handoff document, with the number check's findings when it ran and found any. */
+export interface HandoffDocument {
+	text: string;
+	/** Numbers the document gave that its input never showed, when `compaction.numberCheck` found any. */
+	numberCheck?: NumberCheckReport;
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionHandoffHost {
 	agent: Agent;
@@ -65,6 +85,7 @@ export interface SessionHandoffHost {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	sideStreamFn: StreamFn;
+	getInferenceSessionContext(): Promise<InferenceSessionContext>;
 	obfuscator(): SecretObfuscator | undefined;
 	thinkingLevel(): ThinkingLevel | undefined;
 	sessionId(): string;
@@ -103,13 +124,17 @@ export class SessionHandoff {
 	async generateDocument(
 		customInstructions: string | undefined,
 		{ model, signal: cancelSignal, messages, autoTriggered, onAttempt }: HandoffGenerationOptions,
-	): Promise<string | undefined> {
+	): Promise<HandoffDocument | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
 		const signal = ptree.combineSignals(cancelSignal, deadline) ?? cancelSignal;
 		try {
 			throwIfHandoffAborted(cancelSignal);
-
+			const usageOwner = {
+				sessionId: this.#host.sessionManager.getSessionId(),
+				parentId: this.#host.sessionManager.getLeafId(),
+				preserveActiveLeaf: true,
+			};
 			const cacheSessionId = this.#host.sessionId();
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
 			const handoffPrompt: AgentMessage = {
@@ -120,10 +145,6 @@ export class SessionHandoff {
 			};
 			markSideRequestStart(handoffPrompt);
 			const handoffSnapshot: AgentMessage[] = [...(messages ?? this.#host.agent.state.messages), handoffPrompt];
-			const journal = journalCompletion(this.#host.sessionManager, {
-				purpose: "compaction:handoff",
-				usageOnly: true,
-			});
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, cacheSessionId);
 			if (!apiKey) throw new Error(`No API key for ${model.provider}`);
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
@@ -134,12 +155,17 @@ export class SessionHandoff {
 				model,
 				await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal),
 				this.#host.sideRequestOptions(model, sideSessionId, {
+					inferenceSession: await this.#host.getInferenceSessionContext(),
+					requestPurpose: "handoff",
 					preferWebsockets: false,
 					initiatorOverride: "agent",
 					signal,
 				}),
 			);
 			throwIfHandoffAborted(cancelSignal);
+			// Checked in the provider's (obfuscated) text space: the document and its
+			// input are compared before deobfuscation.
+			const numberCheck = cfgCompactionNumberCheck.get(this.#host.settings) ? new SummaryNumberCheck() : undefined;
 			let handoffText: string;
 			try {
 				handoffText = await generateHandoffFromContext(
@@ -150,7 +176,7 @@ export class SessionHandoff {
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
 							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
 							const message = await stream.result();
-							journal?.(message);
+							// One call per provider attempt, billed or failed; `onUsage` below journals the spend.
 							onAttempt?.(message);
 							return message;
 						},
@@ -158,6 +184,14 @@ export class SessionHandoff {
 						thinkingLevel: this.#host.thinkingLevel(),
 						// One more turn over the live conversation: keep its reasoning.
 						conversationShaped: modelsAreEqual(model, this.#host.agent.state.model),
+						onUsage: usage => {
+							const entryId = this.#host.sessionManager.appendModelUsage(
+								{ purpose: "compaction:handoff", ...usage },
+								usageOwner,
+							);
+							if (entryId) usageOwner.parentId = entryId;
+						},
+						numberCheck,
 					},
 				);
 			} finally {
@@ -182,12 +216,30 @@ export class SessionHandoff {
 				throw new Error(`Handoff generation produced ${failure}`);
 			}
 
+			// Opt-in `compaction.coverageCheck`: list the user requests the document
+			// fails to preserve. Fail-open, so the handoff never fails on the judge.
+			const document = await appendCoverageNote(handoffText, {
+				settings: this.#host.settings,
+				registry: this.#host.modelRegistry,
+				messages: messages ?? this.#host.agent.state.messages,
+				currentMessages: this.#host.agent.state.messages,
+				getCurrentMessages: () => this.#host.agent.state.messages,
+				sessionId: this.#host.sessionId(),
+				inferenceSession: this.#host.getInferenceSessionContext(),
+				signal,
+				onUsage: usage => {
+					const entryId = this.#host.sessionManager.appendModelUsage({ ...usage }, usageOwner);
+					if (entryId) usageOwner.parentId = entryId;
+				},
+			});
+			throwIfHandoffAborted(cancelSignal);
+
 			if (autoTriggered && cfgCompactionHandoffSaveToDisk.get(this.#host.settings)) {
 				const artifactsDir = this.#host.sessionManager.getArtifactsDir();
 				if (artifactsDir) {
 					const handoffFilePath = path.join(artifactsDir, createHandoffFileName());
 					try {
-						await Bun.write(handoffFilePath, `${handoffText}\n`);
+						await Bun.write(handoffFilePath, `${document}\n`);
 					} catch (error) {
 						logger.warn("Failed to save handoff document to disk", {
 							path: handoffFilePath,
@@ -200,7 +252,7 @@ export class SessionHandoff {
 			}
 
 			throwIfHandoffAborted(cancelSignal);
-			return handoffText;
+			return { text: document, ...(numberCheck?.report ? { numberCheck: numberCheck.report } : {}) };
 		} catch (error) {
 			throwIfHandoffAborted(cancelSignal);
 			throwIfHandoffTimedOut(deadline, timeoutSeconds);

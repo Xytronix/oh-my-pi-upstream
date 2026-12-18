@@ -13,6 +13,8 @@ import {
 	formatRelativeTime,
 } from "../data/formatters";
 import { useQuery } from "../data/query";
+import type { RouteSelection } from "../data/routes";
+import { includesSource, type SourceSelection } from "../data/sources";
 import { TraceView } from "../traces/TraceView";
 import type { SessionSummary } from "../types";
 import {
@@ -21,6 +23,7 @@ import {
 	EmptyState,
 	LabelCell,
 	MeterCell,
+	OmpOnlyState,
 	PageHeader,
 	QueryView,
 	SearchInput,
@@ -31,6 +34,9 @@ import "../traces/traces.css";
 
 export interface TracesRouteProps {
 	active: boolean;
+	sources: SourceSelection;
+	/** Gateway route filter; the session list keeps trees that journaled a matching request. */
+	route: RouteSelection;
 	session: string | null;
 	onOpenSession: (file: string | null) => void;
 }
@@ -47,12 +53,13 @@ function ModelList({ models }: { models: string[] }) {
 	);
 }
 
-export function TracesRoute({ active, session, onOpenSession }: TracesRouteProps) {
+export function TracesRoute({ active, sources, route, session, onOpenSession }: TracesRouteProps) {
 	const [filter, setFilter] = useState("");
+	const ompIncluded = includesSource(sources, "omp");
 	const sessions = useQuery(
-		["sessions", SESSION_LIMIT],
-		({ signal }) => getSessions(SESSION_LIMIT, undefined, signal),
-		{ pollMs: 30000, enabled: active && session === null },
+		["sessions", SESSION_LIMIT, sources, route],
+		({ signal }) => getSessions(SESSION_LIMIT, sources, route, undefined, signal),
+		{ pollMs: 30000, enabled: active && ompIncluded && session === null },
 	);
 
 	const filtered = useMemo(() => {
@@ -153,6 +160,16 @@ export function TracesRoute({ active, session, onOpenSession }: TracesRouteProps
 		[maxCost],
 	);
 
+	const description = "Recent sessions with subagent activity folded in. Open one to inspect its timeline.";
+	if (!ompIncluded) {
+		return (
+			<div className="page">
+				<PageHeader title="Traces" description={description} />
+				<OmpOnlyState subject="Traces" />
+			</div>
+		);
+	}
+
 	if (session !== null) {
 		return <TraceView file={session} active={active} onBack={() => onOpenSession(null)} />;
 	}
@@ -160,10 +177,7 @@ export function TracesRoute({ active, session, onOpenSession }: TracesRouteProps
 	const total = sessions.data?.length ?? 0;
 	return (
 		<div className="stack traces-page">
-			<PageHeader
-				title="Traces"
-				description="Recent sessions with subagent activity folded in. Open one to inspect its timeline."
-			/>
+			<PageHeader title="Traces" description={description} />
 			<Card
 				title="Sessions"
 				description={

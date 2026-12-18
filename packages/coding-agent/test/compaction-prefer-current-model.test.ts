@@ -78,23 +78,38 @@ const unexpected = (model: Model) => new Error(`Unexpected compaction model ${ke
 const nativeError = (message: string, status?: number) =>
 	new compactionModule.NativeCompactionError(Object.assign(new Error(message), status ? { status } : {}));
 
-/** Stubs the summarizer: `outcome` returns the summary or the error to throw; records attempted models. */
+/**
+ * Stubs the summarizer: `outcome` returns the summary or the error to throw; records attempted models.
+ * `gateway` makes each successful summary report usage carrying those Bifrost gateway request ids.
+ */
 function stubCompact(
 	outcome: (model: Model, preparation: compactionModule.CompactionPreparation, attempt: number) => string | Error,
+	gateway?: { gatewayRequestId: string; gatewayRequestIds: string[] },
 ) {
 	const attempts: string[] = [];
-	const spy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => {
-		attempts.push(key(model));
-		const result = outcome(model, preparation, attempts.length);
-		if (result instanceof Error) throw result;
-		return {
-			summary: result,
-			shortSummary: result,
-			firstKeptEntryId: preparation.firstKeptEntryId,
-			tokensBefore: 42,
-			details: { provider: model.provider },
-		};
-	});
+	const spy = vi
+		.spyOn(compactionModule, "compact")
+		.mockImplementation(async (preparation, model, _apiKey, _instructions, _signal, options) => {
+			attempts.push(key(model));
+			const result = outcome(model, preparation, attempts.length);
+			if (result instanceof Error) throw result;
+			if (gateway) {
+				options?.onUsage?.({
+					...assistantMsg("summary"),
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					...gateway,
+				});
+			}
+			return {
+				summary: result,
+				shortSummary: result,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: 42,
+				details: { provider: model.provider },
+			};
+		});
 	return { attempts, spy };
 }
 
@@ -126,12 +141,24 @@ describe("compaction prefers the current session model over modelRoles.default",
 			{ anthropic: "anthropic-token", openai: "openai-token" },
 			"inherited-parent-cache",
 		);
-		const { attempts, spy } = stubCompact(() => "ok");
+		const { attempts, spy } = stubCompact(() => "ok", {
+			gatewayRequestId: "compaction-final",
+			gatewayRequestIds: ["compaction-first", "compaction-final"],
+		});
 
 		await session!.compact();
 
 		expect(attempts[0]).toBe(key(current));
 		expect(spy.mock.calls[0]?.[5]?.promptCacheKey).toBe("inherited-parent-cache");
+		expect(spy.mock.calls[0]?.[5]).toMatchObject({
+			inferenceSession: { id: session!.sessionManager.getSessionId() },
+			requestPurpose: "compaction",
+		});
+		expect(session!.sessionManager.getEntries().find(entry => entry.type === "model_usage")).toMatchObject({
+			purpose: "compaction:soft",
+			gatewayRequestId: "compaction-final",
+			gatewayRequestIds: ["compaction-first", "compaction-final"],
+		});
 	});
 
 	it("falls back when the authenticated Bedrock candidate cannot resolve AWS credentials", async () => {

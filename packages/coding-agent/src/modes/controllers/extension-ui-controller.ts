@@ -1598,7 +1598,11 @@ export class ExtensionUiController {
 		dialogOptions?: InteractiveSelectorDialogOptions,
 		extra?: { kind?: DialogKind },
 	): Promise<boolean> {
-		const result = await this.showHookSelector(`${title}\n${message}`, ["Yes", "No"], dialogOptions, {
+		const options =
+			dialogOptions?.destructive && dialogOptions.initialIndex === undefined
+				? { ...dialogOptions, initialIndex: 1 }
+				: dialogOptions;
+		const result = await this.showHookSelector(`${title}\n${message}`, ["Yes", "No"], options, {
 			kind: extra?.kind ?? "permission",
 			confirm: true,
 		});

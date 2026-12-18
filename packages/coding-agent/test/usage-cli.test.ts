@@ -4,6 +4,7 @@ import { stripVTControlCharacters } from "node:util";
 import {
 	AuthStorage,
 	type DisabledCredentialSummary,
+	type ResetCreditTarget,
 	type UsageLimit,
 	type UsageReport,
 	type UsageResetCredit,
@@ -32,6 +33,10 @@ import {
 	collectUnreportedAccounts,
 	type UsageAccountIdentity,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/usage-accounts";
+import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
+import { formatUsageResetWindow } from "@oh-my-pi/pi-coding-agent/session/usage-display";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
+import type { TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { builtinThemes } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -45,6 +50,7 @@ import {
 	runUsageJson,
 	useUsageEnv,
 } from "./helpers/tcodingagen35-usage";
+import { attachTerminal, createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -225,8 +231,8 @@ describe("buildRedactionMap", () => {
 
 describe("computeProviderWindowStats", () => {
 	const sharedCopy = (counter: string, used: number) =>
-		makeLimit(`google:${counter}:default:5h`, used, {
-			provider: "google",
+		makeLimit(`google-antigravity:${counter}:default:5h`, used, {
+			provider: "google-antigravity",
 			window: "5h",
 			sharedGroup: "third-party:5h",
 		});
@@ -295,9 +301,14 @@ describe("computeProviderWindowStats", () => {
 			["7d → 0.51/1", "7d (Fable) → 1.00/1"],
 		],
 		[
-			// One third-party pool reported once per model family stays one pool with the worst fraction.
+			// Antigravity reports one third-party pool once per model family: one pool, the worst fraction binding.
 			"does not meter routing copies of one shared upstream pool",
-			[makeReport("google", "shared@example.test", [sharedCopy("anthropic", 0.4), sharedCopy("openai", 0.7)])],
+			[
+				makeReport("google-antigravity", "shared@example.test", [
+					sharedCopy("anthropic", 0.4),
+					sharedCopy("openai", 0.7),
+				]),
+			],
 			[["5h", undefined, 1, expect.closeTo(0.7), expect.closeTo(0.3)]],
 		],
 		[
@@ -399,6 +410,14 @@ describe("collectUnreportedAccounts", () => {
 		expect(collectUnreportedAccounts(reports, identities)).toEqual(expected);
 	});
 
+	it("does not let one Antigravity account's report cover a sibling on the same Google project", () => {
+		const project = "aicode-consumers";
+		const alice = account({ provider: "google-antigravity", email: "alice@example.test", projectId: project });
+		const bob: UsageAccountIdentity = { ...alice, email: "bob@example.test" };
+		const aliceReport = makeReport("google-antigravity", { email: alice.email, projectId: project });
+		expect(collectUnreportedAccounts([aliceReport], [alice, bob])).toEqual([bob]);
+	});
+
 	it("keeps a rejected API key visible beside a sibling's usage report", () => {
 		const key: UsageAccountIdentity = { provider: "opencode-go", type: "api_key" };
 		const rejected = { ...key, usageAuthRejected: 401 };
@@ -492,11 +511,11 @@ describe("usage policy diagnostics", () => {
 			"eligible · 2.0% left · Claude 7 Day (Fable) exhausted",
 		],
 		[
-			// A third-party subpool is marked `shared` with a `sharedGroup`; the Gemini counter stays unmarked.
+			// Antigravity marks its third-party subpool `shared` with a `sharedGroup`; its Gemini counter stays unmarked.
 			"keeps every row in the pool when only subpool rows are marked shared",
 			[
-				makeLimit("gemini", 0.95, { provider: "google" }),
-				makeLimit("3p", 0.2, { provider: "google", sharedGroup: "3p" }),
+				makeLimit("gemini", 0.95, { provider: "google-antigravity" }),
+				makeLimit("3p", 0.2, { provider: "google-antigravity", sharedGroup: "3p" }),
 			],
 			10,
 			{},
@@ -584,18 +603,18 @@ describe("formatUsageBreakdown", () => {
 		for (const text of [single, colliding]) expect(text).not.toContain(" · free");
 	});
 
-	it("renders marked shared quotas once per account", () => {
+	it("renders marked Antigravity shared quotas once per account", () => {
 		const windows = [["5h", FIVE_HOURS] as const, ["weekly", SEVEN_DAYS] as const];
 		const report = makeReport(
-			"google",
+			"google-antigravity",
 			"user@example.test",
 			windows.flatMap(([windowId, durationMs]) => {
-				const google = { provider: "google", durationMs, windowId };
+				const google = { provider: "google-antigravity", durationMs, windowId };
 				const shared = { ...google, label: "Claude & GPT (shared)", sharedGroup: `3p-${windowId}` };
 				return [
-					makeLimit(`google:google:default:gemini-${windowId}`, 0.25, { ...google, label: "Gemini" }),
+					makeLimit(`google-antigravity:google:default:gemini-${windowId}`, 0.25, { ...google, label: "Gemini" }),
 					...["anthropic", "openai"].map(counter =>
-						makeLimit(`google:${counter}:default:3p-${windowId}`, 0.25, shared),
+						makeLimit(`google-antigravity:${counter}:default:3p-${windowId}`, 0.25, shared),
 					),
 				];
 			}),
@@ -664,11 +683,11 @@ describe("formatUsageBreakdown", () => {
 	});
 
 	it("keeps one row per tier when a report repeats a meter per tier in the same window", () => {
-		const meter = { label: "Usage", provider: "google", window: "5h", windowLabel: "5 hours" } as const;
-		const usage = (tier: string, used: number) => makeLimit(`google:${tier}`, used, { ...meter, tier });
+		const meter = { label: "Usage", provider: "google-antigravity", window: "5h", windowLabel: "5 hours" } as const;
+		const usage = (tier: string, used: number) => makeLimit(`antigravity:${tier}`, used, { ...meter, tier });
 		const text = breakdown([
-			makeReport("google", "both@example.test", [usage("Pro", 0.1), usage("Longer Tier", 0.2)]),
-			makeReport("google", "one@example.test", [usage("Longer Tier", 0.3)]),
+			makeReport("google-antigravity", "both@example.test", [usage("Pro", 0.1), usage("Longer Tier", 0.2)]),
+			makeReport("google-antigravity", "one@example.test", [usage("Longer Tier", 0.3)]),
 		]);
 		expect(limitRows(text)).toEqual([
 			"● Usage (Pro) (5 hours) 10.0% used",
@@ -777,6 +796,38 @@ describe("formatUsageBreakdown", () => {
 		expect(text.split(providerNote)).toHaveLength(2);
 		expect(text.indexOf(providerNote)).toBeLessThan(text.indexOf("5 Hour"));
 		expect(text.split(limitNote)).toHaveLength(3);
+	});
+
+	it("renders Antigravity weekly windows in the usage breakdown", () => {
+		const now = Date.parse("2026-01-01T00:00:00.000Z");
+		const reports: UsageReport[] = [
+			{
+				provider: "google-antigravity",
+				fetchedAt: now,
+				metadata: { email: "ag@example.test", projectId: "proj-1" },
+				limits: [
+					{
+						id: "google-antigravity:google:default:weekly",
+						label: "Usage (Google)",
+						scope: { provider: "google-antigravity", projectId: "proj-1", windowId: "weekly" },
+						window: {
+							id: "weekly",
+							label: "Weekly",
+							durationMs: SEVEN_DAYS,
+							resetsAt: now + SEVEN_DAYS,
+						},
+						amount: { unit: "percent", usedFraction: 0.6, remainingFraction: 0.4 },
+						status: "ok",
+					},
+				],
+			},
+		];
+
+		const text = stripVTControlCharacters(formatUsageBreakdown(reports, [], now));
+		expect(text).toContain("Google Antigravity");
+		expect(text).toContain("Usage (Google) (Weekly)");
+		expect(text).toContain("60.0% used");
+		expect(text).toContain("0.40× quota left");
 	});
 
 	it("renders Cursor request quotas in the usage breakdown", () => {
@@ -1248,9 +1299,9 @@ describe("omp usage account policy", () => {
 		expect(stdout.match(/rejected by org policy/g)).toHaveLength(1);
 		expect(stdout.includes(email)).toBe(!redact);
 		expect(stdout.includes(orgName)).toBe(!redact);
-		expect(stdout).not.toContain("token-for-restricted-org");
+		expect(out.stdout).not.toContain("token-for-restricted-org");
 		if (json) {
-			const payload = JSON.parse(stdout);
+			const payload = JSON.parse(out.stdout);
 			expect(payload.reports).toEqual([]);
 			expect(payload.orgPolicyRejectedAccounts).toEqual([
 				{
@@ -1265,7 +1316,7 @@ describe("omp usage account policy", () => {
 				},
 			]);
 		} else {
-			const text = stripVTControlCharacters(stdout);
+			const text = stripVTControlCharacters(out.stdout);
 			expect(text).toContain("no usage data");
 			expect(text).toContain(`${redact ? "sh* · Re*" : `${email} · ${orgName}`} — rejected by org policy`);
 		}
@@ -1297,6 +1348,8 @@ describe("omp usage reset", () => {
 	let codexTeamCredits: number;
 	/** Title Anthropic gives the Claude grant. */
 	let claudeGrantLabel: string;
+	/** Replaces the default one-grant Claude Cedar status when set. */
+	let claudeCedar: Record<string, unknown> | undefined;
 	let authStorage: AuthStorage;
 	let out: CapturedOutput;
 	/** Settles once the command has listed the Codex accounts. */
@@ -1326,7 +1379,7 @@ describe("omp usage reset", () => {
 		return {
 			five_hour: { utilization: 100, resets_at: at(2 * HOUR) },
 			seven_day: { utilization: 40, resets_at: at(72 * HOUR) },
-			cedar_ember: {
+			cedar_ember: claudeCedar ?? {
 				eligible: true,
 				at_limit: true,
 				exhausted: ["five_hour"],
@@ -1395,6 +1448,7 @@ describe("omp usage reset", () => {
 		codexListFaults = {};
 		codexTeamCredits = 2;
 		claudeGrantLabel = "Reset for dev@example.test (Acme Corp)";
+		claudeCedar = undefined;
 		authStorage = memoryAuthStorage({ usageFetch });
 		await authStorage.credentials.set("openai-codex", [
 			oauth("codex-team", { email: "dev@example.test", accountId: "acct-team" }),
@@ -1436,6 +1490,25 @@ describe("omp usage reset", () => {
 		expect(text).toContain("omp usage reset <provider>/<credential id>");
 		expect(consumes()).toEqual([]);
 		expect(process.exitCode).toBe(0);
+	});
+
+	it("claims no coverage for Codex credits, whose listing does not report what they clear", async () => {
+		await runUsageCommand({ action: "reset", provider: "codex", noExtensions: true });
+		const creditLines = stripVTControlCharacters(out.stdout)
+			.split("\n")
+			.filter(line => /^\s+credit-(late|soon) /.test(line));
+		expect(creditLines).toHaveLength(2);
+		for (const line of creditLines) expect(line).not.toMatch(/clears/);
+		expect(consumes()).toEqual([]);
+	});
+
+	it("leaves Codex credits' coverage out of the JSON listing", async () => {
+		await runUsageCommand({ action: "reset", provider: "codex", json: true, noExtensions: true });
+		const listing: { accounts: Array<{ credits: Array<Record<string, unknown>> }> } = JSON.parse(out.stdout);
+		const credits = listing.accounts.flatMap(account => account.credits);
+		expect(credits.length).toBeGreaterThan(0);
+		for (const credit of credits) expect(credit.clears).toBeUndefined();
+		expect(consumes()).toEqual([]);
 	});
 
 	it("prints credential ids, credit ids and expiries as JSON", async () => {
@@ -1621,6 +1694,182 @@ describe("omp usage reset", () => {
 		const spent = consumes().map(({ path, bearer, body }) => [path, bearer, body?.credit_id ?? body?.grant_id]);
 		expect(spent).toEqual([request]);
 		expect(process.exitCode).toBe(0);
+	});
+
+	describe("with Claude grants that clear different limits", () => {
+		const grant = (id: string, label: string, clears: string[], usable: boolean) => ({
+			id,
+			label,
+			resets_total: 1,
+			resets_left: 1,
+			starts_at: new Date(Date.now() - HOUR).toISOString(),
+			ends_at: late,
+			clears,
+			paused: false,
+			usable_now: usable,
+			use_requires_limit: true,
+			percent_used: { five_hour: 100 },
+			blocking: [],
+		});
+		const full = grant(
+			"full-reset-2611",
+			"One full limit reset (November 2026)",
+			["five_hour", "seven_day", "seven_day_overage_included"],
+			true,
+		);
+		const fable = grant(
+			"launch-2610-fable",
+			"New model launch: one Fable reset",
+			["five_hour", "seven_day_overage_included"],
+			false,
+		);
+		beforeEach(() => {
+			claudeCedar = {
+				eligible: true,
+				at_limit: true,
+				exhausted: ["five_hour"],
+				next_grant_id: "full-reset-2611",
+				grants: [full, fable],
+			};
+		});
+
+		it("lists each grant's id, title and what it clears", async () => {
+			await runUsageCommand({ action: "reset", provider: "claude", noExtensions: true });
+
+			const text = stripVTControlCharacters(out.stdout);
+			expect(text).toContain(
+				`full-reset-2611 “One full limit reset (November 2026)” · clears Claude 5h + Claude weekly + Claude Fable weekly · usable now, offered next · expires ${late}`,
+			);
+			expect(text).toContain(
+				"launch-2610-fable “New model launch: one Fable reset” · clears Claude 5h + Claude Fable weekly · not usable now (unavailable, full-reset-2611 is offered first)",
+			);
+			// The full reset clears the shared weekly window; the Fable grant only the Fable cap.
+			const lines = text.split("\n");
+			const full = lines.find(line => line.trimStart().startsWith("full-reset-2611 "));
+			const fable = lines.find(line => line.trimStart().startsWith("launch-2610-fable "));
+			const weekly = formatUsageResetWindow("anthropic:7d");
+			const fableWeekly = formatUsageResetWindow("anthropic:7d:fable");
+			expect(full).toContain(weekly);
+			expect(fable).toContain(fableWeekly);
+			expect(fable).not.toContain(weekly);
+			expect(consumes()).toEqual([]);
+		});
+
+		it("tells shared-weekly coverage from Fable-only coverage in the JSON listing", async () => {
+			await runUsageCommand({ action: "reset", provider: "claude", json: true, noExtensions: true });
+			const listing: { accounts: Array<{ credits: Array<{ id: string; clears?: string[] }> }> } = JSON.parse(
+				out.stdout,
+			);
+			const clears = new Map(listing.accounts.flatMap(account => account.credits).map(c => [c.id, c.clears]));
+			expect(clears.get("full-reset-2611")).toContain("anthropic:7d");
+			expect(clears.get("launch-2610-fable")).toContain("anthropic:7d:fable");
+			expect(clears.get("launch-2610-fable")).not.toContain("anthropic:7d");
+			expect(consumes()).toEqual([]);
+		});
+
+		/** Opens the real `/usage reset` selector over the stubbed endpoints, recording every redeem it makes. */
+		async function openResetSelector(): Promise<{
+			selector: TestTerminal;
+			redeems: Promise<unknown>[];
+			targets: ResetCreditTarget[];
+		}> {
+			initTheme();
+			const redeems: Promise<unknown>[] = [];
+			const targets: ResetCreditTarget[] = [];
+			const ctx = createInteractiveModeContext({
+				session: {
+					listResetCredits: () => authStorage.resets.list({ provider: "anthropic" }),
+					redeemResetCredit: target => {
+						targets.push(target);
+						const redeem = authStorage.resets.redeem({ target });
+						redeems.push(redeem);
+						return redeem;
+					},
+				},
+			});
+			const selector = attachTerminal(ctx, { columns: 400, rows: 60 });
+			await new SelectorController(ctx).showResetUsageSelector();
+			if (!ctx.shell.overlays.open()) throw new Error("expected the reset selector");
+			return { selector, redeems, targets };
+		}
+
+		it("lists each grant in the /usage reset selector and spends nothing on one Claude does not offer next", async () => {
+			const { selector, redeems } = await openResetSelector();
+			// Move off the offered full reset to the Fable grant and try to confirm it.
+			selector.press("down");
+			selector.press("enter");
+			selector.press("enter");
+			await Promise.all(redeems);
+
+			expect(redeems).toHaveLength(0);
+			expect(consumes()).toEqual([]);
+			selector.render();
+			const shown = selector.screen().join("\n");
+			expect(shown).toContain("full-reset-2611");
+			expect(shown).toContain("launch-2610-fable");
+		});
+
+		it("spends exactly the offered grant chosen in the /usage reset selector", async () => {
+			const { selector, redeems, targets } = await openResetSelector();
+			selector.press("enter");
+			selector.press("enter");
+			await Promise.all(redeems);
+
+			expect(targets.map(target => target.creditId)).toEqual(["full-reset-2611"]);
+			expect(consumes().map(request => request.body?.grant_id)).toEqual(["full-reset-2611"]);
+		});
+
+		it("refuses to pick one when no credit id is given, listing the command for each", async () => {
+			const { claude } = credentialIds();
+			await runUsageCommand({ action: "reset", target: `claude/${claude}`, noExtensions: true });
+
+			const text = stripVTControlCharacters(out.stderr);
+			expect(text).toContain("holds saved resets that clear different limits, so name the one to spend");
+			expect(text).toContain(`omp usage reset anthropic/${claude}:full-reset-2611`);
+			expect(text).toContain(`omp usage reset anthropic/${claude}:launch-2610-fable`);
+			expect(consumes()).toEqual([]);
+			expect(process.exitCode).toBe(1);
+		});
+
+		it("spends exactly the named grant", async () => {
+			const { claude } = credentialIds();
+			await runUsageCommand({ action: "reset", target: `claude/${claude}:full-reset-2611`, noExtensions: true });
+
+			expect(stripVTControlCharacters(out.stdout)).toContain(
+				"Reset applied for dev@example.test · Acme Corp (Anthropic)",
+			);
+			expect(consumes().map(request => [request.path, request.body?.grant_id])).toEqual([
+				["/api/organizations/org-claude/reset_rate_limits", "full-reset-2611"],
+			]);
+			expect(process.exitCode).toBe(0);
+		});
+
+		it("refuses a named grant Claude does not offer next, naming the offered one and what each clears", async () => {
+			const { claude } = credentialIds();
+			await runUsageCommand({ action: "reset", target: `claude/${claude}:launch-2610-fable`, noExtensions: true });
+
+			const text = stripVTControlCharacters(out.stderr);
+			expect(text).toContain(
+				"Claude offers full-reset-2611 “One full limit reset (November 2026)” (clears Claude 5h + Claude weekly + Claude Fable weekly) next, not launch-2610-fable “New model launch: one Fable reset” (clears Claude 5h + Claude Fable weekly)",
+			);
+			expect(text).toContain("Nothing was spent.");
+			expect(consumes()).toEqual([]);
+			expect(process.exitCode).toBe(1);
+		});
+
+		it("spends the offered grant without a credit id when every grant clears the same limits", async () => {
+			const { claude } = credentialIds();
+			claudeCedar = {
+				...claudeCedar,
+				grants: [full, { ...fable, id: "full-reset-2612", clears: full.clears }],
+			};
+			await runUsageCommand({ action: "reset", target: `claude/${claude}`, noExtensions: true });
+			expect(stripVTControlCharacters(out.stdout)).toContain(
+				"Reset applied for dev@example.test · Acme Corp (Anthropic)",
+			);
+			expect(consumes().map(request => request.body?.grant_id)).toEqual(["full-reset-2611"]);
+			expect(process.exitCode).toBe(0);
+		});
 	});
 
 	it.each([

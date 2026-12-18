@@ -14,6 +14,10 @@ export interface SkillFrontmatter {
 	description?: string;
 	globs?: string[];
 	alwaysApply?: boolean;
+	/** Exact loaded skill names required by this skill. Validated before progressive projection. */
+	requiresSkills?: string[];
+	/** Authored discovery labels; not instructions or permissions. */
+	categories?: string[];
 	/**
 	 * When `true`, the skill is loaded and accessible via `skill://<name>` (and
 	 * `/skill:<name>` slash commands), but is omitted from the rendered system

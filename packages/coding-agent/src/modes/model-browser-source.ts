@@ -1,7 +1,15 @@
-import { type Model, resolveModelServiceTier, type ServiceTier, shouldSendServiceTier } from "@oh-my-pi/pi-ai";
+import {
+	type Model,
+	resolveModelServiceTier,
+	type ServiceTier,
+	type ServiceTierByFamily,
+	shouldSendServiceTier,
+} from "@oh-my-pi/pi-ai";
+import { loadModelPolicy } from "../config/model-policy";
 import { findActiveModelPreset, getModelPresetNames, sessionModelPresetInEffect } from "../config/model-presets";
 import { resolveModelRoleValue, rolePriorityDefaults } from "../config/model-resolver";
 import { getKnownRoleIds, getRoleInfo } from "../config/model-roles";
+import type { FastServiceTier } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { describeModelCompactionPoint } from "../session/model-compaction-threshold";
 import {
@@ -11,32 +19,58 @@ import {
 	cfgModelRoleStorage,
 } from "../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgTiers } from "../session/settings";
-import type { ModelHubSource } from "./view-model/overlays/model-hub";
+import type { ModelRoleLookup } from "./view-model/overlays/model-browser";
+import type { ModelHubSource, ModelRoleSelectionScope } from "./view-model/overlays/model-hub";
 
 /**
- * Supply live model-overlay preferences and runtime resolution from the host.
- * @param settings - Settings backing preferences, roles, and model perf
- * @param sessionServiceTier - The live session's effective tier for a model
- *   (`/fast`, `/ultrafast`, `/slow`, resumed tiers). Omit only where no session
- *   exists; the configured `tier.*` settings stand in then.
+ * Supply live model-overlay preferences, session defaults, roles, and service-tier resolution.
+ * `sessionFastTiers` (the /models hub) exposes the session's live per-family tiers its `F` toggle
+ * steps and the tier each model realizes (its fast marks).
  */
 export function createModelBrowserSource(
 	settings: Settings,
+	getSessionDefault?: () => string | undefined,
 	sessionServiceTier?: (model: Model) => ServiceTier | undefined,
+	sessionFastTiers?: {
+		readonly byFamily: () => ServiceTierByFamily;
+		readonly realized: (model: Model) => FastServiceTier | undefined;
+	},
 ): ModelHubSource {
-	return {
+	let scope: ModelRoleSelectionScope = "session";
+	const scopeKeys = { global: {}, project: {} };
+	const scopedRoleLookup: ModelRoleLookup = {
+		getModelRole: role =>
+			scope === "project"
+				? (settings.getProjectModelRole(role) ?? settings.getGlobalModelRole(role))
+				: source.getModelRole(role),
+	};
+	const source: ModelHubSource = {
 		get revision() {
 			return settings.revision;
 		},
-		preferences: settings,
+		// Derived-scope caches key on `preferences`: only Session resolves roles like the other session sources.
+		get preferences() {
+			return scope === "session" ? settings : scopeKeys[scope];
+		},
+		get selectionScope() {
+			return scope;
+		},
+		setScope(value) {
+			scope = value;
+		},
 		get defaultThinkingLevel() {
-			return cfgDefaultThinkingLevel.get(settings);
+			return scope === "session"
+				? cfgDefaultThinkingLevel.get(settings)
+				: settings.getTrustedGlobal(cfgDefaultThinkingLevel);
+		},
+		get defaultThinkingLevelConfigured() {
+			return settings.isConfigured(cfgDefaultThinkingLevel, scope === "session" ? "effective" : "global");
 		},
 		get modelProviderOrder() {
 			return cfgModelProviderOrder.get(settings);
 		},
 		get knownRoleIds() {
-			return getKnownRoleIds(settings);
+			return getKnownRoleIds(settings, scope);
 		},
 		get mruOrder() {
 			return settings.getStorage()?.getModelUsageOrder() ?? [];
@@ -52,27 +86,52 @@ export function createModelBrowserSource(
 			// provider echoes back as the served tier, which keys the perf row.
 			return shouldSendServiceTier(tier, model) ? tier : undefined;
 		},
+		get serviceTiers() {
+			return sessionFastTiers?.byFamily();
+		},
+		...(sessionFastTiers ? { fastTierFor: sessionFastTiers.realized } : {}),
+		getModelRoleFast: role =>
+			scope === "global"
+				? settings.getGlobalModelRoleFast(role)
+				: scope === "project"
+					? settings.getProjectModelRoleFast(role)
+					: settings.getModelRoleFast(role),
+		// Grants come from the operator's layers whatever the selected scope.
+		get modelPolicy() {
+			return loadModelPolicy(settings);
+		},
 		get disabledProviders() {
 			return cfgDisabledProviders.get(settings);
 		},
 		get fallbackChains() {
-			return cfgRetryFallbackChains.get(settings);
+			return scope === "project"
+				? {}
+				: scope === "global"
+					? settings.getTrustedGlobal(cfgRetryFallbackChains)
+					: cfgRetryFallbackChains.get(settings);
 		},
 		get modelRoleStorage() {
 			// A session on a preset keeps role edits to itself (no persisted scope to pick).
 			return sessionModelPresetInEffect(settings) ? "session" : cfgModelRoleStorage.get(settings);
 		},
 		get cycleOrder() {
-			return cfgCycleOrder.get(settings);
+			return scope === "project"
+				? []
+				: scope === "global"
+					? settings.getTrustedGlobal(cfgCycleOrder)
+					: cfgCycleOrder.get(settings);
 		},
-		getModelRole: role => settings.getModelRole(role),
-		getProjectModelRole: role => settings.getProjectModelRole(role),
-		getGlobalModelRole: role => settings.getGlobalModelRole(role),
-		getModelRoleSource: role => settings.getModelRoleSource(role),
-		getRoleInfo: role => getRoleInfo(role, settings),
+		getModelRole: role => {
+			if (scope === "global") return settings.getGlobalModelRole(role);
+			if (scope === "project") return settings.getProjectModelRole(role);
+			return role === "default" && getSessionDefault ? getSessionDefault() : settings.getModelRole(role);
+		},
+		getRoleInfo: role => getRoleInfo(role, settings, scope),
 		defaultRoleChain: role => rolePriorityDefaults(role),
-		resolveRoleValue: (value, models, roleLookup) => resolveModelRoleValue(value, models, { settings, roleLookup }),
+		resolveRoleValue: (value, models, roleLookup) =>
+			resolveModelRoleValue(value, models, { settings, roleLookup: roleLookup ?? scopedRoleLookup }),
 		getModelPresets: () => ({ names: getModelPresetNames(settings), active: findActiveModelPreset(settings) }),
 		compactionPointFor: model => describeModelCompactionPoint(settings, model),
 	};
+	return source;
 }

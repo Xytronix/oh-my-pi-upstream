@@ -1,6 +1,7 @@
 /** The lifecycle of an already-started prepaint frame, without loading the interactive UI. */
 import type { AppFrame } from "./interactive/frame";
 import type { StartupCache, StartupPreferences } from "./interactive/startup-cache";
+import type { StatusPrediction } from "./interactive/status-prediction";
 import type { ComposerThemePreferences } from "./view-model/prompt/composer-cache";
 
 /** Final settings pushed into the live frame after Settings and the theme resolve. */
@@ -8,7 +9,7 @@ export interface PrepaintComposerPreferences extends StartupPreferences {
 	readonly theme: ComposerThemePreferences;
 }
 
-interface PendingFrame {
+export interface PendingFrame {
 	readonly frame: AppFrame;
 	/** Settles once the frame drew its first frame. */
 	readonly started: Promise<void>;
@@ -17,6 +18,8 @@ interface PendingFrame {
 	readonly cache: StartupCache | undefined;
 	/** Drops the prepaint key handler (emergency Ctrl+C / Ctrl+D). */
 	readonly releaseKeys: (replay?: boolean) => void;
+	/** The predicted bar the frame shows; refreshed by `updateStartupComposerStatus`. */
+	status: StatusPrediction | undefined;
 }
 
 let pending: PendingFrame | undefined;
@@ -25,6 +28,11 @@ let pending: PendingFrame | undefined;
 export function ownStartupFrame(start: () => PendingFrame): void {
 	if (pending) throw new Error("A prepaint composer is already active");
 	pending = start();
+}
+
+/** The prepaint frame still waiting for InteractiveMode, if any. */
+export function pendingStartupFrame(): PendingFrame | undefined {
+	return pending;
 }
 
 /** Ownership token that transfers one started frame to InteractiveMode. */

@@ -1258,7 +1258,7 @@ describe("imported tool calls", () => {
 			["read", { path: "/w/a.ts:3-4" }],
 			["edit", { path: "/w/a.ts", old_string: "beta", new_string: "gamma" }],
 			["todo", { op: "init", list: [{ phase: "Tasks", items: ["Build", "Ship"] }] }],
-			["mcp__github_create_issue", { title: "x" }],
+			["mcp__github__create_issue", { title: "x" }],
 			// No omp counterpart: the call stays Claude's.
 			["ExitPlanMode", { plan: "p" }],
 		]);
@@ -1277,7 +1277,7 @@ describe("imported tool calls", () => {
 		expect(edit).toMatchObject({
 			details: { path: "/w/a.ts", diff: " 3|alpha\n-4|beta\n+4|gamma", firstChangedLine: 4 },
 		});
-		expect(mcp?.toolName).toBe("mcp__github_create_issue");
+		expect(mcp?.toolName).toBe("mcp__github__create_issue");
 		expect(plan).toMatchObject({ toolName: "ExitPlanMode", content: [{ type: "text", text: "approved" }] });
 		// Resuming the import resumes Claude's todo list where it stood.
 		expect(getLatestTodoPhasesFromEntries(manager.getEntries())).toEqual([
@@ -1567,7 +1567,7 @@ describe("imported tool calls", () => {
 						output: "a.mp3",
 						statusEvents: [
 							{ op: "run", cmd: "ls", code: 0, output: "a.mp3" },
-							{ op: "mcp__codex_apps_search", chars: 5 },
+							{ op: "mcp__codex_apps__search", chars: 5 },
 							{ op: "web_search", query: "lofi girl" },
 						],
 					},

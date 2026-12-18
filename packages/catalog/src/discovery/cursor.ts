@@ -8,7 +8,7 @@ import { classifyModel } from "../compat/taxonomy";
 import { Effort, STANDARD_EFFORTS } from "../effort";
 import { getBundledModels } from "../models";
 import { datedCost, parseDatedCostCards } from "../pricing";
-import { toModelSpec } from "../provider-models/bundled-references";
+import { subscriptionSeatCost, toModelSpec } from "../provider-models/bundled-references";
 import type { CursorModelRoute, Model, ModelCost, ModelSpec, TokenCost } from "../types";
 import {
 	CURSOR_AVAILABLE_MODELS_PATH,
@@ -17,6 +17,7 @@ import {
 	CURSOR_GET_USABLE_MODELS_PATH,
 	cursorClientHeaders,
 } from "../wire/cursor";
+import { cursorModelSelections } from "./cursor-parameters";
 import {
 	type AvailableModelsResponse_ModelDetails,
 	AvailableModelsRequestSchema,
@@ -89,10 +90,12 @@ export interface CursorModelDiscoveryOptions {
 
 /**
  * Joins Cursor's account-scoped model RPCs:
- * - `AvailableModels` is the account's authoritative roster: rich base models,
- *   parameter axes, variants, capabilities, aliases and cost multipliers.
- *   cursor-agent runs every model it lists, including ones `GetUsableModels`
- *   omits.
+ * - `AvailableModels` as JSON (`variantsWillBeShownInExplodedList: false`) is
+ *   the parameterized catalog and becomes friendly context/fast lanes.
+ * - `AvailableModels` as protobuf is the account's authoritative rich roster
+ *   when the JSON catalog is absent: base models, parameter axes, variants,
+ *   capabilities, aliases and cost multipliers. cursor-agent runs every model
+ *   it lists, including ones `GetUsableModels` omits.
  * - `GetUsableModels` is the fallback roster when the endpoint does not
  *   implement `AvailableModels` (HTTP 404) or returns an empty one. It
  *   also contributes usable slugs the rich roster does not describe.
@@ -126,7 +129,7 @@ export async function fetchCursorUsableModels(
 	});
 	const defaultRequest = create(GetDefaultModelForCliRequestSchema, {});
 
-	const [usablePayload, availablePayload, defaultPayload] = await Promise.all([
+	const [usablePayload, availablePayload, defaultPayload, parameterizedPayload] = await Promise.all([
 		fetchCursorUnary(
 			baseUrl,
 			CURSOR_GET_USABLE_MODELS_PATH,
@@ -148,7 +151,24 @@ export async function fetchCursorUsableModels(
 			options,
 			timeoutMs,
 		),
+		// Friendly lanes need the JSON catalog: the exploded protobuf list does
+		// not carry every variant's `isMaxMode`, so 500k cannot be told from 256k.
+		fetchCursorUnary(
+			baseUrl,
+			CURSOR_AVAILABLE_MODELS_PATH,
+			parameterizedCatalogBody(options.customModelIds),
+			options,
+			timeoutMs,
+			"application/json",
+		),
 	]);
+	const references = createCursorReferenceMap();
+	// A JSON `AvailableModels` body is the parameterized catalog (friendly
+	// context/fast lanes). Protobuf rich discovery stays the account-catalog path.
+	const parameterized =
+		readParameterizedAvailableModels(rpcPayload(parameterizedPayload), options.baseUrl, references) ??
+		readParameterizedAvailableModels(rpcPayload(availablePayload), options.baseUrl, references);
+	if (parameterized) return parameterized;
 	const usable = decodeUnary(GetUsableModelsResponseSchema, rpcPayload(usablePayload));
 	const available = decodeUnary(AvailableModelsResponseSchema, rpcPayload(availablePayload));
 	// Only a decoded model list is authoritative: the default-model RPC alone
@@ -156,7 +176,6 @@ export async function fetchCursorUsableModels(
 	if (usable === null && available === null) return null;
 	const defaultModel = decodeUnary(GetDefaultModelForCliResponseSchema, rpcPayload(defaultPayload))?.model;
 	const parsedUsable = CursorDecodedResponseSchema(usable);
-	const references = createCursorReferenceMap();
 	const legacyModels =
 		parsedUsable instanceof type.errors
 			? []
@@ -206,6 +225,7 @@ async function fetchCursorUnary(
 	body: Uint8Array<ArrayBuffer>,
 	options: CursorModelDiscoveryOptions,
 	timeoutMs: number,
+	contentType: CursorRpcContentType = "application/proto",
 ): Promise<CursorUnaryResult> {
 	const deadline = Date.now() + timeoutMs;
 	const signal = AbortSignal.timeout(timeoutMs);
@@ -214,7 +234,7 @@ async function fetchCursorUnary(
 		response = await fetch(new URL(path, baseUrl), {
 			method: "POST",
 			headers: {
-				...cursorClientHeaders(options.apiKey, { clientVersion: options.clientVersion }),
+				...cursorClientHeaders(options.apiKey, { clientVersion: options.clientVersion, contentType }),
 				"connect-protocol-version": "1",
 				"x-request-id": crypto.randomUUID(),
 			},
@@ -225,7 +245,7 @@ async function fetchCursorUnary(
 		const remainingMs = deadline - Date.now();
 		if (signal.aborted || remainingMs <= 0) return null;
 		// Older/custom Cursor endpoints may accept only an HTTP/2 Connect request.
-		return fetchViaHttp2(baseUrl, path, body, options, remainingMs);
+		return fetchViaHttp2(baseUrl, path, body, options, remainingMs, contentType);
 	}
 	if (!response.ok) return response.status === 404 ? CURSOR_RPC_UNIMPLEMENTED : null;
 	try {
@@ -235,6 +255,20 @@ async function fetchCursorUnary(
 	}
 }
 
+type CursorRpcContentType = "application/proto" | "application/connect+proto" | "application/json";
+
+/** JSON `AvailableModels` body. `variantsWillBeShownInExplodedList` stays false so every variant reports `isMaxMode`. */
+function parameterizedCatalogBody(customModelIds: readonly string[] | undefined): Uint8Array<ArrayBuffer> {
+	return new TextEncoder().encode(
+		JSON.stringify({
+			useModelParameters: true,
+			doNotUseMarkdown: true,
+			variantsWillBeShownInExplodedList: false,
+			additionalModelNames: normalizeCustomModelIds(customModelIds),
+		}),
+	) as Uint8Array<ArrayBuffer>;
+}
+
 /** HTTP/2 transport used by Cursor's unary protobuf RPCs. */
 async function fetchViaHttp2(
 	baseUrl: string,
@@ -242,6 +276,7 @@ async function fetchViaHttp2(
 	body: Uint8Array,
 	options: CursorModelDiscoveryOptions,
 	timeoutMs: number,
+	contentType: CursorRpcContentType = "application/proto",
 ): Promise<CursorUnaryResult> {
 	const { promise, resolve } = Promise.withResolvers<CursorUnaryResult>();
 	const client = http2.connect(baseUrl);
@@ -263,7 +298,10 @@ async function fetchViaHttp2(
 		":method": "POST",
 		":path": path,
 		te: "trailers",
-		...cursorClientHeaders(options.apiKey, { clientVersion: options.clientVersion }),
+		...cursorClientHeaders(options.apiKey, {
+			clientVersion: options.clientVersion,
+			contentType,
+		}),
 		"connect-protocol-version": "1",
 		"x-request-id": crypto.randomUUID(),
 	});
@@ -298,10 +336,85 @@ function normalizeCustomModelIds(customModelIds: readonly string[] | undefined):
 	return [...normalized];
 }
 
+/**
+ * JSON `AvailableModels` with `useModelParameters`. Returns null unless the
+ * payload is that catalog, so a protobuf body still takes the rich path.
+ * `variantsWillBeShownInExplodedList` stays false on the request that produced
+ * it: that response carries every variant's `isMaxMode`.
+ */
+function readParameterizedAvailableModels(
+	payload: Uint8Array | null,
+	baseUrlOverride: string | undefined,
+	references: Map<string, ModelSpec<"cursor-agent">>,
+): ModelSpec<"cursor-agent">[] | null {
+	if (!payload || payload.length === 0) return null;
+	const text = Buffer.from(payload).toString("utf8").trim();
+	if (!text.startsWith("{")) return null;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return null;
+	}
+	if (typeof parsed !== "object" || parsed === null) return null;
+	const models = Reflect.get(parsed, "models");
+	if (!Array.isArray(models)) return null;
+	return normalizeAvailableModels(models, baseUrlOverride, references);
+}
+
+function normalizeAvailableModels(
+	models: readonly unknown[],
+	baseUrlOverride: string | undefined,
+	references: Map<string, ModelSpec<"cursor-agent">>,
+): ModelSpec<"cursor-agent">[] {
+	const byId = new Map<string, ModelSpec<"cursor-agent">>();
+	for (const model of models) {
+		if (typeof model !== "object" || model === null) continue;
+		const record = model as Record<string, unknown>;
+		for (const selection of cursorModelSelections(record)) {
+			const reference =
+				references.get(selection.id) ?? (typeof record.name === "string" ? references.get(record.name) : undefined);
+			const input =
+				typeof record.supportsImages === "boolean"
+					? record.supportsImages
+						? (["text", "image"] as ("text" | "image")[])
+						: (["text"] as ("text" | "image")[])
+					: resolveCursorInput(selection.id, reference?.input);
+			// `reasoning` gates effort selection; Cursor exposes that only through
+			// an effort parameter. Built-in thinking without one has no request control.
+			const reasoning = selection.thinking !== undefined;
+			byId.set(selection.id, {
+				...reference,
+				id: selection.id,
+				name: selection.name ?? reference?.name ?? selection.id,
+				api: "cursor-agent",
+				provider: "cursor",
+				baseUrl: baseUrlOverride ?? reference?.baseUrl ?? CURSOR_DEFAULT_BASE_URL,
+				reasoning,
+				reasoningEffortSupport: reasoning ? "supported" : "unsupported",
+				input,
+				cost: reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true },
+				contextWindow: selection.contextWindow ?? reference?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
+				// The catalog gives no output cap. Auto also gives no context cap;
+				// retain its existing estimate rather than inventing a live limit.
+				maxTokens: reference?.maxTokens ?? DEFAULT_MAX_TOKENS,
+				maxContextWindow: undefined,
+				requestModelId: undefined,
+				thinking: selection.thinking,
+				cursorRequestedModels: selection.cursorRequestedModels,
+				cursorMaxMode: undefined,
+				cursorMaxModeRoutes: undefined,
+			});
+		}
+	}
+	return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
+}
+
 function createCursorReferenceMap(): Map<string, ModelSpec<"cursor-agent">> {
 	const references = new Map<string, ModelSpec<"cursor-agent">>();
 	for (const model of getBundledModels("cursor")) {
-		references.set(model.id, toModelSpec(model as Model<"cursor-agent">));
+		const spec = toModelSpec(model as Model<"cursor-agent">);
+		references.set(model.id, { ...spec, cost: subscriptionSeatCost(spec) });
 	}
 	return references;
 }
@@ -456,16 +569,17 @@ function cursorVariantCostMultiplier(
 
 function scaleTokenCost(cost: ModelCost, multiplier: number): ModelCost {
 	if (multiplier === 1) return cost;
-	const scale = <T extends TokenCost>(card: T): T => ({
+	const scale = <T extends TokenCost & Pick<ModelCost, "longContext">>(card: T): T => ({
 		...card,
 		input: card.input * multiplier,
 		output: card.output * multiplier,
 		cacheRead: card.cacheRead * multiplier,
 		cacheWrite: card.cacheWrite * multiplier,
+		...(card.longContext && { longContext: card.longContext.map(scale) }),
 	});
 	const effectiveRates = cost.timeBased?.effectiveRates;
 	return {
-		...scale({ input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite }),
+		...scale(cost),
 		...(cost.timeBased && {
 			timeBased: { ...cost.timeBased, ...(effectiveRates && { effectiveRates: effectiveRates.map(scale) }) },
 		}),
@@ -516,7 +630,7 @@ function resolveRichCursorCardCost(
 			baseSlugs.push(slug);
 		}
 	}
-	let base: TokenCost | undefined;
+	let base: ModelCost | undefined;
 	for (const slug of ownSlugs) {
 		const card = resolveCursorCardAxes(slug);
 		if (card.patch) return card.patch;
@@ -885,6 +999,9 @@ function buildRichCursorLane(
 			name: laneName,
 			baseUrl: baseUrlOverride ?? reference?.baseUrl ?? CURSOR_DEFAULT_BASE_URL,
 			reasoning,
+			// The current rich response owns this lane, not a parameterized snapshot in the bundle.
+			cursorRequestedModels: undefined,
+			reasoningEffortSupport: undefined,
 			input,
 			cost,
 			supportsTools: details.supportsAgent ?? reference?.supportsTools,
@@ -1095,6 +1212,9 @@ function normalizeCursorModel(
 			name,
 			baseUrl: baseUrlOverride ?? reference.baseUrl,
 			reasoning,
+			// GetUsableModels supplied a legacy slug, not the bundled parameter catalog's request map.
+			cursorRequestedModels: undefined,
+			reasoningEffortSupport: undefined,
 			input: resolveCursorInput(id, reference.input),
 			contextWindow: resolveCursorContextWindow(details, id, reference.contextWindow),
 			cursorMaxMode: details.maxMode,
@@ -1108,7 +1228,7 @@ function normalizeCursorModel(
 		baseUrl: baseUrlOverride ?? CURSOR_DEFAULT_BASE_URL,
 		reasoning,
 		input: resolveCursorInput(id),
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true },
 		contextWindow: resolveCursorContextWindow(details, id, DEFAULT_CONTEXT_WINDOW),
 		maxTokens: DEFAULT_MAX_TOKENS,
 		cursorMaxMode: details.maxMode,

@@ -11,9 +11,12 @@ import { compareRevision, parseRevision } from "../src/compat/revision";
 import { seedModels } from "../src/compat/providers";
 import { classifyModel } from "../src/compat/taxonomy";
 import { resolveCursorInput } from "../src/discovery/cursor";
+import { applyDiscoveryCatalogMetadata } from "../src/discovery/openai-compatible";
 import { bareModelId, getLongestModelLikeIdSegment } from "../src/identity/id";
 import { CatalogMetricsIndex } from "../src/identity/metrics";
 import { buildModelReferenceIndex, resolveModelReference } from "../src/identity/reference";
+import { hasTokenPrice } from "../src/pricing";
+import { findPricingPeerCost } from "../src/provider-models/bundled-references";
 import { isOllamaCloudOutputCapped, OLLAMA_CLOUD_MAX_OUTPUT_TOKENS } from "../src/provider-models/ollama";
 import { providerEntry } from "../src/compat/providers";
 import type { Api, Model, ModelSpec } from "../src/types";
@@ -26,36 +29,25 @@ function revisionsEqual(left: string | undefined, right: string): boolean {
 	return parsedLeft !== undefined && parsedRight !== undefined && compareRevision(parsedLeft, parsedRight) === 0;
 }
 
-/** True when any component of a model's per-million-token cost is nonzero. */
-export function hasBillableCost(cost: ModelSpec["cost"]): boolean {
-	return cost.input !== 0 || cost.output !== 0 || cost.cacheRead !== 0 || cost.cacheWrite !== 0;
-}
-
 /**
- * Price zero-cost rows at their `pricing-peer` equivalents: the rule's alias
- * `peer-id` first, then the row's own id, across the peer providers in their
- * declared order.
- * Rows that are already billable, and ids without a billable peer, keep
- * their cost.
+ * Price zero-cost `pricing-peer` rows at the rule's alias `peer-id` first, then
+ * the row's own id, across the peer providers in their declared order
+ * (Antigravity Claude ids at Vertex before Anthropic; MiniMax Token Plan ids at
+ * their pay-as-you-go peers). Subscription seats (Antigravity, SuperGrok,
+ * Copilot, Cursor) and Token Plan rows are covered. A row that already carries
+ * a positive price keeps it. A row with no priced peer (gpt-oss, internal tab
+ * models, Cursor Auto, an unpublished Token Plan id) is marked unknown instead
+ * of reading as free, and an earlier unknown placeholder is re-priced once its
+ * peer gains a price. Zero-cost peers are not a pricing source.
  */
 export function applyPricingPeerFallback(models: readonly ModelSpec[]): ModelSpec[] {
-	const billable = new Map<string, ModelSpec["cost"]>();
-	for (const model of models) {
-		if (!hasBillableCost(model.cost)) continue;
-		const key = `${model.provider}\0${model.id}`;
-		if (!billable.has(key)) billable.set(key, model.cost);
-	}
 	return models.map(model => {
-		if (hasBillableCost(model.cost)) return model;
-		const peer = pricingPeerFor(model.provider, model.id);
-		if (!peer) return model;
-		for (const candidateId of peer.peerId !== model.id ? [peer.peerId, model.id] : [model.id]) {
-			for (const provider of peer.peers) {
-				const cost = billable.get(`${provider}\0${candidateId}`);
-				if (cost) return { ...model, cost: { ...cost } };
-			}
-		}
-		return model;
+		if (hasTokenPrice(model.cost) || !pricingPeerFor(model.provider, model.id)) return model;
+		const cost = findPricingPeerCost(model.provider, model.id, (provider, id) =>
+			models.find(candidate => candidate.provider === provider && candidate.id === id),
+		);
+		if (cost) return { ...model, cost };
+		return model.cost.unknown === true ? model : { ...model, cost: { ...model.cost, unknown: true } };
 	});
 }
 
@@ -72,39 +64,58 @@ export function applyGeneratedModelPolicies(models: ModelSpec<Api>[]): void {
 }
 
 /**
- * Recompute `thinking` from the canonical deriver, replacing any baked value.
- * Mirrors `buildModel`'s trust-or-derive resolution with trust disabled: the
- * generator is the authority that produces the trusted values. Collapsed
- * effort-tier variants and provider-authored wire ladders are exempt because
- * the generic deriver cannot reproduce that routing metadata.
+ * Recompute rule-derived `thinking`, retaining authoritative discovery ladders.
+ * Discovery's explicit-only contract must survive projection back to a spec:
+ * dropping its thinking before resolution would turn verified support into an
+ * inference veto. Persisted published metadata can restore a lost native ladder,
+ * but unknown/unsupported discovery and wire vetoes still go through the resolver.
+ * Other provider-authored routing metadata remains exempt from generic derivation.
  */
 export function rebakeModelThinking(model: ModelSpec<Api>): void {
-	if (isCollapsedVariantSpec(model)) return;
-	if (
-		model.compat &&
-		"thinkingFormat" in model.compat &&
-		// These wire formats carry provider-authored controls that cannot be
-		// recovered from model identity (including Kimi's live effort ladder).
-		(model.compat.thinkingFormat === "chat-template" || model.compat.thinkingFormat === "kimi") &&
-		model.thinking
-	)
-		return;
-	if (
-		model.provider === "alibaba-token-plan" &&
-		(model.id === "qwen3.8-max-preview" || model.id === "qwen3.8-max") &&
-		model.thinking
-	) {
-		return;
+	const hasNativeEffortPolicy =
+		model.reasoningEffortSupport !== undefined ||
+		(model.compat !== undefined &&
+			"trustExplicitThinkingOnly" in model.compat &&
+			model.compat.trustExplicitThinkingOnly === true);
+	let thinkingSpec = model;
+	if (hasNativeEffortPolicy) {
+		if (
+			model.reasoningEffortSupport === "supported" &&
+			model.thinking === undefined &&
+			model.publishedMetadata?.reasoning?.supportedEfforts !== undefined
+		) {
+			thinkingSpec = applyDiscoveryCatalogMetadata(model, {
+				reasoning: model.reasoning,
+				publishedMetadata: model.publishedMetadata,
+			});
+		}
+	} else {
+		if (isCollapsedVariantSpec(model)) return;
+		if (
+			model.compat &&
+			"thinkingFormat" in model.compat &&
+			// These wire formats carry provider-authored controls that cannot be
+			// recovered from model identity (including Kimi's live effort ladder).
+			(model.compat.thinkingFormat === "chat-template" || model.compat.thinkingFormat === "kimi") &&
+			model.thinking
+		)
+			return;
+		if (
+			model.provider === "alibaba-token-plan" &&
+			(model.id === "qwen3.8-max-preview" || model.id === "qwen3.8-max") &&
+			model.thinking
+		) {
+			return;
+		}
+		if (model.provider === "cline-pass" && model.thinking) return;
+		if (model.provider === "openrouter" && model.thinking?.requiresEffort === true) return;
+		thinkingSpec = { ...model, thinking: undefined };
 	}
-	if (model.provider === "cline-pass" && model.thinking) return;
-	// Discovery rows that trust only their explicit thinking carry a live
-	// ladder (or deliberately none); the generic deriver would erase it.
-	if (model.compat && "trustExplicitThinkingOnly" in model.compat && model.compat.trustExplicitThinkingOnly === true)
-		return;
-	if (model.provider === "openrouter" && model.thinking?.requiresEffort === true) return;
 	const requiresProviderAuthoredEffort =
-		model.provider === "umans" && (model.thinking?.requiresEffort === true || model.id === "umans-kimi-k2.7");
-	const thinking = resolveModelPolicy({ ...model, thinking: undefined }).thinking;
+		!hasNativeEffortPolicy &&
+		model.provider === "umans" &&
+		(model.thinking?.requiresEffort === true || model.id === "umans-kimi-k2.7");
+	const thinking = resolveModelPolicy(thinkingSpec).thinking;
 	if (thinking) {
 		model.thinking = requiresProviderAuthoredEffort ? { ...thinking, requiresEffort: true } : thinking;
 		// Mirror `buildModel`: an exact `thinking-efforts` rule upgrades a

@@ -15,6 +15,12 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { agentInputLabel, agentInputPreview } from "@oh-my-pi/pi-coding-agent/session/transcript/internal-message";
+import { signal } from "@oh-my-pi/pi-tui";
+import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
+import { SyntheticMessage } from "../../src/ui/transcript/messages/user-message";
+import { initTheme } from "../../src/ui/theme/service";
+import { renderRows } from "../helpers/mode-terminal";
 import { createSessionDefaults } from "../helpers/session-defaults";
 import { until } from "../helpers/tcodingagen21";
 
@@ -121,7 +127,7 @@ describe("IRC", () => {
 
 			sub.setOutcome("injected");
 			const injected = await send("0-Main", "0-Sub", "ping");
-			expect(injected).toEqual({ to: "0-Sub", outcome: "injected" });
+			expect(injected).toMatchObject({ to: "0-Sub", outcome: "injected" });
 
 			sub.setOutcome("woken");
 			const woken = await send("0-Main", "0-Sub", "ping again");
@@ -131,6 +137,96 @@ describe("IRC", () => {
 			expect(sub.delivered[0]?.from).toBe("0-Main");
 			expect(sub.delivered[0]?.id).toBeTruthy();
 			expect(bus.take("0-Sub")).toBeUndefined();
+		});
+
+		it("snapshots presentation without using duplicate names or titles as addresses", async () => {
+			const main = makeFakeSession();
+			registry.register({ id: "Main", displayName: "Coordinator", kind: "main", session: main.session });
+			const sender = makeFakeSession();
+			const recipient = makeFakeSession();
+			registry.register({
+				id: "peer-a",
+				displayName: "Research",
+				sessionTitle: "Source review",
+				kind: "sub",
+				session: sender.session,
+			});
+			registry.register({
+				id: "peer-b",
+				displayName: "Research",
+				sessionTitle: "Evidence review",
+				kind: "sub",
+				session: recipient.session,
+			});
+			const waiting = bus.wait("peer-b", { from: "peer-a" }, 1000);
+			const receipt = await bus.send({ from: "peer-a", to: "peer-b", body: "unchanged\nbody" });
+			const delivered = await waiting;
+			expect(delivered).toMatchObject({
+				from: "peer-a",
+				to: "peer-b",
+				body: "unchanged\nbody",
+				fromPeer: { name: "Research", title: "Source review", route: "omp" },
+				toPeer: { name: "Research", title: "Evidence review", route: "omp" },
+			});
+			expect(receipt).toMatchObject({
+				to: "peer-b",
+				toPeer: { name: "Research", title: "Evidence review", route: "omp" },
+				outcome: "injected",
+			});
+			expect(recipient.delivered).toEqual([]);
+			expect(main.relayed).toHaveLength(1);
+			expect(main.relayed[0]?.details).toMatchObject({
+				from: "peer-a",
+				to: "peer-b",
+				fromPeer: delivered?.fromPeer,
+				toPeer: delivered?.toPeer,
+				body: "unchanged\nbody",
+			});
+			registry.get("peer-a")!.displayName = "Renamed";
+			registry.get("peer-b")!.sessionTitle = "Later title";
+			expect(JSON.parse(JSON.stringify(delivered)).fromPeer.name).toBe("Research");
+			expect(receipt.toPeer?.title).toBe("Evidence review");
+			expect((await bus.send({ from: "peer-a", to: "Research", body: "not an address" })).outcome).toBe("failed");
+			expect(recipient.delivered).toEqual([]);
+		});
+
+		it("preserves swapped endpoint snapshots on an external reply", async () => {
+			registry.register({
+				id: "Main",
+				displayName: "Coordinator",
+				sessionTitle: "Release plan",
+				kind: "main",
+				session: null,
+			});
+			const outgoing: IrcMessage[] = [];
+			registry.register({
+				id: "sub_remote",
+				displayName: "Infra",
+				sessionTitle: "Observe the worker",
+				kind: "external",
+				session: null,
+				execution: { backend: "supervisor", jobId: "sub_remote", name: "Infra" },
+				deliverExternal: async message => {
+					outgoing.push(message);
+					return "accepted";
+				},
+			});
+			const reply = bus.wait("Main", { from: "sub_remote" }, 1000);
+			const receipt = await bus.send({ from: "Main", to: "sub_remote", body: "inspect" }, { expectsReply: true });
+			const received = await reply;
+			expect(receipt).toMatchObject({
+				to: "sub_remote",
+				toPeer: { name: "Infra", title: "Observe the worker", route: "supervisor" },
+				outcome: "injected",
+			});
+			expect(received).toMatchObject({
+				from: "sub_remote",
+				to: "Main",
+				replyTo: outgoing[0]?.id,
+				fromPeer: outgoing[0]?.toPeer,
+				toPeer: outgoing[0]?.fromPeer,
+				body: "accepted",
+			});
 		});
 
 		it("relays only subagent-to-subagent traffic to the main UI", async () => {
@@ -143,7 +239,7 @@ describe("IRC", () => {
 			await send("0-A", "0-B", "sibling note");
 
 			expect(main.relayed).toHaveLength(1);
-			expect(main.relayed[0]?.details).toEqual({ from: "0-A", to: "0-B", body: "sibling note" });
+			expect(main.relayed[0]?.details).toMatchObject({ from: "0-A", to: "0-B", body: "sibling note" });
 		});
 
 		it("send to an unknown agent or a killed one without a transcript fails", async () => {
@@ -184,7 +280,7 @@ describe("IRC", () => {
 			const sub = registerFake("0-Sub");
 			sub.setError(new Error("boom"));
 			const receipt = await send("0-Main", "0-Sub", "ping");
-			expect(receipt).toEqual({ to: "0-Sub", outcome: "failed", error: "boom" });
+			expect(receipt).toMatchObject({ to: "0-Sub", outcome: "failed", error: "boom" });
 			expect((await bus.wait("0-Sub", {}, 5))?.body).toBe("ping");
 		});
 
@@ -236,7 +332,7 @@ describe("IRC", () => {
 
 			try {
 				const receipt = await customBus.send({ from: "0-Main", to: "0-Sub", body: "hi" });
-				expect(receipt).toEqual({ to: "0-Sub", outcome: "injected" });
+				expect(receipt).toMatchObject({ to: "0-Sub", outcome: "injected" });
 				expect(live.delivered.map(msg => msg.body)).toEqual(["hi"]);
 				expect(globalStub.delivered).toEqual([]);
 			} finally {
@@ -393,7 +489,7 @@ describe("IRC", () => {
 			});
 
 			const receipt = await send("0-Main", "0-Parked", "wake up");
-			expect(receipt).toEqual({ to: "0-Parked", outcome: "failed", error: "revive exploded" });
+			expect(receipt).toMatchObject({ to: "0-Parked", outcome: "failed", error: "revive exploded" });
 			// Failed revival never enqueues: the message is lost, not buffered.
 			expect(bus.take("0-Parked")).toBeUndefined();
 		});
@@ -565,7 +661,12 @@ describe("IRC", () => {
 				});
 			});
 
-			const outcome = await session.deliverIrcMessage(inbound("msg-1", "wake up"));
+			const outcome = await session.deliverIrcMessage(
+				inbound("msg-1", "wake up", {
+					fromPeer: { name: "Reviewer", title: "Queue audit", route: "omp" },
+					toPeer: { name: "Infra", route: "omp" },
+				}),
+			);
 			expect(outcome).toBe("woken");
 			await until(() => promptSpy.mock.calls.length > 0, "the wake turn to start after the delivery window");
 			expect(promptSpy).toHaveBeenCalledTimes(1);
@@ -573,7 +674,14 @@ describe("IRC", () => {
 			// even a lone incoming message is delivered as a one-element array.
 			const prompted = (promptSpy.mock.calls[0]![0] as unknown as CustomMessage[])[0];
 			expect(prompted).toMatchObject({ role: "custom", customType: "irc:incoming" });
-			expect(prompted.details).toMatchObject({ id: "msg-1", from: "0-Peer", message: "wake up" });
+			expect(JSON.parse(JSON.stringify(prompted.details))).toMatchObject({
+				id: "msg-1",
+				from: "0-Peer",
+				to: "0-Me",
+				fromPeer: { name: "Reviewer", title: "Queue audit", route: "omp" },
+				toPeer: { name: "Infra", route: "omp" },
+				message: "wake up",
+			});
 
 			const event = await ircEvent;
 			expect(event.type).toBe("irc_message");
@@ -588,7 +696,12 @@ describe("IRC", () => {
 			await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
 			const queueDeferredWake = vi.spyOn(IrcBridge.prototype, "queueDeferredWake");
 			queueDeferredWake.mockClear();
-			const outcome = await session.deliverIrcMessage(inbound("msg-pooled", "status?"));
+			const outcome = await session.deliverIrcMessage(
+				inbound("msg-pooled", "status?", {
+					fromPeer: { name: "Coordinator", title: "Original assignment", route: "supervisor" },
+					toPeer: { name: "Worker", title: "Pool batch", route: "omp" },
+				}),
+			);
 			expect(outcome).toBe("woken");
 			await until(() => queueDeferredWake.mock.calls.length > 0, "the wake to park after the delivery window");
 			// An ordinary wake under pooled items would emit keyed yields against
@@ -614,6 +727,20 @@ describe("IRC", () => {
 			promptSpy.mockClear();
 			await session.setWorkPoolYieldItems([]);
 			await until(() => promptSpy.mock.calls.length > 0, "the parked wake to resume");
+			expect(promptSpy.mock.calls.at(-1)?.[0]).toMatchObject([
+				{
+					role: "custom",
+					customType: "irc:incoming",
+					details: {
+						id: "msg-pooled",
+						from: "0-Peer",
+						to: "0-Me",
+						fromPeer: { name: "Coordinator", title: "Original assignment", route: "supervisor" },
+						toPeer: { name: "Worker", title: "Pool batch", route: "omp" },
+						message: "status?",
+					},
+				},
+			]);
 		});
 		it("starts one turn for IRC messages and background notices that land within the delivery window", async () => {
 			const { session, promptSpy } = realSession();
@@ -646,10 +773,17 @@ describe("IRC", () => {
 		it("queues peer IRC as an interrupt while a turn is streaming", async () => {
 			const { session, promptSpy } = realSession(true);
 
-			const outcome = await session.deliverIrcMessage(inbound("msg-2", "mid-turn note"));
+			const outcome = await session.deliverIrcMessage(
+				inbound("msg-2", "mid-turn note", {
+					fromPeer: { name: "Reviewer", title: "Queue audit", route: "supervisor" },
+					toPeer: { name: "Worker", route: "omp" },
+					replyTo: "original",
+				}),
+			);
 			expect(outcome).toBe("injected");
 			expect(promptSpy).not.toHaveBeenCalled();
 			expect(await session.agent.hasIrcInterrupts?.()).toBe(true);
+			expect(session.hasQueuedIrcFrom("0-Peer")).toBe(true);
 		});
 
 		it("queues a mid-turn broadcast or progress note for the next boundary without interrupting a wait", async () => {
@@ -668,7 +802,11 @@ describe("IRC", () => {
 			registry.register({ id: "0-Child", displayName: "task", kind: "sub", parentId: "Main", session });
 
 			const outcome = await session.deliverIrcMessage(
-				inbound("msg-parent", "change approach", { from: "Main", to: "0-Child" }),
+				inbound("msg-parent", "change approach", {
+					from: "Main",
+					to: "0-Child",
+					fromPeer: { name: "Coordinator", title: "Release plan", route: "omp" },
+				}),
 			);
 			const queued = session.agent.peekSteeringQueue();
 			expect(outcome).toBe("injected");
@@ -679,6 +817,40 @@ describe("IRC", () => {
 			expect(parentSteer?.role).toBe("user");
 			if (parentSteer?.role !== "user") throw new Error("expected queued parent IRC steer");
 			expect(parentSteer.content).toContain("change approach");
+			expect(parentSteer.agentCommunication).toMatchObject({
+				kind: "irc",
+				from: "Main",
+				fromPeer: { name: "Coordinator", title: "Release plan", route: "omp" },
+				body: "change approach",
+			});
+			initTheme();
+			const restored = JSON.parse(JSON.stringify(parentSteer));
+			const text =
+				typeof restored.content === "string"
+					? restored.content
+					: (restored.content as { type: string; text?: string }[])
+							.map(part => (part.type === "text" ? (part.text ?? "") : ""))
+							.join("");
+			const expanded = signal(false);
+			const preview = agentInputPreview(restored);
+			const card = () =>
+				renderRows(() =>
+					jsx(SyntheticMessage, {
+						richText: [text],
+						label: agentInputLabel(restored),
+						...(preview ? { preview } : {}),
+						expanded,
+					}),
+				).join("\n");
+			const collapsed = card();
+			expect(collapsed).toContain("Main");
+			expect(collapsed).toContain("Coordinator");
+			expect(collapsed).toContain("Release plan");
+			expect(collapsed).toContain("omp");
+			expect(collapsed).toContain("change approach");
+			expect(collapsed).not.toContain("<irc");
+			expanded.set(true);
+			expect(card()).toContain('<irc from="parent"');
 		});
 	});
 });

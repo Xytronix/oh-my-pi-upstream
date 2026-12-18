@@ -11,6 +11,8 @@ export interface ChunkedInsertSpec {
 	columns: readonly string[];
 	/** Columns naming one transcript entry; fork copies repeat them under another `session_file`. */
 	identity: readonly string[];
+	/** Only matching stored rows can claim an identity (for example, exclude ledger observations). */
+	claimWhere?: string;
 	/** Trailing `ON CONFLICT … DO UPDATE` clause, if any. */
 	upsert?: string;
 }
@@ -44,7 +46,7 @@ export class ChunkedInsert {
 		this.#spec = spec;
 		this.#chunkRows = Math.floor(MAX_BINDS / spec.columns.length);
 		this.#chunkSql = this.#sql(this.#chunkRows);
-		this.#claimed = `SELECT 1 FROM ${spec.table} WHERE ${spec.identity.map(column => `${column} = ?`).join(" AND ")} AND session_file <> ? LIMIT 1`;
+		this.#claimed = `SELECT 1 FROM ${spec.table} WHERE ${spec.claimWhere ? `(${spec.claimWhere}) AND ` : ""}${spec.identity.map(column => `${column} = ?`).join(" AND ")} AND session_file <> ? LIMIT 1`;
 	}
 
 	/** Buffer one row unless another transcript already owns `identity`. */

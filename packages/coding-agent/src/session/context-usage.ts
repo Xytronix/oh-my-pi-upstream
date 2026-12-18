@@ -5,6 +5,22 @@ import type { Tool as AiTool, Model } from "@oh-my-pi/pi-ai";
 import { renderToolExamples } from "@oh-my-pi/pi-ai/dialect";
 import { stripSchemaDescriptions, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 
+interface ContextSkill {
+	readonly name: string;
+	readonly description?: string;
+}
+
+/** Roster-format skill tokens; used to compare prompt projections before a prompt is built. */
+export function estimateSkillsTokens(skills: readonly ContextSkill[], tokenizer: Tokenizer): number {
+	const fragments: string[] = [];
+	for (const skill of skills) {
+		// "- name: description\n" wire framing tokenizes ~identically to the
+		// concatenated form, so encode each piece separately and sum.
+		fragments.push(skill.name, skill.description ?? "");
+	}
+	return tokenizer.countTokens(fragments);
+}
+
 type ContextTool = Pick<AiTool, "name" | "description" | "parameters" | "examples">;
 
 /** Savings computed by the host's inline-image planner, not by the renderer. */
@@ -100,10 +116,11 @@ export function computeCompactionBoundaries(
 	compactionSettings: CompactionSettings,
 	contextWindow: number,
 	speculationLeadTokens?: number,
+	maxInputTokens?: number,
 ): CompactionBoundaries | null {
 	if (!(contextWindow > 0)) return null;
 	if (!compactionSettings.enabled || compactionSettings.strategy === "off") return null;
-	const thresholdTokens = resolveThresholdTokens(contextWindow, compactionSettings);
+	const thresholdTokens = resolveThresholdTokens(contextWindow, compactionSettings, maxInputTokens);
 	if (!(thresholdTokens > 0) || thresholdTokens > contextWindow) return null;
 	return {
 		thresholdPercent: (thresholdTokens / contextWindow) * 100,
@@ -119,6 +136,7 @@ export interface NonMessageTokenSource {
 	readonly model?: Model;
 	readonly systemPrompt?: readonly string[];
 	readonly agent?: {
+		getContextTools?(sourceRevision?: number, metadataRevision?: number): readonly ContextTool[];
 		readonly state?: {
 			readonly tools?: readonly ContextTool[];
 		};
@@ -127,6 +145,9 @@ export interface NonMessageTokenSource {
 		 * the catalog rides in the system prompt (`Agent.prunesToolDescriptions`).
 		 */
 		prunesToolDescriptions?(model: Model | undefined): boolean;
+	};
+	readonly settings?: {
+		readonly revision?: number;
 	};
 	/** Context files and skills located in the built prompt; see {@link claimPromptSources}. */
 	readonly systemPromptSources?: SystemPromptSources;
@@ -388,6 +409,7 @@ interface NonMessageTokenCache {
 	pruneToolDescriptions: boolean;
 	toolsRevision: number;
 	sourceRevision: number;
+
 	// The Agent swaps its Tokenizer instance when the model's encoding changes,
 	// so instance identity doubles as the encoding key.
 	tokenizerRef: Tokenizer;
@@ -419,7 +441,9 @@ function nonMessageTokenCacheEntry(
 ): NonMessageTokenCache {
 	const cachedSession: CachedNonMessageTokenSource = session;
 	const systemPromptRef = session.systemPrompt ?? EMPTY_STRING_PARTS;
-	const toolsRef = session.agent?.state?.tools ?? EMPTY_TOOLS;
+	const rawTools = session.agent?.state?.tools ?? EMPTY_TOOLS;
+	const rawToolsRevision = getToolSchemaMetadataRevision(rawTools);
+	const toolsRef = session.agent?.getContextTools?.(sourceRevision, rawToolsRevision) ?? rawTools;
 	const toolSchemasInContext = session.model?.toolSchemasInContext !== false;
 	const pruneToolDescriptions = session.agent?.prunesToolDescriptions?.(session.model) === true;
 	const toolsRevision = getToolSchemaMetadataRevision(toolsRef);
@@ -444,6 +468,7 @@ function nonMessageTokenCacheEntry(
 		pruneToolDescriptions,
 		toolsRevision,
 		sourceRevision,
+
 		tokenizerRef: tokenizer,
 		tokens: undefined,
 		breakdown: undefined,
@@ -460,7 +485,7 @@ export function computeNonMessageTokens(
 	const entry = nonMessageTokenCacheEntry(session, tokenizer, sourceRevision);
 	if (entry.tokens !== undefined) return entry.tokens;
 	const systemPromptParts = session.systemPrompt ?? EMPTY_STRING_PARTS;
-	const tools = session.agent?.state?.tools ?? EMPTY_TOOLS;
+	const tools = entry.toolsRef;
 	const tokens =
 		tokenizer.countTokens(Array.from(systemPromptParts, part => part ?? "")) +
 		estimateContextToolSchemaTokens(tools, tokenizer, session.model, {
@@ -486,8 +511,7 @@ export function computeNonMessageBreakdown(
 	const promptSourcesRef = session.systemPromptSources;
 	if (entry.breakdown && entry.promptSourcesRef === promptSourcesRef) return entry.breakdown;
 	entry.promptSourcesRef = promptSourcesRef;
-	const tools = session.agent?.state?.tools ?? EMPTY_TOOLS;
-	const toolsTokens = estimateContextToolSchemaTokens(tools, tokenizer, session.model, {
+	const toolsTokens = estimateContextToolSchemaTokens(entry.toolsRef, tokenizer, session.model, {
 		sourceRevision,
 		pruneDescriptions: entry.pruneToolDescriptions,
 	});
@@ -577,7 +601,7 @@ export function computeContextBreakdown(session: ContextUsageSession, options: C
 	if (contextWindow > 0) {
 		const compactionSettings = options.compaction;
 		if (compactionSettings.enabled && compactionSettings.strategy !== "off") {
-			const threshold = resolveThresholdTokens(contextWindow, compactionSettings);
+			const threshold = resolveThresholdTokens(contextWindow, compactionSettings, model?.maxInputTokens);
 			if (threshold > 0 && threshold <= contextWindow) thresholdTokens = threshold;
 			autoCompactBufferTokens = Math.max(0, contextWindow - threshold);
 		} else {

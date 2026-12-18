@@ -1,4 +1,5 @@
 class "glm" {
+    logo "zai"
     bounded "glm"
     // Vendor-prefixed bare ids (mistral `zai-glm-5-2`, cerebras `zai-glm-4.7`):
     // bounded matchers are prefix-anchored, so `bounded "glm"` never sees them.

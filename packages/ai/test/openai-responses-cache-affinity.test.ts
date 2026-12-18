@@ -324,8 +324,9 @@ describe("openai-responses cache affinity", () => {
 	])("official OpenAI %s", async (_name, options, routingId, cacheKey) => {
 		const { headers, body } = await capture(options);
 
-		expect(headers.get("session-id")).toBe(routingId);
-		expect(headers.get("x-client-request-id")).toBe(routingId);
+		// Fork: routing rides `x-opencode-session-id`; no `x-client-request-id` is minted.
+		expect(headers.get("x-opencode-session-id")).toBe(routingId);
+		expect(headers.get("x-client-request-id")).toBeNull();
 		expect(body.prompt_cache_key).toBe(cacheKey);
 	});
 
@@ -334,8 +335,11 @@ describe("openai-responses cache affinity", () => {
 		const main = await capture({ sessionId: parentSessionId });
 		const side = await capture({ sessionId: "side", parentSessionId, promptCacheKey: parentSessionId });
 		expect(side.body.prompt_cache_key).toBe(main.body.prompt_cache_key);
-		expect(side.headers.get("session-id")).toBe(main.headers.get("session-id"));
-		expect(side.headers.get("thread-id")).toBe("side");
+		// Fork: affinity rides `x-session-affinity`/`X-Session-Id`; `x-opencode-session-id` keeps the side id.
+		expect(main.headers.get("x-session-affinity")).toBe(parentSessionId);
+		expect(side.headers.get("x-session-affinity")).toBe(parentSessionId);
+		expect(side.headers.get("x-session-id")).toBe(parentSessionId);
+		expect(side.headers.get("x-opencode-session-id")).toBe("side");
 	});
 
 	it("routes a fork by its parent even when both requests use an explicit cache key", async () => {
@@ -343,9 +347,10 @@ describe("openai-responses cache affinity", () => {
 		const main = await capture({ sessionId: "main", promptCacheKey });
 		const side = await capture({ sessionId: "side", parentSessionId: "main", promptCacheKey }, { via: "simple" });
 		expect(side.body.prompt_cache_key).toBe(promptCacheKey);
-		expect(side.headers.get("session-id")).toBe(main.headers.get("session-id"));
-		expect(side.headers.get("thread-id")).toBe("side");
-		expect(side.headers.get("x-client-request-id")).toBe("side");
+		expect(main.headers.get("x-session-affinity")).toBe("main");
+		expect(side.headers.get("x-session-affinity")).toBe("main");
+		expect(side.headers.get("x-opencode-session-id")).toBe("side");
+		expect(side.headers.get("x-client-request-id")).toBeNull();
 	});
 
 	it("keeps a fork on its own route when caching is disabled", async () => {
@@ -355,7 +360,7 @@ describe("openai-responses cache affinity", () => {
 			promptCacheKey: "main",
 			cacheRetention: "none",
 		});
-		expect(headers.get("session-id")).toBe("side");
+		expect(headers.get("x-session-affinity")).toBe("side");
 		expect(body).not.toHaveProperty("prompt_cache_key");
 	});
 
@@ -398,7 +403,7 @@ describe("openai-responses cache affinity", () => {
 			{ model: openRouterModel },
 		);
 
-		expect(headers.get("session-id")).toBeNull();
+		expect(headers.get("x-opencode-session-id")).toBe("workflow-123");
 		expect(headers.get("x-client-request-id")).toBeNull();
 		expect(body.session_id).toBe("workflow-123");
 		expect(body.prompt_cache_key).toBe("cache-key-123");

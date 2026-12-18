@@ -36,6 +36,9 @@ import {
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
 import { resolveToCwd } from "../tools/path-utils";
+import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { formatModelString } from "../config/model-resolver";
+import { HANDBACK_CONTINUE_PROMPT, isLocalHandoffFailure, parseHandoffArgs } from "./helpers/model-handback";
 import { commandConsumed, usage } from "./helpers/parse";
 import { reloadTargetHoldsChange } from "./helpers/reload-state";
 import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
@@ -172,6 +175,174 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 	} else {
 		await ctx.handleCompactCommand(parsed.instructions, parsed.mode);
 	}
+}
+
+/**
+ * `/handoff [model|@role] [focus]`. Without a target it is `/compact handoff`. With one, the
+ * summary is written by the current model (its prompt cache is warm, so reading the transcript
+ * is cheap); if it cannot (refusal, outage), the target writes it instead. Then the target
+ * continues from the handoff document.
+ */
+async function handleHandoff(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+	// `--local` is a flag, never a model selector (fuzzy matching could resolve it to a `local/…` model).
+	if (command.args.trim() === "--local") return handleCompact(command, runtime);
+	const { target, instructions, error } = parseHandoffArgs(command.args, runtime.session, runtime.settings);
+	if (error) return usage(error, runtime);
+	if (!target) return handleCompact(command, runtime);
+	// The target takes over with a continuation prompt, so nothing else may own the session.
+	if (runtime.session.isStreaming) {
+		return usage("Wait for the current response to finish or abort it before handing off.", runtime);
+	}
+	if (runtime.session.isCompacting || runtime.session.isBackgroundCompacting) {
+		return usage("Wait for compaction to finish before handing off.", runtime);
+	}
+	let failure = "";
+	// Print mode turns a failed handoff into a nonzero exit; closure
+	// state because the background-dispatch branch (RPC) returns
+	// before `runHandoff` settles.
+	let handoffFailed = false;
+	const runHandoff = async (): Promise<"done" | "cancelled" | "failed"> => {
+		handoffFailed = false;
+		try {
+			await runtime.session.compact(
+				instructions,
+				runtime.signal ? { mode: "handoff", signal: runtime.signal } : { mode: "handoff" },
+			);
+		} catch (err) {
+			if (err instanceof CompactionCancelledError) {
+				// Don't append an out-of-turn notice after the host already reported its interrupt.
+				if (!isInterruptReason(err.cause) && !runtime.signal?.aborted) {
+					await runtime.output("Handoff cancelled.");
+				}
+				return "cancelled";
+			}
+			// Persist the real failure so it stays debuggable after the client
+			// message scrolls away (same rationale as the TUI path, #7993).
+			failure = errorMessage(err);
+			logger.error("Handoff failed", { error: failure });
+			handoffFailed = true;
+			await runtime.output(`Handoff failed: ${failure}`);
+			return "failed";
+		}
+		await runtime.output("Context handed off and compacted in place.");
+		return "done";
+	};
+	const switchToTarget = async (): Promise<boolean> => {
+		if (modelsAreEqual(runtime.session.model, target.model)) {
+			if (target.thinkingLevel !== undefined) runtime.session.setThinkingLevel(target.thinkingLevel);
+			return true;
+		}
+		try {
+			await runtime.session.setModelTemporary(target.model, target.thinkingLevel);
+		} catch (err) {
+			handoffFailed = true;
+			await runtime.output(`Failed to switch model: ${errorMessage(err)}`);
+			return false;
+		}
+		await runtime.notifyTitleChanged?.();
+		await runtime.notifyConfigChanged?.();
+		return true;
+	};
+	const handOver = async (): Promise<boolean> => {
+		let outcome = await runHandoff();
+		// Only a model-side failure (refusal, outage, empty document) is worth a
+		// second summary on the target; local preconditions fail the same way.
+		if (
+			outcome === "failed" &&
+			!isLocalHandoffFailure(failure) &&
+			!modelsAreEqual(runtime.session.model, target.model)
+		) {
+			const original = runtime.session.model;
+			const originalLevel = runtime.session.configuredThinkingLevel();
+			if (!(await switchToTarget())) return false;
+			await runtime.output(`Retrying the handoff on ${formatModelString(target.model)}.`);
+			outcome = await runHandoff();
+			if (outcome !== "done" && original) {
+				// Nothing was handed over: do not strand the session on the target.
+				await runtime.session.setModelTemporary(original, originalLevel).catch(() => {});
+				await runtime.notifyConfigChanged?.();
+			}
+		}
+		if (outcome !== "done" || !(await switchToTarget())) return false;
+		await runtime.output(`Handed off to ${formatModelString(target.model)}; continuing.`);
+		return true;
+	};
+	// RPC: keep the serialized queue free for `abort` (runCommandInBackground
+	// contract) and start the continuation from the background task.
+	if (runtime.runCommandInBackground) {
+		runtime.runCommandInBackground(async () => {
+			if (await handOver()) await runtime.session.prompt(HANDBACK_CONTINUE_PROMPT);
+		});
+		return commandConsumed();
+	}
+	if (!(await handOver())) return commandConsumed({ failed: handoffFailed });
+	return { prompt: HANDBACK_CONTINUE_PROMPT };
+}
+
+/** TUI side of {@link handleHandoff}. */
+async function handleHandoffTui(
+	command: ParsedSlashCommand,
+	runtime: TuiSlashCommandRuntime,
+): Promise<SlashCommandResult> {
+	if (command.args.trim() === "--local") {
+		await handleCompactTui(command, runtime);
+		return undefined;
+	}
+	const { ctx } = runtime;
+	const session = ctx.session;
+	if (refuseImages(command, runtime)) return undefined;
+	const parsed = parseHandoffArgs(command.args, session, ctx.settings);
+	const target = parsed.target;
+	if (!target) {
+		if (!parsed.error) {
+			await handleCompactTui(command, runtime);
+			return undefined;
+		}
+		clearSubmittedText(runtime);
+		ctx.showError(parsed.error);
+		return undefined;
+	}
+	clearSubmittedText(runtime);
+	if (target.warning) ctx.showStatus(target.warning);
+	const switchToTarget = async (): Promise<boolean> => {
+		if (!modelsAreEqual(session.model, target.model)) {
+			await ctx.switchSessionModel(target.model, target.thinkingLevel, undefined, { handback: "skip" });
+		} else if (target.thinkingLevel !== undefined) {
+			session.setThinkingLevel(target.thinkingLevel);
+		}
+		// Declined effort warning or usage block: no switch, no continue.
+		return modelsAreEqual(session.model, target.model);
+	};
+	// The target takes over with a continuation prompt, so nothing else may own the session.
+	if (session.isStreaming) {
+		ctx.showWarning("Wait for the current response to finish or abort it before handing off.");
+		return undefined;
+	}
+	if (session.isCompacting || session.isBackgroundCompacting) {
+		ctx.showStatus("Wait for compaction to finish before handing off.");
+		return undefined;
+	}
+	// `handleCompactCommand` reports an empty session as a finished pass; nothing was handed over.
+	if (ctx.sessionManager.getEntries().filter(entry => entry.type === "message").length < 2) {
+		ctx.showWarning("Nothing to hand off (no messages yet)");
+		return undefined;
+	}
+	const instructions = parsed.instructions;
+	let outcome = await ctx.handleCompactCommand(instructions, "handoff");
+	if (outcome === "failed" && !modelsAreEqual(session.model, target.model)) {
+		const original = session.model;
+		const originalLevel = session.configuredThinkingLevel();
+		if (!(await switchToTarget())) return undefined;
+		ctx.showStatus(`Retrying the handoff on ${target.selector}.`);
+		outcome = await ctx.handleCompactCommand(instructions, "handoff");
+		if (outcome !== "ok" && original && !modelsAreEqual(session.model, original)) {
+			// Nothing was handed over: do not strand the session on the target.
+			await ctx.switchSessionModel(original, originalLevel, undefined, { handback: "skip" });
+		}
+	}
+	if (outcome !== "ok" || !(await switchToTarget())) return undefined;
+	ctx.showStatus(`Handed off to ${target.model.provider}/${target.model.id}; continuing.`);
+	return { prompt: HANDBACK_CONTINUE_PROMPT };
 }
 
 export const shutdownHandlerTui = (
@@ -662,11 +833,13 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	{
 		name: "handoff",
 		icon: "handoff",
-		description: "Compact with a handoff summary, or export a model-free continuation brief with --local",
-		inlineHint: "[--local | focus instructions]",
+		description:
+			"Compact with a handoff summary, or export a model-free continuation brief with --local; with a leading model or @role, hand the work to it and continue",
+		acpDescription: "Compact with a handoff summary, or export a model-free continuation brief with --local",
+		inlineHint: "[--local | [model|@role] [focus instructions]]",
 		allowArgs: true,
-		handle: handleCompact,
-		handleTui: handleCompactTui,
+		handle: handleHandoff,
+		handleTui: handleHandoffTui,
 	},
 	{
 		name: "resume",

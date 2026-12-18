@@ -61,7 +61,12 @@ test("two terminal restarts reopen the journal without retaining either previous
 				application: process.execPath,
 				args,
 				cwd,
-				env: { TERM: "xterm-256color", PI_CODING_AGENT_DIR: path.join(cwd, "agent") },
+				// The fork refuses to resume onto a model it cannot restore; give the saved model a key.
+				env: {
+					TERM: "xterm-256color",
+					PI_CODING_AGENT_DIR: path.join(cwd, "agent"),
+					ANTHROPIC_API_KEY: "test-key",
+				},
 				cols: 100,
 				rows: 40,
 				timeoutMs: 20_000,

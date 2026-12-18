@@ -43,7 +43,14 @@ async function writeSnapcompactJournal(records: unknown[]): Promise<void> {
 
 async function writeSession(fileName: string, entries: unknown[]): Promise<string> {
 	const sessionFile = path.join(getSessionsDir(), "--Users--me--Code--foo", fileName);
-	const header = { type: "session", version: 3, id: fileName, timestamp: "2026-11-01T00:00:00.000Z", cwd: "/" };
+	// The fork files a transcript's rows under its header cwd, as it does its message rows.
+	const header = {
+		type: "session",
+		version: 3,
+		id: fileName,
+		timestamp: "2026-11-01T00:00:00.000Z",
+		cwd: "/Users/me/Code/foo",
+	};
 	await Bun.write(sessionFile, `${[header, ...entries].map(entry => JSON.stringify(entry)).join("\n")}\n`);
 	return sessionFile;
 }

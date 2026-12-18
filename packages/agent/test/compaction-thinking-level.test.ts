@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
-import { compact, generateHandoff } from "@oh-my-pi/pi-agent-core/compaction";
+import {
+	type CompactionDetails,
+	type CompactionModelUsage,
+	compact,
+	generateHandoff,
+} from "@oh-my-pi/pi-agent-core/compaction";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
+import * as ai from "@oh-my-pi/pi-ai";
 import { Effort, type Model, type SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { makePreparation, SPLIT_TURN, sonnet, spyComplete, textReply, userMessage } from "./helpers/tagent2";
@@ -49,5 +55,67 @@ describe("compaction thinking-level resolution (regression)", () => {
 		expect(display.map(opts => opts?.reasoning)).toEqual([undefined]);
 		const full = options.filter(opts => opts?.disableReasoning !== true);
 		expect(full.map(opts => opts?.reasoning)).toEqual([effort, effort]);
+	});
+});
+
+describe("compaction requester context", () => {
+	const inferenceSession = {
+		id: "real-requester",
+		parentId: "real-parent",
+		projectId: "request-project",
+		agent: "worker",
+		purpose: "subagent",
+	};
+
+	test("forwards real context and compaction purpose through every split-summary option copy", async () => {
+		let attempt = 0;
+		const usages: CompactionModelUsage[] = [];
+		const complete = vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
+			const gatewayRequestId = `summary-request-${++attempt}`;
+			return { ...textReply("summary"), gatewayRequestId, gatewayRequestIds: [gatewayRequestId] };
+		});
+		const result = await compact(makePreparation(SPLIT_TURN), sonnet(), "test-key", undefined, undefined, {
+			sessionId: "provider-session:spec",
+			promptCacheKey: "provider-cache-key",
+			inferenceSession,
+			onUsage: response => usages.push(response),
+		});
+
+		expect(complete).toHaveBeenCalledTimes(3);
+		for (const [, , options] of complete.mock.calls) {
+			expect(options).toMatchObject({
+				sessionId: "provider-session:spec",
+				promptCacheKey: "provider-cache-key",
+				requestPurpose: "compaction",
+			});
+			expect(options?.inferenceSession).toBe(inferenceSession);
+		}
+		expect(usages).toHaveLength(3);
+		for (const response of usages) {
+			expect(response.gatewayRequestIds).toEqual([response.gatewayRequestId!]);
+			expect(response.usage).toBeDefined();
+		}
+		const details = result.details as CompactionDetails;
+		expect(new Set(details.gatewayRequestIds)).toEqual(new Set(usages.map(response => response.gatewayRequestId!)));
+	});
+
+	test("handoff forwards requester context and reports the actual response usage", async () => {
+		const response = {
+			...textReply("handoff"),
+			gatewayRequestId: "handoff-request",
+			gatewayRequestIds: ["handoff-request"],
+		};
+		const complete = spyComplete(response);
+		const onUsage = vi.fn();
+		await generateHandoff([userMessage("start work", 1), textReply("started")], sonnet(), "test-key", {
+			systemPrompt: ["system"],
+			inferenceSession,
+			onUsage,
+		});
+
+		expect(complete.mock.calls[0]?.[2]?.inferenceSession).toBe(inferenceSession);
+		expect(complete.mock.calls[0]?.[2]?.requestPurpose).toBe("handoff");
+		expect(onUsage).toHaveBeenCalledTimes(1);
+		expect(onUsage.mock.calls[0]?.[0]).toBe(response);
 	});
 });

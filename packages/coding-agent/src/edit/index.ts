@@ -407,6 +407,28 @@ interface InspectedArgs {
 	[kInspection]?: { mode: EditMode; inspection: EditInspection };
 }
 
+let warnedMissingSections = false;
+
+/**
+ * Coerce a native inspection to the declared shape. The addon a process loads
+ * can predate a field the TypeScript side reads: the upstream npm prebuilt of
+ * the same release has no `sections`. A missing array reads as empty, so per-file
+ * gating degrades to whole-call gating instead of throwing inside the gate.
+ */
+function normalizeInspection(raw: Partial<EditInspection> | null | undefined): EditInspection {
+	const sections = raw?.sections;
+	if (!Array.isArray(sections) && !warnedMissingSections) {
+		warnedMissingSections = true;
+		logger.debug("Native editInspect reports no sections; gates judge each edit call whole");
+	}
+	return {
+		paths: Array.isArray(raw?.paths) ? raw.paths : [],
+		entries: Array.isArray(raw?.entries) ? raw.entries : [],
+		fileOps: Array.isArray(raw?.fileOps) ? raw.fileOps : [],
+		sections: Array.isArray(sections) ? sections : [],
+	};
+}
+
 /** A native edit session paired with the router context its URL targets resolve with. */
 interface OpenEditSession {
 	native: EditSession;
@@ -705,15 +727,25 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return digest || undefined;
 	}
 
+	/** Every file the payload touches, as {@link approval} sees them: deleted and moved files too, not only those it adds lines to. */
 	matcherPaths(args: unknown): readonly string[] | undefined {
-		const inspection = this.#inspect(args);
-		const paths = inspection.entries.length > 0 ? inspection.entries.map(entry => entry.path) : inspection.paths;
-		return paths.length > 0 ? paths : undefined;
+		const targets = this.#targets(args);
+		return targets.length > 0 ? targets : undefined;
 	}
 
 	matcherEntries(args: unknown): readonly { path: string; digest: string }[] | undefined {
 		const entries = this.#inspect(args).entries;
 		return entries.length > 0 ? entries : undefined;
+	}
+
+	/**
+	 * Each file's section of the payload, for per-file gating. Addons built
+	 * without `EditInspection.sections` (the upstream npm prebuilt shares the
+	 * fork's release stamp) report none, and the gate judges the whole call.
+	 */
+	matcherSections(args: unknown): readonly { path: string; text: string }[] | undefined {
+		const sections = this.#inspect(args).sections;
+		return sections.length > 0 ? sections : undefined;
 	}
 
 	openArgStream(init: AgentToolArgStreamInit): AgentToolArgStream {
@@ -965,16 +997,21 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		if (this.#magic) {
 			// The payload names its files itself; the native inspectors do not know its syntax.
 			const input = (args as { input?: unknown } | null | undefined)?.input;
-			return { paths: typeof input === "string" ? magicEditPaths(input) : [], entries: [], fileOps: [] };
+			return {
+				paths: typeof input === "string" ? magicEditPaths(input) : [],
+				entries: [],
+				fileOps: [],
+				sections: [],
+			};
 		}
 		const tagged = typeof args === "object" && args !== null ? (args as InspectedArgs) : undefined;
 		const cached = tagged?.[kInspection];
 		if (cached?.mode === this.mode) return cached.inspection;
 		let inspection: EditInspection;
 		try {
-			inspection = editInspect(this.mode, JSON.stringify(args ?? {}));
+			inspection = normalizeInspection(editInspect(this.mode, JSON.stringify(args ?? {})));
 		} catch {
-			inspection = { paths: [], entries: [], fileOps: [] };
+			inspection = { paths: [], entries: [], fileOps: [], sections: [] };
 		}
 		// Non-enumerable: the memo must not change what equality checks and spreads see of the arguments.
 		if (tagged) {
@@ -985,6 +1022,14 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			});
 		}
 		return inspection;
+	}
+
+	/** Every path the payload writes: section targets plus move/rename destinations. */
+	#targets(args: unknown): string[] {
+		const { paths, fileOps } = this.#inspect(args);
+		const targets = [...paths];
+		for (const op of fileOps) if (op.kind === "move" && op.to !== undefined) targets.push(op.to);
+		return targets;
 	}
 
 	/**
@@ -1106,9 +1151,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		const argsJson = call.argsJson();
 		let inspection: EditInspection;
 		try {
-			inspection = editInspect(this.mode, argsJson);
+			inspection = normalizeInspection(editInspect(this.mode, argsJson));
 		} catch {
-			inspection = { paths: [], entries: [], fileOps: [] };
+			inspection = { paths: [], entries: [], fileOps: [], sections: [] };
 		}
 		call.argsView = { version: call.argsVersion, inspection, args: parsePartialArgs(argsJson) };
 		return call.argsView;

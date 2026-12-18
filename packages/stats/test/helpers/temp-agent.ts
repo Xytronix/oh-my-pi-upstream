@@ -33,7 +33,9 @@ export function installStatsTestIsolation(prefix: string): StatsTestIsolation {
 	const originalXdg: Record<string, string | undefined> = {};
 	let tempDir: TempDir | null = null;
 
+	const originalClients = process.env.PI_STATS_HOST_CLIENTS;
 	beforeEach(() => {
+		process.env.PI_STATS_HOST_CLIENTS = "mac=Example Laptop,farm=Worker A,business=Worker B,windows=Worker C";
 		tempDir = TempDir.createSync(prefix);
 		originalConfigDir = process.env.PI_CONFIG_DIR;
 		for (const key of XDG_KEYS) {
@@ -46,6 +48,8 @@ export function installStatsTestIsolation(prefix: string): StatsTestIsolation {
 	});
 
 	afterEach(() => {
+		if (originalClients === undefined) delete process.env.PI_STATS_HOST_CLIENTS;
+		else process.env.PI_STATS_HOST_CLIENTS = originalClients;
 		closeDb();
 		if (originalConfigDir === undefined) {
 			delete process.env.PI_CONFIG_DIR;

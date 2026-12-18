@@ -97,11 +97,12 @@ it("runs /handoff from the live composer and keeps the reply on the compacted tr
 	await h.liveStarted.promise;
 	await h.shows("Working");
 
-	h.terminal.type("/handoff keep report constraints");
+	// The fork resolves a leading model selector first; the focus must not fuzzy-match a model id.
+	h.terminal.type("/handoff preserve report constraints");
 	h.terminal.press("enter");
 	await h.handoffStarted.promise;
 	await h.shows(HUD_ROW, "Working");
-	expect(JSON.stringify(h.side.calls[0]?.context.messages)).toContain("keep report constraints");
+	expect(JSON.stringify(h.side.calls[0]?.context.messages)).toContain("preserve report constraints");
 
 	h.handoffResponse.resolve({ content: ["## Goal\nPreserve the report constraints"] });
 	h.liveResponse.resolve({ content: ["The report finished without interruption"] });

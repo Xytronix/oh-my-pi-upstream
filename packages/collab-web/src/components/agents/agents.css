@@ -363,6 +363,10 @@
 	font-size: 11.5px;
 }
 
+.ag-stats--execution {
+	overflow-wrap: anywhere;
+}
+
 .ag-stat {
 	display: flex;
 	align-items: baseline;

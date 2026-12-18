@@ -9,12 +9,13 @@ import { resolveCodexResponsesUrl } from "@oh-my-pi/pi-ai/providers/openai-codex
 import {
 	applyCodexResidencyHeader,
 	CODEX_BASE_URL,
+	codexUserAgent,
+	ensureCodexClientVersion,
 	getCodexAccountId,
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
-import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
-import { readSseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { readSseJson } from "@oh-my-pi/pi-utils";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery } from "../query";
@@ -302,9 +303,12 @@ function buildCodexHeaders(
 		headers.delete(OPENAI_HEADERS.ACCOUNT_ID);
 	}
 	applyCodexResidencyHeader(headers, accessToken);
+	// Matching codex-rs' Codex-backend request identity: no beta or `version`
+	// header, and the `originator`/`User-Agent` pair its client sends.
+	headers.delete(OPENAI_HEADERS.BETA);
+	headers.delete(OPENAI_HEADERS.VERSION);
 	headers.set(OPENAI_HEADERS.ORIGINATOR, OPENAI_HEADER_VALUES.ORIGINATOR_CODEX);
-	headers.set(OPENAI_HEADERS.VERSION, getCodexClientVersion());
-	headers.set("User-Agent", USER_AGENT);
+	headers.set("User-Agent", codexUserAgent());
 	headers.set("Accept", "text/event-stream");
 	headers.set("Content-Type", "application/json");
 	return headers;
@@ -361,6 +365,7 @@ async function callCodexSearch(
 		transport: CodexSearchTransport;
 	},
 ): Promise<CodexSearchResult> {
+	await ensureCodexClientVersion(fetch, options.signal);
 	const headers = buildCodexHeaders(auth.accessToken, auth.accountId, options.transport.headers);
 
 	const requestedModel = options.modelId;

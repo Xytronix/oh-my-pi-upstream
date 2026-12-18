@@ -18,6 +18,11 @@ On error, retry only the failed step; earlier steps may have taken effect.
 Printing an image{% if py %} or figure{% endif %} attaches it.
 `tool.<name>()` images attach on return, unprinted; the result's `images` is a placeholder.
 
+{% if spawns %}{% if perCallModel %}
+`agent()` / `workpool()` optional `model`: one selector or an ordered array (first available wins), the same selectors as the `task` tool's model menu. Explicit selection bypasses automatic routing; omission keeps it.
+Use `fallback="none"` (JS: `fallback: "none"`) to pin a worker to one model, including a role's primary.
+{% endif %}{% endif %}
+
 <prelude>
 {% if py and js %}
 Python helpers take kwargs; JS helpers take the same parameters (camelCase) as positional args or ONE trailing options object.
@@ -57,7 +62,15 @@ await sh(command, { timeout? })  await sh`cmd ${arg}` — embedded bash engine, 
 ```
 {% endif %}
 {% endif %}
+{% if py %}
+`decide(question, options, *, state, kind, instructions, criteria=None, levels=None, assets=None, headers=None, deadline_ms=None)` / `rank(items, *, query, instructions=None, top_k=None, deadline_ms=None)` — sync.
+{% endif %}
+{% if js %}
+`await decide(question, options, { state, kind, instructions, criteria?, levels?, assets?, headers?, deadlineMs? })` / `await rank(items, { query, instructions?, top_k?, deadlineMs? })` — async.
+{% endif %}
+`kind`: choice|score|noul|box — kinds, criteria and image/box contracts → {% if inlineTopics %}the judge reference below{% else %}help://eval/judge{% endif %}. Manual decisions need `decision.eval.enabled=true`; disabled/privacy/recursion failures return visible abstentions.
 {% if toolNames %}Session tool names: {% for toolName in toolNames sep ", " %}{{ toolName }}{% endfor %}.{% endif %}
+The names above are a session snapshot (at most 16 MCP tools), not an exhaustive allowlist. Any registered session tool, including inactive MCP tools and tools mounted only as bash tool commands, needs no activation or mounting first: call `await tool.<canonical_name>(args)` in either language. Deselected tools, mode restrictions and approvals still apply; `checkpoint` and `rewind` must be called directly.
 </prelude>
 
 {% if inlineTopics %}
@@ -81,6 +94,8 @@ No `read` needed before first use; the guide follows the first call's result (fu
 {% endif %}
 </namespaces>
 {% endif %}
+
+~20+ homogeneous items, one yes/no, bucket or score question → `{% if py %}judge_batch{% else %}judgeBatch{% endif %}`, rubric fixed before reading; NEVER hand-scan the bulk, read only items it flags, doubts or fails on.
 
 <critical>
 NEVER repeat successful setup. Kernel-loss notice means reload setup.

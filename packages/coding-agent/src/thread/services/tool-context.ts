@@ -8,17 +8,19 @@
  *
  * - `sessionManager` is a {@link ToolContextSessionView}: the scalar getters (`getCwd`, ids, paths,
  *   leaf id, header) answer from the snapshot; `ensureOnDisk`, `allocateArtifactPath`,
- *   `saveArtifact`, `getArtifactPath` and `putBlob` run on the sender's session manager. Synchronous
+ *   `saveArtifact`, `getArtifactPath`, `putBlob`, `listProjectSessionsForPicker` and
+ *   `getInferenceSessionContext` run on the sender's session manager. Synchronous
  *   transcript reads (`getEntries`, `getBranch`, `getTree`, `getEntry`, `getLeafEntry`, `getLabel`,
  *   `getUsageStatistics`), `putBlobSync` and `getArtifactManager` throw: the receiver can never block
  *   on the sending thread, and shipping the transcript with every call is not viable.
+ * - `getInferenceSessionContext()` runs on the sender, keeping its requester attribution.
  * - `isIdle()`/`hasQueuedMessages()` report the sender's state when the call was made.
  * - `abort()` aborts the sender's run (fire-and-forget).
  * - `settings`: a worker sends the nearest main-backed mirror of its settings (child-local overlay
  *   values are not visible to main-side tool code); main sends its instance, which the worker mirrors.
  * - `modelRegistry`, `model`, `localProtocolOptions`, `autoApprove` cross as values/proxies.
  */
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { InferenceSessionContext, Model } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../config/model-registry";
 import { Settings } from "../../config/settings";
@@ -27,6 +29,7 @@ import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { ArtifactManagerApi } from "../../session/artifacts";
 import type { BlobPutOptions, BlobPutResult } from "../../session/blob-store";
 import type { SessionEntry, SessionHeader, SessionTreeNode, UsageStatistics } from "../../session/session-entries";
+import type { SessionInfo } from "../../session/session-listing";
 import type { ReadonlySessionManager } from "../../session/session-manager";
 import { isMainThread } from "../identity";
 import type { RpcCodec } from "../rpc";
@@ -50,11 +53,15 @@ export interface WireSessionView {
 	readonly saveArtifact: (content: string) => Promise<string | undefined>;
 	readonly getArtifactPath: (id: string) => Promise<string | null>;
 	readonly putBlob: (data: Uint8Array, options?: BlobPutOptions) => Promise<BlobPutResult>;
+	readonly listProjectSessionsForPicker: () => Promise<SessionInfo[]>;
+	/** Absent when the sender's session manager has none. */
+	readonly getInferenceSessionContext: ((parentId?: string) => Promise<InferenceSessionContext>) | undefined;
 }
 
 /** Wire form of a `CustomToolContext`. */
 export interface WireToolContext {
 	readonly session: WireSessionView;
+	readonly getInferenceSessionContext: (() => Promise<InferenceSessionContext>) | undefined;
 	readonly modelRegistry: ModelRegistry;
 	readonly model: Model | undefined;
 	readonly idle: boolean;
@@ -76,9 +83,14 @@ export class CrossThreadSessionReadError extends Error {
 /** Receiver-side `ReadonlySessionManager` built from a {@link WireSessionView}; see the module doc. */
 export class ToolContextSessionView implements ReadonlySessionManager {
 	readonly #wire: WireSessionView;
+	readonly getInferenceSessionContext?: (parentId?: string) => Promise<InferenceSessionContext>;
 
 	constructor(wire: WireSessionView) {
 		this.#wire = wire;
+		const getInferenceSessionContext = wire.getInferenceSessionContext;
+		if (getInferenceSessionContext) {
+			this.getInferenceSessionContext = parentId => getInferenceSessionContext(parentId);
+		}
 	}
 
 	getCwd(): string {
@@ -135,6 +147,10 @@ export class ToolContextSessionView implements ReadonlySessionManager {
 
 	putBlob(data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult> {
 		return this.#wire.putBlob(data, options);
+	}
+
+	listProjectSessionsForPicker(): Promise<SessionInfo[]> {
+		return this.#wire.listProjectSessionsForPicker();
 	}
 
 	putBlobSync(_data: Buffer, _options?: BlobPutOptions): BlobPutResult {
@@ -202,6 +218,8 @@ function wireSessionView(manager: ReadonlySessionManager): WireSessionView {
 		saveArtifact: content => manager.saveArtifact(content),
 		getArtifactPath: id => manager.getArtifactPath(id),
 		putBlob: (data, options) => manager.putBlob(Buffer.from(data.buffer, data.byteOffset, data.byteLength), options),
+		listProjectSessionsForPicker: () => manager.listProjectSessionsForPicker(),
+		getInferenceSessionContext: manager.getInferenceSessionContext?.bind(manager),
 	};
 }
 
@@ -216,8 +234,10 @@ function sendableSettings(settings: Settings | undefined): Settings | undefined 
 
 function encodeToolContext(ctx: CustomToolContext): WireToolContext {
 	const abort = ctx.abort;
+	const getInferenceSessionContext = ctx.getInferenceSessionContext;
 	return {
 		session: wireSessionView(ctx.sessionManager),
+		getInferenceSessionContext: getInferenceSessionContext ? () => getInferenceSessionContext() : undefined,
 		modelRegistry: ctx.modelRegistry,
 		model: ctx.model,
 		idle: ctx.isIdle(),
@@ -245,6 +265,7 @@ function decodeToolContext(data: unknown): CustomToolContext {
 	const settings = data.settings instanceof Settings ? data.settings : undefined;
 	return {
 		sessionManager: new ToolContextSessionView(data.session),
+		getInferenceSessionContext: data.getInferenceSessionContext,
 		modelRegistry: data.modelRegistry,
 		model: data.model,
 		isIdle: () => idle,

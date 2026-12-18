@@ -11,6 +11,8 @@
  * - `StatusNotice`: a result, receipt or state echo; always a styled line in a text terminal.
  * - `MessageNotice`: a severity-toned card (or an inline section) natively,
  *   an inverse box in the terminal; `TtsrNotice` and `TodoReminder` build on it.
+ * - `WorkerRetryNotice` (`worker-retry`): workers holding for a scheduled
+ *   retry; a warning box, one line per worker, folding past a few.
  *
  * Terminal looks: `src/ui/styles/messages/notice.ts`.
  */
@@ -26,6 +28,7 @@ import { TanNote, type TangentView } from "../../fleet/tangent";
 import type { NotificationRule } from "../../../session/transcript/ttsr-notification";
 import { expandKeyLabel } from "../../keys/hints";
 import { cardExpansion } from "../expansion";
+import { type FramedMessage, messageText } from "./frame";
 import { ansiSpans } from "./spans";
 
 export type NoticeTone = "info" | "success" | "warning" | "error";
@@ -585,6 +588,64 @@ export function TodoReminder(props: {
 				},
 				severity: "warning",
 				leadingSpace: true,
+			}}
+		/>
+	);
+}
+
+export { WORKER_RETRY_KIND as WORKER_RETRY_MESSAGE_TYPE } from "../../../session/worker-retry";
+
+/** Worker lines a collapsed retry notice still lists; the rest fold behind `… +N more`. */
+const WORKER_RETRY_PREVIEW = 4;
+
+function workerRetryTitle(count: number): string {
+	return count === 1 ? "Worker update" : `${count} worker updates`;
+}
+
+/** The terminal box of a worker-retry notice: the count, then one line per waiting worker. */
+function workerRetryBox(lines: readonly string[], expanded: boolean): NoticeBox {
+	const theme = currentTheme();
+	const bold = (text: string) => `\x1b[1m${text}\x1b[22m`;
+	const italic = (text: string) => theme.style("em", text);
+	const shown = expanded ? lines : lines.slice(0, WORKER_RETRY_PREVIEW);
+	const hidden = lines.length - shown.length;
+	return {
+		icon: "status.warning",
+		header: bold(workerRetryTitle(lines.length)),
+		body: [...shown, ...(hidden > 0 ? [italic(`… +${hidden} more (${expandKeyLabel(theme)} to expand)`)] : [])],
+	};
+}
+
+/**
+ * A `worker-retry` message: session workers holding for a scheduled retry (a 429 or another
+ * sustained stall, `session/worker-retry.ts`). One card in the transcript column, not a popup;
+ * each line names the worker and, for Supervisor jobs, its host, keeping the remote boundary
+ * visible. The action hint is part of the text: the card itself offers nothing to click.
+ */
+export function WorkerRetryNotice(props: {
+	readonly message: FramedMessage;
+	readonly expanded: Reactive<boolean>;
+	readonly onToggle?: (expanded: boolean) => void;
+}): JSXNode {
+	const lines = (): string[] =>
+		messageText(props.message.content)
+			.split("\n")
+			.map(line => line.trim())
+			.filter(line => line !== "");
+	return (
+		<MessageNotice
+			role="omp.notice.worker-retry"
+			severity="warning"
+			expanded={props.expanded}
+			onToggle={props.onToggle}
+			box={expanded => workerRetryBox(lines(), expanded)}
+			native={() => {
+				const list = lines();
+				return {
+					head: [{ t: workerRetryTitle(list.length), s: "strong" }],
+					body: list.map((line, index) => <text propKey={String(index)} text={line} wrap="word" />),
+					preview: list.length > WORKER_RETRY_PREVIEW ? { lines: WORKER_RETRY_PREVIEW } : undefined,
+				};
 			}}
 		/>
 	);

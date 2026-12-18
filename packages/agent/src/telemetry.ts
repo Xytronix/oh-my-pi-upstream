@@ -165,13 +165,15 @@ export const enum OmpGenAIAttr {
 	// summary, image inspection, …). Lets dashboards split oneshot cost / latency
 	// from main-turn cost without overloading the semconv `gen_ai.operation.name`.
 	OneshotKind = "omp.gen_ai.oneshot.kind",
-	// Gateway / proxy (LiteLLM, Helicone, Portkey, …) — populated when a known
+	// Gateway / proxy (Bifrost, LiteLLM, Helicone, Portkey, …) — populated when a known
 	// gateway header pattern is detected on the upstream response. The base
 	// `gen_ai.provider.name` continues to track the *upstream* provider (e.g.
 	// `anthropic`) that the gateway routed to.
 	GatewayName = "omp.gen_ai.gateway.name",
 	GatewayEndpoint = "omp.gen_ai.gateway.endpoint",
 	GatewayCallId = "omp.gen_ai.gateway.call_id",
+	GatewayTraceId = "omp.gen_ai.gateway.trace_id",
+	GatewayUpstreamCallId = "omp.gen_ai.gateway.upstream_call_id",
 	GatewayRoutedTo = "omp.gen_ai.gateway.routed_to",
 	/** Cloudflare AI Gateway response-cache status (`cf-aig-cache-status`), never prompt-cache. */
 	GatewayResponseCacheStatus = "omp.gen_ai.gateway.response_cache.status",
@@ -652,6 +654,8 @@ function mapProviderNameToOtel(provider: string | undefined): string | undefined
 		case "amazon-bedrock":
 			return "aws.bedrock";
 		case "google":
+		case "google-antigravity":
+		case "google-gemini-cli":
 			return "gcp.gemini";
 		case "google-vertex":
 			return "gcp.vertex_ai";
@@ -1278,20 +1282,23 @@ function applyUsageAttributes(span: Span, usage: Usage | undefined): void {
 }
 
 /**
- * Result of {@link detectGatewayFromHeaders}. `callId` and `routedTo` are
- * populated only when the gateway surfaces them; consumers should treat
- * `undefined` as "unknown for this gateway" rather than "no value".
+ * Result of {@link detectGatewayFromHeaders}. IDs and `routedTo` are populated
+ * only when the gateway surfaces them; `undefined` means "unknown for this
+ * gateway". `traceId` is a W3C trace ID, distinct from the gateway's `callId`.
  */
 export interface GatewayHeaderDetection {
 	readonly name: string;
 	readonly callId: string | undefined;
+	readonly traceId?: string;
+	readonly upstreamCallId?: string;
 	readonly routedTo: string | undefined;
 }
 
 /**
- * Identify a known LLM gateway / proxy from response headers (LiteLLM,
- * Helicone, Portkey). Returns `undefined` when no recognizable pattern is
- * present so direct-API traffic stays unaffected.
+ * Identify a known LLM gateway / proxy from response headers (Bifrost, omp-gw,
+ * LiteLLM, Helicone, Portkey, OpenRouter). Returns `undefined` when no
+ * gateway-specific pattern is present. Generic request IDs may belong to an
+ * upstream hop; Bifrost takes precedence over gateway headers it forwards.
  *
  * Header keys are matched case-insensitively against the lowercased map that
  * {@link ProviderResponseMetadata.headers} produces.
@@ -1300,6 +1307,25 @@ export function detectGatewayFromHeaders(
 	headers: Readonly<Record<string, string>> | undefined,
 ): GatewayHeaderDetection | undefined {
 	if (!headers) return undefined;
+	const bifrostCallId = headers["x-bifrost-request-id"];
+	const bifrostTraceId = headers["x-bifrost-trace-id"];
+	const ompGatewayCallId = headers["x-omp-gateway-request-id"];
+	if (bifrostCallId || bifrostTraceId) {
+		return {
+			name: "bifrost",
+			callId: bifrostCallId,
+			traceId: bifrostTraceId,
+			upstreamCallId: ompGatewayCallId,
+			routedTo: headers["x-bifrost-routing-info-provider"] ?? headers["x-bifrost-provider"],
+		};
+	}
+	if (ompGatewayCallId) {
+		return {
+			name: "omp-gw",
+			callId: ompGatewayCallId,
+			routedTo: headers["x-litellm-model-id"],
+		};
+	}
 	const litellmCallId = headers["x-litellm-call-id"];
 	if (litellmCallId) {
 		return {
@@ -1376,6 +1402,8 @@ function applyGatewayAttributes(
 		span.setAttribute(OmpGenAIAttr.GatewayName, gateway.name);
 		if (baseUrl) span.setAttribute(OmpGenAIAttr.GatewayEndpoint, baseUrl);
 		if (gateway.callId) span.setAttribute(OmpGenAIAttr.GatewayCallId, gateway.callId);
+		if (gateway.traceId) span.setAttribute(OmpGenAIAttr.GatewayTraceId, gateway.traceId);
+		if (gateway.upstreamCallId) span.setAttribute(OmpGenAIAttr.GatewayUpstreamCallId, gateway.upstreamCallId);
 		if (gateway.routedTo) span.setAttribute(OmpGenAIAttr.GatewayRoutedTo, gateway.routedTo);
 	}
 	const responseCacheStatus = classifyGatewayResponseCacheStatus(headers);

@@ -6,6 +6,7 @@
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
+import { SessionManager } from "../session/session-manager";
 import { type ChainJudge, type JudgeDeps, resolveJudge, sharedJudgmentCache } from ".";
 
 export interface StandaloneJudge {
@@ -20,7 +21,8 @@ export interface StandaloneJudge {
 
 /**
  * Resolve the `judge` role chain for `cwd`'s project settings and extensions.
- * No session ledger exists here, so `purpose` only labels telemetry; native
+ * The in-memory session supplies requester and project attribution without a
+ * persisted ledger; `purpose` labels gateway requests and telemetry. Native
  * answers still go through the shared answer cache.
  */
 export async function openStandaloneJudge(cwd: string, purpose: string): Promise<StandaloneJudge> {
@@ -30,10 +32,12 @@ export async function openStandaloneJudge(cwd: string, purpose: string): Promise
 		const registry = new ModelRegistry(authStorage);
 		await registry.refresh();
 		await loadCliExtensionProviders(registry, settings, cwd);
+		const sessionManager = SessionManager.inMemory(cwd);
 		const deps: JudgeDeps = {
 			settings,
 			registry,
-			sessionId: Bun.randomUUIDv7(),
+			sessionId: sessionManager.getSessionId(),
+			inferenceSession: sessionManager.getInferenceSessionContext(),
 			purpose,
 			cache: sharedJudgmentCache(),
 		};

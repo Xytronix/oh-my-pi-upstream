@@ -1,3 +1,4 @@
+import type { RpcModeOptions } from "../../src/modes/rpc/rpc-mode";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -164,6 +165,7 @@ class FakeDictationController implements RpcDictationController {
 }
 
 await runRpcMode(session, {
-	createLiveSession: options => new FakeLiveSession(options),
+	createLiveSession: (options: Parameters<NonNullable<RpcModeOptions["createLiveSession"]>>[0]) =>
+		new FakeLiveSession(options),
 	createDictationController: () => new FakeDictationController(),
 });

@@ -7,6 +7,7 @@
 import type { AgentMessage, AgentToolResult, ThinkingLevel, ToolLoadMode } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
+	AgentPeerMetadata,
 	AssistantMessage,
 	AssistantMessageEvent,
 	Effort,
@@ -18,24 +19,25 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import type { BashResult } from "../../exec/bash-executor";
 import type { ContextUsage } from "../../extensibility/extensions/types";
-import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
+import type { AgentSessionEvent, PendingInputRecovery, SessionStats } from "../../session/agent-session";
 import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
 import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import type { UsageLimitState } from "../../session/usage-limit";
+import type { ModelReport } from "../../session/model-report";
 import type { AvailableSlashCommandSource } from "../../slash-commands/available-commands";
-import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
+import type { ExternalAgentExecution } from "../../registry/agent-hub-types";
 import type { AgentProgress } from "../../task/task-details";
+import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { RpcModelPickerResult } from "./rpc-model-picker";
 import type { SubagentEventPayload, SubagentLifecyclePayload, SubagentProgressPayload } from "../../task";
 import type { TodoPhase } from "../../tools/details/todo";
 import type { LogoutAccount } from "../view-model/overlays/logout-account-selector";
 import type { LivePhase } from "../view-model/apps/live-visualizer";
 import type { RpcMessagesPage } from "./rpc-messages";
-import type { GoalModeState } from "../../goals/state";
-import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
+import type { RpcGoalOp, RpcGoalResult, RpcGoalState } from "./rpc-goal";
 import type { BtwHistoryRecord } from "../../session/btw-history";
 
 // ============================================================================
@@ -45,19 +47,36 @@ import type { BtwHistoryRecord } from "../../session/btw-history";
 /**
  * `set_event_filter` projection: `"full"` keeps both accumulated snapshots in `message_update`, `"delta"` replaces them
  * with the block a start event opens or an end event closes (see {@link RpcDeltaAssistantMessageEvent}).
+ * `message_start` stays complete in both modes.
  */
 export type RpcMessageUpdates = "full" | "delta";
+
+/** Peer provenance is explicit; optional presentation never changes the sender address. */
+export interface RpcPromptSource extends AgentPeerMetadata {
+	kind: "agent";
+	from: string;
+}
 
 export type RpcCommand =
 	// Protocol
 	| { id?: string; type: "negotiate_protocol"; protocolVersion: number }
 
 	// Prompting
-	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
+	| {
+			id?: string;
+			type: "prompt";
+			message: string;
+			images?: ImageContent[];
+			streamingBehavior?: "steer" | "followUp" | "aside";
+			source?: RpcPromptSource;
+	  }
 	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "remove_queued_message"; message: string; queue: "steering" | "followUp" }
 	| { id?: string; type: "promote_queued_message"; message: string }
+	| { id?: string; type: "get_pending_input_recovery" }
+	| { id?: string; type: "confirm_pending_inputs"; ids: string[] }
+	| { id?: string; type: "discard_pending_inputs"; ids: string[] }
 	| { id?: string; type: "abort" }
 	| { id?: string; type: "abort_and_prompt"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "abort_and_restore_queue" }
@@ -229,9 +248,18 @@ export interface RpcSessionState {
 	slowModeScope?: "session" | "global";
 	/** Usage-limit stage of the active model's account; absent outside wrap-up and low priority. */
 	usageLimit?: UsageLimitState;
+	/**
+	 * Role and original selector a retry fallback replaced; absent while the configured model owns the session.
+	 * `reason` says why startup could not use the primary (e.g. `Model "x/y" not found`).
+	 */
+	retryFallback?: { role: string; originalSelector: string; reason?: string };
+	/** Requested versus served model and effort, with every hop and policy finding. */
+	modelReport: ModelReport;
 	tokensPerSecond: number | null;
 	messageCount: number;
 	queuedMessageCount: number;
+	/** Durable inputs awaiting explicit confirmation; excluded from the active runtime queues. */
+	pendingInputRecoveryCount: number;
 	/** Background jobs, their deliveries, child agents or queued peer messages can still wake the session. */
 	hasPendingAsyncWork: boolean;
 	/** Same predicate as `session_settled`: idle with nothing queued or pending. */
@@ -251,7 +279,7 @@ export interface RpcSessionState {
 	/** Current context window usage. */
 	contextUsage?: ContextUsage;
 	/** Current goal-mode state; `null` when the session has no goal. */
-	goal: GoalModeState | null;
+	goal: RpcGoalState | null;
 }
 
 export interface RpcAvailableSlashCommand {
@@ -381,6 +409,9 @@ export interface RpcOpenSessionResult {
 	sessionFile?: string;
 }
 
+/** Durable human input is never replayed until the host explicitly confirms its id. */
+export type RpcPendingInputRecovery = PendingInputRecovery;
+
 /** `navigate_tree` result. */
 export interface RpcNavigateTreeResult {
 	cancelled: boolean;
@@ -447,10 +478,13 @@ export interface RpcSubagentSnapshot {
 	lastUpdate: number;
 	progress?: AgentProgress;
 	parentToolCallId?: string;
+	execution?: ExternalAgentExecution;
 }
 
 export interface RpcSubagentMessagesResult {
-	sessionFile: string;
+	sessionFile?: string;
+	subagentId?: string;
+	execution?: ExternalAgentExecution;
 	fromByte: number;
 	nextByte: number;
 	reset: boolean;
@@ -485,6 +519,15 @@ export type RpcResponse =
 			data: RpcRemoveQueuedMessageResult;
 	  }
 	| { id?: string; type: "response"; command: "promote_queued_message"; success: true; data: { promoted: boolean } }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_pending_input_recovery";
+			success: true;
+			data: { inputs: RpcPendingInputRecovery[] };
+	  }
+	| { id?: string; type: "response"; command: "confirm_pending_inputs"; success: true; data: { confirmed: string[] } }
+	| { id?: string; type: "response"; command: "discard_pending_inputs"; success: true; data: { discarded: string[] } }
 	| { id?: string; type: "response"; command: "abort"; success: true }
 	| { id?: string; type: "response"; command: "abort_and_prompt"; success: true }
 	| {
@@ -768,7 +811,9 @@ export interface RpcSubagentProgressFrame {
 
 export interface RpcSubagentEventFrame {
 	type: "subagent_event";
-	payload: SubagentEventPayload;
+	payload: Omit<SubagentEventPayload, "event"> & {
+		event: Exclude<AgentSessionEvent, { type: "goal_updated" }> | RpcGoalUpdatedEventFrame;
+	};
 }
 
 export type RpcSubagentFrame = RpcSubagentLifecycleFrame | RpcSubagentProgressFrame | RpcSubagentEventFrame;
@@ -788,6 +833,18 @@ type DeltaOf<Type extends AssistantMessageEvent["type"]> = WithoutPartial<
 	Extract<AssistantMessageEvent, { type: Type }>
 >;
 
+/** Identity a delta tool-call frame keeps after the accumulated snapshot is dropped. */
+export interface RpcToolCallMetadata {
+	id: string;
+	name: string;
+	intent?: string;
+	customWireName?: string;
+}
+
+type WithDeltaToolCallMetadata<T> = T extends { type: "toolcall_start" | "toolcall_delta" }
+	? T & { toolCallMetadata?: RpcToolCallMetadata }
+	: T;
+
 /**
  * `assistantMessageEvent` of a delta `message_update`: `*_delta` carries only the increment; a `*_start` carries the
  * shell of the block it opened (`partial.content[contentIndex]` with its text, thinking, or tool arguments emptied, so
@@ -795,14 +852,16 @@ type DeltaOf<Type extends AssistantMessageEvent["type"]> = WithoutPartial<
  * their `content` already holds); `image_end` and `toolcall_end` carry the whole block as `content` / `toolCall`. A
  * re-`start` carries the whole message it restarts from; that snapshot may already be ahead of the stream, so each
  * block's `*_end` is authoritative. `block` is absent only if the provider's `contentIndex` points at no block.
+ * Tool-call starts and deltas also carry their identity for independently consumed frames.
  */
-export type RpcDeltaAssistantMessageEvent =
+export type RpcDeltaAssistantMessageEvent = WithDeltaToolCallMetadata<
 	| DeltaOf<"text_delta" | "thinking_delta" | "toolcall_delta" | "image_end" | "toolcall_end">
 	| (DeltaOf<"text_start" | "thinking_start" | "toolcall_start"> & { block?: AssistantMessage["content"][number] })
 	| (DeltaOf<"text_end"> & { block?: Omit<TextContent, "text"> })
 	| (DeltaOf<"thinking_end"> & { block?: Omit<ThinkingContent, "thinking"> })
 	| (DeltaOf<"start"> & { message: AssistantMessage })
-	| Extract<AssistantMessageEvent, { type: "done" | "error" }>;
+	| Extract<AssistantMessageEvent, { type: "done" | "error" }>
+>;
 
 /** Opt-in projection (`messageUpdates: "delta"`): enough to rebuild the message client-side; terminal subtypes pass through. */
 export type RpcDeltaMessageUpdateFrame = Omit<
@@ -813,8 +872,16 @@ export type RpcDeltaMessageUpdateFrame = Omit<
 	assistantMessageEvent: RpcDeltaAssistantMessageEvent;
 };
 
+/** Goal updates expose public state, never internal activation journal bindings. */
+export type RpcGoalUpdatedEventFrame = Omit<Extract<AgentSessionEvent, { type: "goal_updated" }>, "state"> & {
+	state?: RpcGoalState;
+};
+
 /** Session event as written to stdout by default: message lifecycle events carry a `messageId`. */
-export type RpcAgentSessionEventFrame = Exclude<WireSessionEvent, { type: RpcMessageEventType }> | RpcMessageEventFrame;
+export type RpcAgentSessionEventFrame =
+	| Exclude<WireSessionEvent, { type: RpcMessageEventType | "goal_updated" }>
+	| RpcMessageEventFrame
+	| RpcGoalUpdatedEventFrame;
 
 /** Every session event shape RPC mode can write, including the opt-in `messageUpdates: "delta"` projection. */
 export type RpcProjectedSessionEventFrame = RpcAgentSessionEventFrame | RpcDeltaMessageUpdateFrame;

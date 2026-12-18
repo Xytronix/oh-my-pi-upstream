@@ -1,4 +1,4 @@
-import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authPolicyFor, providerRefreshesOnUseOnly } from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	discoverGitHubCopilotAccount,
 	parseGitHubCopilotApiKey,
@@ -8,9 +8,10 @@ import {
 import { $pickenv, logger } from "@oh-my-pi/pi-utils";
 import { getEnvApiKey } from "../env-api-key";
 import * as AIError from "../error";
+import { withGatewayRequestHeaders } from "../providers/inference-headers";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import { providerPauseReason } from "../registry/oauth";
-import type { Provider } from "../types";
+import type { FetchImpl, Provider } from "../types";
 import { resolveUsedFraction } from "../usage";
 import type {
 	ClientUsageReport,
@@ -31,6 +32,7 @@ import { raceSignal } from "./abort";
 import type { SessionAffinity } from "./affinity";
 import type { CredentialBlocks } from "./blocks";
 import type { KeyOverrides } from "./cascade";
+import type { ProviderCooldowns } from "./provider-cooldown";
 import {
 	buildUsageCredential,
 	oauthUsageRequest,
@@ -46,7 +48,7 @@ import { mergeRefreshedOrganizationScope, oauthRefreshSkewMs } from "./refresh";
 import type { OAuthRefresher } from "./refresh";
 import { USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
 import type { AuthCredentialStore } from "./store";
-import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi } from "./types";
+import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi, UsageGatewayRouteResolver } from "./types";
 import {
 	blockUsageReports,
 	dedupeUsageReports,
@@ -70,6 +72,7 @@ export function buildRefreshableOauthCredential(credential: UsageCredential): OA
 		expires: credential.expiresAt,
 		accountId: credential.accountId,
 		projectId: credential.projectId,
+		userTier: credential.userTier,
 		email: credential.email,
 		orgId: credential.orgId,
 		orgName: credential.orgName,
@@ -125,6 +128,8 @@ export interface UsageServiceDeps {
 	blocks: CredentialBlocks;
 	affinity: SessionAffinity;
 	strategies: RankingStrategyResolver;
+	/** Provider-wide pauses; a paused provider gets no usage probes either. */
+	cooldowns: ProviderCooldowns;
 	usageProviders: (provider: Provider) => UsageProvider | undefined;
 	fetch: typeof fetch;
 	requestTimeoutMs: number;
@@ -154,6 +159,7 @@ export class UsageService implements UsageApi {
 	#deps: UsageServiceDeps;
 	/** Runtime extension providers take precedence over configured and resolver providers. */
 	#runtimeUsageProviderOverrides: Map<Provider, { provider: UsageProvider; apiKey?: string }> = new Map();
+	#gatewayRouteResolver?: UsageGatewayRouteResolver;
 	/** Configuration-sourced providers (models.yml gateways); above the resolver, below runtime overrides. */
 	#configuredUsageProviders: Map<Provider, UsageProvider> = new Map();
 	/** One probe per credential report key, tagged with the refresh epoch it can answer. */
@@ -234,9 +240,38 @@ export class UsageService implements UsageApi {
 		});
 		if (before !== undefined && before !== usageProvider) this.#deps.cache.invalidateForProvider(provider);
 	}
+	setGatewayRouteResolver(resolver: UsageGatewayRouteResolver | undefined): void {
+		this.#gatewayRouteResolver = resolver;
+	}
+
+	/** Session-free usage transport shared by reports, credential probes, and quota resets. */
+	fetchFor(provider: Provider, baseUrl?: string): FetchImpl {
+		if (!this.#gatewayRouteResolver) return this.fetch;
+		return (input, init) => {
+			const route = this.#gatewayRouteResolver?.(
+				provider,
+				input instanceof Request ? input.url : String(input),
+				baseUrl,
+			);
+			return this.fetch(
+				input,
+				route
+					? withGatewayRequestHeaders(input, init, {
+							provider: route.provider,
+							providerType: route.providerType,
+							gateway: route.gateway,
+							baseUrl: route.baseUrl,
+							requestPurpose: "usage",
+						})
+					: init,
+			);
+		};
+	}
+
 	/** Carry runtime and configured registrations over from the service this one replaces (store swap). */
 	adoptRegistrations(previous: UsageService): void {
 		this.#runtimeUsageProviderOverrides = previous.#runtimeUsageProviderOverrides;
+		this.#gatewayRouteResolver = previous.#gatewayRouteResolver;
 		this.#configuredUsageProviders = previous.#configuredUsageProviders;
 		this.#refreshIntervalMs = previous.#refreshIntervalMs;
 	}
@@ -370,6 +405,7 @@ export class UsageService implements UsageApi {
 	): Promise<UsageReport | 401 | 403 | null> {
 		const providerImpl = this.providerFor(request.provider);
 		if (!providerImpl) return null;
+		if (this.#deps.cooldowns.isCooling(request.provider)) return null;
 
 		const timeoutSignal =
 			typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
@@ -381,7 +417,12 @@ export class UsageService implements UsageApi {
 			signal: timeoutSignal,
 		};
 
+		// A usage probe is not a request: for a provider that mints tokens only
+		// behind one (`refresh { on-use-only #true }`), refreshing here would rotate
+		// the pool from a host with nothing to send, which is what links the accounts.
+		const probeRefreshable = !providerRefreshesOnUseOnly(request.provider);
 		if (
+			probeRefreshable &&
 			request.credential.type === "oauth" &&
 			request.credential.expiresAt !== undefined &&
 			Date.now() + oauthRefreshSkewMs(request.provider) >= request.credential.expiresAt
@@ -443,7 +484,7 @@ export class UsageService implements UsageApi {
 				this.#deps.cache.reportKey(request),
 			)?.value;
 			const report = await providerImpl.fetchUsage(params, {
-				fetch: this.fetch,
+				fetch: this.fetchFor(request.provider, params.baseUrl),
 				logger: this.logger,
 				onRateLimit: retryAfter => this.#recordRateLimit(request, retryAfter),
 				...(previousReport ? { previousReport } : {}),
@@ -975,7 +1016,13 @@ export class UsageService implements UsageApi {
 	async report(
 		provider: Provider,
 		credential: AuthCredential,
-		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal },
+		options?: {
+			baseUrl?: string;
+			timeoutMs?: number;
+			signal?: AbortSignal;
+			/** Whether a failed refresh may answer with the previous successful report. Defaults to true. */
+			retainLastGoodOnFailure?: boolean;
+		},
 	): Promise<UsageReport | null> {
 		// A paused provider is never probed, not even through the broker's per-credential hook.
 		if (providerPauseReason(provider) !== undefined) return null;
@@ -995,10 +1042,14 @@ export class UsageService implements UsageApi {
 		}
 		const request = await this.#localUsageRequest(provider, credential, options?.baseUrl);
 		if (!request) return null;
-		return this.#fetchUsageCached(request, {
+		const report = await this.#fetchUsageCached(request, {
 			timeoutMs: options?.timeoutMs ?? this.requestTimeoutMs,
 			background: true,
 		});
+		if (!report || options?.retainLastGoodOnFailure !== false) return report;
+		// The cache serves the last good report until a failed refresh's cooldown ends.
+		const failure = this.#deps.cache.getStale<null>(this.#deps.cache.failureKey(this.#deps.cache.reportKey(request)));
+		return failure && failure.expiresAt > Date.now() ? null : report;
 	}
 
 	/**
@@ -1065,7 +1116,17 @@ export class UsageService implements UsageApi {
 		baseUrl: string | undefined,
 		signal?: AbortSignal,
 	): Promise<UsageReport | null> {
+		const epoch = this.#deps.cache.epoch;
 		const report = (await this.#deps.store.getUsageReport?.(provider, credential, signal)) ?? null;
+		// Cache the broker's answer so cache-only readers (model health,
+		// depletion checks) see it without a second round-trip; a cache
+		// invalidation that raced this fetch discards it.
+		if (epoch === this.#deps.cache.epoch) {
+			this.#deps.cache.set(this.#deps.cache.reportKey(oauthUsageRequest(provider, credential)), {
+				value: report,
+				expiresAt: Date.now() + USAGE_REPORT_TTL_MS,
+			});
+		}
 		if (report) this.#deps.blocks.reconcileRequest(oauthUsageRequest(provider, credential, baseUrl), report);
 		return report;
 	}
@@ -1177,8 +1238,9 @@ export class UsageService implements UsageApi {
 			// dispatch + credential selection) coalesce into one upstream call.
 			// Each caller's `signal` only cancels THAT caller's await; the
 			// shared upstream fetch runs to completion so peers aren't punished.
+			const usageCacheEpoch = this.#deps.cache.epoch;
 			const scope = options?.provider === undefined ? "*" : `provider:${options.provider}`;
-			const overrideKey = `__override__\0${this.#deps.cache.epoch}\0${scope}`;
+			const overrideKey = `__override__\0${usageCacheEpoch}\0${scope}`;
 			let shared = this.#usageReportsInFlight.get(overrideKey);
 			if (!shared) {
 				// Don't forward the caller signal into the shared fetch — first caller's
@@ -1193,7 +1255,23 @@ export class UsageService implements UsageApi {
 				fetched && options?.provider !== undefined
 					? fetched.filter(report => report.provider === options.provider)
 					: fetched;
-			if (reports) this.#deps.blocks.reconcileReports(reports);
+			if (reports && usageCacheEpoch === this.#deps.cache.epoch) {
+				this.#deps.blocks.reconcileReports(reports);
+				// Seed the per-credential cache so cache-only readers see the
+				// broker's aggregate without their own fetch, newest wins.
+				for (const report of reports) {
+					for (const id of this.#deps.blocks.credentialIdsForReport(report)) {
+						const entry = this.#deps.pool.entries(report.provider).find(candidate => candidate.id === id);
+						if (!entry) continue;
+						const key = this.#deps.cache.reportKey(
+							usageRequest(report.provider, buildUsageCredential(entry.credential)),
+						);
+						const previous = this.#deps.cache.getStale<UsageReport | null>(key)?.value;
+						if (previous && previous.fetchedAt > report.fetchedAt) continue;
+						this.#deps.cache.set(key, { value: report, expiresAt: Date.now() + USAGE_REPORT_TTL_MS });
+					}
+				}
+			}
 			// Logins the store lends rather than holds get a local probe beside the broker's reports.
 			const uncovered = this.#uncoveredUsageRequests(options);
 			const lent = uncovered.length > 0 ? ((await this.#fetchRequestedReports(uncovered, options)) ?? []) : [];

@@ -11,7 +11,7 @@ import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatDuration } from "@oh-my-pi/pi-utils";
-import { jobLabel, type ProcJob, type ProcReadTerm, safeText } from "../../tools/proc-read";
+import { agentRow, jobIdentity, jobLabel, type ProcJob, type ProcReadTerm, safeText } from "../../tools/proc-read";
 import { styleReplayedRow } from "../../transcript/pty-replay";
 import { bracketed, expandHint, statusIcon } from "./frame";
 import { errorDetail } from "./grouped-output";
@@ -47,7 +47,7 @@ function jobRow(cx: PaintContext, job: ProcJob): string {
 					: "success",
 	);
 	const color = job.status === "failed" ? "error" : job.status === "cancelled" ? "warning" : "accent";
-	return `${icon} ${badge(theme, job.type, color)} ${theme.fg("toolOutput", safeText(job.id))} ${theme.fg("dim", safeText(jobLabel(job)))} ${theme.fg("dim", formatDuration(job.durationMs))}`;
+	return `${icon} ${badge(theme, job.type, color)} ${theme.fg("toolOutput", jobIdentity(job))} ${theme.fg("dim", safeText(jobLabel(job)))} ${theme.fg("dim", formatDuration(job.durationMs))}`;
 }
 
 /** A body quoted under a dim rail: its non-blank lines (3 collapsed, 12 expanded), each cut to 110 cells. */
@@ -117,10 +117,10 @@ function paintProcRead(node: UiNode, cx: PaintContext): Block {
 				service =>
 					`${badge(theme, "service", "accent")} ${theme.fg("toolOutput", safeText(service.name))} ${badge(theme, service.state, stateColor(service.state))} ${service.facts.join(theme.symbols.symbol("sep.dot"))}`,
 			),
-			...agents.map(
-				agent =>
-					`${badge(theme, "agent", agent.live ? "accent" : "warning")} ${theme.fg("toolOutput", safeText(agent.id))} ${theme.fg("dim", formatDuration(agent.ageMs))}`,
-			),
+			...agents.map(agent => {
+				const row = agentRow(agent);
+				return `${badge(theme, row.label, row.running ? "accent" : "warning")} ${theme.fg("toolOutput", row.identity)} ${theme.fg("dim", row.duration)}${row.activity ? ` ${theme.fg("toolOutput", row.activity)}` : ""}`;
+			}),
 		];
 		const shown = expanded ? items : items.slice(0, COLLAPSED_ITEMS);
 		const tree = shown.map(item => [item]);

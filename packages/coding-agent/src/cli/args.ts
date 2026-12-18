@@ -40,6 +40,11 @@ export interface Args extends TableFlagFields {
 	/** `--restore`: resume the session {@link resume} names, then go on with what its last process left unfinished. */
 	restore?: boolean;
 	mode?: Mode;
+	/**
+	 * Raw OMP id of the session that spawned this fresh process. Internal:
+	 * not a file path and not the `omp:` view prefix.
+	 */
+	parentSessionId?: string;
 	/** Collab link to join at startup (set by the `join` subcommand; no CLI flag). */
 	join?: string;
 	models?: string[];
@@ -145,6 +150,22 @@ export function validateGoalStartup(
 	if (!goalEnabled) {
 		throw new CliUsageError("--goal requires goal.enabled to be enabled.");
 	}
+}
+
+/** Reject a parent id that is empty, a journal path, or already view-prefixed. */
+export function assertRawParentSessionId(value: string): string {
+	const id = value.trim();
+	if (
+		id.length === 0 ||
+		id !== value ||
+		id.startsWith("omp:") ||
+		id.includes("/") ||
+		id.includes("\\") ||
+		id.endsWith(".jsonl")
+	) {
+		throw new CliUsageError("--parent-session-id requires a raw nonempty OMP session id.");
+	}
+	return id;
 }
 
 const PARSE_DEPS: ParseDeps = {

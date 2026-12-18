@@ -1,6 +1,7 @@
 // Regression: a duplicated `branch.reverse()` once returned branches leaf→root, so getLastModelChangeRole()
 // (which scans from the end) picked the OLDEST role and broke role cycling and model restore.
 import { describe, expect, it } from "bun:test";
+import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 function managerWithChanges(...roles: string[]) {
@@ -45,6 +46,55 @@ describe("SessionManager branch ordering", () => {
 		} finally {
 			leafEntry.parentId = savedParent;
 		}
+	});
+
+	it("getActiveModelRole() isolates same-model roles and ignores retry fallbacks", () => {
+		const manager = SessionManager.inMemory();
+		const sharedModel = "anthropic/claude-sonnet-4-6";
+		manager.appendModelChange(sharedModel, "default");
+		manager.appendModelChange(sharedModel, "customrole");
+		expect(manager.getActiveModelRole()).toBe("customrole");
+
+		manager.appendModelChange("anthropic/claude-haiku-4-5", EPHEMERAL_MODEL_CHANGE_ROLE, {
+			resolvedModelIsFallback: true,
+		});
+		expect(manager.getActiveModelRole()).toBe("customrole");
+		manager.appendModelChange("anthropic/claude-opus-4-8", "default", { resolvedModelIsFallback: true });
+		expect(manager.getActiveModelRole()).toBe("customrole");
+
+		manager.appendModelChange(sharedModel, "default");
+		expect(manager.getActiveModelRole()).toBe("default");
+	});
+
+	it.each(["customrole", "plaintext"])("keeps %s active while an internal subagent role owns retry routing", role => {
+		const manager = SessionManager.inMemory();
+		const model = "anthropic/claude-sonnet-4-6";
+		manager.appendModelChange(model, role);
+		manager.appendModelChange(model, "subagent:Worker");
+		expect(manager.getLastModelChangeRole()).toBe("subagent:Worker");
+		expect(manager.getActiveModelRole()).toBe(role);
+
+		manager.appendModelChange("anthropic/claude-haiku-4-5", EPHEMERAL_MODEL_CHANGE_ROLE, {
+			resolvedModelIsFallback: true,
+		});
+		expect(manager.getActiveModelRole()).toBe(role);
+		manager.appendModelChange(model, "default");
+		expect(manager.getActiveModelRole()).toBe("default");
+	});
+
+	it("uses a legacy session contract's semantic role behind an internal retry role", () => {
+		const manager = SessionManager.inMemory();
+		const model = "anthropic/claude-sonnet-4-6";
+		manager.appendSessionInit({
+			systemPrompt: [],
+			task: "Resume the selected role.",
+			tools: [],
+			modelRole: "customrole",
+			resolvedModel: model,
+		});
+		manager.appendModelChange(model, "subagent:Worker");
+		expect(manager.getLastModelChangeRole()).toBe("subagent:Worker");
+		expect(manager.getActiveModelRole()).toBe("customrole");
 	});
 
 	it("an append that keeps the current leaf leaves an issued branch view unchanged", () => {

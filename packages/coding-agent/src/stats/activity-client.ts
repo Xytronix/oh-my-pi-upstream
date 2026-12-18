@@ -58,18 +58,23 @@ function spawnStatsActivityWorker(
  * `signal` (dashboard closed) terminates it mid-sync — per-file writes are
  * transactional.
  */
-export function loadDailyActivity(push: (points: DailyActivityPoint[]) => void, signal?: AbortSignal): Promise<void> {
-	return loadActivity(push, signal);
+export function loadDailyActivity(
+	push: (points: DailyActivityPoint[]) => void,
+	signal?: AbortSignal,
+	journaledGatewayClients?: string,
+): Promise<void> {
+	return loadActivity(push, signal, undefined, journaledGatewayClients);
 }
 
 async function loadActivity(
 	push: (points: DailyActivityPoint[]) => void,
 	signal?: AbortSignal,
 	env?: Record<string, string>,
+	journaledGatewayClients?: string,
 ): Promise<void> {
 	const requestId = "load";
 	await runStatsWorkerRequest<void>(
-		{ type: "load", id: requestId },
+		{ type: "load", id: requestId, journaledGatewayClients },
 		(message, resolve) => {
 			if (message.type === "activity" && message.id === requestId) push(message.points);
 			else if (message.type === "done") resolve();
@@ -85,10 +90,14 @@ async function loadActivity(
  * Resolves null when the year has no prompts or `signal` aborts (the worker is terminated
  * mid-sync); rejects when the worker cannot start, fails, or dies.
  */
-export async function loadWrappedReport(year: number, signal?: AbortSignal): Promise<WrappedReport | null> {
+export async function loadWrappedReport(
+	year: number,
+	signal?: AbortSignal,
+	journaledGatewayClients?: string,
+): Promise<WrappedReport | null> {
 	const requestId = "wrapped";
 	return runStatsWorkerRequest<WrappedReport | null>(
-		{ type: "wrapped", id: requestId, year },
+		{ type: "wrapped", id: requestId, year, journaledGatewayClients },
 		(message, resolve) => {
 			if (message.type === "wrapped" && message.id === requestId) resolve(message.report);
 		},

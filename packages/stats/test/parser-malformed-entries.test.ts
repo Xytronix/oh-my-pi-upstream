@@ -142,12 +142,10 @@ const deepseekEntry = (id: string, message: Record<string, unknown>, envelope: s
 /** Scheduled usage with neither a message nor an envelope timestamp. */
 const NO_TIMESTAMP = deepseekEntry("no-timestamp", { usage: MILLION_INPUT }, null);
 
-// Regression: an entry that omits `usage.cost` outright was ingested with a synthesized zero, and
-// `resolveStoredCost` freezes any recorded charge on a scheduled card, so legacy DeepSeek peak usage was stored as
-// exactly $0 and `backfillMissingCatalogCosts` never revisits scheduled rows to repair it. Absence must stay
-// absent until the request timestamp prices it.
+// Legacy missing and zero paid-model charges must both use the exact public catalog card at the request timestamp,
+// without confusing a computed estimate with an authoritative nonzero source charge.
 describe("legacy entries without a recorded price", () => {
-	it("estimates the stored cost at the request timestamp instead of freezing zero", async () => {
+	it("estimates missing and zero paid-model costs at the request timestamp", async () => {
 		const result = await parseAndStore([
 			deepseekEntry("unpriced", { usage: MILLION_INPUT, timestamp: DEEPSEEK_PEAK }),
 			deepseekEntry("explicit-zero", { usage: { ...MILLION_INPUT, cost: ZERO_COST }, timestamp: DEEPSEEK_PEAK }),
@@ -160,13 +158,13 @@ describe("legacy entries without a recorded price", () => {
 				closeDb();
 				await initDb();
 			}
-			// 1M uncached input tokens at the peak card's $0.30/M; a recorded zero is a real charge and stays zero.
+			// 1M uncached input tokens at the peak card's $0.30/M; a paid-model zero is missing pricing, not proof of
+			// free service.
 			expect(stored("unpriced")?.usage.cost.total).toBeCloseTo(0.3, 8);
-			expect(stored("explicit-zero")?.usage.cost.total).toBe(0);
-			expect(getOverallStats().totalCost).toBeCloseTo(0.3, 8);
+			expect(stored("explicit-zero")?.usage.cost.total).toBeCloseTo(0.3, 8);
+			expect(getOverallStats().totalCost).toBeCloseTo(0.6, 8);
 		}
-		// Uncached-equivalent prompt cost 2 x $0.30 against $0.30 of recorded prompt charges.
-		expect(getOverallStats().cacheSavings).toBeCloseTo(0.5, 8);
+		expect(getOverallStats().cacheSavings).toBeCloseTo(0, 8);
 	});
 
 	it("leaves scheduled usage unpriced when the entry has no recoverable timestamp", async () => {
@@ -231,7 +229,7 @@ describe("legacy entries without a recorded price", () => {
 			"tool_calls_v1",
 			"user_message_links_v1",
 			"premium_requests_priority_v2",
-			"messages_cost_reingest_v1",
+			"messages_cost_reingest_v2",
 		]) {
 			raw.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, 'complete')").run(key);
 		}

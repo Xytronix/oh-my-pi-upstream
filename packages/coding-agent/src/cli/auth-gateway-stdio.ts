@@ -7,15 +7,17 @@
  * configured, else the local store), models (`models.yml` and extension
  * providers included) and settings. A request's `model` is an omp model
  * selector, as `--model` takes it ({@link selectorCandidates}); an attempt
- * that fails before its reply starts moves on to the next candidate. Serving
- * ends when stdin does.
+ * that fails before its reply starts moves on to the next candidate. Governed
+ * native admission requires interactive HTTP SSE and is rejected by the shared
+ * stdio transport. Serving ends when stdin does.
  */
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { createAuthGatewayRouter, serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../config/model-registry";
-import { formatModelStringWithRouting, normalizeModelPatternList, resolveCliModel } from "../config/model-resolver";
+import { formatModelStringWithRouting, resolveCliModel } from "../config/model-resolver";
+import { normalizeModelPatternList } from "../config/model-patterns";
 import { Settings } from "../config/settings";
 import { claimRpcInput } from "../modes/rpc/rpc-input";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
@@ -36,11 +38,16 @@ const ROUTE_KINDS: Record<string, ModelKind> = {
 	"/v1/embeddings": "embedding",
 	"/v1/rerank": "rerank",
 	"/v1/videos": "video",
+	"/v1/realtime": "realtime",
+	"/v1/realtime/calls": "realtime",
 };
 
 /**
  * Catalog kinds the gateway has a route for. Other kinds (tiny, search) have no
- * wire, so `/v1/models` never advertises them.
+ * wire, so `/v1/models` never advertises them. The realtime rows are included
+ * even though `/v1/realtime` is a WebSocket route, not a POST: publishing the
+ * kind is what lets realtime-aware clients (and upstream gateways mirroring
+ * this catalog) see them.
  */
 export const GATEWAY_MODEL_KINDS: readonly ModelKind[] = ["chat", ...new Set(Object.values(ROUTE_KINDS))];
 

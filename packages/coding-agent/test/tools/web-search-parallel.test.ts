@@ -27,7 +27,7 @@ const source = {
 	snippet: "First excerpt\n\nSecond excerpt",
 	publishedDate: "2025-01-01",
 };
-const defaults = { mode: "fast", max_chars_total: 100_000 };
+const defaults = { mode: "fast", max_chars_total: 10_000 };
 
 function rpc(result: object, sse = false) {
 	return (request: { id?: string }) => {
@@ -74,16 +74,26 @@ afterEach(() => {
 });
 
 describe("Parallel REST", () => {
-	it("uses a stored API key instead of anonymous MCP and maps public sources", async () => {
+	it("posts an API-key search to the v1 endpoint with nested advanced settings and maps sources", async () => {
 		const f = fixture();
-		expect(await searchParallel({ query: "query", fetch: f.fetch }, restKey())).toMatchObject({
+		expect(await searchParallel({ query: "query", num_results: 3, fetch: f.fetch }, restKey())).toMatchObject({
 			provider: "parallel",
 			requestId: "search-1",
 			sources: [{ ...source, ageSeconds: expect.any(Number) }],
 		});
-		expect(f.request()).toMatchObject({
-			url: endpoint,
-			headers: { "x-api-key": "parallel-key" },
+		const request = f.request();
+		expect(request.url).toBe(endpoint);
+		expect(request.headers).toEqual({
+			Accept: "application/json",
+			"Content-Type": "application/json",
+			"x-api-key": "parallel-key",
+		});
+		expect(request.body).toEqual({
+			objective: "query",
+			search_queries: ["query"],
+			mode: "fast",
+			max_chars_total: 3_000,
+			advanced_settings: { max_results: 3 },
 		});
 		expect(new Headers(f.request().headers).has("parallel-beta")).toBe(false);
 	});
@@ -116,10 +126,22 @@ describe("Parallel REST", () => {
 				...defaults,
 				objective,
 				search_queries: [objective],
-				advanced_settings: { source_policy: policy },
+				advanced_settings: { max_results: 10, source_policy: policy },
 			});
 		},
 	);
+
+	it("sends the caller's objective as objective and the cleaned query only in search_queries", async () => {
+		const f = fixture();
+		await searchParallel(
+			{ query: "bun release site:bun.com", objective: "find the official changelog entry", fetch: f.fetch },
+			restKey(),
+		);
+		expect(f.request().body).toMatchObject({
+			objective: "find the official changelog entry",
+			search_queries: ["bun release"],
+		});
+	});
 
 	it("keeps in-scope results ahead of the result limit when the domain policy cannot carry a path", async () => {
 		const results = ["news/a", "news/b", "index/codex"].map(path => ({
@@ -178,6 +200,18 @@ describe("anonymous Parallel MCP", () => {
 					arguments: { objective: "session-aware search", search_queries: ["session-aware search"] },
 				},
 			},
+		});
+	});
+
+	it("sends the caller's objective with the operator-carrying query in search_queries", async () => {
+		const f = fixture(rpc({ result: { structuredContent: payload } }));
+		await searchParallel(
+			{ query: "bun release site:bun.com", objective: "find the official changelog entry", fetch: f.fetch },
+			anonymous,
+		);
+		expect(f.request().body.params.arguments).toEqual({
+			objective: "find the official changelog entry",
+			search_queries: ["bun release site:bun.com"],
 		});
 	});
 

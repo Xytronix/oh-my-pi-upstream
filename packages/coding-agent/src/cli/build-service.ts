@@ -1,5 +1,5 @@
 /**
- * Client for Stencil's build service, the source of omp's standalone binaries
+ * Client for the fork's standalone binary index and Stencil's WebKit build service
  * ({@link OMP_BUILD}) and of the WebKit browser engine (ABKit).
  *
  * - `GET {origin}/api/products/{product}/latest/{target}?channel=stable|canary`: newest build on a channel;
@@ -19,7 +19,11 @@
 import * as fs from "node:fs";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { $env, APP_NAME, isEnoent, isRecord, VERSION } from "@oh-my-pi/pi-utils";
+import { APP_NAME, VERSION } from "@oh-my-pi/pi-utils/dirs";
+import { $env } from "@oh-my-pi/pi-utils/env";
+import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
+import { BUILD_VERSION_PATTERN } from "@oh-my-pi/pi-utils/version";
 import { $ } from "bun";
 import {
 	isTimeoutError,
@@ -32,7 +36,7 @@ import {
 	buildManifestFileNames,
 	MAX_BUILD_MANIFEST_BYTES,
 	MAX_BUILD_MANIFEST_SIGNATURE_BYTES,
-	STENCIL_RELEASE_KEYS,
+	FLEET_RELEASE_KEYS,
 	verifyBuildManifest,
 } from "./build-manifest";
 
@@ -41,7 +45,7 @@ export type UpdateChannel = "stable" | "canary";
 export type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 /** Build service origin used when `PI_BUILD_URL` is unset. */
-export const DEFAULT_BUILD_URL = "https://build.stencil.so";
+export const DEFAULT_BUILD_URL = "https://xytronix.github.io/oh-my-pi-upstream";
 
 const BUILD_CHECK_TIMEOUT_MS = 30_000;
 
@@ -49,8 +53,8 @@ const BUILD_CHECK_TIMEOUT_MS = 30_000;
 export const BUILD_DOWNLOAD_TIMEOUT_MS = 15 * 60_000;
 
 /** Build service origin: `PI_BUILD_URL` without trailing slashes, else {@link DEFAULT_BUILD_URL}. */
-export function buildServiceUrl(): string {
-	return ($env.PI_BUILD_URL ?? "").trim().replace(/\/+$/, "") || DEFAULT_BUILD_URL;
+export function buildServiceUrl(product: BuildProduct = OMP_BUILD): string {
+	return ($env.PI_BUILD_URL ?? "").trim().replace(/\/+$/, "") || product.defaultOrigin || DEFAULT_BUILD_URL;
 }
 
 /** Where this host's builds live on the build service. */
@@ -67,6 +71,8 @@ export interface BuildHost {
 export interface BuildProduct {
 	/** Product id in the service's routes, e.g. `omp`. */
 	id: string;
+	/** Separate publisher for products not hosted by the fork. */
+	defaultOrigin?: string;
 	/** The file name a build of `version` has for `host`; an answer naming another file is refused. */
 	fileName(host: BuildHost, version: string): string;
 	/**
@@ -81,7 +87,7 @@ export interface BuildProduct {
 export const OMP_BUILD: BuildProduct = {
 	id: "omp",
 	fileName: host => `${APP_NAME}-${host.asset}${host.windows ? ".exe" : ""}`,
-	trustedKeys: STENCIL_RELEASE_KEYS,
+	trustedKeys: FLEET_RELEASE_KEYS,
 };
 
 /** Service target OS and release file OS per platform (Linux depends on libc). */
@@ -176,11 +182,9 @@ export interface BuildAnswer {
 	patch?: BuildPatch;
 }
 
-const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
-
 /** Whether `version` is a version the build service publishes builds under (semver, no build metadata). */
 export function isBuildVersion(version: string): boolean {
-	return SEMVER.test(version);
+	return BUILD_VERSION_PATTERN.test(version);
 }
 
 function isSize(value: unknown): value is number {
@@ -260,7 +264,7 @@ function mapFetchError(err: unknown, timeoutMessage: string): unknown {
 export async function fetchBuild(selector: BuildSelector, options: FetchBuildOptions = {}): Promise<BuildAnswer> {
 	const product = options.product ?? OMP_BUILD;
 	const host = options.host ?? (await currentBuildHost());
-	const origin = buildServiceUrl();
+	const origin = buildServiceUrl(product);
 	const timeoutMs = options.timeoutMs ?? BUILD_CHECK_TIMEOUT_MS;
 	const channel = "channel" in selector ? selector.channel : undefined;
 	const route =

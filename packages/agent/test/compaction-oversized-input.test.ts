@@ -11,6 +11,7 @@ import {
 import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
 import type { Context, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { sonnet, spyComplete, textReply } from "./helpers/tagent2";
 
@@ -157,6 +158,30 @@ describe("summarization input budget", () => {
 		const spy = vi.spyOn(ai, "completeSimple").mockRejectedValue(new Error("provider exploded"));
 		await expect(generateSummary(turns(12), model(40_000), 16_384, "test-key")).rejects.toThrow("provider exploded");
 		expect(spy).toHaveBeenCalledTimes(1);
+	});
+
+	test("packs no more conversation than a published input limit leaves beside the carried summary", async () => {
+		const spy = spyComplete();
+		// 1M window, but only 24k input tokens: the caller subtracts the carried
+		// summary itself, so the budget is 0.8 x 24k = 19,200 tokens and each call
+		// holds about 5 turns of 1,000 tokens — more than the original 12x1,000.
+		const messages = Array.from({ length: 24 }, (_, i) => turn(i, 1_000)).flat();
+		await generateSummary(messages, { ...model(1_000_000), maxInputTokens: 24_000 }, 16_384, "test-key");
+		const prompts = promptsOf(spy);
+		expect(prompts).toHaveLength(1);
+		for (const prompt of prompts) expect(prompt.length).toBeLessThan(80_000);
+	});
+
+	test("fails as a context overflow when the input limit cannot hold the carried summary", async () => {
+		const spy = spyComplete();
+		const error = await generateSummary(
+			turn(1, 200),
+			{ ...model(1_000_000), maxInputTokens: 16_000 },
+			16_384,
+			"test-key",
+		).catch((caught: unknown) => caught);
+		expect(AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow)).toBe(true);
+		expect(spy).not.toHaveBeenCalled();
 	});
 });
 

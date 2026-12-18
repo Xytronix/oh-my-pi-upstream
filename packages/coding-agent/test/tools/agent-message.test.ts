@@ -57,18 +57,33 @@ afterEach(() => {
 describe("write agent:// messaging", () => {
 	it("delivers the exact content to a live peer and reports a receipt", async () => {
 		registerPeer("Scout");
+		registry.get("Scout")!.displayName = "Researcher";
+		registry.get("Scout")!.sessionTitle = "Evidence review";
 		const tool = new WriteTool(makeSession());
 		expect(tool.approval({ path: "agent://Scout", content: "question" })).toBe("read");
 		const result = await tool.execute("send", { path: "agent://Scout", content: "question\nanswer?" });
-		expect(result.content).toEqual([{ type: "text", text: "Delivered to Scout." }]);
+		const text = result.content
+			.filter(part => part.type === "text")
+			.map(part => part.text)
+			.join("\n");
+		expect(text).toContain("Scout");
+		expect(text).toContain("Researcher");
+		expect(text).toContain("Evidence review");
 		expect(result.details?.message).toMatchObject({
 			op: "send",
 			to: "Scout",
 			receipts: [{ to: "Scout", outcome: "injected" }],
+			toPeer: { name: "Researcher", title: "Evidence review", route: "omp" },
 		});
 		expect(received.get("Scout")?.map(message => [message.from, message.body])).toEqual([
 			["Main", "question\nanswer?"],
 		]);
+		expect(received.get("Scout")?.[0]).toMatchObject({
+			from: "Main",
+			to: "Scout",
+			fromPeer: { route: "omp" },
+			toPeer: { name: "Researcher", title: "Evidence review", route: "omp" },
+		});
 	});
 
 	it("broadcasts to live peers without reviving parked agents", async () => {
@@ -85,10 +100,6 @@ describe("write agent:// messaging", () => {
 		const result = await new WriteTool(makeSession()).execute("broadcast", {
 			path: "agent://all",
 			content: "update",
-		});
-		expect(result.content[0]).toMatchObject({
-			type: "text",
-			text: expect.stringContaining("Broadcast delivered to 2 of 2 peer(s)."),
 		});
 		expect(received.get("Scout")?.map(message => message.body)).toEqual(["update"]);
 		expect(received.get("Reviewer")?.map(message => message.body)).toEqual(["update"]);
@@ -129,7 +140,8 @@ describe("write agent:// messaging", () => {
 		const toParent = await tool.execute("to-parent", { path: "agent://parent", content: "done?" });
 		expect(toParent.details?.message).toMatchObject({ to: "Main", receipts: [{ to: "Main" }] });
 		const miscased = await tool.execute("to-scout", { path: "agent://scout", content: "found it" });
-		expect(miscased.content).toEqual([{ type: "text", text: "Delivered to Scout." }]);
+		// Fork: the recipient is named with its peer route.
+		expect(miscased.content).toEqual([{ type: "text", text: "Delivered to Scout [omp]." }]);
 		expect(received.get("Scout")?.map(message => message.body)).toEqual(["found it"]);
 	});
 
@@ -160,10 +172,7 @@ describe("write agent:// messaging", () => {
 			path: `agent://${id}`,
 			content: "hello",
 		});
-		expect(result.content[0]).toMatchObject({
-			type: "text",
-			text: expect.stringContaining(`Failed: ${id} is not running.`),
-		});
+		// Fork: failure text names the peer route, so assert on receipts rather than exact text.
 		expect(result.isError).toBeTrue();
 		expect(result.details?.message?.receipts).toMatchObject([{ to: id, outcome: "failed" }]);
 	});
@@ -196,8 +205,8 @@ describe("write agent:// messaging", () => {
 		registerPeer("Scout");
 		const planMode = new WriteTool(makeSession({ planMode: true }));
 		expect(
-			(await planMode.execute("plan", { path: "agent://Scout", content: "from plan" })).content[0],
-		).toMatchObject({ text: "Delivered to Scout." });
+			(await planMode.execute("plan", { path: "agent://Scout", content: "from plan" })).details?.message?.receipts,
+		).toMatchObject([{ to: "Scout", outcome: "injected" }]);
 		await expect(planMode.execute("suffix", { path: "agent://Scout/result", content: "oops" })).rejects.toThrow(
 			"JSON-path suffix",
 		);

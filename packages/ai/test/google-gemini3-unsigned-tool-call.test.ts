@@ -1,19 +1,31 @@
 import { expect, it } from "bun:test";
 import { convertMessages } from "@oh-my-pi/pi-ai/providers/google-shared";
 import type { ModelSpec, ToolCall } from "@oh-my-pi/pi-ai/types";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { testModel, userMessage } from "./helpers/uai7";
 import { assistantTurn } from "./helpers/uai8";
 
 const real = "QUJDRA==";
 const skip = "skip_thought_signature_validator";
 const base64 = Buffer.from(skip).toString("base64");
-type Api = "google-generative-ai" | "google-vertex";
+type Api = "google-generative-ai" | "google-gemini-cli" | "google-vertex";
+const cca = "google-gemini-cli";
 const vertex = "google-vertex";
 const gemini = "google-generative-ai";
 const v3 = "gemini-3-flash";
 
-// #9638 and #10602: public Gemini needs a signature on every call; Vertex only needs the first.
+// #9638 and #10602: public Gemini needs a signature on every call; Cloud Code Assist (Antigravity)
+// and Vertex only need the first.
 it.each([
+	[
+		cca,
+		"google-antigravity",
+		"gemini-3.7-flash",
+		[real, undefined, undefined],
+		[real, undefined, undefined],
+		undefined,
+	],
+	[cca, "google-antigravity", "gemini-3.7-flash", [undefined], [skip], undefined],
 	[vertex, vertex, v3, [real, undefined, undefined], [real, undefined, undefined], undefined],
 	[vertex, vertex, v3, [undefined], [skip], undefined],
 	[vertex, vertex, v3, [undefined, undefined], [skip, undefined], undefined],
@@ -50,3 +62,24 @@ it.each([
 		expect(calls?.map(part => part.thoughtSignature)).toEqual(expected);
 	},
 );
+
+it("carries the first-call bypass policy on the bundled CCA catalog entry", () => {
+	// The runtime consumes models.json rows verbatim, so the baked compat — not
+	// the KDL — is what actually reaches convertMessages for a selected model.
+	const model = getBundledModel<"google-gemini-cli">("google-antigravity", "gemini-3.7-flash");
+	expect(model.compat.requiresSkipThoughtSignatureOnFirstFunctionCall).toBe(true);
+	const encoded = convertMessages(model, {
+		messages: [
+			userMessage("Search"),
+			assistantTurn({
+				api: cca,
+				provider: "google-antigravity",
+				model: model.id,
+				content: [{ type: "toolCall", id: "call_0", name: "grep", arguments: { pattern: "x" } }],
+				stopReason: "toolUse",
+			}),
+		],
+	});
+	const calls = encoded.find(turn => turn.role === "model")?.parts?.filter(part => part.functionCall);
+	expect(calls?.map(part => part.thoughtSignature)).toEqual([skip]);
+});

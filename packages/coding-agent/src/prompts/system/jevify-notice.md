@@ -26,14 +26,16 @@ Any list of ≥ ~20 homogeneous items with a bucket/yes-no/score question: commi
 </workflow>
 
 <judge>
-`judge(state, questions)` — awaited; answers `{id: answer}` for a handful of questions over one state.
-`judge_batch(states, questions, *, intent=, concurrency=, retries=, min_ok=)` — bulk: the host owns the run (one judge chain, bounded fan-out, one retry per item) and returns a `JudgmentBatch`; `await batch.drain(timeout=…)` pulls `[(key, item)]` settled slices across as many cells as needed (cells time out; the run doesn't). JS: `judgeBatch(states, questions, { intent, … })`, `await batch.drain({ timeout })`.
-- `state`: `str` | JSON object | JSON array. Every question sees the same state.
-- `{type: "choice", instructions, criteria: {label: rubric, …}}` → `{choice, probabilities, confidence}`.
-- `{type: "bool", instructions, criteria?: {true, false}}` → `{bool: P(yes)}`.
-- `{type: "score", instructions, criteria: [lowest, …, highest]}` → `{score, probabilities, confidence}`.
+`await judge(state, questions, assets=..., headers=...)` — Python kwargs; JS `await judge(state, questions, {assets,headers})`. Answers `{id: answer}` for a handful of questions over one state.
+`judge_batch(states, questions, *, intent=, concurrency=, retries=, min_ok=, assets=, headers=)` — bulk: the host owns the run (one judge chain, bounded fan-out, configured per-item retries) and returns a `JudgmentBatch`; `await batch.drain(timeout=…)` pulls settled slices across cells. JS: `await judgeBatch(states, questions, {intent,concurrency,retries,minOk,assets,headers})`, `await batch.drain({timeout})`.
+- `state`: `str` | JSON object | JSON array. Every question sees the same state. Instructions and criterion entries accept string/object/array/null, including nested finite JSON.
+- `{type: "choice", instructions, criteria: {label: rubric, …}}` → `{choice, probabilities, confidence}`; 2–255 options, including catch-alls.
+- `{type: "bool", instructions, criteria?: {true, false}}` → `{bool: support}` in [0,1], not a boolean or confidence value; native type is Noul.
+- `{type: "score", instructions, criteria: [lowest, …, highest]}` → `{score, probabilities, confidence, legend?}`; 2–10 levels, preserving structured legends.
+- `{type: "box", instructions}` → `{box:{top,bottom,left,right}, confidence}`; finite [0,1], top<bottom/left<right, native scalar confidence (no probabilities), no criteria, image visible in state or its own instructions.
+- `assets`: reference→`{type?:"image",format:"png"|"jpg"|"jpeg",data_base64}`; base64 only in eval. Every reference appears in state/instruction/criterion strings, not just keys. Explicit `headers={"TypeSafe-Danger-Zone-Images":"true"}` is required for images/Box; neither it nor the separate long-context header is enabled automatically. These experimental features require a compatible native judge-role candidate, never chat/text coercion; vendor docs list images on JEV1.13/1.14 and Box on JEV1.14.
 - Item failures land in `item.error` and never raise; only a run that dies wholesale (no judge, `min_ok` unmet) raises from `drain()`. `status()`/`results()`/`failed()` snapshot the run; `judge_batch.attach(id)` recovers it after a kernel reset.
-Cheap + fast; prefer over `completion()`/`agent()` for every classification, ranking, or yes/no.
+Prefer typed judgments over `completion()`/`agent()` for classification, ranking, or yes/no; retain the frozen rubric and escalation policy.
 </judge>
 
 <example>

@@ -14,6 +14,7 @@ import {
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
 import { secretToolIOTransform } from "../secrets/tool-io-transform";
+import { isProviderPolicyDenial } from "../session/provider-refusal";
 import {
 	formatExecutionSourcePreview,
 	formatSessionHistoryMarkdown,
@@ -1574,10 +1575,17 @@ export class AdvisorRuntime {
 					const rawErrorId = AIError.classify(err);
 					const terminalFailureId =
 						terminalFailure === undefined ? undefined : AIError.classifyMessage(terminalFailure);
+					// A provider prompt-policy denial is final: neither a reasoning strip
+					// nor the model fallback may resend the batch.
+					const providerPolicyDenial =
+						terminalFailure !== undefined
+							? isProviderPolicyDenial(terminalFailure)
+							: AIError.isPromptPolicyRefusalError(err);
 					const classifierRefusal =
-						(terminalFailure !== undefined && isClassifierRefusal(terminalFailure)) ||
-						(!AIError.is(rawErrorId, AIError.Flag.AccountPolicy) &&
-							AIError.is(rawErrorId, AIError.Flag.ContentBlocked));
+						!providerPolicyDenial &&
+						((terminalFailure !== undefined && isClassifierRefusal(terminalFailure)) ||
+							(!AIError.is(rawErrorId, AIError.Flag.AccountPolicy) &&
+								AIError.is(rawErrorId, AIError.Flag.ContentBlocked)));
 					const contextOverflow =
 						(terminalFailureId !== undefined && AIError.is(terminalFailureId, AIError.Flag.ContextOverflow)) ||
 						AIError.is(rawErrorId, AIError.Flag.ContextOverflow);
@@ -1586,9 +1594,10 @@ export class AdvisorRuntime {
 					// retry — classify it before rollback so the batch is dropped after
 					// one attempt instead of burning the 3-attempt budget (#5468).
 					const terminalFailureRetriable =
-						terminalFailureId === undefined ||
-						AIError.retriable(terminalFailureId) ||
-						AIError.is(terminalFailureId, AIError.Flag.ContextOverflow);
+						!providerPolicyDenial &&
+						(terminalFailureId === undefined ||
+							AIError.retriable(terminalFailureId) ||
+							AIError.is(terminalFailureId, AIError.Flag.ContextOverflow));
 					this.#rollbackFailedTurn(failedStart);
 					logger.debug("advisor turn failed", { err: String(err) });
 					if (classifierRefusal) {
@@ -1850,9 +1859,13 @@ export class AdvisorRuntime {
 	}
 }
 
-/** Mirrors turn recovery's refusal classification without treating account eligibility as a model refusal. */
+/**
+ * Mirrors turn recovery's refusal classification without treating account eligibility
+ * or a provider prompt-policy denial as a model refusal.
+ */
 export function isClassifierRefusal(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error") return false;
+	if (isProviderPolicyDenial(message)) return false;
 	const id = AIError.classifyMessage(message);
 	if (AIError.is(id, AIError.Flag.AccountPolicy)) return false;
 	const stopType = message.stopDetails?.type;

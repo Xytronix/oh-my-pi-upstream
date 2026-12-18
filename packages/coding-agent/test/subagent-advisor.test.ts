@@ -12,6 +12,7 @@ import {
 	cfgTaskAgentPrewalk,
 	cfgTaskAgentPrewalkAuto,
 } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgAdvisorDisabled } from "@oh-my-pi/pi-coding-agent/config/fork-settings";
 
 describe("per-agent settings migrations", () => {
 	async function load(config: string): Promise<Settings> {
@@ -98,4 +99,10 @@ it("registers nested advisor transcripts under the parent that owns them", async
 		parentId: "Sub1",
 		sessionFile: dir.join("main/Sub1/__advisor.jsonl"),
 	});
+});
+
+it("inherits the advisor hard disable even when a child opts in", () => {
+	const parent = Settings.isolated({ "advisor.disabled": true });
+	const child = createSubagentSettings(parent, { "advisor.enabled": true });
+	expect(cfgAdvisorDisabled.get(child)).toBe(true);
 });

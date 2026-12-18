@@ -31,7 +31,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { syncTranscripts } from "@oh-my-pi/pi-coding-agent/daemon/modules/transcripts";
-import { getConfigRootDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { encodeGzipContent, getConfigRootDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 let root: string;
@@ -226,6 +226,21 @@ describe("archive prelude", () => {
 		const recaps = (list: ArchiveRecap[]) => list.map(recap => recap.text);
 		expect(recaps(await call({ action: "recaps" }))).toEqual(["second recap", "first recap"]);
 		expect(recaps(await call({ action: "recaps", project: "*", limit: 2 }))).toEqual(["lib recap", "second recap"]);
+	});
+
+	it("counts a gc-compressed transcript's messages like the plain one", async () => {
+		const counts = async () =>
+			new Map((await call<ArchiveSession[]>({ action: "sessions" })).map(session => [session.id, session.messages]));
+		const plain = await counts();
+		const file = fs
+			.readdirSync(sessionDirForCwd(app))
+			.map(name => path.join(sessionDirForCwd(app), name))
+			.find(name => name.endsWith(`_${newApp}.jsonl`))!;
+		const { mtime } = fs.statSync(file);
+		fs.writeFileSync(file, encodeGzipContent(fs.readFileSync(file)));
+		fs.utimesSync(file, mtime, mtime);
+		expect(plain.get(newApp)).toBe(2);
+		expect(await counts()).toEqual(plain);
 	});
 
 	it("narrows listings to a time window", async () => {

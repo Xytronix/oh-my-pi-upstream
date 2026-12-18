@@ -1,7 +1,7 @@
 /**
  * `bun run gen:rpc`: regenerates every artifact derived from the RPC wire schema.
  *
- * Outputs (all committed; `test/rpc-wire/generated.test.ts` fails when stale):
+ * Outputs (committed alongside their schema):
  * - `src/modes/rpc/wire/rpc-wire.schema.json`: the language-neutral bundle
  * - `src/modes/rpc/wire/rpc-wire.generated.ts`: TypeScript wire types
  * - `sdk/python/omp-rpc/src/omp_rpc/_wire.py`: Python types, parsers, and client methods

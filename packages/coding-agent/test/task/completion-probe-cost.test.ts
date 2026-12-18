@@ -115,10 +115,15 @@ describe("completion probe cost persistence", () => {
 
 			await startProbe(session, controller.signal, ({ percent }, cost) => estimates.push({ percent, cost }));
 			expect(probeRequest).toHaveBeenCalledTimes(1);
+			expect(probeRequest.mock.calls[0]?.[0].requestPurpose).toBe("probe");
 			const interveningLeaf = sessionManager.appendMessage(assistant(target, 0.1, "Warm answer while probing"));
 			pendingProbe.resolve({
 				replyText: "The task is about 80% complete.",
-				assistantMessage: assistant(target, 0.4, "The task is about 80% complete."),
+				assistantMessage: {
+					...assistant(target, 0.4, "The task is about 80% complete."),
+					gatewayRequestId: "probe-final",
+					gatewayRequestIds: ["probe-first", "probe-final"],
+				},
 			});
 			await flushMicrotasks();
 			controller.abort();
@@ -132,6 +137,8 @@ describe("completion probe cost persistence", () => {
 				type: "model_usage",
 				purpose: "task-completion-probe",
 				usage: { cost: { total: 0.4 } },
+				gatewayRequestId: "probe-final",
+				gatewayRequestIds: ["probe-first", "probe-final"],
 				completion: { reply: "The task is about 80% complete." },
 			});
 			if (!probeUsage) throw new Error("Expected probe usage in the live session");
@@ -153,6 +160,10 @@ describe("completion probe cost persistence", () => {
 					content: [{ type: "text", text: "Warm answer while probing" }],
 				});
 				expect(reopenedBeforeClose.getUsageStatistics().cost).toBeCloseTo(0.8, 9);
+				expect(reopenedBeforeClose.getEntries().find(entry => entry.type === "model_usage")).toMatchObject({
+					gatewayRequestId: "probe-final",
+					gatewayRequestIds: ["probe-first", "probe-final"],
+				});
 			} finally {
 				await reopenedBeforeClose.close();
 			}

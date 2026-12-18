@@ -36,6 +36,7 @@ export class RpcDictationBridge {
 				settings: current.settings,
 				registry: current.modelRegistry,
 				getSessionId: () => current.sessionId,
+				getInferenceSessionContext: () => current.getInferenceSessionContext(),
 				getSessionProvider: () => current.model?.provider,
 			}),
 	) {

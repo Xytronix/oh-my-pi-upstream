@@ -4,6 +4,7 @@ import {
 	DEFAULT_COMPACTION_SETTINGS,
 	effectiveReserveTokens,
 	resolveBudgetReserveTokens,
+	resolveInputBudgetTokens,
 	resolveThresholdTokens,
 	shouldCompact,
 } from "@oh-my-pi/pi-agent-core/compaction/compaction";
@@ -53,5 +54,24 @@ describe("compaction reserve provenance", () => {
 		const settings = { ...defaulted, reserveTokens: 90000 };
 		expect(effectiveReserveTokens(16385, settings)).toBe(90000);
 		expect(resolveBudgetReserveTokens(16385, settings)).toBe(2457); // floor(16385 * 0.15)
+	});
+
+	it("caps the prompt budget and compaction trigger at a published input limit without reserving output from it", () => {
+		// 1M total window, 272k published input cap: the window budget
+		// (1M − 150k reserve) is looser, so the input cap alone bounds prompts.
+		const settings: CompactionSettings = { ...DEFAULT_COMPACTION_SETTINGS };
+		const cw = 1_000_000;
+		const maxInput = 272_000;
+		expect(resolveInputBudgetTokens(cw, settings, maxInput)).toBe(maxInput);
+		expect(resolveThresholdTokens(cw, settings, maxInput)).toBe(maxInput);
+		expect(shouldCompact(maxInput, cw, settings, maxInput)).toBe(false);
+		expect(shouldCompact(maxInput + 1, cw, settings, maxInput)).toBe(true);
+		// A percentage or fixed trigger above the cap is capped too.
+		expect(resolveThresholdTokens(cw, { ...settings, thresholdPercent: 90 }, maxInput)).toBe(maxInput);
+		expect(resolveThresholdTokens(cw, { ...settings, thresholdTokens: 500_000 }, maxInput)).toBe(maxInput);
+		// An input cap looser than the window budget changes nothing.
+		const windowBudget = cw - resolveBudgetReserveTokens(cw, settings);
+		expect(resolveInputBudgetTokens(cw, settings, 990_000)).toBe(windowBudget);
+		expect(resolveThresholdTokens(cw, settings, 990_000)).toBe(resolveThresholdTokens(cw, settings));
 	});
 });

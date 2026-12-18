@@ -15,8 +15,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessageEvent, ImageContent, Model, Usage } from "@oh-my-pi/pi-ai";
 import type { BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
-import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
-import type { RpcGoalResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
+import type { RpcGoalResult, RpcGoalState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
 import type { RpcMessagesPage } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-messages";
 import type { RpcModelPickerRole, RpcModelPickerRow } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
 import type {
@@ -264,7 +263,7 @@ export type State = Assert<
 		goal: Outbound<Goal, Wire.Goal>;
 		modelPickerRow: Outbound<RpcModelPickerRow, Wire.ModelPickerRow>;
 		modelPickerRole: Outbound<RpcModelPickerRole, Wire.ModelPickerRole>;
-		goalModeState: Outbound<GoalModeState, Wire.GoalModeState>;
+		goalModeState: Outbound<RpcGoalState, Wire.GoalModeState>;
 		goalResult: Outbound<RpcGoalResult, Wire.GoalResult>;
 		usageLimitLowPriority: Outbound<Extract<UsageLimitState, { stage: "low_priority" }>, Wire.UsageLimitLowPriority>;
 		usageLimitWrapUp: Outbound<Extract<UsageLimitState, { stage: "wrap_up" }>, Wire.UsageLimitWrapUp>;

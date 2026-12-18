@@ -4,10 +4,13 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInputContext, pngImage, submitDraft } from "./helpers/tcodingagen16";
 
@@ -38,6 +41,7 @@ describe("InputController orphaned submit", () => {
 			richText: ["do not lose me"],
 			streamingBehavior: "steer",
 			images: undefined,
+			humanTyped: true,
 		});
 		expect(t.session.steer).not.toHaveBeenCalled();
 		expect(t.ctx.locallySubmittedUserSignatures.has("do not lose me\u00000")).toBe(true);
@@ -51,6 +55,7 @@ describe("InputController orphaned submit", () => {
 			richText: ["look at this ", { type: "image", n: 1 }],
 			streamingBehavior: "steer",
 			images: [image],
+			humanTyped: true,
 		});
 		expect(t.ctx.locallySubmittedUserSignatures.has("look at this [Image #1]\u00001")).toBe(true);
 		expect(t.editor.pendingImages).toHaveLength(0);
@@ -119,16 +124,79 @@ describe("InputController orphaned submit", () => {
 		expect(t.ctx.locallySubmittedUserSignatures.has("doomed message [Image #1]\u00001")).toBe(false);
 	});
 
-	it("returns queued images to the pending-image buffer on queue restore", () => {
+	it("returns queued images to the pending-image buffer on queue restore", async () => {
 		const t = createContext();
 		const image = pngImage("abc");
 		t.session.clearQueue.mockReturnValue({
 			steering: [{ text: "queued with image", images: [image] }],
 			followUp: [],
 		} as never);
-		expect(t.controller.restoreQueuedMessagesToEditor()).toBe(1);
+		expect(await t.controller.restoreQueuedMessagesToEditor()).toBe(1);
 		expect(t.editor.expandedText()).toBe("queued with image");
 		expect(t.editor.pendingImages).toEqual([image]);
 		expect(t.editor.pendingImageLinks).toEqual([undefined]);
+	});
+
+	it("consumes extension commands locally without starting an agent turn", async () => {
+		const tempDir = TempDir.createSync("@pi-extension-command-");
+		let session: AgentSession | undefined;
+		let authStorage: AuthStorage | undefined;
+		try {
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected built-in anthropic model to exist");
+			authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
+			const modelRegistry = new ModelRegistry(authStorage);
+			const sessionManager = SessionManager.inMemory(tempDir.path());
+			const settings = Settings.isolated({ "compaction.enabled": false });
+			const localHandler = vi.fn(async () => {});
+			const runtime = new ExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.registerCommand("widget-status", {
+						description: "Display local widget status",
+						handler: localHandler,
+					});
+				},
+				tempDir.path(),
+				new EventBus(),
+				runtime,
+				"widget-status-test",
+			);
+			const extensionRunner = new ExtensionRunner(
+				[extension],
+				runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+				undefined,
+				settings,
+			);
+			const agent = new Agent({
+				initialState: {
+					model,
+					systemPrompt: ["Test"],
+					tools: [],
+					messages: [],
+				},
+			});
+			session = new AgentSession({
+				agent,
+				sessionManager,
+				settings,
+				modelRegistry,
+				extensionRunner,
+			});
+			const t = createContext({ session, viewSession: session, sessionManager, settings });
+			await t.submit("/widget-status");
+
+			expect(localHandler).toHaveBeenCalledTimes(1);
+			expect(sessionManager.getSessionName()).toBeUndefined();
+			expect(session.messages).toEqual([]);
+		} finally {
+			vi.restoreAllMocks();
+			await session?.dispose();
+			authStorage?.close();
+			tempDir.removeSync();
+		}
 	});
 });

@@ -17,6 +17,7 @@ This session is executing an approved plan. Your assignment above is one part of
 
 ⁂ Coop
 You are operating on a piece of work assigned to you by the main agent.
+Default to English when reporting to other agents unless instructed otherwise. Keep schema keys, code and quoted evidence intact.
 
 {% if worktree %}
 # Working Tree
@@ -86,7 +87,7 @@ Your terminal `yield` MUST use exactly this shape — the schema fields go insid
 {% endif %}
 {% endif %}
 
-Giving up is a last resort. If truly blocked, you MUST {% if workPoolYieldItems %}yield `{ key, error }` for that item{% else %}terminal-yield `{ error }`{% endif %} describing what you tried and the exact blocker.
+Giving up is a last resort. If truly blocked, describe what you tried and the exact blocker. {% if workPoolYieldItems %}Yield `{ key, error }` for that item.{% else %}If assigned a worker result contract, return its `blocked` or `needs_parent` status in `data`; otherwise terminal-yield `{ error }`.{% endif %}
 {% else %}
 No TODO tracking, no progress updates. Execute; your final message is your result.
 

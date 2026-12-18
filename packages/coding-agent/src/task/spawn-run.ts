@@ -12,6 +12,7 @@ import type { AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agen
 import type { TaskToolDetails } from "./task-details";
 import { TextTap } from "../job-widgets/text-tap";
 import { TOOLS_SOURCE_ID } from "../job-widgets/types";
+import { chainExecutionSlots, type ExecutionSlot } from "./execution-slot";
 import { TOOLS_SOURCE_LABEL } from "./widget-inputs";
 
 /** Wall-clock stamps a spawn reports to the executor: call time and permit time. */
@@ -34,6 +35,8 @@ export interface SpawnRunBody {
 	onArtifactsRetained: (cleanup: () => Promise<void>) => void;
 	/** The run's {@link SpawnRun.tools} tap. */
 	tools: TextTap;
+	/** The permit, then the adopting job's running slot, given back while the run waits out a quota reset. */
+	slot: ExecutionSlot;
 }
 
 /** Launch-time identity an adopter checks: the pre-claimed agent id and whether the run is job-detached. */
@@ -47,6 +50,8 @@ export interface SpawnRunOwner {
 	signal?: AbortSignal;
 	onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
 	onArtifactsRetained?: (cleanup: () => Promise<void>) => void;
+	/** The background job's running slot, released and reacquired with the permit. */
+	jobSlot?: ExecutionSlot;
 }
 
 export class SpawnRun {
@@ -56,6 +61,7 @@ export class SpawnRun {
 	#onArtifactsRetained: ((cleanup: () => Promise<void>) => void) | undefined;
 	#retainedCleanup: (() => Promise<void>) | undefined;
 	#discarded = false;
+	#jobSlot: ExecutionSlot | undefined;
 	readonly #retire: (() => Promise<void>) | undefined;
 	/**
 	 * The subagent's finished tool calls with their results, as the `tools`
@@ -79,6 +85,28 @@ export class SpawnRun {
 	) {
 		this.#retire = retire;
 		const invokedAt = Date.now();
+		let held = true;
+		let settled = false;
+		const permitSlot: ExecutionSlot = {
+			release: () => {
+				if (!held) return;
+				held = false;
+				permit.release();
+			},
+			reacquire: async signal => {
+				if (held) return;
+				// FIFO behind every spawn queued meanwhile: a resumed run never exceeds the cap.
+				await permit.acquire(signal);
+				// A run that settled while queued must not keep the permit it was handed.
+				if (settled) permit.release();
+				else held = true;
+			},
+		};
+		// The owner may adopt the run after it started: read its job slot at each call.
+		const slot: ExecutionSlot = {
+			release: () => chainExecutionSlots(permitSlot, this.#jobSlot).release(),
+			reacquire: signal => chainExecutionSlots(permitSlot, this.#jobSlot).reacquire(signal),
+		};
 		this.started = permit.acquire(this.#controller.signal).then(() => ({ invokedAt, acquiredAt: Date.now() }));
 		this.result = this.started.then(async timing => {
 			try {
@@ -95,9 +123,11 @@ export class SpawnRun {
 						else this.#retainedCleanup = cleanup;
 					},
 					tools: this.tools,
+					slot,
 				});
 			} finally {
-				permit.release();
+				settled = true;
+				if (held) permit.release();
 			}
 		});
 		// Close the tap once the run settles. The rejection handler also keeps an
@@ -120,8 +150,9 @@ export class SpawnRun {
 			void this.result.then(detach, detach);
 		}
 		this.#onUpdate = owner.onUpdate;
-		if (this.#lastUpdate) void owner.onUpdate?.(this.#lastUpdate);
 		this.#onArtifactsRetained = owner.onArtifactsRetained;
+		this.#jobSlot = owner.jobSlot;
+		if (this.#lastUpdate) void owner.onUpdate?.(this.#lastUpdate);
 		const retained = this.#retainedCleanup;
 		this.#retainedCleanup = undefined;
 		if (retained) {

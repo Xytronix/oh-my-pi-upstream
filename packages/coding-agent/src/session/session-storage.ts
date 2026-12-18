@@ -3,10 +3,18 @@ import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { type FsError, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import {
+	contentSizeSync,
+	inflateStreamIfGzip,
+	isGzipContent,
+	peekFileEndsInflated,
+	readFileInflatedSync,
+	readTextInflated,
+} from "@oh-my-pi/pi-utils/gzip-content";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
-import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
+import { readLines } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { claimLease, type LeaseHandle, localLeaseHeld, probeSessionLeases, updateSessionOwner } from "./lease-client";
 export {
@@ -22,6 +30,29 @@ import { purgeDeletedSessionRows } from "./session-db-purge";
 /** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
 const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
 const utf8Decoder = new TextDecoder("utf-8");
+
+/** Whether `fpath` holds gzip content (`omp gc --compress`); false when it is missing. One 2-byte read. */
+function isGzipContentFileSync(fpath: string): boolean {
+	let fd: number;
+	try {
+		fd = fs.openSync(fpath, "r");
+	} catch (err) {
+		if (isEnoent(err)) return false;
+		throw err;
+	}
+	try {
+		const head = Buffer.alloc(2);
+		return isGzipContent(head.subarray(0, fs.readSync(fd, head, 0, 2, 0)));
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/** UTF-8 text of `fpath`'s content, inflated when it is gzip content. */
+function readTextInflatedSync(fpath: string): string {
+	const bytes = readFileInflatedSync(fpath);
+	return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+}
 
 /**
  * Basename of a rewrite staged by {@link sessionStagingPath}; group 1 is the
@@ -363,6 +394,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	#closed = false;
 	#error: Error | undefined;
 	#onError: ((err: Error) => void) | undefined;
+	/** Stores a gzip-content file at the session path uncompressed again; runs under the publish lock. */
+	#inflateReplacement: (() => void) | undefined;
 
 	constructor(
 		fpath: string,
@@ -370,11 +403,13 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		profile: string,
 		options?: SessionWriterOptions,
 		lease?: LeaseHandle,
+		inflateReplacement?: () => void,
 	) {
 		this.#fpath = fpath;
 		this.#publishPath = publishPath;
 		this.#profile = profile;
 		this.#lease = lease;
+		this.#inflateReplacement = inflateReplacement;
 		this.#onError = options?.onError;
 		const flags = options?.flags ?? "a";
 		// Ensure parent directory exists
@@ -447,6 +482,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		const namesHeld = this.#pathNamesHeld();
 		if (namesHeld === undefined && this.#directoryKept()) throw new SessionFileMissingError(this.#fpath);
 		if (namesHeld !== false) return fs.fstatSync(this.#fd).size;
+		// The replacement may be gzip content (`omp gc --compress`); an append must land in plain text.
+		this.#inflateReplacement?.();
 		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
 		writerRegistry.unregister(this);
 		try {
@@ -711,7 +748,8 @@ export class FileSessionStorage implements SessionStorage {
 		if (expectedSize === undefined) return;
 		let actualSize: number | null;
 		try {
-			actualSize = fs.statSync(fpath).size;
+			// Content length: a session resumed from a gzip-content file recorded its inflated size.
+			actualSize = contentSizeSync(fpath);
 		} catch (error) {
 			if (!isEnoent(error)) throw error;
 			actualSize = null;
@@ -798,6 +836,8 @@ export class FileSessionStorage implements SessionStorage {
 	async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
 		const target = sessionPublishTarget(fpath);
 		this.#withPublishLock(target, () => {
+			// The slot is overwritten in place, which a gzip-content file cannot take.
+			this.#inflateInPlaceSync(target);
 			const fd = fs.openSync(target, "r+");
 			try {
 				const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
@@ -842,28 +882,23 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	readText(path: string): Promise<string> {
-		return Bun.file(path).text();
+		return readTextInflated(path);
 	}
 
 	readTextSync(path: string): string {
-		return fs.readFileSync(path, "utf8");
+		return readTextInflatedSync(path);
 	}
 
 	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
-		return peekFileEnds(path, prefixBytes, suffixBytes, (head, tail) => [
+		return peekFileEndsInflated(path, prefixBytes, suffixBytes, (head, tail) => [
 			utf8Decoder.decode(head),
 			utf8Decoder.decode(tail),
 		]);
 	}
 
 	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {
-		const fileHandle = await fsp.open(path, "r");
-		try {
-			for await (const line of fileHandle.readLines()) {
-				if (visit(line)) return;
-			}
-		} finally {
-			await fileHandle.close();
+		for await (const line of readLines(inflateStreamIfGzip(Bun.file(path).stream()))) {
+			if (visit(utf8Decoder.decode(line))) return;
 		}
 	}
 
@@ -965,6 +1000,36 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
+	/**
+	 * Replace a gzip-content file at `fpath` with its inflated content, the way
+	 * any later write stores a file transparently compressed elsewhere: plain
+	 * again. The caller holds the publish lock. No-op for a plain or missing file.
+	 */
+	#inflateInPlaceSync(fpath: string): void {
+		const target = sessionPublishTarget(fpath);
+		if (!isGzipContentFileSync(target)) return;
+		const tempPath = sessionStagingPath(target);
+		try {
+			fs.writeFileSync(tempPath, readFileInflatedSync(target));
+			try {
+				this.renameSync(tempPath, target);
+			} catch (err) {
+				if (!hasFsCode(err, "EPERM")) throw toError(err);
+				this.#replaceSessionFileAfterEpermSync(tempPath, target, err);
+			}
+		} catch (err) {
+			this.#discardTemp(tempPath, target);
+			throw toError(err);
+		}
+	}
+
+	/** {@link #inflateInPlaceSync} under the publish lock; a plain file costs one 2-byte read and no lock. */
+	#inflateGzipContentSync(fpath: string): void {
+		if (!isGzipContentFileSync(fpath)) return;
+		const target = sessionPublishTarget(fpath);
+		this.#withPublishLock(target, () => this.#inflateInPlaceSync(target));
+	}
+
 	#replaceSessionFileAfterEpermSync(
 		tempPath: string,
 		targetPath: string,
@@ -1051,6 +1116,8 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	openWriter(fpath: string, options?: SessionWriterOptions): SessionStorageWriter {
+		// Appending to a gzip-content file would corrupt it: store it plain first.
+		if (options?.flags !== "w") this.#inflateGzipContentSync(fpath);
 		const target = path.resolve(sessionPublishTarget(fpath));
 		const profile = this.profile ?? getSessionsDir();
 		const lease = acquirePublishLease(profile, target, options?.managed);
@@ -1061,6 +1128,7 @@ export class FileSessionStorage implements SessionStorage {
 				profile,
 				options,
 				options?.managed ? lease : undefined,
+				() => this.#inflateInPlaceSync(fpath),
 			);
 			if (!options?.managed) lease.release();
 			return writer;
@@ -1140,7 +1208,7 @@ export class FileSessionStorage implements SessionStorage {
 	 */
 	deleteSessionWithArtifactsIf(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean> {
 		const deleted = this.withSessionFileLockSync(sessionPath, () => {
-			const content = fs.readFileSync(sessionPath, "utf-8");
+			const content = readTextInflatedSync(sessionPath);
 			if (!shouldDelete(content)) return false;
 
 			fs.unlinkSync(sessionPath);

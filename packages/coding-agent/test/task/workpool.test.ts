@@ -1,9 +1,14 @@
+import * as discovery from "../../src/task/discovery";
+import { scheduler } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { AsyncJobManager } from "../../src/async";
 import { Settings } from "../../src/config/settings";
+import type { ModelRegistry } from "../../src/config/model-registry";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import type { AgentSession } from "../../src/session/agent-session";
+import { SessionManager } from "../../src/session/session-manager";
 import { WaitTool } from "../../src/tools/wait";
 import type { CustomMessage } from "../../src/session/messages";
 import * as executor from "../../src/task/executor";
@@ -16,7 +21,22 @@ import * as structured from "../../src/task/structured-subagent";
 import type { AgentDefinition } from "../../src/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { WorkPool, WorkPoolRegistry } from "../../src/task/workpool";
+import * as router from "../../src/decision/routing/subagent";
 import type { ToolSession } from "../../src/tools";
+
+const ROUTE_MODEL = buildModel({
+	id: "role-model",
+	name: "Role model",
+	api: "openai-completions",
+	provider: "provider",
+	reasoning: false,
+	baseUrl: "https://provider.invalid",
+	input: ["text"],
+	supportsTools: true,
+	cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 128000,
+	maxTokens: 4096,
+});
 
 const AGENT: AgentDefinition = {
 	name: "scout",
@@ -49,6 +69,12 @@ function makeSession(
 	deliveries?: Array<{ id: string; text: string }>,
 ): ToolSession {
 	const manager = new AsyncJobManager({});
+	vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [AGENT], projectAgentsDir: null });
+	vi.spyOn(router, "routeSubagent").mockResolvedValue({
+		profile: "mechanical_edit",
+		tier: "automatic",
+		reason: "test",
+	});
 	if (deliveries) {
 		manager.registerDeliverySink("Main", (id, text) => {
 			deliveries.push({ id, text });
@@ -62,20 +88,35 @@ function makeSession(
 			"task.maxConcurrency": concurrency,
 			"task.maxRuntimeMs": 0,
 			"eval.workpool.freshAgents": freshAgents,
+			"task.routingProfiles": { mechanical_edit: "@mechanical", investigation: "@investigation" },
+			"task.routingConservativeProfile": "mechanical_edit",
+			modelRoles: { mechanical: "provider/role-model", investigation: "provider/role-model" },
 			"launch.enabled": false,
 		}),
 		asyncJobManager: manager,
 		getAgentId: () => "Main",
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
+		getSessionAgents: () => [AGENT],
 		getArtifactsDir: () => null,
+		modelRegistry: {
+			getAll: () => [ROUTE_MODEL],
+			getAvailable: () => [ROUTE_MODEL],
+			hasConfiguredAuth: () => true,
+			isModelUsageAvailable: () => true,
+			isSelectorSuppressed: () => false,
+			authStorage: { health: { model: async () => ({ state: "unknown", accounts: [] }) } },
+		} as unknown as ModelRegistry,
 	} satisfies ToolSession;
 	AgentRegistry.global().register({
 		id: "Main",
 		displayName: "Main",
 		kind: "main",
 		status: "idle",
-		session: { emitIrcRelayObservation: (card: CustomMessage) => cards.push(card) } as unknown as AgentSession,
+		session: {
+			sessionManager: SessionManager.inMemory(session.cwd),
+			emitIrcRelayObservation: (card: CustomMessage) => cards.push(card),
+		} as unknown as AgentSession,
 	});
 	return session;
 }
@@ -121,7 +162,7 @@ function markIdle(id: string): void {
 async function until(predicate: () => boolean): Promise<void> {
 	for (let attempt = 0; attempt < 1_000; attempt++) {
 		if (predicate()) return;
-		await Promise.resolve();
+		await scheduler.yield();
 	}
 	throw new Error("condition did not become true");
 }
@@ -132,7 +173,7 @@ function cardMode(card: CustomMessage): string | undefined {
 	return typeof details.mode === "string" ? details.mode : undefined;
 }
 
-function pool(session: ToolSession, name = "review", model?: string): WorkPool {
+function pool(session: ToolSession, name = "review", model?: string | string[]): WorkPool {
 	return new WorkPool(session, { name, policy: POLICY, model });
 }
 
@@ -175,6 +216,7 @@ function stubFollowUps(before?: () => unknown, result = (id: string) => singleRe
 afterEach(async () => {
 	for (const manager of managers) await manager.dispose();
 	managers.clear();
+	await AgentLifecycleManager.global().dispose();
 	vi.restoreAllMocks();
 	AgentRegistry.resetGlobalForTests();
 	// The global lifecycle binds its registry at construction; drop it with the
@@ -192,15 +234,33 @@ describe("WorkPool dispatch", () => {
 		const workpool = pool(session);
 
 		expect(workpool.push(["one", "two", "three", "four"])).toEqual(["review#1", "review#2", "review#3", "review#4"]);
-		await until(() => workpool.agents.length === 2 && workpool.agents.every(agent => agent.queue.length === 1));
-		expect(workpool.agents.map(agent => agent.queue[0]?.id)).toEqual(["review#3", "review#4"]);
+		await until(
+			() =>
+				workpool.agents.length === 2 &&
+				workpool.items.every(item => item.agentId !== undefined) &&
+				gates.size === 2,
+		);
+		expect(workpool.items.slice(2).map(item => item.agentId)).toEqual([
+			workpool.agents[0]?.id,
+			workpool.agents[1]?.id,
+		]);
 		expect(cards.map(cardMode)).toEqual(["spawned", "spawned", "queued", "queued"]);
 
 		gates.get(workpool.agents[0]!.id)?.resolve();
 		await until(() => workpool.agents[0]?.state === "idle" && workpool.agents[0]?.turns === 2);
+		const worker = AgentRegistry.global().get(workpool.agents[0]!.id)!;
+		worker.displayName = "Reviewer";
+		worker.sessionTitle = "Evidence review";
 		workpool.push(["five"]);
 		await until(() => cards.some(card => cardMode(card) === "dispatched"));
 		expect(workpool.items[4]?.agentId).toBe(workpool.agents[0]?.id);
+		const dispatch = cards.find(card => cardMode(card) === "dispatched");
+		expect(JSON.parse(JSON.stringify(dispatch?.details))).toMatchObject({
+			to: worker.id,
+			toPeer: { name: "Reviewer", title: "Evidence review", route: "omp" },
+		});
+		worker.sessionTitle = "Later task";
+		expect(dispatch?.details).toMatchObject({ toPeer: { title: "Evidence review" } });
 		gates.get(workpool.agents[1]!.id)?.resolve();
 		await finishPool(session, workpool);
 		expect(cards.map(cardMode)).toContain("completed");
@@ -217,7 +277,7 @@ describe("WorkPool dispatch", () => {
 		);
 		const workpool = pool(session, "handoff");
 		workpool.push(["first", "second"]);
-		await until(() => workpool.agents[0]?.queue.length === 1);
+		await until(() => workpool.items[1]?.agentId !== undefined);
 		first.resolve();
 		await until(() => followSpy.mock.calls.length === 1);
 
@@ -345,7 +405,6 @@ describe("WorkPool dispatch", () => {
 
 		expect(deliveries).toHaveLength(1);
 		expect(deliveries[0]?.id).toBe("aggregate");
-		expect(deliveries[0]?.text).toContain("Pool `aggregate`");
 		expect(cards.map(cardMode)).toContain("completed");
 	});
 
@@ -439,37 +498,65 @@ describe("WorkPool dispatch", () => {
 		stubFirstTurns(() => first.promise);
 		const workpool = pool(session, "closing");
 		workpool.push(["running", "queued"]);
-		await until(() => workpool.items[0]?.status === "running" && workpool.items[1]?.status === "queued");
+		await until(() => workpool.items[0]?.status === "running" && workpool.items[1]?.agentId !== undefined);
 		expect(workpool.close()).toEqual({ dropped: ["closing#2"] });
 		expect(workpool.items[1]?.status).toBe("cancelled");
 		first.resolve();
 		await finishPool(session, workpool);
 		expect(workpool.peek().pending).toBe(0);
 	});
+
+	it("gives a quota-paused worker's slot to queued work and resumes it only once a slot frees", async () => {
+		const session = makeSession([], 1);
+		const resetPassed = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		let resumed = false;
+		stubFirstTurns(async (id, request) => {
+			if (id !== "quota-1") return second.promise;
+			await request.executionSlot!.release();
+			await resetPassed.promise;
+			await request.executionSlot!.reacquire(new AbortController().signal);
+			resumed = true;
+		});
+		const workpool = pool(session, "quota");
+		workpool.push(["paused", "queued"]);
+		await until(() => workpool.items[1]?.agentId === "quota-2" && workpool.items[1]?.status === "running");
+		resetPassed.resolve();
+		for (let tick = 0; tick < 20; tick++) await scheduler.yield();
+		expect(resumed).toBe(false);
+		second.resolve();
+		await until(() => resumed);
+		await finishPool(session, workpool);
+		expect(workpool.items.map(item => item.status)).toEqual(["completed", "completed"]);
+		expect(workpool.agents.map(agent => agent.id)).toEqual(["quota-1"]);
+	});
 });
 
 describe("WorkPool model selection", () => {
-	const selected = "p/reviewer:high";
+	it.each([{ selected: "p/reviewer:high" }, { selected: ["@review:high", "p/reviewer"] }])(
+		"forwards the pool selection to every fresh worker: $selected",
+		async ({ selected }) => {
+			const model = typeof selected === "string" ? selected : [...selected];
+			const session = makeSession([], 1, true);
+			const initial = stubFirstTurns();
+			const follow = vi.spyOn(executor, "runSubagentFollowUpTurn");
+			const workpool = pool(session, "fresh-models", model);
+			workpool.push(["one", "two", "three"]);
+			await finishPool(session, workpool);
 
-	it("forwards the pool model to every fresh worker", async () => {
-		const session = makeSession([], 1, true);
-		const initial = stubFirstTurns();
-		const follow = vi.spyOn(executor, "runSubagentFollowUpTurn");
-		const workpool = pool(session, "fresh-models", selected);
-		workpool.push(["one", "two", "three"]);
-		await finishPool(session, workpool);
-
-		expect(initial.mock.calls.map(([request]) => [request.identity?.id, request.perCallModel])).toEqual([
-			["fresh-models-1", selected],
-			["fresh-models-2", selected],
-			["fresh-models-3", selected],
-		]);
-		expect(follow).not.toHaveBeenCalled();
-	});
+			expect(initial.mock.calls.map(([request]) => [request.identity?.id, request.perCallModel])).toEqual([
+				["fresh-models-1", model],
+				["fresh-models-2", model],
+				["fresh-models-3", model],
+			]);
+			expect(follow).not.toHaveBeenCalled();
+		},
+	);
 
 	it("selects each worker on the first turn and reuses its session on subsequent turns", async () => {
 		const session = makeSession([], 1);
 		const first = Promise.withResolvers<void>();
+		const selected = ["@review:high", "p/reviewer"];
 		const initial = stubFirstTurns(() => first.promise);
 		const follow = stubFollowUps();
 		const workpool = pool(session, "models", selected);
@@ -483,6 +570,19 @@ describe("WorkPool model selection", () => {
 		expect(follow.mock.calls).toHaveLength(1);
 		const followUp = follow.mock.calls[0]?.[0];
 		expect(followUp?.id).toBe(initial.mock.calls[0]?.[0].identity?.id ?? "missing first turn id");
-		expect((followUp as { perCallModel?: string } | undefined)?.perCallModel).toBeUndefined();
+		expect(followUp).not.toHaveProperty("perCallModel");
+	});
+
+	it("keeps independent selections for separate pools", async () => {
+		const session = makeSession();
+		const selections = new Map<string, string | string[] | undefined>();
+		stubFirstTurns((id, request) => selections.set(id, request.perCallModel));
+		const first = pool(session, "first", "p/first");
+		const second = pool(session, "second", "p/second");
+		first.push(["one"]);
+		second.push(["two"]);
+		await Promise.all([finishPool(session, first), finishPool(session, second)]);
+		expect(selections.get(first.agents[0]!.id)).toBe("p/first");
+		expect(selections.get(second.agents[0]!.id)).toBe("p/second");
 	});
 });

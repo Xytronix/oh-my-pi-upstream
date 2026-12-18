@@ -121,4 +121,12 @@ describe("idle recap across a transcript replay", () => {
 		sessionManager.branch(firstId);
 		expect(replayRecaps(sessionManager)).toEqual([]);
 	});
+
+	it("does not show the main session's recap over a viewed subagent's transcript", () => {
+		const { sessionManager } = sessionWithRecaps();
+		// A parked subagent's file drawn over the main session: the recap is the main agent's.
+		const ctx = createInteractiveModeContext({ sessionManager, focusedWorker: { id: "Worker" } });
+		new UiHelpers(ctx).renderSessionContext(sessionManager.buildSessionContext({ transcript: true }));
+		expect(renderTranscript(ctx, 200).filter(line => /\brecap\b/.test(line))).toEqual([]);
+	});
 });

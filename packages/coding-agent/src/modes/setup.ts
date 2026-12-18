@@ -71,7 +71,9 @@ const SCENE_APPLIES: Record<string, () => boolean | Promise<boolean>> = {
 
 /** Bind application preferences and runtime effects to the setup presentation. */
 export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
-	const modelSource = createModelBrowserSource(ctx.settings, model => ctx.session.effectiveServiceTier(model));
+	const modelSource = createModelBrowserSource(ctx.settings, undefined, model =>
+		ctx.session.effectiveServiceTier(model),
+	);
 	const configuredLook = (): ThemeLook => ({
 		theme: getCurrentThemeName() ?? "dark",
 		symbols: cfgSymbolPreset.get(ctx.settings) as GlyphPreset,
@@ -147,6 +149,7 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 			if (projectScope) ctx.settings.setProjectModelRole("default", selector);
 			await ctx.settings.flush();
 		},
+		// Only the sign-in scene calls this, right after storing new credentials.
 		refreshProvider: async provider => {
 			await ctx.session.refreshAfterLogin(provider);
 		},

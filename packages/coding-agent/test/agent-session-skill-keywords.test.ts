@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { buildInitialMessage } from "@oh-my-pi/pi-coding-agent/cli/initial-message";
+import { cfgModelPolicySelect } from "@oh-my-pi/pi-coding-agent/config/model-policy";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { renderWorkflowNotice } from "@oh-my-pi/pi-coding-agent/modes/magic-keywords";
@@ -175,3 +176,42 @@ it("injects magic keyword notices and turn budgets from user-authored skill args
 	expect(request).toContain(JSON.stringify(notice).slice(1, -1));
 	expect(session.sessionManager.getTurnBudget()).toEqual({ total: 500_000, spent: 0, hard: true });
 });
+
+it.each(["off", "eval", "on"] as const)(
+	"advertises eval per-call models in workflow notices for modelPolicy.select=%s",
+	async mode => {
+		const { session, mock } = h.create({
+			tools: [stubTool("task"), stubTool("eval")],
+			settings: {
+				"compaction.enabled": false,
+				"eval.py": false,
+				"eval.js": true,
+				"eval.workpool.freshAgents": true,
+				"eval.tools.enabled": true,
+			},
+		});
+		cfgModelPolicySelect.override(session.settings, mode);
+		const details: SkillPromptDetails = {
+			name: "deep-research",
+			path: h.dir.join("deep-research.md"),
+			args: "workflowz compare these approaches",
+			lineCount: 1,
+		};
+		await session.promptCustomMessage({
+			customType: SKILL_PROMPT_MESSAGE_TYPE,
+			content: `Skill body\n\n---\n\nSkill: ${details.path}\nUser: ${details.args}`,
+			display: true,
+			details,
+			attribution: "user",
+		});
+
+		const request = JSON.stringify(mock.calls[0].context.messages);
+		expect(request).toContain("deterministic multi-subagent workflow");
+		const modelOption = mode === "off" ? "" : ", model?";
+		const expectSignature = (signature: string) => expect(request).toContain(JSON.stringify(signature).slice(1, -1));
+		expectSignature(
+			`await agent(prompt, { agent?, label?, schema?, schemaMode?, isolated?, apply?, merge?, tools?${modelOption} })`,
+		);
+		expectSignature(`await workpool(agent?, { name?, context?, tools?${modelOption}, freshAgents? })`);
+	},
+);

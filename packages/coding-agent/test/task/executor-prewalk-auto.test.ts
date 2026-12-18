@@ -35,7 +35,8 @@ function stubJudge(choice: Route, probabilities: Record<Route, number>): Array<R
 			states.push(state);
 			const answer = { type: "choice", choice, probabilities, confidence: probabilities[choice] };
 			const usage = { input_tokens: 8, output_tokens: 2 };
-			return Response.json({ model: "jev", answers: { route: answer }, usage });
+			// The native judge verifies the served model against the requested judge.
+			return Response.json({ model: "jev-1.14.0", answers: { route: answer }, usage });
 		}),
 	);
 	return states;

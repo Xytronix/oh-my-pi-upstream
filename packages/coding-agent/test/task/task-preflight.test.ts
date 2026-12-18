@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
@@ -61,6 +63,24 @@ describe("task async preflight", () => {
 			expect(jobs.getJob(name)).toBeUndefined();
 		},
 	);
+
+	it("keeps eval intent metadata out of native task validation without bypassing required task items", async () => {
+		mockDiscovery([taskAgent]);
+		const jobs = manager();
+		const session = createSession({ manager: jobs, settings: { "task.batch": true } });
+		const task = await TaskTool.create(session);
+		// Tool registries erase each tool's concrete schema; execution still validates it.
+		session.getToolByName = name => (name === "task" ? (task as unknown as AgentTool) : undefined);
+		const args = {
+			context: "Inspect the workspace.",
+			tasks: [{ agent: "missing", name: "Inspect", task: "Read the files.", solutionSpace: "Read-only." }],
+		};
+		const result = await callSessionTool("task", args, { session });
+		expect(result).toMatchObject({ hasError: true, text: expect.stringContaining('Unknown agent "missing"') });
+		const invalid = await callSessionTool("task", { ...args, tasks: [], i: "Inspecting task input" }, { session });
+		expect(invalid).toMatchObject({ hasError: true, text: expect.stringContaining("Missing `tasks`") });
+		expect(jobs.getJob("Inspect")).toBeUndefined();
+	});
 
 	it("rejects invalid batches before dispatching", async () => {
 		mockDiscovery([taskAgent]);
@@ -127,5 +147,35 @@ describe("task async preflight", () => {
 		} finally {
 			await fs.rm(home, { recursive: true, force: true });
 		}
+	});
+
+	it("routes a per-call model on a batch item into the spawn", async () => {
+		// A blocking agent runs inline, so the spawn has happened when the call returns.
+		mockDiscovery([{ ...taskAgent, blocking: true }]);
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(taskResult("Router"));
+		const jobs = manager();
+		const tool = await TaskTool.create(createSession({ manager: jobs, settings: { "modelPolicy.select": "on" } }));
+		const result = await tool.execute("per-call", {
+			context: "Shared context",
+			tasks: [{ name: "Router", task: "Do work", model: "p/requested:high" }],
+		});
+		expect(result.isError).not.toBe(true);
+		expect(run.mock.calls[0]?.[0]?.modelOverride).toEqual(["p/requested:high"]);
+		expect(run.mock.calls[0]?.[0]?.perCallModelGrants).toBeDefined();
+	});
+
+	it("rejects malformed per-call model before registering any asynchronous work", async () => {
+		mockDiscovery([taskAgent]);
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(taskResult("Unexpected"));
+		const jobs = manager();
+		const register = vi.spyOn(jobs, "register");
+		const tool = await TaskTool.create(createSession({ manager: jobs, settings: { "modelPolicy.select": "on" } }));
+		const result = await tool.execute("invalid-model", {
+			context: "Shared context",
+			tasks: [{ task: "Do work", model: ["p/requested", ""] }],
+		});
+		expect(result.isError).toBe(true);
+		expect(register).not.toHaveBeenCalled();
+		expect(run).not.toHaveBeenCalled();
 	});
 });

@@ -12,7 +12,13 @@ import {
 	sendRequest,
 	workspaceDocumentPath,
 } from "./client";
-import { DEFAULT_LSP_SOURCE_POLICY, getConfig, getServersForFile, type LspSourcePolicy } from "./config";
+import {
+	DEFAULT_LSP_SOURCE_POLICY,
+	getConfig,
+	getServersForFile,
+	type LspSourcePolicy,
+	resolveLspClientRoot,
+} from "./config";
 import {
 	captureDiagnosticVersions,
 	captureOpenFileVersions,
@@ -470,7 +476,7 @@ async function runLspWritethrough(
 		return { finalContent, diagnostics: undefined };
 	}
 
-	const config = getConfig(cwd, options.sourcePolicy);
+	const config = getConfig(cwd, options.sourcePolicy, dst);
 	// Match extensions and nested root markers on the input path, as the lsp tool does.
 	const servers = getServersForFile(config, dst);
 
@@ -485,7 +491,9 @@ async function runLspWritethrough(
 	// Capture diagnostic versions BEFORE syncing to detect stale diagnostics
 	// Bound client creation by the writethrough budget: a hung/broken server
 	// must not add its full init wait (30s default) to every edit.
-	const minVersionsPromise = enableDiagnostics ? captureDiagnosticVersions(cwd, servers, 5_000, signal) : undefined;
+	const minVersionsPromise = enableDiagnostics
+		? captureDiagnosticVersions(cwd, servers, 5_000, signal, dst)
+		: undefined;
 	let minVersions = useCustomFormatter ? undefined : await minVersionsPromise;
 	let expectedDocumentVersions: ServerVersionMap | undefined;
 
@@ -509,12 +517,13 @@ async function runLspWritethrough(
 		);
 		operationSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 		await untilAborted(operationSignal, async () => {
-			if (enableDiagnostics) {
+			if (enableDiagnostics && lspServers.length > 0) {
 				// The target overlay leads disk until commit; reconcile only other
 				// open documents before computing diagnostics for the new content.
+				const root = resolveLspClientRoot(cwd, dst);
 				await Promise.all(
 					lspServers.map(async ([, serverConfig]) => {
-						const client = await getActiveOrPendingClient(serverConfig, cwd, operationSignal);
+						const client = await getActiveOrPendingClient(serverConfig, root, operationSignal);
 						if (client) await reconcileOpenFilesFromDisk(client, operationSignal);
 					}),
 				);
@@ -539,7 +548,7 @@ async function runLspWritethrough(
 				await commitFinalWrite();
 				await notifyWriteCommitted(operationSignal);
 				if (changeType === FileChangeType.Created) {
-					await reloadTypeScriptProjectsAfterCreate(cwd, lspServers, operationSignal, {
+					await reloadTypeScriptProjectsAfterCreate(resolveLspClientRoot(cwd, dst), lspServers, operationSignal, {
 						createMissing: enableDiagnostics,
 					});
 				}
@@ -552,7 +561,7 @@ async function runLspWritethrough(
 				if (changeType === FileChangeType.Created) {
 					await commitWrite();
 					await notifyWriteCommitted(operationSignal);
-					await reloadTypeScriptProjectsAfterCreate(cwd, lspServers, operationSignal);
+					await reloadTypeScriptProjectsAfterCreate(resolveLspClientRoot(cwd, dst), lspServers, operationSignal);
 				}
 
 				// 1. Sync original content to LSP servers

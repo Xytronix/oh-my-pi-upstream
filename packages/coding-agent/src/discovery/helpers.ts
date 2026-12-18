@@ -164,7 +164,8 @@ function buildRule(
 	source: SourceMeta,
 	options?: RuleMarkdownOptions,
 ): Rule {
-	const { condition, astCondition, question, scope } = parseRuleConditionAndScope(frontmatter);
+	const { condition, astCondition, question, gate, command, onJudgeError, judgeContext, scope } =
+		parseRuleConditionAndScope(frontmatter);
 
 	let globs: string[] | undefined;
 	if (Array.isArray(frontmatter.globs)) {
@@ -192,6 +193,10 @@ function buildRule(
 		condition,
 		astCondition,
 		question,
+		gate,
+		command,
+		onJudgeError,
+		judgeContext,
 		scope,
 		agents: parseRuleAgents(frontmatter.agents),
 		interruptMode,
@@ -1031,16 +1036,14 @@ export function parseClaudePluginsRegistry(content: string): ClaudePluginsRegist
 	return data;
 }
 
-/** Project discovery never examines home or shared temporary roots, or their ancestors. */
-export function getProjectDiscoveryCeilings(): ReadonlySet<string> {
-	const ceilings = new Set<string>();
-	ceilings.add(normalizePathForComparison(os.homedir()));
-	ceilings.add(normalizePathForComparison(os.tmpdir()));
+/** Canonical home and shared temporary roots that bound project discovery. */
+export function getProjectDiscoveryCeilings(options?: { includeHome?: boolean }): ReadonlySet<string> {
+	const roots = [os.tmpdir(), process.env.TMPDIR, process.env.TMP, process.env.TEMP];
+	if (options?.includeHome !== false) roots.push(os.homedir());
 	if (process.platform !== "win32") {
-		ceilings.add(normalizePathForComparison("/tmp"));
-		ceilings.add(normalizePathForComparison("/var/tmp"));
+		roots.push("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp");
 	}
-	return ceilings;
+	return new Set(roots.filter((root): root is string => Boolean(root)).map(normalizePathForComparison));
 }
 
 /** The current user's config roots are never project anchors. */

@@ -95,7 +95,6 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 					keys: [act("app.transcript.top"), { text: " / " }, act("app.transcript.bottom")],
 					action: "Transcript start / end and follow (fullscreen screen)",
 				},
-				{ keys: [act("app.transcript.search")], action: "Find text in the fullscreen transcript" },
 				{ keys: [act("app.transcript.copySelection")], action: "Copy selected fullscreen transcript text" },
 				{ keys: [act("app.thinking.cycle")], action: "Cycle thinking level" },
 				{ keys: [act("app.model.cycleForward")], action: "Cycle role models (slow/default/smol)" },
@@ -104,8 +103,10 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				{ keys: [act("app.model.select")], action: "Select model (set roles)" },
 				{ keys: [act("app.plan.toggle")], action: "Toggle plan mode" },
 				{ keys: [act("app.history.search")], action: "Search prompt history" },
+				{ keys: [act("app.transcript.search")], action: "Search the transcript" },
 				{ keys: [act("app.tools.expand")], action: "Toggle tool output expansion" },
 				{ keys: [act("app.tools.toggleVisibility")], action: "Cycle tool activity (detailed, concise, hidden)" },
+				{ keys: [act("app.tools.collapseOlder")], action: "Collapse tool activity above the latest prompt" },
 				{
 					keys: [act("app.links.hint")],
 					action: "Pick an extension link on screen by its tag; press again to browse the whole transcript",

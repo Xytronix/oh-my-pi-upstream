@@ -76,6 +76,39 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_pending_input_recovery",
+				"doc": "List durable human input awaiting explicit confirmation, without replaying it.",
+				"params": null,
+				"result": "GetPendingInputRecoveryResult",
+				"nullable": false,
+				"unwrap": "inputs",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "confirm_pending_inputs",
+				"doc": "Explicitly admit selected recovered inputs; in-flight input may already have reached the provider.",
+				"params": "ConfirmPendingInputsParams",
+				"result": "ConfirmPendingInputsResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "discard_pending_inputs",
+				"doc": "Durably discard selected recovered inputs without delivering them.",
+				"params": "DiscardPendingInputsParams",
+				"result": "DiscardPendingInputsResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "abort",
 				"doc": "Abort the current run.",
 				"params": null,
@@ -890,6 +923,79 @@
 			],
 			"type": "string"
 		},
+		"AgentPeerMetadata": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"title": {
+					"type": "string"
+				},
+				"route": {
+					"enum": [
+						"omp",
+						"supervisor",
+						"grok-webhook"
+					],
+					"type": "string"
+				}
+			},
+			"x-open": true
+		},
+		"AgentCommunication": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "irc"
+				},
+				"from": {
+					"type": "string"
+				},
+				"body": {
+					"type": "string"
+				},
+				"fromPeer": {
+					"$ref": "#/$defs/AgentPeerMetadata"
+				}
+			},
+			"required": [
+				"kind",
+				"from",
+				"body"
+			],
+			"x-open": true
+		},
+		"PromptSource": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "agent"
+				},
+				"from": {
+					"type": "string"
+				},
+				"name": {
+					"type": "string"
+				},
+				"title": {
+					"type": "string"
+				},
+				"route": {
+					"enum": [
+						"omp",
+						"supervisor",
+						"grok-webhook"
+					],
+					"type": "string"
+				}
+			},
+			"required": [
+				"kind",
+				"from"
+			],
+			"x-open": true
+		},
 		"TextContent": {
 			"type": "object",
 			"properties": {
@@ -1065,6 +1171,29 @@
 				"name",
 				"arguments"
 			],
+			"x-open": true
+		},
+		"ToolCallMetadata": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"name": {
+					"type": "string"
+				},
+				"intent": {
+					"type": "string"
+				},
+				"customWireName": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"id",
+				"name"
+			],
+			"description": "Tool-call identity on a delta toolcall_start or toolcall_delta, so a card can render without the accumulated partial snapshot.",
 			"x-open": true
 		},
 		"FallbackContent": {
@@ -1312,6 +1441,9 @@
 				},
 				"attribution": {
 					"$ref": "#/$defs/Attribution"
+				},
+				"agentCommunication": {
+					"$ref": "#/$defs/AgentCommunication"
 				},
 				"providerPayload": {
 					"type": "object",
@@ -1984,6 +2116,9 @@
 				},
 				"partial": {
 					"$ref": "#/$defs/AssistantMessage"
+				},
+				"toolCallMetadata": {
+					"$ref": "#/$defs/ToolCallMetadata"
 				}
 			},
 			"required": [
@@ -2007,6 +2142,9 @@
 				},
 				"partial": {
 					"$ref": "#/$defs/AssistantMessage"
+				},
+				"toolCallMetadata": {
+					"$ref": "#/$defs/ToolCallMetadata"
 				}
 			},
 			"required": [
@@ -2371,6 +2509,14 @@
 			],
 			"type": "string"
 		},
+		"PromptStreamingBehavior": {
+			"enum": [
+				"steer",
+				"followUp",
+				"aside"
+			],
+			"type": "string"
+		},
 		"QueuedMessageQueue": {
 			"enum": [
 				"steering",
@@ -2549,6 +2695,66 @@
 			],
 			"description": "Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it."
 		},
+		"PendingInputRecovery": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string",
+					"description": "Unique submission id; identical text submissions have distinct ids."
+				},
+				"order": {
+					"type": "integer"
+				},
+				"mode": {
+					"$ref": "#/$defs/StreamingBehavior"
+				},
+				"state": {
+					"enum": [
+						"pending",
+						"in-flight"
+					],
+					"type": "string"
+				},
+				"source": {
+					"enum": [
+						"queue",
+						"compaction"
+					],
+					"type": "string"
+				},
+				"requiresDispatch": {
+					"type": "boolean",
+					"description": "Only unprepared raw host input requires command dispatch; prepared groups and saved custom snapshots are false."
+				},
+				"text": {
+					"type": "string"
+				},
+				"rawText": {
+					"type": "string"
+				},
+				"submittedAt": {
+					"type": "integer"
+				},
+				"images": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ImageContent"
+					}
+				}
+			},
+			"required": [
+				"id",
+				"order",
+				"mode",
+				"state",
+				"source",
+				"requiresDispatch",
+				"text",
+				"rawText",
+				"submittedAt"
+			],
+			"description": "Durable human input awaiting explicit confirmation. In-flight input may already have reached the provider; confirming it can duplicate delivery."
+		},
 		"ToolDescriptor": {
 			"type": "object",
 			"properties": {
@@ -2726,6 +2932,112 @@
 			],
 			"description": "Provider-neutral state of an account past its usage limit, discriminated by `stage`."
 		},
+		"ModelSwitchKind": {
+			"enum": [
+				"usage",
+				"auth",
+				"retry",
+				"gateway"
+			],
+			"type": "string",
+			"description": "Cause of a model hop: usage preflight, missing credentials, retry fallback chain, or a gateway reroute."
+		},
+		"ModelSwitch": {
+			"type": "object",
+			"properties": {
+				"from": {
+					"type": "string",
+					"description": "Selector (provider/id) the session left."
+				},
+				"to": {
+					"type": "string",
+					"description": "Selector (provider/id) the session moved to."
+				},
+				"reason": {
+					"type": "string",
+					"description": "Human-readable cause of the hop."
+				},
+				"kind": {
+					"$ref": "#/$defs/ModelSwitchKind"
+				},
+				"effortFrom": {
+					"type": "string",
+					"description": "Effective effort before the hop."
+				},
+				"effortTo": {
+					"type": "string",
+					"description": "Effective effort after the hop."
+				}
+			},
+			"required": [
+				"from",
+				"to",
+				"reason",
+				"kind"
+			],
+			"description": "One hop away from the model that was running."
+		},
+		"ModelReport": {
+			"type": "object",
+			"properties": {
+				"switches": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ModelSwitch"
+					},
+					"description": "Every hop, in order."
+				},
+				"requested": {
+					"type": "string",
+					"description": "Selector as asked, e.g. `@smol:low` or `anthropic/claude-opus-5-5`."
+				},
+				"ran": {
+					"type": "string",
+					"description": "Model (provider/id) that served the session last."
+				},
+				"effort": {
+					"type": "string",
+					"description": "Effective effort of `ran`."
+				},
+				"effortRequested": {
+					"type": "string",
+					"description": "Effort the caller asked for explicitly."
+				},
+				"policyViolations": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"description": "Model-policy findings for the request."
+				}
+			},
+			"required": [
+				"switches"
+			],
+			"description": "Requested versus served model and effort for one session."
+		},
+		"RetryFallbackState": {
+			"type": "object",
+			"properties": {
+				"role": {
+					"type": "string",
+					"description": "Fallback chain role that owns the switch."
+				},
+				"originalSelector": {
+					"type": "string",
+					"description": "Selector the fallback replaced, with its thinking level."
+				},
+				"reason": {
+					"type": "string",
+					"description": "Why startup could not use the configured primary, e.g. `Model \"x/y\" not found`; absent for runtime fallbacks."
+				}
+			},
+			"required": [
+				"role",
+				"originalSelector"
+			],
+			"description": "The configured model a retry fallback replaced."
+		},
 		"SessionState": {
 			"type": "object",
 			"properties": {
@@ -2812,6 +3124,14 @@
 					"$ref": "#/$defs/UsageLimitState",
 					"description": "Usage-limit stage of the active model's account; absent outside wrap-up and low priority."
 				},
+				"retryFallback": {
+					"$ref": "#/$defs/RetryFallbackState",
+					"description": "Set while a retry fallback (including one chosen at startup) owns the session model."
+				},
+				"modelReport": {
+					"$ref": "#/$defs/ModelReport",
+					"description": "Requested versus served model and effort, with every hop; absent from servers that predate it."
+				},
 				"tokensPerSecond": {
 					"anyOf": [
 						{
@@ -2829,6 +3149,11 @@
 				},
 				"queuedMessageCount": {
 					"type": "integer",
+					"default": 0
+				},
+				"pendingInputRecoveryCount": {
+					"type": "integer",
+					"description": "Durable inputs awaiting explicit confirmation, excluding active runtime queues.",
 					"default": 0
 				},
 				"hasPendingAsyncWork": {
@@ -3699,6 +4024,74 @@
 			],
 			"description": "Raw session tree roots."
 		},
+		"ExternalAgentExecution": {
+			"type": "object",
+			"properties": {
+				"backend": {
+					"type": "string"
+				},
+				"jobId": {
+					"type": "string"
+				},
+				"machine": {
+					"type": "string"
+				},
+				"sessionId": {
+					"type": "string"
+				},
+				"sessionTitle": {
+					"type": "string"
+				},
+				"startedAt": {
+					"type": "number"
+				},
+				"endedAt": {
+					"type": "number"
+				},
+				"model": {
+					"type": "string"
+				},
+				"thinking": {
+					"type": "string"
+				},
+				"fallback": {
+					"type": "boolean",
+					"description": "Some turn ran on a model other than the one requested."
+				},
+				"fallbackFrom": {
+					"type": "string",
+					"description": "Selector, with its thinking level, that a retry fallback replaced."
+				},
+				"connection": {
+					"enum": [
+						"connected",
+						"disconnected"
+					],
+					"type": "string"
+				},
+				"status": {
+					"enum": [
+						"running",
+						"done",
+						"error",
+						"canceled",
+						"timed_out"
+					],
+					"type": "string"
+				},
+				"durationMs": {
+					"type": "number"
+				},
+				"name": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"backend",
+				"jobId"
+			],
+			"description": "Confirmed execution metadata for an externally owned subagent."
+		},
 		"SubagentSnapshot": {
 			"type": "object",
 			"properties": {
@@ -3740,6 +4133,9 @@
 				},
 				"parentToolCallId": {
 					"type": "string"
+				},
+				"execution": {
+					"$ref": "#/$defs/ExternalAgentExecution"
 				}
 			},
 			"required": [
@@ -3754,9 +4150,6 @@
 		"SubagentMessages": {
 			"type": "object",
 			"properties": {
-				"sessionFile": {
-					"type": "string"
-				},
 				"fromByte": {
 					"type": "integer"
 				},
@@ -3781,17 +4174,27 @@
 					"items": {
 						"$ref": "#/$defs/AgentMessage"
 					}
+				},
+				"sessionFile": {
+					"type": "string",
+					"description": "Local transcript path; absent for externally owned subagents."
+				},
+				"subagentId": {
+					"type": "string",
+					"description": "Address of an externally owned subagent in this session."
+				},
+				"execution": {
+					"$ref": "#/$defs/ExternalAgentExecution"
 				}
 			},
 			"required": [
-				"sessionFile",
 				"fromByte",
 				"nextByte",
 				"reset",
 				"entries",
 				"messages"
 			],
-			"description": "Incremental subagent transcript read."
+			"description": "Incremental subagent transcript read; external transcripts use the owning session's backend capability."
 		},
 		"BtwStatus": {
 			"enum": [
@@ -4424,6 +4827,10 @@
 				},
 				"errorId": {
 					"type": "integer"
+				},
+				"quotaResetAtMs": {
+					"type": "integer",
+					"description": "Provider quota reset in epoch milliseconds, or zero when not recoverable."
 				}
 			},
 			"required": [
@@ -4448,6 +4855,10 @@
 				},
 				"finalError": {
 					"type": "string"
+				},
+				"quotaResetAtMs": {
+					"type": "integer",
+					"description": "Provider quota reset in epoch milliseconds, or zero when not recoverable."
 				},
 				"retryErrors": {
 					"type": "array",
@@ -4584,11 +4995,59 @@
 			"properties": {
 				"type": {
 					"const": "model_changed"
+				},
+				"model": {
+					"type": "string",
+					"description": "Active model selector (provider/id with routing) after the change."
+				},
+				"thinkingLevel": {
+					"$ref": "#/$defs/ThinkingLevel",
+					"description": "Effective thinking level applied with it."
 				}
 			},
 			"required": [
 				"type"
-			]
+			],
+			"description": "The active model changed."
+		},
+		"ModelSwitchEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "model_switch"
+				},
+				"from": {
+					"type": "string",
+					"description": "Selector (provider/id) the session left."
+				},
+				"to": {
+					"type": "string",
+					"description": "Selector (provider/id) the session moved to."
+				},
+				"reason": {
+					"type": "string",
+					"description": "Human-readable cause of the hop."
+				},
+				"kind": {
+					"$ref": "#/$defs/ModelSwitchKind"
+				},
+				"effortFrom": {
+					"type": "string",
+					"description": "Effective effort before the hop."
+				},
+				"effortTo": {
+					"type": "string",
+					"description": "Effective effort after the hop."
+				}
+			},
+			"required": [
+				"type",
+				"from",
+				"to",
+				"reason",
+				"kind"
+			],
+			"description": "One hop away from the running model (fallback, auth, usage or gateway); also persisted as a `model_switch` entry."
 		},
 		"ConfigWarningsChangedEvent": {
 			"type": "object",
@@ -4668,13 +5127,16 @@
 						"properties": {},
 						"additionalProperties": {}
 					}
+				},
+				"overridden": {
+					"type": "boolean"
 				}
 			},
 			"required": [
 				"type",
 				"rules"
 			],
-			"description": "Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`."
+			"description": "Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`. With `overridden`, the rules matched while a `/ttsr` command suspended them: nothing was injected."
 		},
 		"TodoReminderEvent": {
 			"type": "object",
@@ -4897,6 +5359,9 @@
 				},
 				{
 					"$ref": "#/$defs/ModelChangedEvent"
+				},
+				{
+					"$ref": "#/$defs/ModelSwitchEvent"
 				},
 				{
 					"$ref": "#/$defs/ConfigWarningsChangedEvent"
@@ -5127,6 +5592,9 @@
 				"sessionFile": {
 					"type": "string"
 				},
+				"execution": {
+					"$ref": "#/$defs/ExternalAgentExecution"
+				},
 				"parentToolCallId": {
 					"type": "string"
 				},
@@ -5172,6 +5640,9 @@
 				},
 				"sessionFile": {
 					"type": "string"
+				},
+				"execution": {
+					"$ref": "#/$defs/ExternalAgentExecution"
 				},
 				"detached": {
 					"type": "boolean"
@@ -6664,7 +7135,10 @@
 					"description": "Images attached to the message."
 				},
 				"streamingBehavior": {
-					"$ref": "#/$defs/StreamingBehavior"
+					"$ref": "#/$defs/PromptStreamingBehavior"
+				},
+				"source": {
+					"$ref": "#/$defs/PromptSource"
 				}
 			},
 			"required": [
@@ -6731,6 +7205,76 @@
 			},
 			"required": [
 				"message"
+			]
+		},
+		"GetPendingInputRecoveryResult": {
+			"type": "object",
+			"properties": {
+				"inputs": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/PendingInputRecovery"
+					}
+				}
+			},
+			"required": [
+				"inputs"
+			]
+		},
+		"ConfirmPendingInputsParams": {
+			"type": "object",
+			"properties": {
+				"ids": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				}
+			},
+			"required": [
+				"ids"
+			]
+		},
+		"ConfirmPendingInputsResult": {
+			"type": "object",
+			"properties": {
+				"confirmed": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				}
+			},
+			"required": [
+				"confirmed"
+			]
+		},
+		"DiscardPendingInputsParams": {
+			"type": "object",
+			"properties": {
+				"ids": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				}
+			},
+			"required": [
+				"ids"
+			]
+		},
+		"DiscardPendingInputsResult": {
+			"type": "object",
+			"properties": {
+				"discarded": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				}
+			},
+			"required": [
+				"discarded"
 			]
 		},
 		"AbortAndPromptParams": {

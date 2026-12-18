@@ -146,7 +146,11 @@ const queueLaunchCompletion = (session: AgentSession): Promise<void> => {
 };
 
 async function waitForSignal(signal: string): Promise<void> {
-	while (!hooks.signals.includes(signal)) await Promise.resolve();
+	// Bounded: a signal that never arrives fails the test instead of starving the event loop for good.
+	for (let turns = 0; !hooks.signals.includes(signal); turns++) {
+		if (turns > 100_000) throw new Error(`Signal ${signal} never arrived`);
+		await Promise.resolve();
+	}
 }
 
 /** An idle compaction parked inside its `session_before_compact` hook. */

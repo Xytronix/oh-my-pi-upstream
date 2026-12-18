@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { shouldSendServiceTier } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { fetchCodexModels } from "@oh-my-pi/pi-catalog/discovery/codex";
 import { Effort, type StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { readModelCache, writeModelCache, writeModelCacheAsync } from "@oh-my-pi/pi-catalog/model-cache";
@@ -11,12 +12,13 @@ import { getSupportedEfforts, getSupportedStandardEfforts } from "@oh-my-pi/pi-c
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type OpenAICodexAccount, openaiCodexModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
 import { type Model, modelKind, type ModelSpec } from "@oh-my-pi/pi-catalog/types";
-import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
+import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex";
 import { resolveProviderModelReference } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { card, modelSpec, withTempDir } from "./helpers/tcatalog2";
 
 type CodexSpec = ModelSpec<"openai-codex-responses">;
-const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+/** Discovery publishes no rates: legs stay zero and the cost is flagged unknown until KDL policy prices it. */
+const UNPRICED = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true as const };
 const TIMEOUT_MESSAGE = "model discovery timed out after 15000ms";
 
 function stubFetch(
@@ -88,7 +90,7 @@ describe("Codex model discovery", () => {
 		expect(byId.get("invalid-maximum")).not.toHaveProperty("maxContextWindow");
 	});
 
-	it("sends the client version, returns the etag, and marks models for provider-native V2 compaction", async () => {
+	it("sends codex-rs' client identity, returns the etag, and marks models for provider-native V2 compaction", async () => {
 		let capturedHeaders: Headers | undefined;
 		const result = await fetchCodexModels({
 			accessToken: "test-token",
@@ -102,7 +104,12 @@ describe("Codex model discovery", () => {
 				);
 			}),
 		});
-		expect(capturedHeaders?.get("version")).toBe("0.99.0");
+		// The client version rides in the query string, never a header; the
+		// discovery request otherwise carries only codex-rs' client identity.
+		expect(capturedHeaders?.has("version")).toBe(false);
+		expect(capturedHeaders?.get("originator")).toBe("codex_cli_rs");
+		expect(capturedHeaders?.get("User-Agent")).toMatch(/^codex_cli_rs\//);
+		expect(capturedHeaders?.get("accept")).toBe("*/*");
 		expect(result?.etag).toBe("models-v1");
 		expect(result?.models).toHaveLength(1);
 		expect(result?.models[0]).toMatchObject({
@@ -122,6 +129,28 @@ describe("Codex model discovery", () => {
 		expect(byId.get("gpt-5.5")?.useResponsesLite).toBeUndefined();
 	});
 
+	it("carries Codex's default_verbosity onto the model spec unless the SKU opts out", async () => {
+		const byId = await discover([
+			{ slug: "gpt-6-astra", support_verbosity: true, default_verbosity: "low" },
+			{ slug: "gpt-5.4-mini", support_verbosity: false, default_verbosity: "medium" },
+		]);
+		expect(byId.get("gpt-6-astra")?.defaultVerbosity).toBe("low");
+		// `support_verbosity: false` suppresses the default outright.
+		expect(byId.get("gpt-5.4-mini")?.defaultVerbosity).toBeUndefined();
+	});
+
+	it.each(["omitted", "conservative"] as const)(
+		"recovers a usable GPT-5.6 window when discovery's context is %s and its maximum is absent",
+		async reportedContext => {
+			const byId = await discover([
+				{ slug: "gpt-5.6-luna", ...(reportedContext === "conservative" ? { context_window: 272_000 } : {}) },
+			]);
+			const luna = byId.get("gpt-5.6-luna")!;
+			expect(luna.contextWindow).toBeGreaterThan(272_000);
+			expect(buildModel(luna).contextWindow).toBe(luna.contextWindow);
+		},
+	);
+
 	it("gates Ultrafast on the discovered service_tiers list", async () => {
 		const tier = (id: string) => ({ id, name: id, description: "" });
 		const byId = await discover([
@@ -135,20 +164,21 @@ describe("Codex model discovery", () => {
 		expect(ultrafast).toEqual({ "gpt-6.1-sol": true, "gpt-6-sol": false, "gpt-5.5": false });
 	});
 
-	it("floors GPT-5.6 luna/sol/terra at the 1M window when omitted or stale (#5705) and honors larger reports", async () => {
-		const byId = await discover([
-			{ slug: "gpt-5.6-sol" },
-			{ slug: "gpt-5.6-luna", context_window: 272_000 },
-			{ slug: "gpt-5.6-terra", context_window: 1_050_000 },
-			{ slug: "gpt-5.5", context_window: 272_000 },
-		]);
-		const windows = Object.fromEntries([...byId.values()].map(spec => [spec.id, spec.contextWindow]));
-		expect(windows).toEqual({
-			"gpt-5.6-sol": 1_000_000,
-			"gpt-5.6-luna": 1_000_000,
-			"gpt-5.6-terra": 1_050_000,
-			"gpt-5.5": 272_000,
+	it("uses live GPT-5.6 ceilings without promoting other models' default windows", async () => {
+		const byId = await discover(
+			["gpt-5.6-luna", "gpt-5.6-sol", "gpt-6-astra"].map(slug => ({
+				slug,
+				context_window: 272_000,
+				max_context_window: 1_050_000,
+			})),
+		);
+		const models = [...byId.values()].map(spec => buildModel(spec));
+		expect(Object.fromEntries(models.map(model => [model.id, model.contextWindow]))).toEqual({
+			"gpt-5.6-luna": 1_050_000,
+			"gpt-5.6-sol": 1_050_000,
+			"gpt-6-astra": 272_000,
 		});
+		for (const model of models) expect(resolveMaxContextWindow(model), model.id).toBe(1_050_000);
 	});
 
 	it("keeps persistent separate from automatic depths on Codex Astra and its worker route", async () => {
@@ -220,7 +250,7 @@ describe("Codex model discovery", () => {
 		]);
 		const blue = byId.get("gpt-daybreak-blue-latest")!;
 		const red = byId.get("gpt-daybreak-red-latest")!;
-		expect(blue.contextWindow).toBe(372_000);
+		expect(blue.contextWindow).toBe(872_000);
 		expect(getSupportedEfforts(buildModel(blue))).toEqual([
 			Effort.Low,
 			Effort.Medium,
@@ -259,7 +289,7 @@ describe("Codex model discovery", () => {
 		};
 		for (const spec of byId.values()) {
 			// Discovery has no rates; the generated KDL policy supplies them at build time.
-			expect(spec.cost).toEqual(ZERO_COST);
+			expect(spec.cost).toEqual(UNPRICED);
 			const built = buildModel(spec);
 			const [cost, serviceTierCost] = expected[spec.id.replace(/-wm$/, "")];
 			expect(built.cost, spec.id).toEqual(cost);
@@ -269,7 +299,7 @@ describe("Codex model discovery", () => {
 		expect(buildModel(byId.get("gpt-6-astra-wm")!)).toMatchObject({ contextWindow: 272_000, maxTokens: 128_000 });
 	});
 
-	it("defaults Codex GPT-6.1 Sol to the 500K window while Astra stays at 272K (#15421)", async () => {
+	it("keeps Codex GPT-6.1 Sol's 500K default separate from its curated extended capacity (#15421)", async () => {
 		// Discovery may still report the pre-2026-10-11 272K default.
 		const byId = await discover(
 			["gpt-6.1-sol", "gpt-6.1-sol-wm", "gpt-6-astra"].map(slug => ({
@@ -278,17 +308,30 @@ describe("Codex model discovery", () => {
 				max_context_window: 872_000,
 			})),
 		);
-		const windows = Object.fromEntries([...byId.values()].map(spec => [spec.id, buildModel(spec).contextWindow]));
-		expect(windows).toMatchObject({ "gpt-6.1-sol": 500_000, "gpt-6.1-sol-wm": 500_000, "gpt-6-astra": 272_000 });
+		const models = [...byId.values()].map(spec => buildModel(spec));
+		expect(Object.fromEntries(models.map(model => [model.id, model.contextWindow]))).toEqual({
+			"gpt-6.1-sol": 500_000,
+			"gpt-6.1-sol-wm": 500_000,
+			"gpt-6-astra": 272_000,
+		});
+		// The curated extended capacity stays separate from the default window.
+		for (const model of models) {
+			expect(model.maxContextWindow, model.id).toBe(872_000);
+			expect(resolveMaxContextWindow(model), model.id).toBe(922_000);
+		}
 	});
 
 	it("registers a plain route when the backend advertises only a bundled model's worker `-wm` slug", async () => {
-		const byId = await discover([{ slug: "gpt-5.6-luna-wm" }, { slug: "gpt-9.9-mystery-wm" }]);
+		const byId = await discover([
+			{ slug: "gpt-5.6-luna-wm", context_window: 272_000, max_context_window: 872_000 },
+			{ slug: "gpt-9.9-mystery-wm" },
+		]);
 		// No bundled `gpt-9.9-mystery`, so no phantom plain route is made up.
 		expect([...byId.keys()].sort()).toEqual(["gpt-5.6-luna", "gpt-5.6-luna-wm", "gpt-9.9-mystery-wm"]);
-		// The worker variant shares the plain SKU's base metadata, so the 1M floor applies to both.
-		expect(byId.get("gpt-5.6-luna")).toMatchObject({ provider: "openai-codex", contextWindow: 1_000_000 });
-		expect(byId.get("gpt-5.6-luna-wm")?.contextWindow).toBe(1_000_000);
+		// The worker variant shares the plain SKU's base metadata, so both report the same ceiling.
+		const worker = byId.get("gpt-5.6-luna-wm")!;
+		expect(worker.contextWindow).toBeGreaterThanOrEqual(872_000);
+		expect(byId.get("gpt-5.6-luna")).toMatchObject({ provider: "openai-codex", contextWindow: worker.contextWindow });
 	});
 
 	it("keeps account-listed API-unsupported models while pruning hidden and absent models", async () => {

@@ -8,7 +8,10 @@
  * tile, then `N still running`; with nothing settled yet the head line
  * `ⓘ waiting on 5 jobs` leads. Expanded it is the head line over a tree of
  * every job (status, exit, `⟦type⟧`, id, label, duration, output preview;
- * widgets drawn whole). Agents outside job control follow as their own tree.
+ * widgets drawn whole). Agents outside job control follow as their own tree,
+ * each by its peer identity with its state (`agent`, `done · draining`) and
+ * runtime (`elapsed 8s`, `ran 8s`, `registered 1h ago`). A wait whose window
+ * elapsed with nothing new is one quiet `ⓘ Wait no change · 30s` line.
  * Spinners turn while the result streams (`term.spinning`).
  *
  * A card standing for a wait run (`term.run`) counts its waits in the head
@@ -24,11 +27,20 @@ import { replaceTabs, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatCount, formatDuration } from "@oh-my-pi/pi-utils";
 import { jobDisplayLabel } from "../../../async/job-label";
-import type { AgentActivitySnapshot, JobSnapshot } from "../../../tools/details/wait";
+import { formatAgentPeer } from "../../../irc/irc-types";
+import {
+	type AgentActivitySnapshot,
+	agentActivityDuration,
+	agentActivityLabel,
+	isAgentActivityRunning,
+	type JobSnapshot,
+} from "../../../tools/details/wait";
 import { formatArtifactErrorNotice, stripOutputNotice } from "../../../tools/output-meta-format";
 import { FEED_MODEL_BADGE_WIDTH, isFeedModelBadgeEnabled, PREVIEW_LIMITS } from "../../../utils/render-utils";
 import { countText, feedModel } from "../../tools/agent-common";
 import {
+	aggregateArtifactError,
+	jobIdentity,
 	jobTile,
 	notifySourceLabel,
 	sortJobs,
@@ -111,6 +123,11 @@ function oneLine(text: string): string {
 	return replaceTabs(text).replace(/\s+/g, " ");
 }
 
+/** A job's row id: its captured peer identity when it has one, else its id. */
+function jobRowId(job: JobSnapshot): string {
+	return job.peer ? jobIdentity(job) : oneLine(job.id);
+}
+
 /** Pretty JSON flattened onto one line so a one-line preview shows more than `{`. */
 function flattenStructured(text: string): string {
 	if (text[0] !== "{" && text[0] !== "[") return text;
@@ -165,7 +182,7 @@ function jobItem(paint: WaitPaint, job: JobSnapshot, term: WaitTermJobs, rowWidt
 			.join(" ");
 		rows.push(...jobTileRows(theme, jobTile(job, live), rowWidth, { lead: prefix, meta, full: expanded }));
 	} else {
-		const id = truncate(oneLine(job.id), Math.max(0, rowWidth - visibleWidth(`${icon} ${type} ${durationText}`)));
+		const id = truncate(jobRowId(job), Math.max(0, rowWidth - visibleWidth(`${icon} ${type} ${durationText}`)));
 		const label = rowLabel(job);
 		const labelLines = (label || "(no label)").split(/\r?\n/);
 		const maxLines = expanded ? LABEL_LINES_EXPANDED : LABEL_LINES_COLLAPSED;
@@ -204,14 +221,18 @@ function jobItem(paint: WaitPaint, job: JobSnapshot, term: WaitTermJobs, rowWidt
 
 function agentItem(paint: WaitPaint, agent: AgentActivitySnapshot, rowWidth: number): string[] {
 	const theme = paint.theme;
-	const icon = agent.live ? jobIcon(paint, "running", paint.live) : statusIcon(paint.cx, "warning");
-	const tag = agent.live ? badge(theme, "agent", "accent") : badge(theme, "agent · no turn", "warning");
-	const id = truncate(oneLine(agent.id), Math.max(0, rowWidth - visibleWidth(`${icon}  ${tag}`)));
+	const running = isAgentActivityRunning(agent);
+	const icon = running
+		? jobIcon(paint, "running", paint.live)
+		: statusIcon(paint.cx, agent.status === "done" ? "success" : "warning");
+	const tag = badge(theme, agentActivityLabel(agent), running ? "accent" : "warning");
+	const identity = formatAgentPeer(agent.id, { name: agent.name, title: agent.sessionTitle, route: agent.route });
+	const id = truncate(identity, Math.max(0, rowWidth - visibleWidth(`${icon}  ${tag}`)));
 	const gist = agent.activity
 		? ` ${theme.fg("toolOutput", truncate(replaceTabs(agent.activity), LABEL_MAX_WIDTH))}`
 		: "";
 	const parent = agent.parentId ? theme.fg("dim", ` ← ${agent.parentId}`) : "";
-	const age = theme.fg("dim", formatDuration(agent.ageMs));
+	const age = theme.fg("dim", agentActivityDuration(agent));
 	return [truncate(`${icon} ${theme.fg("muted", id)} ${tag}${gist} ${age}${parent}`, rowWidth, "")];
 }
 
@@ -256,7 +277,7 @@ function compactRows(paint: WaitPaint, sorted: readonly JobSnapshot[]): string[]
 				: "";
 		// The outcome is reserved first; a long id gives way.
 		const outcome = ` ${theme.fg(STATUS_COLOR[job.status], word)}${exit}${sep(theme)}${theme.fg("dim", formatDuration(job.durationMs))}`;
-		const id = truncate(oneLine(job.id), Math.max(1, width - visibleWidth(`${icon} `) - visibleWidth(outcome)));
+		const id = truncate(jobRowId(job), Math.max(1, width - visibleWidth(`${icon} `) - visibleWidth(outcome)));
 		let row = `${icon} ${theme.fg("accent", id)}${outcome}`;
 		const label = replaceTabs(rowLabel(job).split(/\r?\n/)[0] ?? "").trim();
 		const budget = width - visibleWidth(row) - 2;
@@ -322,20 +343,14 @@ function jobsRows(paint: WaitPaint, term: WaitTermJobs, runMeta: readonly string
 	if (counts.cancelled > 0) meta.push(theme.fg("warning", `${counts.cancelled} cancelled`));
 	if (agents.length > 0 && jobs.length > 0)
 		meta.push(theme.fg("accent", `${agents.length} agent${agents.length === 1 ? "" : "s"}`));
-	meta.push(...runMeta);
+	meta.push(...idleMeta(theme, term.idle), ...runMeta);
 	const glyph = statusIcon(
 		cx,
 		counts.failed > 0 ? "warning" : counts.running > 0 || agents.length > 0 ? "info" : "success",
 	);
-	const header = statusLine(theme, { glyph, title: waitTitle(jobs, agents), meta });
-	const rootMeta = term.meta;
+	const header = statusLine(theme, { glyph, title: waitTitle(jobs, agents, term.idle), meta });
 	// A root capture failure shows only when no row owns it (or the report itself failed).
-	const aggregate =
-		rootMeta?.artifactError &&
-		(rootMeta.source?.type === "report" ||
-			!jobs.some(job => (job.meta?.artifactError ?? job.artifactError) === rootMeta.artifactError))
-			? rootMeta.artifactError
-			: undefined;
+	const aggregate = aggregateArtifactError(jobs, term.meta);
 	const sorted = sortJobs(jobs);
 	const compact = !paint.expanded && jobs.length > 0;
 	const items = compact
@@ -349,6 +364,12 @@ function jobsRows(paint: WaitPaint, term: WaitTermJobs, runMeta: readonly string
 	if (aggregate) rows.push(theme.fg("warning", formatArtifactErrorNotice(aggregate)));
 	rows.push(...items, ...agentRows);
 	return rows.map(row => truncate(row, paint.width));
+}
+
+/** Head meta of an elapsed window: `no change`, then the window when known. */
+function idleMeta(theme: Theme, idle: string | undefined): string[] {
+	if (idle === undefined) return [];
+	return [theme.fg("muted", "no change"), ...(idle ? [theme.fg("dim", idle)] : [])];
 }
 
 function paintWait(node: UiNode, cx: PaintContext): Block {
@@ -366,14 +387,22 @@ function paintWait(node: UiNode, cx: PaintContext): Block {
 	if (!wait) return { rows: [line(statusIcon(cx, "pending")), ...reports] };
 	if (wait.kind === "run") return { rows: [line(statusIcon(cx, "info")), ...reports] };
 	if (wait.kind === "interrupted") return { rows: [line(statusIcon(cx, "info"), ["interrupted by message"])] };
-	if (wait.kind === "empty")
+	if (wait.kind === "empty") {
+		const notice = wait.artifactError
+			? [truncate(theme.fg("warning", formatArtifactErrorNotice(wait.artifactError)), width)]
+			: [];
+		// An idle window is routine: one quiet line, no body.
+		if (wait.idle !== undefined)
+			return { rows: [line(statusIcon(cx, "info"), idleMeta(theme, wait.idle)), ...notice] };
 		return {
 			rows: [
-				line(statusIcon(cx, "warning")),
+				line(statusIcon(cx, wait.tone)),
 				...reports,
-				truncate(`${statusIcon(cx, "warning")} ${theme.fg("muted", replaceTabs(wait.text))}`, width),
+				truncate(theme.fg("muted", replaceTabs(wait.text)), width),
+				...notice,
 			],
 		};
+	}
 	const paint: WaitPaint = {
 		cx,
 		theme,

@@ -58,6 +58,7 @@ const SUBAGENT_COMMANDS: Readonly<Record<string, (args: string) => boolean>> = {
 	},
 	"extended-context": anyArgs,
 	fast: onOff,
+	find: anyArgs,
 	memory: args => {
 		const { verb } = parseSubcommand(args);
 		return !verb || verb === "view" || verb === "stats" || verb === "diagnose" || verb === "queue";

@@ -4,8 +4,11 @@ import { applyCatalogMetrics, CatalogMetricsIndex } from "@oh-my-pi/pi-catalog/i
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { spec } from "./helpers/ucatalog2";
 
-const model = (provider: string, id: string, metrics?: { int?: number; tps?: number }): Model<Api> =>
-	buildModel(spec("openai-completions", provider, id, metrics));
+const model = (
+	provider: string,
+	id: string,
+	metrics?: Pick<Model<Api>, "int" | "tps" | "catalogMetricSources">,
+): Model<Api> => buildModel(spec("openai-completions", provider, id, metrics));
 
 const scored = new CatalogMetricsIndex([
 	model("anthropic", "claude-fable-5-1", { int: 65.7, tps: 66.2 }),
@@ -14,6 +17,7 @@ const scored = new CatalogMetricsIndex([
 	model("openai", "gpt-5.6-sol", { int: 60.9, tps: 70.4 }),
 	model("openai", "gpt-5.6-terra", { int: 56.6, tps: 97.7 }),
 	model("openai", "gpt-5.5", { int: 56.3, tps: 79.4 }),
+	model("xai", "grok-4.6", { int: 60.9, tps: 61.3 }),
 ]);
 
 describe("CatalogMetricsIndex", () => {
@@ -38,9 +42,18 @@ describe("CatalogMetricsIndex", () => {
 		["no crossing to a pro line", "openai", "gpt-5.5-pro", undefined],
 		["mantle vendor prefix with dotted revision", "bedrock-mantle", "openai.gpt-5.5", 56.3],
 		["effort lane collapses to its base id", "cursor", "claude-fable-5-1-high", 65.7],
+		["host name badge", "cursor", "cursor-grok-4.6", 60.9],
+		["sku lane", "cursor", "gpt-5.6-sol-fast", 60.9],
+		["sku lane over an effort lane", "cursor", "claude-fable-5-1-high-fast", 65.7],
+		["host name badge under a sku lane", "cursor", "cursor-grok-4.6-fast", 60.9],
 		["namespaced gateway id", "openrouter", "openai/gpt-5.6-terra", 56.6],
 	] as const)("resolves %s", (_label, provider, id, int) => {
 		expect(scored.resolve(model(provider, id))?.int).toBe(int);
+	});
+
+	test("name badge and sku lane stay scoped to the declaring host", () => {
+		expect(scored.resolve(model("openrouter", "cursor-grok-4.6"))).toBeUndefined();
+		expect(scored.resolve(model("openrouter", "gpt-5.6-sol-fast"))).toBeUndefined();
 	});
 
 	describe("provider aliases of a scored model", () => {
@@ -155,6 +168,49 @@ describe("CatalogMetricsIndex", () => {
 		]);
 		expect(index.resolve(model("d", "GPT-5.5"))).toEqual({ int: 10, tps: 20 });
 	});
+
+	test("reorders a host that spells the revision before the family", () => {
+		// Cursor's `claude-4.6-opus-high` is the catalog's `claude-opus-4-6`.
+		const index = new CatalogMetricsIndex([model("anthropic", "claude-opus-4-6", { int: 38.8, tps: 36.7 })]);
+		expect(index.resolve(model("cursor", "claude-4.6-opus-high"))?.int).toBe(38.8);
+		expect(index.resolve(model("cursor", "claude-4.6-opus-max-fast"))?.int).toBe(38.8);
+		// A reorder still may not cross a revision.
+		expect(index.resolve(model("cursor", "claude-4.7-opus-high"))).toBeUndefined();
+	});
+
+	test("live rows replace a frozen bundled score and keep dialect matching", () => {
+		const index = new CatalogMetricsIndex([model("anthropic", "claude-opus-5", { int: 63.1, tps: 58.7 })]);
+		index.addLive([{ provider: "anthropic", id: "claude-opus-5", int: 54.1, tps: 59.1 }]);
+		expect(index.resolve(model("anthropic", "claude-opus-5"))?.int).toBe(54.1);
+		expect(index.resolve(model("cursor", "claude-opus-5-high-fast"))?.int).toBe(54.1);
+	});
+
+	test("resolves a house id through its provider's vendor", () => {
+		const index = new CatalogMetricsIndex([model("moonshot", "kimi-k3", { int: 59.7, tps: 38 })]);
+		// `kimi-code/k3` and `k3-256k` are unclassifiable house ids: only the
+		// provider's own vendor can vouch for them.
+		expect(index.resolve(model("kimi-code", "k3"))?.int).toBe(59.7);
+		expect(index.resolve(model("kimi-code", "k3-256k"))?.int).toBe(59.7);
+		// A different host's unrelated house id must not borrow it.
+		expect(index.resolve(model("cursor", "composer-2.5"))).toBeUndefined();
+		expect(index.resolve(model("kimi-code", "kimi-for-coding"))).toBeUndefined();
+	});
+
+	test("an unclassifiable scored row still scores its vendor's house id", () => {
+		const index = new CatalogMetricsIndex([model("venice", "nvidia-nemotron-3-ultra-550b-a55b", { tps: 163.7 })]);
+		expect(index.resolve(model("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"))?.tps).toBe(163.7);
+		expect(index.resolve(model("openrouter", "nvidia/nemotron-3-ultra-550b-a55b"))).toBeUndefined();
+	});
+
+	test("a live score for the alias re-scores the pinned snapshot too", () => {
+		const index = new CatalogMetricsIndex([
+			model("anthropic", "claude-opus-4-5", { int: 35.6 }),
+			model("anthropic", "claude-opus-4-5-20251101", { int: 35.6 }),
+		]);
+		index.addLive([{ provider: "anthropic", id: "claude-opus-4-5", int: 27.6 }]);
+		// The snapshot's own frozen row must not short-circuit its alias's live score.
+		expect(index.resolve(model("anthropic", "claude-opus-4-5-20251101"))?.int).toBe(27.6);
+	});
 });
 
 describe("applyCatalogMetrics", () => {
@@ -168,5 +224,60 @@ describe("applyCatalogMetrics", () => {
 		expect(filled[0]).toBe(already);
 		expect(filled[1].int).toBe(56.6);
 		expect(filled[1].tps).toBe(97.7);
+	});
+
+	test("a live score overwrites a model's own stale score", () => {
+		const stale = model("anthropic", "claude-opus-5", { int: 63.1, tps: 58.7 });
+		const index = new CatalogMetricsIndex([stale]);
+		index.addLive([{ provider: "anthropic", id: "claude-opus-5", int: 54.1 }]);
+		const [rescored] = applyCatalogMetrics([stale], index);
+		expect(rescored.int).toBe(54.1);
+		// Only the re-scored field moves; the live row published no speed.
+		expect(rescored.tps).toBe(58.7);
+	});
+
+	test("attaches field-specific provenance even when the published number did not change", () => {
+		const unchanged = model("anthropic", "claude-opus-5", { int: 54.1, tps: 59.1 });
+		const index = new CatalogMetricsIndex([unchanged]);
+		const source = { source: "artificial-analysis", metric: "coding", intelligenceIndexVersion: 4.3 } as const;
+		index.addLive([{ provider: "anthropic", id: "claude-opus-5", int: 54.1, catalogMetricSources: { int: source } }]);
+		const [attributed] = applyCatalogMetrics([unchanged], index);
+		expect(attributed.int).toBe(54.1);
+		expect(attributed.tps).toBe(59.1);
+		expect(attributed.catalogMetricSources?.int).toEqual(source);
+		expect(attributed.catalogMetricSources?.tps).toBeUndefined();
+		expect(applyCatalogMetrics([attributed], index)[0]).toBe(attributed);
+	});
+
+	test("does not replace unmeasured live fields with scores from an older vintage", () => {
+		const stale = model("anthropic", "claude-opus-5", { int: 63.1, tps: 58.7 });
+		const index = new CatalogMetricsIndex([stale]);
+		index.addLive([
+			{
+				provider: "anthropic",
+				id: "claude-opus-5",
+				catalogMetricSources: {
+					int: { source: "artificial-analysis", metric: "intelligence", intelligenceIndexVersion: 4.3 },
+					tps: { source: "artificial-analysis", metric: "output-speed", intelligenceIndexVersion: 4.3 },
+				},
+			},
+		]);
+		const [unmeasured] = applyCatalogMetrics([stale], index);
+		expect(unmeasured.int).toBeUndefined();
+		expect(unmeasured.tps).toBeUndefined();
+	});
+
+	test("does not inherit Artificial Analysis attribution for a gateway's unrelated replacement score", () => {
+		const attributed = model("anthropic", "claude-opus-5", {
+			int: 54.1,
+			catalogMetricSources: {
+				int: { source: "artificial-analysis", metric: "intelligence", intelligenceIndexVersion: 4.3 },
+			},
+		});
+		const index = new CatalogMetricsIndex();
+		index.addLive([{ provider: "anthropic", id: "claude-opus-5", int: 70 }]);
+		const [replacement] = applyCatalogMetrics([attributed], index);
+		expect(replacement.int).toBe(70);
+		expect(replacement.catalogMetricSources?.int).toBeUndefined();
 	});
 });

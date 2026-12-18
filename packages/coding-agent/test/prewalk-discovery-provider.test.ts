@@ -57,6 +57,8 @@ describe("issue #11820 prewalk into a models.yml discovery provider target", () 
 		await Bun.write(modelsPath, MODELS_YML);
 		const fetch: FetchImpl = async input => {
 			const url = String(input);
+			// Catalog metadata enrichment is not a provider discovery probe.
+			if (url === "https://models.dev/api.json") return new Response("not found", { status: 404 });
 			requestedUrls.push(url);
 			if (url === `${BASE_URL}/models`) return Response.json({ data: [{ id: "some-model" }] });
 			if (url === `${UNRELATED_URL}/models`) return Response.json({ data: [{ id: "unrelated-model" }] });

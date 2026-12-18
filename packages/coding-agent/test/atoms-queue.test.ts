@@ -6,7 +6,7 @@ import { queueChipRichText, toRestoredQueuedMessage } from "../src/session/queue
 import { Composer } from "../src/ui/composer/composer";
 import { pngImage } from "./helpers/tcodingagen16";
 
-test("dequeue keeps secret, model and mention atoms and the correct image after merging with a draft", () => {
+test("dequeue keeps secret, model and mention atoms and the correct image after merging with a draft", async () => {
 	const draftImage = pngImage("ZHJhZnQ=");
 	const queuedImage = pngImage("cXVldWU=");
 	const media = { type: "image", n: 1, dims: { w: 800, h: 600 }, blob: "blob:sha256:example" } as const;
@@ -37,7 +37,10 @@ test("dequeue keeps secret, model and mention atoms and the correct image after 
 	composer.setRichText(["Current draft ", draft], [draftImage]);
 	const ctx = {
 		composer,
-		session: { clearQueue: () => ({ steering: [toRestoredQueuedMessage(queued)], followUp: [] }) },
+		viewSession: {
+			clearQueue: () => ({ steering: [toRestoredQueuedMessage(queued)], followUp: [] }),
+			cancelPendingInputs: async () => {},
+		},
 		compactionQueuedMessages: [],
 		locallySubmittedUserSignatures: new Set<string>(),
 		updatePendingMessagesDisplay: () => {},
@@ -45,7 +48,7 @@ test("dequeue keeps secret, model and mention atoms and the correct image after 
 	} as unknown as InteractiveModeContext;
 
 	expect(queueChipRichText(queued)).toEqual(richText);
-	expect(new InputController(ctx).restoreQueuedMessagesToEditor()).toBe(1);
+	expect(await new InputController(ctx).restoreQueuedMessagesToEditor()).toBe(1);
 	const atoms = composer.richText().filter(isRichTextAtom);
 	expect(atoms.filter(atom => atom.type !== "image")).toEqual([secret, model, mention, skill]);
 	const images = atoms.filter(atom => atom.type === "image");

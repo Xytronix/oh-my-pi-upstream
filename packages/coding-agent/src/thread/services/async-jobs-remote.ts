@@ -122,6 +122,7 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly errorText?: string;
 	readonly structured?: AsyncJob["structured"];
 	readonly progressText?: string;
+	readonly lastProgressAt?: number;
 	readonly latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;
 	readonly agentId?: string;
@@ -130,6 +131,7 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly foreground?: boolean;
 	readonly deliveryGroup?: string;
 	readonly waveHeldUntil?: number;
+	readonly deliver?: "now" | "idle";
 	readonly process?: AsyncJobProcess;
 	readonly widgetInputs?: JobWidgetInputs;
 	readonly #manager: RemoteAsyncJobManager;
@@ -157,6 +159,7 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.errorText = wire.errorText;
 		this.structured = wire.structured;
 		this.progressText = wire.progressText;
+		this.lastProgressAt = wire.lastProgressAt;
 		this.latestDetails = wire.latestDetails;
 		this.ownerId = wire.ownerId;
 		this.agentId = wire.agentId;
@@ -165,6 +168,7 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.foreground = wire.foreground;
 		this.deliveryGroup = wire.deliveryGroup;
 		this.waveHeldUntil = wire.waveHeldUntil;
+		this.deliver = wire.deliver;
 		this.#foregroundWindowSpent = wire.foregroundWindowSpent;
 		const pids = wire.process?.pids ?? [];
 		this.process =
@@ -346,6 +350,8 @@ export class RemoteAsyncJobManager
 					signal: fromWireSignal(ctx.signal),
 					reportProgress: ctx.reportProgress,
 					markRunning: () => ignoreSettle(ctx.markRunning()),
+					suspendRunning: () => ignoreSettle(ctx.suspendRunning()),
+					resumeRunning: () => ctx.resumeRunning(),
 				});
 			} finally {
 				// Sent ahead of the result, so main's final widget read sees the job's last output.
@@ -363,6 +369,7 @@ export class RemoteAsyncJobManager
 			foreground: options?.foreground,
 			deliveryGroup: options?.deliveryGroup,
 			intent: options?.intent,
+			deliver: options?.deliver,
 			feed: feed?.wire(),
 			origin: options?.origin,
 			holdsRun: options?.holdsRun,

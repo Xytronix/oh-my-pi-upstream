@@ -9,6 +9,7 @@
 
 import { isServiceTierOpenAISettingValue, SERVICE_TIER_OPENAI_VALUES } from "../config/service-tier";
 import { parseMaxFps } from "../config/frame-rate";
+import { normalizeModelPatternList } from "../config/model-patterns";
 import { parseMotionMode } from "../config/motion-presets";
 import { parseSpinnerInterval } from "../config/spinner-interval";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
@@ -234,7 +235,21 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 		if (parsePrepaintMode(value) === undefined) recordInvalid(result, flag, value, PREPAINT_MODES);
 	},
 
-	"--models": assign("models", commaList),
+	"--parent-session-id": assign("parentSessionId", value => {
+		const id = value.trim();
+		if (
+			id.length === 0 ||
+			id !== value ||
+			id.startsWith("omp:") ||
+			id.includes("/") ||
+			id.includes("\\") ||
+			id.endsWith(".jsonl")
+		) {
+			throw new CliUsageError("--parent-session-id requires a raw nonempty OMP session id.");
+		}
+		return id;
+	}),
+	"--models": assign("models", normalizeModelPatternList),
 	// Names are validated after session tool discovery, once extension/MCP tools are known.
 	"--tools": assign("tools", (value, _flag, deps) => deps.normalizeToolNames(commaList(value).filter(Boolean))),
 	"--thinking": (result, value, flag, deps) => {

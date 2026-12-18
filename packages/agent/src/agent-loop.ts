@@ -12,9 +12,11 @@ import {
 	type Context,
 	EventStream,
 	isApiKeyResolver,
+	isOAuthCredentialResolver,
 	type Model,
 	resolveApiKeyOnce,
 	seedApiKeyResolver,
+	seedOAuthCredentialResolver,
 	streamSimple,
 	stripSchemaDescriptions,
 	type Tool,
@@ -162,6 +164,8 @@ const ABORTED: unique symbol = Symbol("agent-loop-aborted");
  * must not spin the loop forever. Resets whenever a turn carries tool calls.
  */
 const MAX_PAUSED_TURN_CONTINUATIONS = 8;
+/** One truncated tool call can be a genuinely long argument; two in a row is a stuck turn. */
+const MAX_TRUNCATED_TOOL_CONTINUATIONS = 1;
 
 /**
  * Cap on consecutive "tool call failed" nudges for a turn that ended with raw
@@ -1475,7 +1479,9 @@ async function runLoopBody(
 		// Skip when the run is already externally aborted — dequeuing would strand
 		// the messages in a run that is about to die.
 		try {
-			pendingMessages = signal?.aborted ? [] : (await config.getSteeringMessages?.(signal)) || [];
+			pendingMessages = signal?.aborted
+				? []
+				: (await config.getSteeringMessages?.(signal, currentContext.messages)) || [];
 			deliveryLaps.lap("steeringMs");
 		} catch (error) {
 			if (signal?.aborted && (await endAbortedBeforeModel(messagesToEmit, false))) return;
@@ -1486,6 +1492,7 @@ async function runLoopBody(
 		let harmonyRetryAttempt = 0;
 		let harmonyTruncateResumeCount = 0;
 		let pausedTurnContinuations = 0;
+		let truncatedToolContinuations = 0;
 		let dsmlLeakNudges = 0;
 
 		// Soft tool requirement lifecycle (reminder then escalation; see SoftToolRequirement).
@@ -1800,6 +1807,15 @@ async function runLoopBody(
 					stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
 				}
 				newMessages.push(message);
+				// Cursor executes inside the provider response. Agent persists these
+				// out of band, but this loop has its own context snapshot: without
+				// the pairs a steering continuation replays orphaned executed calls.
+				const cursorToolResults = preparedProviderCall.cursorToolResults;
+				if (cursorToolResults) {
+					currentContext.messages.push(...cursorToolResults);
+					newMessages.push(...cursorToolResults);
+					if (!config.cursorOnToolResult) emitInputMessages(stream, cursorToolResults);
+				}
 
 				// The escalation choice (if any) applied to the call above; clear it so
 				// only the single escalation turn carries the forced choice.
@@ -1827,9 +1843,24 @@ async function runLoopBody(
 					const toolCallAbortMessages =
 						message.toolCallAbortMessages ??
 						(scopedAbort ? buildToolCallAbortMessages(message, scopedAbort) : undefined);
-					const toolResults: ToolResultMessage[] = [];
+					const toolResults: ToolResultMessage[] = cursorToolResults ?? [];
 					for (const toolCall of toolCalls) {
-						const errorMessage = toolCallAbortMessages?.[toolCall.id] ?? message.errorMessage;
+						// Fork: persisted placeholder results prefer the stable classification
+						// stub over full diagnostics (provider-generic; cursor + bedrock
+						// guardrails populate it). Full text stays on the assistant
+						// message for display; history/advisor/compaction inherit the stub.
+						// Fork: policy refusals (refusal/sensitive stops) additionally carry
+						// origin attribution. A bare "Refusal (cyber): ..." in shared history
+						// reads as the READER's own flag system after a model switch or in
+						// a subagent — prefixing the issuer stops cross-model contamination.
+						const perTool = toolCallAbortMessages?.[toolCall.id];
+						const stub = perTool ?? message.errorClassificationMessage ?? message.errorMessage;
+						const isPolicyRefusal =
+							perTool === undefined &&
+							(message.stopDetails?.type === "refusal" || message.stopDetails?.type === "sensitive");
+						const origin = config.getModel?.() ?? config.model;
+						const errorMessage =
+							isPolicyRefusal && origin ? `[${origin.provider}/${origin.id} provider refusal] ${stub}` : stub;
 						const result = createAbortedToolResult(
 							toolCall,
 							stream,
@@ -1902,7 +1933,7 @@ async function runLoopBody(
 					softRequiredTool !== undefined && !hardToolChoiceBlocks(config.toolChoice, softRequiredTool);
 				const softNonCompliant = softGateActive && !calledOnlyRequiredTool;
 
-				const toolResults: ToolResultMessage[] = [];
+				const toolResults: ToolResultMessage[] = cursorToolResults ?? [];
 				const additionalMessages: AgentMessage[] = [];
 				let unresolvedToolCallIds: string[] | undefined;
 				// Whether the next request is the rest of this turn, not a new one: the forced call of a soft
@@ -1966,7 +1997,7 @@ async function runLoopBody(
 					toolResults.push(...executionResult.toolResults);
 					unresolvedToolCallIds = executionResult.unresolvedToolCallIds;
 
-					for (const result of toolResults) {
+					for (const result of executionResult.toolResults) {
 						currentContext.messages.push(result);
 						newMessages.push(result);
 					}
@@ -2003,9 +2034,17 @@ async function runLoopBody(
 							status: deadlinePassed ? "aborted" : "skipped",
 						});
 					}
+					// A `length` stop that cut a tool call mid-arguments is usually a
+					// model that degenerated into repeated tokens: continuing feeds the
+					// truncated garbage back and the next call lands as a real edit.
+					// One continuation is a legitimate long argument; a second in a row
+					// is a stuck turn, so stop and surface it instead.
 					if (message.stopReason === "length" && toolResults.length > 0 && !deadlinePassed) {
-						hasMoreToolCalls = true;
-						continuesTurn = true;
+						truncatedToolContinuations++;
+						hasMoreToolCalls = truncatedToolContinuations <= MAX_TRUNCATED_TOOL_CONTINUATIONS;
+						continuesTurn = hasMoreToolCalls;
+					} else {
+						truncatedToolContinuations = 0;
 					}
 				}
 
@@ -2094,11 +2133,12 @@ async function runLoopBody(
 					const steeringLaps = new Laps();
 					const steering = signal?.aborted
 						? []
-						: [...live, ...((await config.getSteeringMessages?.(signal)) || [])];
+						: [...live, ...((await config.getSteeringMessages?.(signal, currentContext.messages)) || [])];
 					steeringLaps.lap("steeringMs");
 					if (steering.length > 0) deliveryLaps = steeringLaps;
 					if (hasMoreToolCalls) {
 						// Mid-work: fold any non-interrupting asides into the next turn alongside steering.
+						if (!signal?.aborted) await config.settleAsidesBeforeContinue?.(signal);
 						const asides = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("work"));
 						steeringLaps.lap("asidesMs");
 						pendingMessages = asides.length > 0 ? [...steering, ...asides] : steering;
@@ -2106,7 +2146,12 @@ async function runLoopBody(
 						// Stop boundary: only steering (live user input) forces another turn here. Leave
 						// asides for the outer drain below so a passive aside can't trigger an extra model
 						// turn ahead of a queued follow-up — the outer drain batches asides + follow-ups together.
-						pendingMessages = steering;
+						// What the provider held back from the finished turn (`"continue"`) rides along with a steer.
+						const held =
+							steering.length > 0 && !signal?.aborted
+								? resolveAsides(await config.getAsideMessages?.("continue"))
+								: [];
+						pendingMessages = held.length > 0 ? [...steering, ...held] : steering;
 					}
 				}
 			}
@@ -2129,22 +2174,29 @@ async function runLoopBody(
 			// Re-poll steering too: a steer can land between the stop-boundary dequeue
 			// above and this yield point (e.g. queued while onBeforeYield ran). Without
 			// this poll it would strand in the queue until the next manual prompt.
-			const lateSteering = signal?.aborted ? [] : (await config.getSteeringMessages?.(signal)) || [];
+			const lateSteering = signal?.aborted
+				? []
+				: (await config.getSteeringMessages?.(signal, currentContext.messages)) || [];
 			yieldLaps.lap("steeringMs");
 			const asideMessages = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("stop"));
 			yieldLaps.lap("asidesMs");
 			let followUpMessages: AgentMessage[];
 			try {
-				followUpMessages = signal?.aborted ? [] : (await config.getFollowUpMessages?.(signal)) || [];
+				followUpMessages = signal?.aborted
+					? []
+					: (await config.getFollowUpMessages?.(signal, currentContext.messages)) || [];
 			} catch (error) {
 				discardAsides(asideMessages, toError(error));
 				throw error;
 			}
 			yieldLaps.lap("followUpMs");
 			if (lateSteering.length > 0 || asideMessages.length > 0 || followUpMessages.length > 0) {
+				const live = lateSteering.length > 0 || followUpMessages.length > 0;
+				// Live input continues the run anyway: what the provider held back at "stop" rides along with it.
+				const held = live && !signal?.aborted ? resolveAsides(await config.getAsideMessages?.("continue")) : [];
 				// Set as pending so the inner loop processes them before stopping.
-				pendingMessages = [...lateSteering, ...asideMessages, ...followUpMessages];
-				if (lateSteering.length > 0 || followUpMessages.length > 0) deliveryLaps = yieldLaps;
+				pendingMessages = [...lateSteering, ...asideMessages, ...held, ...followUpMessages];
+				if (live) deliveryLaps = yieldLaps;
 				continue;
 			}
 
@@ -2190,6 +2242,8 @@ interface PreparedProviderCall {
 	ownedDialect: Dialect | undefined;
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
+	/** Exec results already delivered out of band, retained for this loop's next request. */
+	cursorToolResults?: ToolResultMessage[];
 	/** Preparation phases of the call, when the loop times it ({@link RequestPreparation}). */
 	laps?: Laps;
 }
@@ -2256,10 +2310,23 @@ function openLiveSteering(
 	prepared: PreparedProviderCall,
 ): LiveSteeringChannel | undefined {
 	const { getSteeringMessages, waitForSteeringMessages } = config;
-	if (!getSteeringMessages || !waitForSteeringMessages || prepared.ownedDialect) return undefined;
+	// Owned dialects cannot accept transformed live input. Cursor only peeks
+	// this channel to yield at a boundary, so its ordinary next-request
+	// conversion still owns every queued message.
+	if (
+		!getSteeringMessages ||
+		!waitForSteeringMessages ||
+		(prepared.ownedDialect && prepared.model.api !== "cursor-agent")
+	) {
+		return undefined;
+	}
 	const bound = (signal: AbortSignal): AbortSignal => (loopSignal ? AbortSignal.any([signal, loopSignal]) : signal);
 	return new LiveSteeringChannel({
 		wait: signal => waitForSteeringMessages(bound(signal)),
+		hasPending: async () => {
+			const state = await config.hasSteeringMessages?.();
+			return typeof state === "boolean" ? state : (state?.queued ?? false);
+		},
 		take: async signal => {
 			const messages = await getSteeringMessages(bound(signal));
 			if (messages.length > 0) config.onLiveSteeringTaken?.(messages);
@@ -2417,13 +2484,20 @@ async function streamAssistantResponse(
 		effectiveServiceTier,
 	);
 	let resolvedCredential: ApiKeyResolution;
-	const resolvedApiKey = await resolveApiKeyOnce(requestApiKey, finalRequestSignal, resolved => {
-		resolvedCredential = resolved;
-	});
+	let apiKey: typeof requestApiKey;
+	if (isApiKeyResolver(requestApiKey)) {
+		if (isOAuthCredentialResolver(requestApiKey, model.provider)) {
+			apiKey = await seedOAuthCredentialResolver(requestApiKey, model.provider, finalRequestSignal);
+		} else {
+			const resolvedApiKey = await resolveApiKeyOnce(requestApiKey, finalRequestSignal, resolved => {
+				resolvedCredential = resolved;
+			});
+			apiKey = seedApiKeyResolver(resolvedCredential ?? resolvedApiKey, requestApiKey);
+		}
+	} else {
+		apiKey = requestApiKey;
+	}
 	providerCall.laps?.lap("apiKeyMs");
-	const apiKey = isApiKeyResolver(requestApiKey)
-		? seedApiKeyResolver(resolvedCredential ?? resolvedApiKey, requestApiKey)
-		: requestApiKey;
 
 	// Re-resolve metadata after credential selection so the per-request value
 	// reflects the credential actually used, not the snapshot from AgentLoopConfig construction.
@@ -2548,6 +2622,17 @@ async function streamAssistantResponse(
 				onResponse: captureOnResponse,
 				cursorOnToolResult: collectCursorToolResult,
 				liveSteering: providerCall.liveSteering,
+				...(model.api === "cursor-agent"
+					? {
+							cursorOnToolResult: async (result: ToolResultMessage) => {
+								const results = (providerCall.cursorToolResults ??= []);
+								const index = results.push(result) - 1;
+								const transformed = await config.cursorOnToolResult?.(result);
+								if (transformed) results[index] = transformed;
+								return results[index];
+							},
+						}
+					: {}),
 			});
 			if (promptToolWireTools && ownedDialect) {
 				// Re-materialize in-band tool-call text as native toolCall content blocks

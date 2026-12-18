@@ -13,8 +13,9 @@ import {
 	cfgLiveInputDevice,
 	cfgLiveOutputDevice,
 	cfgLiveSleepPrevention,
+	type LiveTarget,
 	liveHostDeviceChoice,
-	resolveLiveVoice,
+	resolveLiveTarget,
 } from "../../live/settings";
 import { listHostAudioDevices } from "../../live/devices";
 import { remoteAudioEndpoints } from "../../live/remote-audio";
@@ -92,7 +93,7 @@ export class LiveCommandController {
 		// Another start may have claimed the slot while the previous session finished closing.
 		if (this.#session) return;
 		// A connect failure was already shown; anything else (factory, mounting) propagates.
-		await this.#start(resolveLiveVoice(this.#ctx.settings));
+		await this.#start(resolveLiveTarget(this.#ctx.settings));
 	}
 
 	/**
@@ -105,8 +106,9 @@ export class LiveCommandController {
 			throw new Error("startLive requires a non-empty sdpOffer");
 		}
 		while (this.#settling) await this.#settling;
-		const voice = resolveLiveVoice(this.#ctx.settings, options.voice);
-		const outcome = await this.#start(voice, options);
+		const target = resolveLiveTarget(this.#ctx.settings, options.voice);
+		const { voice } = target;
+		const outcome = await this.#start(target, options);
 		if ("error" in outcome) throw outcome.error;
 		const { session } = outcome;
 		const stop = async (): Promise<void> => {
@@ -154,7 +156,7 @@ export class LiveCommandController {
 	 * Starts a session. A connect failure is shown, cleaned up and returned; the slot check and
 	 * claim (`#session = session`) run synchronously, so concurrent starts cannot both win.
 	 */
-	async #start(voice: string | undefined, remote?: ExtensionLiveStartOptions): Promise<LiveStartOutcome> {
+	async #start(target: LiveTarget, remote?: ExtensionLiveStartOptions): Promise<LiveStartOutcome> {
 		if (this.#session) throw new Error("A live session is already active");
 		this.#assistantTranscriptTurn = 0;
 		this.#assistantTranscriptStartedAt = 0;
@@ -165,7 +167,8 @@ export class LiveCommandController {
 		const options: LiveSessionControllerOptions = {
 			session: this.#ctx.session,
 			extractAssistantText: message => this.#ctx.extractAssistantText(message),
-			voice,
+			model: target.model,
+			voice: target.voice,
 			instructions: remote?.instructions,
 			sdpOffer: remote?.sdpOffer,
 			callbacks: {

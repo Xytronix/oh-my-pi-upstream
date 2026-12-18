@@ -28,7 +28,9 @@ interface CloseDocumentParams {
 
 let initializeCount = 0;
 let processId: number | null = null;
+let initializationParams: unknown;
 let initializationOptions: FakeLspOptions | null = null;
+let workspace: unknown = null;
 const didOpen: Record<string, number> = {};
 const didChange: Record<string, number[]> = {};
 const didClose: string[] = [];
@@ -91,11 +93,19 @@ async function handleRequest(message: JsonRpcMessage): Promise<void> {
 	switch (message.method) {
 		case "initialize": {
 			initializeCount++;
+			initializationParams = message.params;
 			const params = message.params as
-				| { processId?: number | null; initializationOptions?: FakeLspOptions }
+				| {
+						processId?: number | null;
+						initializationOptions?: FakeLspOptions;
+						rootPath?: string;
+						rootUri?: string | null;
+						workspaceFolders?: unknown;
+				  }
 				| undefined;
 			processId = params?.processId ?? null;
 			initializationOptions = params?.initializationOptions ?? null;
+			workspace = { rootPath: params?.rootPath, rootUri: params?.rootUri, folders: params?.workspaceFolders };
 			respond(id, {
 				capabilities: initializationOptions?.capabilities ?? {},
 				serverInfo: { name: "fake-lsp", version: String(process.pid) },
@@ -108,7 +118,9 @@ async function handleRequest(message: JsonRpcMessage): Promise<void> {
 			respond(id, {
 				initializeCount,
 				processId,
+				initializationParams,
 				initializationOptions,
+				workspace,
 				env: { VIRTUAL_ENV: process.env.VIRTUAL_ENV ?? null, PATH: process.env.PATH ?? null },
 				didOpen: { ...didOpen },
 				didChange: didChangeSnapshot,

@@ -16,11 +16,18 @@ const CURSOR_CONSUMER_DIRS = [
 ];
 
 const CURSOR_ENUMS = [
+	"ConversationSearchSource",
 	"CursorError",
 	"CursorRuleSource",
+	"DiagnosticSeverity",
 	"ForceBackgroundShellStatus",
 	"ForceBackgroundSubagentStatus",
+	"GetDiffRequest_OutputFormat",
+	"GitDiff_DiffType",
 	"ModelVendorId",
+	"ShellBackgroundReason",
+	"SmartModeClassifierDecision",
+	"SubagentBackgroundReason",
 ];
 const DEVIN_MESSAGES = [
 	"exa.api_server_pb.AssignModelRequest",

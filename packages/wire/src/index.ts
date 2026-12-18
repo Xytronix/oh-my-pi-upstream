@@ -268,10 +268,20 @@ export interface SessionState {
 export interface AgentSnapshot {
 	id: string;
 	displayName: string;
-	kind: "main" | "sub";
+	kind: "main" | "sub" | "external";
 	parentId?: string;
 	status: "running" | "idle" | "parked" | "aborted";
-	/** Whether the host has a transcript file for this agent (gates remote transcript fetch). */
+	/** Display-only execution identity; never carries backend callbacks or permission. */
+	execution?: {
+		backend: string;
+		jobId: string;
+		machine?: string;
+		sessionId?: string;
+		model?: string;
+		thinking?: string;
+		connection?: "connected" | "disconnected";
+	};
+	/** Whether the host can serve a transcript, including an external backend. */
 	hasSessionFile: boolean;
 	createdAt: number;
 	lastActivity: number;
@@ -344,6 +354,7 @@ export interface SubagentProgressPayload {
 	assignment?: string;
 	progress: AgentProgress;
 	sessionFile?: string;
+	execution?: AgentSnapshot["execution"];
 }
 
 export interface SubagentLifecyclePayload {
@@ -352,6 +363,7 @@ export interface SubagentLifecyclePayload {
 	description?: string;
 	status: "started" | "completed" | "failed" | "aborted";
 	sessionFile?: string;
+	execution?: AgentSnapshot["execution"];
 	parentToolCallId?: string;
 	index: number;
 }
@@ -472,7 +484,15 @@ export type HostFrame =
 	 * Targeted reply to fetch-transcript; `text` is decoded JSONL from `fromByte`, `newSize` the next offset base.
 	 * `file`: the identity of the file read, absent on an error or a start-over.
 	 */
-	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string; file?: TranscriptFileIdentity }
+	| {
+			t: "transcript";
+			reqId: number;
+			text: string;
+			newSize: number;
+			reset?: boolean;
+			error?: string;
+			file?: TranscriptFileIdentity;
+	  }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };

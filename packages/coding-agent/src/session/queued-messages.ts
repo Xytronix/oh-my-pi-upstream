@@ -3,8 +3,10 @@ import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { expandUnwrappedPastes, legacyTextToRichText, richTextToPlainCopy } from "../atoms";
 import { MAGIC_KEYWORDS } from "../modes/magic-keywords";
-import type { RestoredQueuedMessage } from "./agent-session-types";
+import type { PendingInputRecovery, RestoredQueuedMessage } from "./agent-session-types";
 import { type CustomMessage, readQueueChipText, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "./messages";
+import { type ImageAttachmentSource, imageAttachmentSource, tagImageAttachmentSource } from "../utils/image-source";
+import { QUEUED_INPUT_CUSTOM_TYPE, type SessionEntry } from "./session-entries";
 
 function queuedTextContent(message: AgentMessage): string | undefined {
 	if (!("content" in message)) return undefined;
@@ -61,7 +63,7 @@ export function isTerminalTextAssistantAnswer(message: AgentMessage | undefined)
 
 /** Whether a queued message is a user prompt: any user-role turn, or a visible user-attributed custom prompt. */
 export function isUserQueuedMessage(message: AgentMessage): boolean {
-	if (message.role === "user") return true;
+	if (message.role === "user") return message.attribution !== "agent" && !message.synthetic;
 	return message.role === "custom" && message.attribution === "user" && message.display !== false;
 }
 
@@ -197,4 +199,171 @@ export function toRestoredQueuedMessage(message: AgentMessage): RestoredQueuedMe
 	const richText = queueChipRichText(message);
 	const text = readMessageRichText(message) ? richTextToPlainCopy(richText) : queueChipText(message);
 	return { text, richText, images: queuedImageContent(message) };
+}
+
+export interface QueuedInputRecord extends PendingInputRecovery {
+	imageSources?: (ImageAttachmentSource | null)[];
+	prepared?: AgentMessage[];
+	preparedImageSources?: ((ImageAttachmentSource | null)[] | null)[];
+	unpreparedCustom?: CustomMessage;
+}
+
+export type QueuedInputJournalEvent = {
+	version: 1;
+	originSessionId: string;
+} & (
+	| { op: "put"; input: QueuedInputRecord }
+	| {
+			op: "prepared";
+			id: string;
+			mode: PendingInputRecovery["mode"];
+			messages: AgentMessage[];
+			imageSources: ((ImageAttachmentSource | null)[] | null)[];
+	  }
+	| {
+			op: "dispatch";
+			id: string;
+			text: string;
+			images?: ImageContent[];
+			imageSources?: (ImageAttachmentSource | null)[];
+			requiresDispatch: boolean;
+	  }
+	| { op: "state"; ids: string[]; state: PendingInputRecovery["state"] }
+	| { op: "mode"; id: string; mode: PendingInputRecovery["mode"] }
+	| { op: "cancel" | "complete"; ids: string[] }
+);
+
+export function queuedInputImageSources(
+	images: readonly ImageContent[] | undefined,
+): (ImageAttachmentSource | null)[] | undefined {
+	return images?.map(image => imageAttachmentSource(image) ?? null);
+}
+
+export function restoreQueuedInputImages(
+	images: readonly ImageContent[] | undefined,
+	sources: readonly (ImageAttachmentSource | null)[] | undefined,
+): ImageContent[] | undefined {
+	return images?.map((image, index) => {
+		const source = sources?.[index];
+		return source ? { ...image, ...tagImageAttachmentSource(image, source.path, source.kind) } : { ...image };
+	});
+}
+
+export function queuedInputMessageImageSources(
+	messages: readonly AgentMessage[],
+): ((ImageAttachmentSource | null)[] | null)[] {
+	return messages.map(message => queuedInputImageSources(queuedImageContent(message)) ?? null);
+}
+
+export function restoreQueuedInputMessages(record: QueuedInputRecord): AgentMessage[] | undefined {
+	if (!record.prepared) return undefined;
+	const messages = structuredClone(record.prepared);
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index]!;
+		if (!("content" in message) || typeof message.content === "string") continue;
+		let imageIndex = 0;
+		message.content = message.content.map(part => {
+			if (part.type !== "image") return part;
+			const source = record.preparedImageSources?.[index]?.[imageIndex++];
+			return source ? { ...part, ...tagImageAttachmentSource(part, source.path, source.kind) } : part;
+		}) as typeof message.content;
+	}
+	const primary = messages[messages.length - 1];
+	if (primary?.role === "user") {
+		if (record.mode === "steer") primary.steering = true;
+		else delete primary.steering;
+	}
+	return messages;
+}
+
+/** Branch-local admission, with per-submission outcomes shared across its original session. */
+export function readQueuedInputRecords(
+	entries: readonly SessionEntry[],
+	sessionId: string,
+	allEntries: readonly SessionEntry[] = entries,
+): Map<string, QueuedInputRecord> {
+	const pending = new Map<string, QueuedInputRecord>();
+	const delivered = new Set<string>();
+	const branchAdmissions = new Set<string>();
+	for (const entry of entries) {
+		if (entry.type === "custom" && entry.customType === QUEUED_INPUT_CUSTOM_TYPE) {
+			branchAdmissions.add(entry.id);
+		}
+	}
+	for (const entry of allEntries) {
+		if ((entry.type === "message" || entry.type === "custom_message") && entry.queuedInputId) {
+			delivered.add(entry.queuedInputId);
+			pending.delete(entry.queuedInputId);
+			continue;
+		}
+		if (entry.type !== "custom" || entry.customType !== QUEUED_INPUT_CUSTOM_TYPE) continue;
+		const event = entry.data as Partial<QueuedInputJournalEvent> | undefined;
+		if (!event || event.version !== 1 || event.originSessionId !== sessionId) continue;
+		if (event.op === "put" && branchAdmissions.has(entry.id)) {
+			const input = event.input;
+			if (
+				!input ||
+				typeof input.id !== "string" ||
+				typeof input.text !== "string" ||
+				typeof input.rawText !== "string" ||
+				!Number.isFinite(input.order) ||
+				!Number.isFinite(input.submittedAt) ||
+				typeof input.requiresDispatch !== "boolean" ||
+				(input.mode !== "steer" && input.mode !== "followUp") ||
+				(input.source !== "queue" && input.source !== "compaction") ||
+				(input.state !== "pending" && input.state !== "in-flight") ||
+				delivered.has(input.id)
+			)
+				continue;
+			pending.set(input.id, input);
+		} else if (
+			event.op === "prepared" &&
+			typeof event.id === "string" &&
+			Array.isArray(event.messages) &&
+			(event.mode === "steer" || event.mode === "followUp")
+		) {
+			const input = pending.get(event.id);
+			if (input)
+				pending.set(event.id, {
+					...input,
+					mode: event.mode,
+					prepared: event.messages,
+					preparedImageSources: event.imageSources,
+				});
+		} else if (
+			event.op === "dispatch" &&
+			typeof event.id === "string" &&
+			typeof event.text === "string" &&
+			typeof event.requiresDispatch === "boolean"
+		) {
+			const input = pending.get(event.id);
+			if (input)
+				pending.set(event.id, {
+					...input,
+					text: event.text,
+					images: event.images,
+					imageSources: event.imageSources,
+					requiresDispatch: event.requiresDispatch,
+				});
+		} else if (
+			event.op === "mode" &&
+			typeof event.id === "string" &&
+			(event.mode === "steer" || event.mode === "followUp")
+		) {
+			const input = pending.get(event.id);
+			if (input) pending.set(event.id, { ...input, mode: event.mode });
+		} else if (
+			event.op === "state" &&
+			Array.isArray(event.ids) &&
+			(event.state === "pending" || event.state === "in-flight")
+		) {
+			for (const id of event.ids) {
+				const input = pending.get(id);
+				if (input) pending.set(id, { ...input, state: event.state });
+			}
+		} else if ((event.op === "cancel" || event.op === "complete") && Array.isArray(event.ids)) {
+			for (const id of event.ids) pending.delete(id);
+		}
+	}
+	return pending;
 }

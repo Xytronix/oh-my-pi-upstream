@@ -1,13 +1,16 @@
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Model, UsageReport } from "@oh-my-pi/pi-ai";
+import type { Api, ApiKey, AuthStorage, Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
+import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import * as path from "node:path";
+import { parseCloudflareCredential, serializeCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
+	$env,
 	errorMessage,
 	getAgentDir,
 	getProjectDir,
@@ -21,6 +24,7 @@ import { reset as resetCapabilities } from "../../capability";
 import type { AdvisorConfigScope } from "../../advisor/advisor-config-types";
 import { showGitOverlay } from "../../cli/git-tui";
 import { formatLoginIdentity, loginFollowUps } from "../../cli/oauth-terminal";
+import { setModelPolicyChainOnly, setModelPolicyGrant } from "../../config/model-policy";
 import {
 	acquireModelRoleMutation,
 	applyModelPreset,
@@ -32,9 +36,12 @@ import {
 	unsavedModelPresetWarning,
 } from "../../config/model-presets";
 import { resolveAdvisorRoleSelection, resolveModelOverride, resolveModelRoleValue } from "../../config/model-resolver";
-import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { formatModelSelectorValue } from "../../config/model-selector";
+import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { formatModelSelectorValue, formatUsageBlock } from "../../config/model-selector";
 import { getRoleInfo } from "../../config/model-roles";
+import { finalizeCustomModel } from "../../config/custom-models";
+import type { ModelRegistry } from "../../config/model-registry";
+import { formatNativeJudgeProbe, probeNativeJudgeRoute } from "../../judgment/probe";
 import type { ModelSpeed } from "../../config/service-tier";
 import { configuredProviderIconValue, saveProviderIcon } from "../../config/provider-icons";
 import { settings } from "../../config/settings";
@@ -55,7 +62,7 @@ import type {
 	SubmittedUserInput,
 } from "../../modes/types";
 import { AgentRegistry } from "../../registry/agent-registry";
-import { isLocalAgentSession } from "../../session/agent-session-handle";
+import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
 import type { AiuTotals } from "../../session/aiu-billing";
 import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome } from "../../session/auth-storage";
@@ -86,7 +93,7 @@ import { FileSessionStorage } from "../../session/session-storage";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
-import { describeRedeemOutcome, toResetUsageAccounts } from "../../slash-commands/helpers/reset-usage";
+import { describeRedeemOutcome, toResetSelectorAccounts } from "../../slash-commands/helpers/reset-usage";
 import { toSessionPinAccounts } from "../../slash-commands/helpers/session-pin";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import {
@@ -97,6 +104,7 @@ import {
 	selectReportableAccounts,
 } from "../../slash-commands/helpers/usage-accounts";
 import { loadDailyActivity } from "../../stats/activity-client";
+import { cfgStatsJournaledGatewayClients } from "../../config/fork-settings";
 import { AUTO_THINKING, concreteThinkingLevel, parseConfiguredThinkingLevel } from "../../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ToolSession } from "../../tools";
@@ -120,7 +128,11 @@ import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import { type AgentRef, MAIN_AGENT_ID } from "../../registry/agent-registry";
 import { listLiveToolRecords, liveToolRecordFromSession } from "../../extensibility/inventory/live-tool-session";
 import { createExtensionDashboardRuntime } from "../components/extensions/dashboard-runtime";
-import { type ModelRoleSelectionScope } from "../view-model/overlays/model-hub";
+import {
+	type ModelRoleSelectionScope,
+	type NativeJudgeRouteTest,
+	nativeJudgeEligibilityError,
+} from "../view-model/overlays/model-hub";
 import { createModelBrowserSource } from "../model-browser-source";
 import { formatSessionContinuationNotice } from "../persistence-failure";
 import { type ResetUsageAccount } from "../view-model/overlays/reset-usage-selector";
@@ -145,6 +157,7 @@ import { AgentHub, type AgentHubHandle, type AgentHubProps } from "../../ui/over
 import { AgentsHub, type AgentsHubHandle } from "../../ui/overlays/pickers/agents-hub";
 import { CopySelector } from "../../ui/overlays/pickers/copy-selector";
 import { HistorySearch } from "../../ui/overlays/pickers/history-search";
+import { HookSelector } from "../../ui/overlays/pickers/hook-selector";
 import { LogoutAccountSelector } from "../../ui/overlays/pickers/logout-account-selector";
 import { ModelHub, type ModelHubProps } from "../../ui/overlays/pickers/model-hub";
 import type { ModelHubState } from "../../ui/overlays/pickers/model-hub-state";
@@ -190,10 +203,21 @@ import { cfgAdvisorSyncBacklog } from "../../advisor/settings";
 import { cfgBranchSummaryEnabled } from "../../session/context-settings";
 import { cfgCycleOrder, cfgDisabledProviders, cfgModelRoleStorage } from "../../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgSessionWorktreeScope } from "../../session/settings";
+import { HANDBACK_BUSY_MESSAGE } from "../../slash-commands/helpers/model-handback";
 import { cfgTreeFilterMode } from "../settings";
-import { cfgTaskAgentModelOverrides } from "../../task/settings";
+import {
+	cfgModelEffortChangeWarning,
+	cfgModelHandbackOnSwitch,
+	cfgModelPersistQuickSwitch,
+	cfgTaskRoutingProfiles,
+} from "../../config/fork-settings";
 import { previewTheme } from "../../ui/theme/service";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import { ViewerFrame } from "../../ui/apps/viewer-frame";
+import { ensureTerminalStylesLoaded } from "../../ui/shell/shell";
+import { TranscriptSearchModel } from "../interactive/transcript-search";
 import { listThemes } from "@oh-my-pi/pi-tui/theme/loader";
 
 /** First-use boundary for the provider auth catalog. */
@@ -319,6 +343,90 @@ export function focusActiveEditorArea(ctx: InteractiveModeContext): void {
 	ctx.shell.focus(null);
 }
 
+/**
+ * The key a provider's requests use ahead of a newly stored API key, described for display, or `undefined`
+ * when a stored key would be used. Mirrors the auth precedence: `--api-key`, models.yml `apiKey`, OAuth,
+ * a key stored by `/login`, and the provider's environment variable all outrank a plain stored key.
+ */
+function nativeJudgeKeySource(authStorage: AuthStorage, provider: string): string | undefined {
+	const source = authStorage.keys.source(provider);
+	switch (source?.kind) {
+		case "runtime":
+			return "the --api-key flag";
+		case "config":
+			return `the apiKey configured for ${provider} in models.yml`;
+		case "oauth":
+			return `the OAuth login for ${provider}`;
+		case "env":
+			return source.envVar ? `the ${source.envVar} environment variable` : `the environment key for ${provider}`;
+		case "api_key":
+			return authStorage.credentials
+				.list(provider)
+				.some(
+					row =>
+						row.disabledCause === null && row.credential.type === "api_key" && row.credential.source === "login",
+				)
+				? `the key stored by /login for ${provider}`
+				: undefined;
+		default:
+			return undefined;
+	}
+}
+
+/**
+ * The credential store key for a token typed into the Ctrl+N form: the token itself, or for Workers AI a
+ * Cloudflare credential carrying the account ID (typed, inside the token, or from `CLOUDFLARE_ACCOUNT_ID`).
+ */
+function nativeJudgeCredentialKey(api: Api, credential: { token: string; accountId?: string }): string {
+	const key = credential.token.trim();
+	if (api !== "workers-ai-systemone") return key;
+	const parsed = parseCloudflareCredential(key);
+	if (!parsed) throw new Error("A supported Cloudflare credential is required.");
+	const accountId = credential.accountId?.trim() || parsed.accountId || $env.CLOUDFLARE_ACCOUNT_ID?.trim();
+	if (!accountId) throw new Error("A Cloudflare account ID is required.");
+	return serializeCloudflareCredential({ ...parsed, accountId });
+}
+
+/**
+ * Send one test judgment through a drafted native route, authenticated as the saved route would be: the
+ * provider's resolved key and headers, or — for Ctrl+N — the typed token when no key source outranks it.
+ * Nothing is saved or stored, and the judge chain (cooldowns, cache, usage ledger) is bypassed.
+ */
+async function testNativeJudgeRoute(
+	registry: ModelRegistry,
+	test: NativeJudgeRouteTest,
+	signal: AbortSignal,
+): Promise<{ ok: boolean; message: string }> {
+	const { route } = test;
+	const model = test.model
+		? { ...test.model, api: route.api, baseUrl: route.baseUrl }
+		: finalizeCustomModel(
+				{
+					id: route.id,
+					provider: route.provider,
+					api: route.api,
+					baseUrl: route.baseUrl,
+					requestModelId: route.requestModelId,
+					expectedResponseModelId: route.expectedResponseModelId,
+				},
+				{ useDefaults: true },
+			);
+	let apiKey: ApiKey;
+	if (test.credential?.token.trim() && !nativeJudgeKeySource(registry.authStorage, route.provider)) {
+		apiKey = nativeJudgeCredentialKey(route.api, test.credential);
+	} else {
+		if (!(await registry.getApiKey(model, undefined, { signal }))) {
+			throw new Error(`${route.provider} has no usable API key; enter one or log in first.`);
+		}
+		apiKey = registry.resolver(model);
+	}
+	const headers = test.model
+		? await registry.resolveModelHeaders(model, signal)
+		: await registry.getProviderHeaders(route.provider);
+	const result = await probeNativeJudgeRoute(model, { apiKey, headers, signal });
+	return { ok: result.ok, message: formatNativeJudgeProbe(`${route.provider}/${route.id}`, result) };
+}
+
 export class SelectorController {
 	/**
 	 * Each single-instance menu from the moment it is requested until it closes,
@@ -383,20 +491,6 @@ export class SelectorController {
 	 * loading) and the request is handled. A menu another overlay covers is
 	 * raised over it with its state intact.
 	 */
-	/**
-	 * Apply a model pick's thinking selection (`auto`, or a concrete level other than inherit) and refresh the
-	 * chrome. With `persistAuto`, an `auto` pick also becomes the configured `defaultThinkingLevel`.
-	 */
-	#applyPickedThinking(isAuto: boolean, concreteThinking: ThinkingLevel | undefined, persistAuto = true): void {
-		if (isAuto) {
-			this.ctx.session.setThinkingLevel(AUTO_THINKING, persistAuto);
-		} else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit) {
-			this.ctx.session.setThinkingLevel(concreteThinking);
-		}
-		this.ctx.statusLine.refresh();
-		this.ctx.updateEditorBorderColor();
-	}
-
 	#focusOpenMenu(kind: MenuKind): boolean {
 		const open = this.#openMenus.get(kind);
 		if (!open) return false;
@@ -652,7 +746,7 @@ export class SelectorController {
 			// A rejection leaves the dashboard up with "History unavailable" in place of the heatmap.
 			loadActivity: async (push, signal) => {
 				try {
-					await loadDailyActivity(push, signal);
+					await loadDailyActivity(push, signal, cfgStatsJournaledGatewayClients.get(this.ctx.settings));
 				} catch (error) {
 					logger.warn("Usage activity history unavailable", {
 						error: error instanceof Error ? error.message : String(error),
@@ -769,6 +863,50 @@ export class SelectorController {
 				{ focus: root => firstOfKind(root, "prefs") },
 			);
 		})();
+	}
+
+	/**
+	 * Search the viewed branch's transcript on the alternate screen. The branch is replayed into a
+	 * replica with tool output and thinking expanded and painted to rows once per width, so text in
+	 * terminal scrollback and inside folded cards is found too; the live transcript and the composer
+	 * stay as they are. A reply still streaming is not in the branch yet.
+	 */
+	showTranscriptSearch(): void {
+		const entries = this.ctx.viewSession.sessionManager.getBranch().filter(isTranscriptEntry);
+		if (entries.length === 0) {
+			this.ctx.showStatus("Nothing to search yet");
+			return;
+		}
+		const replica = this.ctx.createTranscriptReplica(entries, { expandAll: true });
+		const model = new TranscriptSearchModel({
+			height: () => this.ctx.shell.size().rows,
+			rows: width => {
+				ensureTerminalStylesLoaded();
+				const env = staticEnvironment(currentTheme());
+				const rows: string[] = [];
+				for (const block of replica.blocks()) {
+					const painted = renderBlock(block.node, width, { env }).rows;
+					if (painted.length === 0) continue;
+					// The terminal draws a blank row between blocks unless both pack as compact rows.
+					if (rows.length > 0 && !block.compact()) rows.push("");
+					rows.push(...painted);
+				}
+				return rows;
+			},
+			onClose: () => overlay.close(),
+		});
+		const overlay = this.ctx.shell.overlays.show(
+			() =>
+				fullscreenMenuView("transcript-search", ViewerFrame({ model: model.frame }), key =>
+					key.kind === "release" ? false : model.key(key.id, key.text),
+				),
+			{
+				onClose: () => {
+					replica.dispose();
+					this.focusActiveEditorArea();
+				},
+			},
+		);
 	}
 
 	showHistorySearch(): void {
@@ -916,12 +1054,24 @@ export class SelectorController {
 		this.ctx.session.setThinkingLevel(level);
 	}
 
+	#canControlViewedSession(): boolean {
+		if (
+			this.ctx.focusedAgentId &&
+			(this.ctx.focusedWorker?.backend !== "native" || this.ctx.viewSession === this.ctx.session)
+		) {
+			this.ctx.showStatus("Model/thinking controls require a live native session — press Esc to return to Main");
+			return false;
+		}
+		return true;
+	}
+
 	/**
 	 * Open a model selector. A focused subagent always gets the session-only
 	 * picker: the hub assigns persistent roles, which configure the main session
 	 * and future spawns rather than the agent being viewed.
 	 */
 	showModelSelector(options?: { temporaryOnly?: boolean }): void {
+		if (!this.#canControlViewedSession()) return;
 		if (options?.temporaryOnly || this.ctx.focusedAgentId) {
 			this.#showModelPicker();
 			return;
@@ -940,7 +1090,7 @@ export class SelectorController {
 		if (signal.aborted) return;
 		const viewed = this.ctx.viewSession;
 		await prewarmModelPicker({
-			source: createModelBrowserSource(this.ctx.settings, model => viewed.effectiveServiceTier(model)),
+			source: createModelBrowserSource(this.ctx.settings, undefined, model => viewed.effectiveServiceTier(model)),
 			registry,
 			scopedModels: this.ctx.session.scopedModels.map(entry => entry.model),
 			currentContextTokens: viewed.getContextUsage()?.tokens ?? 0,
@@ -949,19 +1099,35 @@ export class SelectorController {
 	}
 
 	/**
-	 * Session-only model switch (`/switch <selector>`, `/model <selector>`) for the viewed session:
-	 * applies the resolved model without persisting it, like a pick in the alt+p picker.
-	 * A `speed` sets the main session's tier once the switch lands, like `/fast` does.
-	 * Failures surface as status errors.
+	 * Quick model switch (`/switch <selector>`, `/model <selector>`) for the viewed session. Focused
+	 * native agents switch session-only; Main also persists the `default` role
+	 * when `model.persistQuickSwitch` is on. The switch lands at once, like a pick
+	 * in the alt+p picker. A `speed` sets the main session's tier once the switch
+	 * lands, like `/fast` does.
 	 */
-	async switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void> {
+	async switchSessionModel(
+		model: Model,
+		thinkingLevel?: ConfiguredThinkingLevel,
+		speed?: ModelSpeed,
+		options?: { handback?: "offer" | "skip" },
+	): Promise<void> {
+		// A speed suffix is refused for any focused view, before the live-session guard, so it errors.
 		if (speed && this.ctx.focusedAgentId) {
 			this.ctx.showError(`A :${speed} suffix sets the main session's service tier; unfocus the subagent first.`);
 			return;
 		}
+		if (!this.#canControlViewedSession()) return;
 		try {
-			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel);
-			if (speed) {
+			await this.#applySessionModel(
+				model,
+				`${model.provider}/${model.id}`,
+				thinkingLevel,
+				false,
+				undefined,
+				options?.handback,
+			);
+			// A refused switch keeps the old model, whose tier the speed must not touch.
+			if (speed && modelsAreEqual(this.ctx.session.model, model)) {
 				this.ctx.session.setModelSpeed(speed);
 				this.ctx.statusLine.refresh();
 			}
@@ -970,33 +1136,204 @@ export class SelectorController {
 		}
 	}
 
+	#effortChangeCause(resolution: {
+		reason: "explicit-suffix" | "matching-role" | "model-default" | "clamped" | "auto" | "unchanged";
+		role?: string;
+	}): string {
+		switch (resolution.reason) {
+			case "matching-role":
+				return resolution.role ? `role @${resolution.role} suffix` : "role suffix";
+			case "explicit-suffix":
+				return "explicit suffix";
+			case "model-default":
+				return "model default";
+			case "clamped":
+				return "unsupported tier clamped";
+			case "auto":
+				return "auto mode";
+			case "unchanged":
+				return "unchanged";
+			default:
+				return "effort change";
+		}
+	}
+
+	async #confirmEffortChange(
+		model: Model,
+		requested: ConfiguredThinkingLevel | undefined,
+		overlayHandle?: OverlayHandle,
+		options?: { matchingRole?: boolean; source?: "explicit-suffix" | "matching-role"; role?: string },
+		target: AgentViewSession = this.ctx.session,
+	): Promise<boolean> {
+		const resolution = await target.resolveModelSwitchEffort(model, requested, options);
+		if (resolution.reason === "unchanged") return true;
+		const warning = cfgModelEffortChangeWarning.get(this.ctx.settings);
+		if (warning === "off" || (warning === "auto" && resolution.cacheStable)) return true;
+
+		const title = "Confirm thinking effort change";
+		const message = `Thinking effort will change: ${target.thinkingLevel ?? "off"} → ${resolution.effort ?? "off"} (${this.#effortChangeCause(resolution)}).\nThis model may re-read the cached prefix and bill it as input.`;
+		// The composer-slot confirm sits under the overlay stack: over an open menu, ask above it.
+		if (overlayHandle && !overlayHandle.closed) return await this.#confirmOverMenu(title, message);
+		return await this.ctx.showHookConfirm(title, message);
+	}
+
+	/** A Yes/No sheet stacked above the open menus; closing it any other way answers No. */
+	#confirmOverMenu(title: string, message: string): Promise<boolean> {
+		const { promise, resolve } = Promise.withResolvers<boolean>();
+		// The sheet may answer while it is still being shown, before `show` returns its handle.
+		const sheet: { handle?: OverlayHandle } = {};
+		let settled = false;
+		const settle = (confirmed: boolean): void => {
+			if (settled) return;
+			settled = true;
+			resolve(confirmed);
+			sheet.handle?.close();
+		};
+		sheet.handle = this.ctx.shell.overlays.show(
+			() =>
+				bottomSheetView(
+					"effort-confirm",
+					HookSelector({
+						title: `${title}\n${message}`,
+						options: ["Yes", "No"],
+						onSelect: label => settle(label === "Yes"),
+						onCancel: () => settle(false),
+					}),
+				),
+			{ focus: root => firstOfKind(root, "picker", "list"), onClose: () => settle(false) },
+		);
+		if (settled) sheet.handle.close();
+		return promise;
+	}
+
 	/**
-	 * Apply a session-only model to the viewed session: update agent state but
-	 * never persist to settings. The switch lands at once, even when the target
-	 * cannot hold the transcript: the target's own pre-prompt maintenance brings
-	 * the context down before its first request — the deferred model-switch pass
-	 * (`compaction.idleMethodOrder`, spotlight → shake by default, previewed in
-	 * the composer), then the threshold pass.
+	 * Apply a picked model to the viewed session. Focused native agents always
+	 * switch session-only. Main also saves the `default` role when
+	 * `model.persistQuickSwitch` is on. The switch lands at once, even when the
+	 * target cannot hold the transcript: the target's own pre-prompt maintenance
+	 * brings the context down before its first request — the deferred
+	 * model-switch pass (`compaction.idleMethodOrder`, spotlight → shake by
+	 * default, previewed in the composer), then the threshold pass.
 	 */
 	async #applySessionModel(
 		model: Model,
 		selector: string,
 		thinkingLevel: ConfiguredThinkingLevel | undefined,
+		interactive = false,
+		overlayHandle?: OverlayHandle,
+		handback: "offer" | "skip" = "offer",
 	): Promise<void> {
+		if (!this.#canControlViewedSession()) return;
+		const target = this.ctx.viewSession;
 		const focusedAgentId = this.ctx.focusedAgentId;
-		// Without a slider level, the session's level carries over (clamped to the model).
-		await this.ctx.viewSession.setModelTemporary(model, thinkingLevel);
-		this.ctx.statusLine.refresh();
-		this.ctx.updateEditorBorderColor();
-		if (focusedAgentId) {
-			this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`, feedback.state);
+		if (
+			interactive &&
+			!(await this.#confirmEffortChange(
+				model,
+				thinkingLevel,
+				overlayHandle,
+				{ matchingRole: thinkingLevel === undefined },
+				target,
+			))
+		) {
 			return;
 		}
-		const roleSelectorHint = actionKey("app.model.select", this.ctx.keybindings) || formatKeyHint("alt+m");
-		this.ctx.showStatus(
-			`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`,
-			feedback.state,
-		);
+		if (target !== this.ctx.viewSession || focusedAgentId !== this.ctx.focusedAgentId) return;
+		// An explicit pick may land on a model whose usage is exhausted: it switches for this
+		// session only, with a warning, and is never saved to a role. Nothing here redeems a reset.
+		const usageBlock = target.modelRegistry.getModelUsageBlock(model);
+		const persist = !focusedAgentId && !usageBlock && cfgModelPersistQuickSwitch.get(this.ctx.settings);
+		const apply = async () => {
+			// Without a slider level, the session's level carries over (clamped to the model).
+			const level = thinkingLevel ?? target.resolveTemporaryModelThinkingLevel(model);
+			if (persist) {
+				if (!(await this.#persistQuickSwitch(model, selector, level))) return;
+				this.ctx.statusLine.refresh();
+				this.ctx.updateEditorBorderColor();
+				this.ctx.showStatus(`Default model: ${selector}`, feedback.state);
+				return;
+			}
+			if (usageBlock) await target.setModelTemporary(model, level, { allowExhaustedUsage: true });
+			else await target.setModelTemporary(model, level);
+			this.ctx.statusLine.refresh();
+			this.ctx.updateEditorBorderColor();
+			if (usageBlock) {
+				this.ctx.showStatus(
+					`Warning: ${selector} ${formatUsageBlock(usageBlock)}. Switched for this session only; requests may fail until then.`,
+					{ dim: false },
+				);
+				return;
+			}
+			if (focusedAgentId) {
+				this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`, feedback.state);
+				return;
+			}
+			const roleSelectorHint = actionKey("app.model.select", this.ctx.keybindings) || formatKeyHint("alt+m");
+			this.ctx.showStatus(
+				`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`,
+				feedback.state,
+			);
+		};
+		await apply();
+		if (!focusedAgentId && !usageBlock && handback === "offer") await this.#offerHandback(model, selector);
+	}
+
+	/**
+	 * After a quick switch (alt+p, /switch): when the last turn was interrupted,
+	 * continue it on the model just picked, per `model.handbackOnSwitch`. The
+	 * dialog's default is "Yes" — continuing is an ordinary, reversible turn.
+	 */
+	async #offerHandback(model: Model, selector: string): Promise<void> {
+		if (this.ctx.focusedAgentId) return;
+		const session = this.ctx.session;
+		const active = session.model;
+		if (!active || active.provider !== model.provider || active.id !== model.id) return;
+		const policy = cfgModelHandbackOnSwitch.get(this.ctx.settings);
+		if (policy === "never" || !session.hasInterruptedWork()) return;
+		if (
+			policy === "ask" &&
+			!(await this.ctx.showHookConfirm(
+				"Hand back?",
+				`The last turn was interrupted. Continue working on ${selector} now?`,
+			))
+		) {
+			return;
+		}
+		const outcome = await session.continueWork();
+		if (outcome === "busy") this.ctx.showStatus(HANDBACK_BUSY_MESSAGE);
+		else if (outcome) this.ctx.showStatus(`Handed back to ${selector}; continuing.`);
+	}
+
+	/**
+	 * Quick-switch persistence (`model.persistQuickSwitch`): switch the live
+	 * session and save the pick to the `default` role. Unlike scoped hub edits,
+	 * this explicitly requested switch also persists the choice. Auto effort
+	 * remains session-only rather than a persisted `:auto` suffix. Returns
+	 * whether the switch happened.
+	 */
+	async #persistQuickSwitch(
+		model: Model,
+		selector: string,
+		level: ConfiguredThinkingLevel | undefined,
+	): Promise<boolean> {
+		const isAuto = level === AUTO_THINKING;
+		const concrete = concreteThinkingLevel(level);
+		const projectScope = cfgModelRoleStorage.get(this.ctx.settings) === "project";
+		const { switched } = await this.ctx.session.setModel(model, "default", {
+			selector,
+			thinkingLevel: isAuto ? ThinkingLevel.Inherit : concrete,
+			persist: !projectScope,
+		});
+		if (!switched) return false;
+		if (projectScope) {
+			this.ctx.settings.setProjectModelRole("default", formatModelSelectorValue(selector, concrete));
+		}
+		if (isAuto) {
+			this.ctx.session.setThinkingLevel(AUTO_THINKING, true);
+		} else if (concrete && concrete !== ThinkingLevel.Inherit) {
+			this.ctx.session.setThinkingLevel(concrete);
+		}
+		return true;
 	}
 
 	/**
@@ -1005,25 +1342,29 @@ export class SelectorController {
 	 * highlighted and preselected; a leading `@` searches ctrl+p quick roles.
 	 */
 	#showModelPicker(): void {
+		if (!this.#canControlViewedSession()) return;
 		const menuKind = "model-picker";
 		if (this.#focusOpenMenu(menuKind)) return;
 		const viewed = this.ctx.viewSession;
+		const focusedAgentId = this.ctx.focusedAgentId;
 		const currentContextTokens = viewed.getContextUsage()?.tokens ?? 0;
 		const current = viewed.model;
 		const quickRoleOrder = cfgCycleOrder.get(this.ctx.settings);
 		const quickRoleCycle = viewed.getRoleModelCycle(quickRoleOrder);
 		const currentSelector = current ? `${current.provider}/${current.id}` : undefined;
-		// Preselect the effective Task model in task mode: the configured override,
-		// else the session model (the bundled task agent inherits it by default).
-		const taskOverride = cfgTaskAgentModelOverrides.get(this.ctx.settings).task;
-		const taskSelector = (Array.isArray(taskOverride) ? taskOverride[0] : taskOverride) ?? currentSelector;
+		const taskRoleAlias = cfgTaskRoutingProfiles.get(this.ctx.settings).cross_file_refactor;
+		const taskRole = /^@([A-Za-z0-9_-]+)$/.exec(taskRoleAlias ?? "")?.[1];
+		const taskSelector = taskRole ? this.ctx.settings.getModelRole(taskRole) : undefined;
 		const menu = this.#claimMenu(menuKind);
 		const done = () => {
 			if (this.#openMenus.get(menuKind) !== menu) return;
 			menu.handle?.close();
 			this.focusActiveEditorArea();
 		};
-		const isCurrent = () => this.#openMenus.get(menuKind) === menu;
+		const isCurrent = () =>
+			this.#openMenus.get(menuKind) === menu &&
+			viewed === this.ctx.viewSession &&
+			focusedAgentId === this.ctx.focusedAgentId;
 		// One pick per target: an Enter repeated while that pick applies is dropped, but a
 		// pick of a different model or role made meanwhile queues behind it, so a slower
 		// earlier apply can never resolve after and overwrite a newer pick; a queued pick
@@ -1053,17 +1394,32 @@ export class SelectorController {
 				release();
 			}
 		};
-		const source = createModelBrowserSource(this.ctx.settings, model => viewed.effectiveServiceTier(model));
+		const source = createModelBrowserSource(this.ctx.settings, undefined, model =>
+			viewed.effectiveServiceTier(model),
+		);
 		const size = this.ctx.shell.size;
 		const callbacks: ModelPickerProps["callbacks"] = {
 			onPick: (model, selector, { thinkingLevel }) =>
 				queuePick(`model:${selector}:${thinkingLevel ?? ""}`, async isLatest => {
-					await this.#applySessionModel(model, selector, thinkingLevel);
+					await this.#applySessionModel(model, selector, thinkingLevel, true, menu.handle, "offer");
 					if (isLatest()) done();
 				}),
 			onPickRole: entry =>
 				queuePick(`role:${entry.role}`, async isLatest => {
-					await this.ctx.viewSession.applyRoleModel(entry);
+					const requested = entry.explicitThinkingLevel ? entry.thinkingLevel : undefined;
+					const confirmed = await this.#confirmEffortChange(
+						entry.model,
+						requested,
+						menu.handle,
+						{
+							source: entry.explicitThinkingLevel ? "matching-role" : undefined,
+							role: entry.explicitThinkingLevel ? entry.role : undefined,
+							matchingRole: false,
+						},
+						viewed,
+					);
+					if (!confirmed || !isCurrent() || !isLatest()) return;
+					await viewed.applyRoleModel(entry);
 					this.ctx.statusLine.refresh();
 					this.ctx.updateEditorBorderColor();
 					this.ctx.showModelCycleTrack(
@@ -1072,19 +1428,20 @@ export class SelectorController {
 					);
 					if (isLatest()) done();
 				}),
-			onPickTask: (_model, selector) => {
-				if (!isCurrent()) return;
-				// Session-only: layer the Task override onto the runtime settings
-				// layer so it is never persisted, mirroring the session-model pick.
-				cfgTaskAgentModelOverrides.override(this.ctx.settings, {
-					...cfgTaskAgentModelOverrides.get(this.ctx.settings),
-					task: selector,
-				});
-				this.ctx.showStatus(
-					`Task subagent model (session-only): ${selector}. Use /agents to persist.`,
-					feedback.state,
-				);
-				done();
+			onPickTask: (model, selector) => {
+				if (!isCurrent() || focusedAgentId) return;
+				try {
+					if (!taskRole) throw new Error("No host role is configured for task model selection.");
+					this.ctx.session.modelRegistry.assertModelUsageAvailable(model);
+					this.ctx.settings.overrideModelRoles({ [taskRole]: selector });
+					this.ctx.showStatus(
+						`Task role @${taskRole} (session-only): ${selector}. Saved settings unchanged.`,
+						feedback.state,
+					);
+					done();
+				} catch (error) {
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
+				}
 			},
 			onKeepThinking: level => {
 				if (!isCurrent() || level === viewed.configuredThinkingLevel()) return;
@@ -1101,7 +1458,7 @@ export class SelectorController {
 		const options: ModelPickerProps["options"] = {
 			currentContextTokens,
 			currentSelector,
-			taskModeKeys: this.ctx.keybindings.keysFor("app.model.selectTemporary"),
+			taskModeKeys: focusedAgentId ? [] : this.ctx.keybindings.keysFor("app.model.selectTemporary"),
 			taskSelector,
 			quickRoles: quickRoleCycle?.models,
 			quickRoleOrder,
@@ -1114,8 +1471,8 @@ export class SelectorController {
 			() => {
 				const picker = ModelPicker({
 					source,
-					registry: this.ctx.session.modelRegistry,
-					scopedModels: this.ctx.session.scopedModels,
+					registry: viewed.modelRegistry,
+					scopedModels: viewed.scopedModels,
 					callbacks,
 					options,
 					terminalRows: () => size().rows,
@@ -1140,7 +1497,7 @@ export class SelectorController {
 	 * untouched underneath. `initialProviderId` preselects a provider's sidebar
 	 * entry — used when reopening the hub after a /login round-trip.
 	 */
-	#showModelHub(hubOptions: { initialProviderId?: string }): void {
+	#showModelHub(hubOptions: { initialProviderId?: string; initialScope?: ModelRoleSelectionScope }): void {
 		if (this.#focusOpenMenu("model-hub")) return;
 		const menu = this.#claimMenu("model-hub");
 		let closed = false;
@@ -1151,104 +1508,87 @@ export class SelectorController {
 			closed = true;
 			menu.handle?.close();
 		};
+		const source = createModelBrowserSource(
+			this.ctx.settings,
+			() => {
+				const model = this.ctx.session.model;
+				return model
+					? formatModelSelectorValue(`${model.provider}/${model.id}`, this.ctx.session.configuredThinkingLevel())
+					: undefined;
+			},
+			model => this.ctx.session.effectiveServiceTier(model),
+			{
+				byFamily: () => this.ctx.session.serviceTierByFamily,
+				realized: model => this.ctx.session.realizedFastTier(model),
+			},
+		);
 		let hub: ModelHubState | undefined;
 		const callbacks: ModelHubProps["callbacks"] = {
-			onAssign: async (model, role, thinkingLevel, selector, scope?: ModelRoleSelectionScope) => {
+			onAssign: async (model, role, thinkingLevel, selector, hubScope) => {
 				const releaseDefaultMutation = role === "default" ? await this.#acquireDefaultRoleMutation() : undefined;
-				const configuredStorage = cfgModelRoleStorage.get(this.ctx.settings);
-				const targetScope = configuredStorage === "project" ? (scope ?? "project") : "global";
 				const selectorValue = selector ?? `${model.provider}/${model.id}`;
-				const scopeLabel =
-					configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
-				const defaultStatusLabel = configuredStorage === "project" ? `${scopeLabel}default` : "Default";
-				const isAuto = thinkingLevel === AUTO_THINKING;
-				const concreteThinking = isAuto || thinkingLevel === undefined ? undefined : thinkingLevel;
+				// A session on a model preset keeps role edits to itself until `/modelpreset save` writes them back.
+				const onPreset = sessionModelPresetInEffect(this.ctx.settings) !== undefined;
+				const scope = onPreset ? "session" : hubScope;
+				const scopeLabel = `${scope.charAt(0).toUpperCase()}${scope.slice(1)}`;
 				try {
-					if (sessionModelPresetInEffect(this.ctx.settings)) {
-						// A session on a model preset keeps the edit to itself until `/modelpreset save`
-						// writes it back. An `auto` pick stays on the role's selector, so it never
-						// reaches the shared `defaultThinkingLevel`.
-						if (role === "default") {
-							const { switched } = await this.ctx.session.setModel(model, role, {
-								selector,
-								thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
-								persist: false,
-							});
-							if (!switched) return false;
-							this.#applyPickedThinking(isAuto, concreteThinking, false);
-						}
-						editSessionModelRole(
-							this.ctx.settings,
-							this.ctx.session,
-							role,
-							formatModelSelectorValue(selectorValue, thinkingLevel),
-						);
-						const roleInfo = getRoleInfo(role, settings);
-						this.ctx.showStatus(
-							`${roleInfo?.tag ?? roleInfo?.name ?? role} model: ${selector ?? model.id} (this session)`,
-							feedback.state,
-						);
-						return true;
+					if (role === "judge") {
+						const reason = nativeJudgeEligibilityError(model);
+						if (reason) throw new Error(`${selectorValue}: ${reason}`);
 					}
-					if (role === "default") {
-						// `auto` on the default role configures the active session. Other roles
-						// persist an explicit `:auto` suffix and must not mutate the current model.
-						const effectiveProvenance = this.ctx.settings.getModelRoleProvenance("default");
-						const shadowedGlobal =
-							configuredStorage === "project" &&
-							targetScope === "global" &&
-							(effectiveProvenance === "project" ||
-								effectiveProvenance === "overlay" ||
-								(effectiveProvenance === "runtime" &&
-									this.ctx.settings.isProjectModelRoleRuntimeOverrideActive("default")));
-						const shadowedProject =
-							configuredStorage === "project" && targetScope === "project" && effectiveProvenance === "overlay";
-						if (shadowedGlobal) {
-							this.ctx.settings.setModelRole(
-								"default",
-								formatModelSelectorValue(selectorValue, concreteThinking),
-							);
-							if (isAuto) {
-								cfgDefaultThinkingLevel.set(this.ctx.settings, AUTO_THINKING);
-							}
-						} else if (shadowedProject) {
-							this.ctx.settings.setProjectModelRole(
-								"default",
-								formatModelSelectorValue(selectorValue, concreteThinking),
-							);
-							if (isAuto) {
-								cfgDefaultThinkingLevel.set(this.ctx.settings, AUTO_THINKING);
-							}
-						} else {
-							const { switched } = await this.ctx.session.setModel(model, role, {
-								selector,
-								thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
-								persist: targetScope === "global",
-							});
-							if (!switched) return false;
-							if (targetScope === "project") {
-								this.ctx.settings.setProjectModelRole(
-									"default",
-									formatModelSelectorValue(selectorValue, concreteThinking),
-								);
-							}
-							this.#applyPickedThinking(isAuto, concreteThinking);
-						}
-						this.ctx.showStatus(`${defaultStatusLabel} model: ${selector ?? model.id}`, feedback.state);
+					if (scope === "session" && role === "default") {
+						const requested = thinkingLevel === ThinkingLevel.Inherit ? undefined : thinkingLevel;
+						if (
+							!(await this.#confirmEffortChange(model, requested, menu.handle, {
+								matchingRole: false,
+								source: requested === undefined ? undefined : "explicit-suffix",
+							}))
+						)
+							return false;
+						const { switched } = await this.ctx.session.setModel(model, "default", {
+							selector: selectorValue,
+							thinkingLevel: concreteThinkingLevel(thinkingLevel),
+							persist: false,
+							applyRoleFast: true,
+						});
+						if (!switched) return false;
+						// An `auto` pick stays on the role's selector, so it never reaches the shared `defaultThinkingLevel`.
+						if (thinkingLevel === AUTO_THINKING) this.ctx.session.setThinkingLevel(AUTO_THINKING);
+						const value = formatModelSelectorValue(selectorValue, this.ctx.session.configuredThinkingLevel());
+						if (onPreset) editSessionModelRole(this.ctx.settings, this.ctx.session, "default", value);
+						else this.ctx.settings.overrideModelRoles({ default: value });
+						this.ctx.statusLine.refresh();
+						this.ctx.updateEditorBorderColor();
 					} else {
-						// Other roles (smol, slow, custom): update settings, not the current model.
-						const modelRoleValue = formatModelSelectorValue(selectorValue, thinkingLevel);
-						if (targetScope === "project") {
-							this.ctx.settings.setProjectModelRole(role, modelRoleValue);
+						const value = formatModelSelectorValue(selectorValue, thinkingLevel);
+						if (onPreset) {
+							editSessionModelRole(this.ctx.settings, this.ctx.session, role, value);
+						} else if (scope === "session") {
+							this.ctx.settings.overrideModelRoles({ [role]: value });
 						} else {
-							this.ctx.settings.setModelRole(role, modelRoleValue);
+							// Saving defaults must not rebind the running session or its cycle's default stop.
+							const active = this.ctx.session.model;
+							if (role === "default" && active) {
+								this.ctx.settings.overrideModelRoles({
+									default: formatModelSelectorValue(
+										`${active.provider}/${active.id}`,
+										this.ctx.session.configuredThinkingLevel(),
+									),
+								});
+							}
+							if (scope === "project") {
+								this.ctx.settings.setProjectModelRole(role, value, { preserveRuntime: true });
+							} else {
+								this.ctx.settings.setModelRole(role, value, { preserveRuntime: true });
+							}
 						}
-						const roleInfo = getRoleInfo(role, settings);
-						this.ctx.showStatus(
-							`${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} model: ${selector ?? model.id}`,
-							feedback.state,
-						);
 					}
+					const roleInfo = getRoleInfo(role, this.ctx.settings, scope);
+					this.ctx.showStatus(
+						`${scopeLabel} ${roleInfo.tag ?? roleInfo.name ?? role} model: ${selectorValue}` +
+							(onPreset ? " (this session)" : scope === "session" ? "" : " — active model unchanged"),
+						feedback.state,
+					);
 					return true;
 				} catch (error) {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1258,43 +1598,31 @@ export class SelectorController {
 					hub?.refreshAfterExternalMutation();
 				}
 			},
-			onUnassign: async (role, scope?: ModelRoleSelectionScope) => {
+			onUnassign: async (role, scope) => {
 				const releaseDefaultMutation = role === "default" ? await this.#acquireDefaultRoleMutation() : undefined;
-				const configuredStorage = cfgModelRoleStorage.get(this.ctx.settings);
-				const targetScope = configuredStorage === "project" ? (scope ?? "project") : "global";
-				const scopeLabel =
-					configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
 				try {
 					if (editSessionModelRole(this.ctx.settings, this.ctx.session, role, undefined)) {
-						const roleInfo = getRoleInfo(role, settings);
+						const roleInfo = getRoleInfo(role, this.ctx.settings, "session");
 						this.ctx.showStatus(
-							`${roleInfo?.tag ?? roleInfo?.name ?? role} role cleared (this session)`,
+							`${roleInfo.tag ?? roleInfo.name ?? role} role cleared (this session)`,
 							feedback.state,
 						);
 						return;
 					}
-					const previousEffectiveRoleValue =
-						role === "default" ? this.ctx.settings.getModelRole("default") : undefined;
-					if (targetScope === "project") {
-						this.ctx.settings.clearProjectModelRole(role);
+					const previousEffectiveRoleValue = this.ctx.settings.getModelRole(role);
+					if (scope === "session") {
+						this.ctx.settings.overrideModelRoles({ [role]: null });
 					} else {
-						this.ctx.settings.setModelRole(role, undefined);
+						if (scope === "project") {
+							this.ctx.settings.clearProjectModelRole(role, { preserveRuntime: true });
+						} else {
+							this.ctx.settings.setModelRole(role, undefined, { preserveRuntime: true });
+						}
 					}
-					const roleInfo = getRoleInfo(role, settings);
-					this.ctx.showStatus(
-						`${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} role cleared — auto-selection applies`,
-						feedback.state,
-					);
-					// Clearing either persisted scope can also remove a captured
-					// runtime override. When that changes the effective default, or
-					// the live session runs a different model than it (an earlier
-					// in-session pick that a project role shadows), resolve the
-					// exposed persisted layer and switch the live session without
-					// writing it back to global settings. Overlay and runtime
-					// provenance remain authoritative and session-neutral.
-					if (role === "default") {
+					if (role === "default" && scope !== "session") {
 						const fallbackRoleValue = this.ctx.settings.getModelRole("default");
 						const fallbackProvenance = this.ctx.settings.getModelRoleProvenance("default");
+						// A persisted clear must not replace a deliberate session default.
 						const exposesPersistedFallback = fallbackProvenance === "project" || fallbackProvenance === "global";
 						if (fallbackRoleValue && exposesPersistedFallback) {
 							const session = this.ctx.session;
@@ -1311,27 +1639,37 @@ export class SelectorController {
 									const defaultLevel = parseConfiguredThinkingLevel(
 										cfgDefaultThinkingLevel.get(this.ctx.settings),
 									);
-									if (defaultLevel === AUTO_THINKING) {
-										isAutoFromDefault = true;
-									} else if (defaultLevel) {
-										concreteThinking = defaultLevel;
-									}
+									if (defaultLevel === AUTO_THINKING) isAutoFromDefault = true;
+									else if (defaultLevel) concreteThinking = defaultLevel;
 								}
 								const effectiveIsAuto = isAuto || isAutoFromDefault;
 								const { switched } = await this.ctx.session.setModel(fallbackModel, "default", {
 									persist: false,
+									applyRoleFast: true,
 									thinkingLevel: effectiveIsAuto
 										? ThinkingLevel.Inherit
 										: (concreteThinking ?? ThinkingLevel.Inherit),
 								});
 								if (!switched) return;
-								this.#applyPickedThinking(effectiveIsAuto, concreteThinking);
+								if (effectiveIsAuto) this.ctx.session.setThinkingLevel(AUTO_THINKING);
+								else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit) {
+									this.ctx.session.setThinkingLevel(concreteThinking);
+								}
+								this.ctx.statusLine.refresh();
+								this.ctx.updateEditorBorderColor();
 								this.ctx.showStatus(
 									`Default model: ${fallbackModel.provider}/${fallbackModel.id}`,
 									feedback.state,
 								);
 							}
 						}
+					}
+					if (scope !== "session") {
+						const roleInfo = getRoleInfo(role, this.ctx.settings, scope);
+						this.ctx.showStatus(
+							`${scope.charAt(0).toUpperCase()}${scope.slice(1)} ${roleInfo.tag ?? roleInfo.name ?? role} role cleared — auto-selection applies`,
+							feedback.state,
+						);
 					}
 				} catch (error) {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1340,24 +1678,139 @@ export class SelectorController {
 					hub?.refreshAfterExternalMutation();
 				}
 			},
-			onFallbackChainChange: (role, chain) => {
+			onServiceTierChange: (model, tier) => {
+				// The row's model, not the active one: enabling re-arms the tier for it as `/fast` does.
+				this.ctx.session.setFamilyFastTier(model, tier);
+				this.ctx.statusLine.refresh();
+				const label = tier === "ultrafast" ? "Ultrafast" : tier === "priority" ? "Fast" : "standard";
+				this.ctx.showStatus(`Session ${serviceTierFamily(model)} tier: ${label}`);
+			},
+			onRoleFastChange: (role, fast, scope) => {
+				const settings = this.ctx.settings;
 				try {
-					cfgRetryFallbackChains.setEntry(this.ctx.settings, role, chain.length > 0 ? chain : undefined);
-					const roleInfo = getRoleInfo(role, settings);
+					// Same layers as role assignments: Session is a runtime override, Global/Project persist,
+					// and a session on a model preset keeps the edit to itself until `/modelpreset save`.
+					const onPreset = sessionModelPresetInEffect(settings) !== undefined;
+					if (onPreset) settings.setModelRoleFast(role, fast);
+					else if (scope === "session") settings.overrideModelRoleFast({ [role]: fast ?? null });
+					else if (scope === "project") {
+						if (fast === undefined) settings.clearProjectModelRoleFast(role, { preserveRuntime: true });
+						else settings.setProjectModelRoleFast(role, fast, { preserveRuntime: true });
+					} else settings.setModelRoleFast(role, fast, { preserveRuntime: true });
+					// The active role's switch already happened: its new preference takes effect now.
+					if ((this.ctx.session.sessionManager.getActiveModelRole() ?? "default") === role) {
+						this.ctx.session.applyRoleFastMode(role);
+						this.ctx.statusLine.refresh();
+					}
+					const roleInfo = getRoleInfo(role, settings, scope);
+					const state = fast === undefined ? "unset" : fast ? "on" : "off";
 					this.ctx.showStatus(
-						chain.length > 0
-							? `${roleInfo?.tag ?? roleInfo?.name ?? role} fallbacks: ${chain.join(" → ")}`
-							: `${roleInfo?.tag ?? roleInfo?.name ?? role} fallbacks cleared`,
+						`${scope.charAt(0).toUpperCase()}${scope.slice(1)} ${roleInfo.tag ?? roleInfo.name ?? role} fast mode: ${state}` +
+							(onPreset ? " (this session)" : ""),
 						feedback.state,
 					);
 				} catch (error) {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
 				}
 			},
+			// Grants come from the operator's layers only: every scope writes the Global config.
+			onPolicyGrantChange: (id, efforts) => {
+				try {
+					setModelPolicyGrant(this.ctx.settings, id, efforts);
+					this.ctx.showStatus(
+						efforts === undefined
+							? `Global modelPolicy: ${id} revoked (its fallback chain stays)`
+							: `Global modelPolicy: ${id} · ${efforts.length > 0 ? efforts.join(" ") : "default effort only"}`,
+					);
+					return true;
+				} catch (error) {
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
+					return false;
+				}
+			},
+			onPolicyChainOnlyChange: (id, chainOnly) => {
+				try {
+					setModelPolicyChainOnly(this.ctx.settings, id, chainOnly);
+					this.ctx.showStatus(
+						`Global modelPolicy: ${id} ${chainOnly ? "chain-only (role values and fallbacks)" : "per-call picks allowed"}`,
+					);
+					return true;
+				} catch (error) {
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
+					return false;
+				}
+			},
+			onFallbackChainChange: (role, chain, scope) => {
+				if (scope === "project") return false;
+				try {
+					if (role === "judge") {
+						const previous = source.fallbackChains[role] ?? [];
+						const available = this.ctx.session.modelRegistry.getAvailable("all");
+						for (const selector of chain) {
+							// Existing invalid entries must remain removable and reorderable during repair.
+							if (previous.includes(selector)) continue;
+							const model = source.resolveRoleValue(selector, available).model;
+							const reason = nativeJudgeEligibilityError(model);
+							if (reason) throw new Error(`${selector}: ${reason}`);
+						}
+					}
+					if (scope === "session") {
+						const chains = { ...source.fallbackChains, [role]: chain };
+						cfgRetryFallbackChains.override(this.ctx.settings, chains);
+					} else {
+						cfgRetryFallbackChains.setEntry(this.ctx.settings, role, chain.length > 0 ? chain : undefined);
+					}
+					const roleInfo = getRoleInfo(role, this.ctx.settings, scope);
+					this.ctx.showStatus(
+						chain.length > 0
+							? `${roleInfo?.tag ?? roleInfo?.name ?? role} fallbacks: ${chain.join(" → ")}`
+							: `${roleInfo?.tag ?? roleInfo?.name ?? role} fallbacks cleared`,
+						feedback.state,
+					);
+					return true;
+				} catch (error) {
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
+					return false;
+				}
+			},
+			onSaveNativeRoute: async (model, api, baseUrl) => {
+				const saved = await this.ctx.session.modelRegistry.saveNativeJudgeRoute(model, api, baseUrl);
+				this.ctx.showStatus(
+					`Native judge route saved for ${saved.provider}/${saved.id} — provider credentials unchanged`,
+				);
+				return saved;
+			},
+			onCreateNativeJudgeRoute: async draft => {
+				const saved = await this.ctx.session.modelRegistry.createNativeJudgeRoute(draft);
+				this.ctx.showStatus(
+					`Native Judge model added: ${saved.provider}/${saved.id} — select it explicitly to assign a role or fallback`,
+				);
+				return saved;
+			},
+			onSaveNativeJudgeCredential: async (model, credential) => {
+				if (!credential.token.trim()) return;
+				const authStorage = this.ctx.session.modelRegistry.authStorage;
+				const keySource = nativeJudgeKeySource(authStorage, model.provider);
+				if (keySource) {
+					throw new Error(`${model.provider} requests use ${keySource}; a stored token would be ignored.`);
+				}
+				try {
+					const key = nativeJudgeCredentialKey(model.api, credential);
+					await authStorage.credentials.upsert(model.provider, {
+						type: "api_key",
+						key,
+					});
+				} catch {
+					// Credential stores and remote brokers may include submitted values in their errors.
+					throw new Error("Provider credential storage failed. Retry the masked credential input.");
+				}
+			},
+			nativeJudgeKeySource: provider => nativeJudgeKeySource(this.ctx.session.modelRegistry.authStorage, provider),
+			onTestNativeRoute: (test, signal) => testNativeJudgeRoute(this.ctx.session.modelRegistry, test, signal),
 
-			onLoginRequest: providerId => {
+			onLoginRequest: (providerId, scope) => {
 				done();
-				void this.#loginThenReopenModelHub(providerId);
+				void this.#loginThenReopenModelHub(providerId, scope);
 			},
 			onManageAccess: url => openPath(url),
 			onPickProviderIcon: providerId => this.#showProviderIconSelector(providerId),
@@ -1365,9 +1818,11 @@ export class SelectorController {
 				await this.ctx.session.refreshScopedModels();
 				return this.ctx.session.scopedModels;
 			},
-			onCycleOrderChange: order => {
+			onCycleOrderChange: (order, scope) => {
+				if (scope === "project") return;
 				try {
-					cfgCycleOrder.set(this.ctx.settings, order);
+					if (scope === "session") cfgCycleOrder.override(this.ctx.settings, order);
+					else cfgCycleOrder.set(this.ctx.settings, order);
 					this.ctx.showStatus(
 						order.length > 0 ? `Quick-switch cycle: ${order.join(" → ")}` : "Quick-switch cycle cleared",
 						feedback.state,
@@ -1419,6 +1874,9 @@ export class SelectorController {
 					else this.ctx.showStatus(message, feedback.state);
 				} catch (error) {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
+				} finally {
+					// Saving puts the session on the preset, which leaves Session the only layer to edit.
+					hub?.refreshAfterExternalMutation();
 				}
 			},
 			onSwitchPreset: async name => {
@@ -1446,14 +1904,13 @@ export class SelectorController {
 			menu,
 			() =>
 				ModelHub({
-					source: createModelBrowserSource(this.ctx.settings, model =>
-						this.ctx.session.effectiveServiceTier(model),
-					),
+					source,
 					registry: this.ctx.session.modelRegistry,
 					scopedModels: this.ctx.session.scopedModels,
 					callbacks,
 					options: {
 						initialProviderId: hubOptions.initialProviderId,
+						initialScope: hubOptions.initialScope,
 						currentSelector: this.ctx.session.model
 							? `${this.ctx.session.model.provider}/${this.ctx.session.model.id}`
 							: undefined,
@@ -1519,10 +1976,10 @@ export class SelectorController {
 	}
 
 	/** /login round-trip for a locked provider; reopen the hub on that provider only after a successful login. */
-	async #loginThenReopenModelHub(providerId: string): Promise<void> {
+	async #loginThenReopenModelHub(providerId: string, scope: ModelRoleSelectionScope): Promise<void> {
 		const succeeded = await this.#handleOAuthLogin(providerId);
 		if (succeeded) {
-			this.#showModelHub({ initialProviderId: providerId });
+			this.#showModelHub({ initialProviderId: providerId, initialScope: scope });
 		}
 	}
 
@@ -1650,7 +2107,7 @@ export class SelectorController {
 							...options,
 							terminalRows: () => this.ctx.shell.size().rows,
 							...(native
-								? { replica: (turns, clipped) => this.ctx.createTranscriptReplica(turns, clipped) }
+								? { replica: (turns, clipped) => this.ctx.createTranscriptReplica(turns, { clipped }) }
 								: {}),
 							onSelect: (entryId, part) =>
 								void this.#rewindTo(entryId, {
@@ -2123,7 +2580,7 @@ export class SelectorController {
 			getPlanModeState: () => this.ctx.session.getPlanModeState(),
 		};
 		const askTool = new AskTool(toolSession);
-		const context = this.ctx.session.buildAskReanswerContext(uiContext);
+		const context = this.ctx.session.buildToolContext(uiContext);
 		try {
 			return await askTool.execute("tree-reanswer", { html }, undefined, undefined, context);
 		} catch (error) {
@@ -2340,7 +2797,7 @@ export class SelectorController {
 		}
 		await this.ctx.unfocusSession();
 		this.ctx.eventController.resetTranscriptAnchors();
-		this.ctx.resetObserverRegistry();
+		await this.ctx.resetObserverRegistry();
 		this.#refreshSessionTerminalTitle();
 
 		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
@@ -2407,7 +2864,7 @@ export class SelectorController {
 		this.ctx.eventController.resetTranscriptAnchors();
 		// Only now does the session manager name the resumed file: the reset points the main
 		// session at it and rebuilds the subagent tray from it. A failed switch keeps both.
-		this.ctx.resetObserverRegistry();
+		await this.ctx.resetObserverRegistry();
 		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 		const newCwd = this.ctx.sessionManager.getCwd();
 		const movedProject = normalizePathForComparison(newCwd) !== normalizePathForComparison(previousCwd);
@@ -2434,6 +2891,7 @@ export class SelectorController {
 		if (continuation) this.ctx.showWarning(formatSessionContinuationNotice(continuation));
 		if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
 		if (memoryWarning) this.ctx.showWarning(memoryWarning);
+		this.ctx.showPendingInputRecoveryNotice();
 		this.#warnUnsavedModelPreset();
 		return true;
 	}
@@ -2485,7 +2943,7 @@ export class SelectorController {
 		const confirmed = await this.ctx.showHookConfirm(
 			"Delete Session",
 			"This will permanently delete the current session.\nYou will be returned to the session selector.",
-			undefined,
+			{ destructive: true },
 			{ kind: "user" },
 		);
 
@@ -2818,7 +3276,7 @@ export class SelectorController {
 			);
 			return;
 		}
-		const accounts = toResetUsageAccounts(statuses);
+		const accounts = toResetSelectorAccounts(statuses);
 		if (accounts.length === 0) {
 			this.ctx.showStatus("No provider accounts found. Use /login to add one.");
 			return;
@@ -2894,6 +3352,7 @@ export class SelectorController {
 
 	/** Open the `/effort` picker for the viewed session (the focused subagent's, else main). */
 	showThinkingSelector(): void {
+		if (!this.#canControlViewedSession()) return;
 		const viewed = this.ctx.viewSession;
 		const configured = viewed.configuredThinkingLevel();
 		this.#showInEditorArea(done =>
@@ -2903,9 +3362,10 @@ export class SelectorController {
 				onSelect: level => {
 					done();
 					// thinking_level_changed refreshes the status line and editor border.
-					this.ctx.viewSession.setThinkingLevel(level);
+					viewed.setThinkingLevel(level);
 				},
 				onCancel: done,
+				unverified: viewed.model?.reasoningEffortSupport === "unknown",
 			}),
 		);
 	}
@@ -2934,6 +3394,8 @@ export class SelectorController {
 			registry: this.ctx.collabGuest?.agentRegistry,
 			remote,
 			sessionFile,
+			getSessionId: () => this.ctx.sessionManager.getSessionId(),
+			supervisorJobs: this.ctx.session.supervisorJobs,
 			sessionId: this.ctx.sessionManager.getSessionId(),
 		});
 		const size = this.ctx.shell.size;
@@ -2955,6 +3417,7 @@ export class SelectorController {
 					transcript: runtime.transcript,
 					registry: runtime.registry,
 					remote,
+					supervisorOwned: runtime.supervisorOwned,
 					observers,
 					lifecycle: () => AgentLifecycleManager.global(),
 					terminalRows: () => size().rows,

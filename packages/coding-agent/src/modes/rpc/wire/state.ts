@@ -13,6 +13,7 @@ export const stateDefs = {
 	QueueMode: "'all' | 'one-at-a-time'",
 	InterruptMode: "'immediate' | 'wait'",
 	StreamingBehavior: "'steer' | 'followUp'",
+	PromptStreamingBehavior: "'steer' | 'followUp' | 'aside'",
 	QueuedMessageQueue: "'steering' | 'followUp'",
 	CacheWarmingMode: "'off' | 'streaming' | 'idle'",
 	MessageUpdates: doc(
@@ -51,6 +52,24 @@ export const stateDefs = {
 			),
 		},
 		"Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it.",
+	),
+	PendingInputRecovery: doc(
+		{
+			id: doc("string", "Unique submission id; identical text submissions have distinct ids."),
+			order: "number.integer",
+			mode: "StreamingBehavior",
+			state: "'pending' | 'in-flight'",
+			source: "'queue' | 'compaction'",
+			requiresDispatch: doc(
+				"boolean",
+				"Only unprepared raw host input requires command dispatch; prepared groups and saved custom snapshots are false.",
+			),
+			text: "string",
+			rawText: "string",
+			submittedAt: "number.integer",
+			"images?": "ImageContent[]",
+		},
+		"Durable human input awaiting explicit confirmation. In-flight input may already have reached the provider; confirming it can duplicate delivery.",
 	),
 	ToolDescriptor: { name: "string", description: "string", "parameters?": "unknown", "examples?": "unknown[]" },
 	Goal: doc(
@@ -101,6 +120,43 @@ export const stateDefs = {
 		"UsageLimitLowPriority | UsageLimitWrapUp",
 		"Provider-neutral state of an account past its usage limit, discriminated by `stage`.",
 	),
+	ModelSwitchKind: doc(
+		"'usage' | 'auth' | 'retry' | 'gateway'",
+		"Cause of a model hop: usage preflight, missing credentials, retry fallback chain, or a gateway reroute.",
+	),
+	ModelSwitch: doc(
+		{
+			from: doc("string", "Selector (provider/id) the session left."),
+			to: doc("string", "Selector (provider/id) the session moved to."),
+			"effortFrom?": doc("string", "Effective effort before the hop."),
+			"effortTo?": doc("string", "Effective effort after the hop."),
+			reason: doc("string", "Human-readable cause of the hop."),
+			kind: "ModelSwitchKind",
+		},
+		"One hop away from the model that was running.",
+	),
+	ModelReport: doc(
+		{
+			"requested?": doc("string", "Selector as asked, e.g. `@smol:low` or `anthropic/claude-opus-5-5`."),
+			"ran?": doc("string", "Model (provider/id) that served the session last."),
+			"effort?": doc("string", "Effective effort of `ran`."),
+			"effortRequested?": doc("string", "Effort the caller asked for explicitly."),
+			switches: doc("ModelSwitch[]", "Every hop, in order."),
+			"policyViolations?": doc("string[]", "Model-policy findings for the request."),
+		},
+		"Requested versus served model and effort for one session.",
+	),
+	RetryFallbackState: doc(
+		{
+			role: doc("string", "Fallback chain role that owns the switch."),
+			originalSelector: doc("string", "Selector the fallback replaced, with its thinking level."),
+			"reason?": doc(
+				"string",
+				'Why startup could not use the configured primary, e.g. `Model "x/y" not found`; absent for runtime fallbacks.',
+			),
+		},
+		"The configured model a retry fallback replaced.",
+	),
 	SessionState: {
 		"model?": "ModelInfo",
 		"thinkingLevel?": "ThinkingLevel",
@@ -137,9 +193,21 @@ export const stateDefs = {
 			"UsageLimitState",
 			"Usage-limit stage of the active model's account; absent outside wrap-up and low priority.",
 		),
+		"retryFallback?": doc(
+			"RetryFallbackState",
+			"Set while a retry fallback (including one chosen at startup) owns the session model.",
+		),
+		"modelReport?": doc(
+			"ModelReport",
+			"Requested versus served model and effort, with every hop; absent from servers that predate it.",
+		),
 		tokensPerSecond: absentAs("number | null", null),
 		messageCount: absentAs("number.integer", 0),
 		queuedMessageCount: absentAs("number.integer", 0),
+		pendingInputRecoveryCount: absentAs(
+			doc("number.integer", "Durable inputs awaiting explicit confirmation, excluding active runtime queues."),
+			0,
+		),
 		hasPendingAsyncWork: absentAs(
 			doc(
 				"boolean",
@@ -384,6 +452,26 @@ export const stateDefs = {
 		"OMP-native session entries in append order.",
 	),
 	SessionTree: doc({ tree: `${JSON_OBJECT}[]`, leafId: "string | null" }, "Raw session tree roots."),
+	ExternalAgentExecution: doc(
+		{
+			backend: "string",
+			jobId: "string",
+			"machine?": "string",
+			"sessionId?": "string",
+			"sessionTitle?": "string",
+			"startedAt?": "number",
+			"endedAt?": "number",
+			"model?": "string",
+			"thinking?": "string",
+			"fallback?": doc("boolean", "Some turn ran on a model other than the one requested."),
+			"fallbackFrom?": doc("string", "Selector, with its thinking level, that a retry fallback replaced."),
+			"connection?": "'connected' | 'disconnected'",
+			"status?": "'running' | 'done' | 'error' | 'canceled' | 'timed_out'",
+			"durationMs?": "number",
+			"name?": "string",
+		},
+		"Confirmed execution metadata for an externally owned subagent.",
+	),
 	SubagentSnapshot: {
 		id: "string",
 		index: "number.integer",
@@ -397,17 +485,20 @@ export const stateDefs = {
 		lastUpdate: "number.integer",
 		"progress?": doc(JSON_OBJECT, "Raw `AgentProgress` record."),
 		"parentToolCallId?": "string",
+		"execution?": "ExternalAgentExecution",
 	},
 	SubagentMessages: doc(
 		{
-			sessionFile: "string",
+			"sessionFile?": doc("string", "Local transcript path; absent for externally owned subagents."),
+			"subagentId?": doc("string", "Address of an externally owned subagent in this session."),
+			"execution?": "ExternalAgentExecution",
 			fromByte: "number.integer",
 			nextByte: doc("number.integer", "Pass as the next `fromByte` to read incrementally."),
 			reset: doc("boolean", "`fromByte` exceeded the file size and reading restarted at zero."),
 			entries: `${JSON_OBJECT}[]`,
 			messages: "AgentMessage[]",
 		},
-		"Incremental subagent transcript read.",
+		"Incremental subagent transcript read; external transcripts use the owning session's backend capability.",
 	),
 	BtwStatus: doc(
 		"'running' | 'complete' | 'cancelled' | 'error' | 'interrupted'",

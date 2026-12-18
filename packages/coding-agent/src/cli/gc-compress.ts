@@ -1,10 +1,17 @@
 /**
- * In-place transparent filesystem compression for cold session files. Compressed
- * files keep their path, bytes, and mtime; the filesystem inflates them on read.
+ * In-place compression for cold session files. Compressed files keep their path and
+ * mtime, and every session reader sees their original bytes.
  *
  * - APFS (macOS): `ditto --hfsCompression` writes compressed copies that are
  *   verified and renamed over the originals; a later write stores the file uncompressed.
  * - NTFS (Windows): `compact /c` sets LZNT1 compression on each file in place.
+ * - Linux (any filesystem): no filesystem compression to drive, so a session
+ *   transcript's content is rewritten as gzip under the same name
+ *   (`@oh-my-pi/pi-utils/gzip-content`). Session readers detect the gzip magic
+ *   and inflate; a writer that appends or rewrites stores the file
+ *   uncompressed again, like APFS. Only transcripts (files with a session
+ *   header) are rewritten: tool output in artifact trees is read by path by
+ *   tools outside omp, so it stays as written.
  */
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
@@ -12,9 +19,17 @@ import * as path from "node:path";
 import { $ } from "bun";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { COMPRESS_SCRATCH_PREFIX } from "@oh-my-pi/omp-stats/parser";
-import { errorMessage, isEnoent } from "@oh-my-pi/pi-utils";
-import { FileSessionStorage } from "../session/session-storage";
+import {
+	encodeGzipContent,
+	errorMessage,
+	inflateGzipContentSync,
+	isEnoent,
+	isGzipContent,
+	peekFile,
+} from "@oh-my-pi/pi-utils";
+import { FileSessionStorage, sessionStagingPath } from "../session/session-storage";
 import { sha256File } from "../utils/file-hash";
+import { reportScanErrors, scanTree } from "./gc-scan";
 
 const SCRATCH_GLOB = new Bun.Glob(`**/${COMPRESS_SCRATCH_PREFIX}*`);
 /** Written into each scratch dir first, so the sweep recursively removes only dirs gc created. */
@@ -36,12 +51,17 @@ const DITTO_BATCH = 256;
 const COMPACT_BATCH = 64;
 /** Files hashed at once, well below common open-file limits. */
 const HASH_CONCURRENCY = 8;
+/** Smallest file gzip-content rewrites: below this the saving is a block or less. */
+const GZIP_CONTENT_MIN_BYTES = 4096;
 
 /** `GetVolumeInformationW` flag: the volume supports per-file compression. */
 const FILE_FILE_COMPRESSION = 0x10;
 
-/** How this machine compresses files in place: the filesystem the sessions live on. */
-export type CompressMethod = "apfs" | "ntfs";
+/**
+ * How this machine compresses files in place: the filesystem the sessions
+ * live on, or gzip content on Linux, whose filesystems offer none.
+ */
+export type CompressMethod = "apfs" | "ntfs" | "gzcontent";
 
 export interface CompressCandidate {
 	path: string;
@@ -66,8 +86,9 @@ function* chunks<T>(items: T[], size: number): Generator<T[]> {
 }
 
 /**
- * The compression method for files under `dir`, or undefined when its volume has
- * no transparent compression this phase drives (exFAT, SMB, NFS, ReFS, Linux, a missing `dir`).
+ * The compression method for files under `dir`, or undefined when there is none: a
+ * volume with no transparent compression this phase drives on macOS or Windows (exFAT,
+ * SMB, NFS, ReFS, FAT), a `dir` gc cannot write on Linux, another platform, or a missing `dir`.
  */
 export async function compressMethod(
 	dir: string,
@@ -76,6 +97,11 @@ export async function compressMethod(
 	try {
 		if (platform === "darwin") return (await isApfsVolume(dir)) ? "apfs" : undefined;
 		if (platform === "win32") return isCompressingNtfsVolume(dir) ? "ntfs" : undefined;
+		if (platform === "linux") {
+			// Rewriting a file in place stages its replacement beside it.
+			await fs.access(dir, fs.constants.W_OK);
+			return "gzcontent";
+		}
 	} catch {
 		// An unreadable dir or mount table means no supported volume.
 	}
@@ -124,17 +150,27 @@ function isCompressingNtfsVolume(dir: string): boolean {
 }
 
 /**
- * Whether `file` should be compressed: a regular single-link file larger than one
- * block, in a compressible format, not already stored compressed. Replacing a
- * hard-linked file would split it from its other names. Session files are never
- * sparse, so fewer allocated bytes than logical size means already compressed.
+ * Whether `file` should be compressed with `method`: a regular single-link file in a
+ * compressible format, not already stored compressed. Replacing a hard-linked file
+ * would split it from its other names.
+ *
+ * APFS and NTFS: larger than one block, since a single-block file cannot shrink.
+ * Session files are never sparse, so fewer allocated bytes than logical size means
+ * already compressed.
+ *
+ * Gzip content: at least {@link GZIP_CONTENT_MIN_BYTES}, and not already gzip.
+ * The caller also limits it to transcripts (see the module comment).
  */
-export async function compressCandidate(file: string): Promise<CompressCandidate | undefined> {
+export async function compressCandidate(file: string, method: CompressMethod): Promise<CompressCandidate | undefined> {
 	if (INCOMPRESSIBLE_EXTENSIONS[path.extname(file).toLowerCase()]) return undefined;
 	const stat = await fs.lstat(file, { bigint: true });
-	if (!stat.isFile() || stat.nlink > 1n || stat.size <= stat.blksize) return undefined;
+	if (!stat.isFile() || stat.nlink > 1n) return undefined;
 	const allocated = Number(stat.blocks) * 512;
-	if (allocated < stat.size) return undefined;
+	if (method === "gzcontent") {
+		if (stat.size < GZIP_CONTENT_MIN_BYTES || (await peekFile(file, 2, isGzipContent))) return undefined;
+	} else if (stat.size <= stat.blksize || allocated < stat.size) {
+		return undefined;
+	}
 	return {
 		path: file,
 		bytes: Number(stat.size),
@@ -153,16 +189,8 @@ export async function compressCandidate(file: string): Promise<CompressCandidate
 export async function sweepCompressScratch(roots: string[], apply: boolean, errors: string[]): Promise<number> {
 	let found = 0;
 	for (const root of roots) {
-		const dirs: string[] = [];
-		try {
-			for await (const name of SCRATCH_GLOB.scan({ cwd: root, dot: true, onlyFiles: false })) {
-				dirs.push(path.join(root, name));
-			}
-		} catch (error) {
-			if (!isEnoent(error)) errors.push(`${root}: ${errorMessage(error)}`);
-			continue;
-		}
-		for (const dir of dirs) {
+		const names = await scanTree(root, SCRATCH_GLOB, reportScanErrors(errors), { dot: true, onlyFiles: false });
+		for (const dir of names.map(name => path.join(root, name))) {
 			try {
 				if (!(await fs.lstat(dir)).isDirectory()) continue;
 				const owned = await fs.exists(path.join(dir, SCRATCH_OWNER_MARKER));
@@ -185,6 +213,9 @@ export async function sweepCompressScratch(roots: string[], apply: boolean, erro
  * APFS: each dir's files are copied compressed into a scratch dir beside them, and
  * a copy replaces its original only when size and SHA-256 match and the original
  * is unchanged since selection. `transcripts` swap under the session publish lock.
+ * NTFS: the filesystem compresses each file in place. Gzip content: each file's
+ * gzip encoding is staged beside it and replaces it the same way as on APFS, once
+ * it inflates back to the original bytes.
  */
 export async function compressFilesInPlace(
 	candidates: CompressCandidate[],
@@ -195,6 +226,13 @@ export async function compressFilesInPlace(
 	const result: CompressBatchResult = { compressed: 0, allocatedAfter: 0, errors: [] };
 	if (method === "ntfs") {
 		for (const batch of chunks(candidates, COMPACT_BATCH)) await compactBatch(batch, result);
+		return result;
+	}
+	if (method === "gzcontent") {
+		const storage = new FileSessionStorage(profile);
+		for (const candidate of candidates) {
+			await gzipContentInPlace(storage, candidate, transcripts.has(candidate.path), result);
+		}
 		return result;
 	}
 	for (const [dir, group] of Map.groupBy(candidates, candidate => path.dirname(candidate.path))) {
@@ -215,7 +253,7 @@ export async function compressionWorks(dir: string, method: CompressMethod): Pro
 		await Bun.write(path.join(scratch, SCRATCH_OWNER_MARKER), "");
 		const probe = path.join(scratch, "probe.txt");
 		await Bun.write(probe, "omp gc compression probe\n".repeat(10_000));
-		const candidate = await compressCandidate(probe);
+		const candidate = await compressCandidate(probe, method);
 		if (!candidate) return false;
 		const batch = await compressFilesInPlace([candidate], method, new Set());
 		if (batch.errors.length > 0) throw new Error(batch.errors.join("; "));
@@ -263,6 +301,69 @@ function unchangedSinceSelection(candidate: CompressCandidate): boolean {
 	);
 }
 
+/**
+ * Rename `copyPath` over `candidate.path` if the original is unchanged, checked
+ * immediately before the rename. Transcripts swap under the session publish
+ * lock, which serializes them against appends from any omp binary.
+ */
+function swapIfUnchanged(
+	storage: FileSessionStorage,
+	candidate: CompressCandidate,
+	copyPath: string,
+	transcript: boolean,
+): boolean {
+	if (transcript) {
+		return storage.replaceSessionFileSync(candidate.path, copyPath, () => unchangedSinceSelection(candidate));
+	}
+	if (!unchangedSinceSelection(candidate)) return false;
+	fsSync.renameSync(copyPath, candidate.path);
+	return true;
+}
+
+/**
+ * Rewrite `candidate`'s content as gzip under the same path: the encoding is
+ * staged beside it with the original's mode and timestamps, verified to
+ * inflate back to the bytes it was encoded from, and swapped in only when the
+ * original is unchanged since selection. Content that would not shrink by at
+ * least a block stays as it is.
+ */
+async function gzipContentInPlace(
+	storage: FileSessionStorage,
+	candidate: CompressCandidate,
+	transcript: boolean,
+	result: CompressBatchResult,
+): Promise<void> {
+	// Counts at its current allocation until its gzip copy replaces it.
+	result.allocatedAfter += candidate.allocated;
+	const staged = sessionStagingPath(candidate.path);
+	try {
+		const content = await Bun.file(candidate.path).bytes();
+		if (content.byteLength !== candidate.bytes) return;
+		const encoded = encodeGzipContent(content);
+		if (!Buffer.from(inflateGzipContentSync(encoded)).equals(content)) {
+			result.errors.push(`${candidate.path}: gzip content does not inflate to the original`);
+			return;
+		}
+		const stat = await fs.lstat(candidate.path, { bigint: true });
+		await fs.writeFile(staged, encoded, { flag: "wx", mode: Number(stat.mode & 0o7777n) });
+		const copied = await fs.lstat(staged);
+		if (copied.blocks * 512 >= candidate.allocated) return;
+		await fs.utimes(staged, utimeSeconds(stat.atimeNs), utimeSeconds(candidate.mtimeNs));
+		if (!swapIfUnchanged(storage, candidate, staged, transcript)) return;
+		recordCompressed(result, candidate, copied.blocks * 512);
+	} catch (error) {
+		if (!isEnoent(error)) result.errors.push(`${candidate.path}: ${errorMessage(error)}`);
+	} finally {
+		// Gone after the swap; otherwise the unpublished copy.
+		await fs.rm(staged, { force: true });
+	}
+}
+
+/** `fs.utimes` seconds for a nanosecond timestamp, to the microsecond. */
+export function utimeSeconds(ns: bigint): number {
+	return Number(ns / 1000n) / 1e6;
+}
+
 async function compressBatch(
 	dir: string,
 	batch: CompressCandidate[],
@@ -296,15 +397,8 @@ async function compressBatch(
 				}
 				// Incompressible: APFS stored the copy uncompressed, so the original stays.
 				if (copied.blocks * 512 >= candidate.allocated) continue;
-				// ditto copied the nanosecond mtime; the rename keeps it. Transcripts swap under
-				// the session publish lock, serializing against appends from any omp binary.
-				const unchanged = () => unchangedSinceSelection(candidate);
-				if (transcripts.has(candidate.path)) {
-					if (!storage.replaceSessionFileSync(candidate.path, copyPath, unchanged)) continue;
-				} else {
-					if (!unchanged()) continue;
-					fsSync.renameSync(copyPath, candidate.path);
-				}
+				// ditto copied the nanosecond mtime; the rename keeps it.
+				if (!swapIfUnchanged(storage, candidate, copyPath, transcripts.has(candidate.path))) continue;
 				recordCompressed(result, candidate, copied.blocks * 512);
 			} catch (error) {
 				result.errors.push(`${candidate.path}: ${errorMessage(error)}`);

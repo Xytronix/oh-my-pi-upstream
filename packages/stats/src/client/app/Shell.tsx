@@ -1,7 +1,10 @@
-import { Menu } from "lucide-react";
+import { Menu, X } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { rangeMeta, TIME_RANGES } from "../data/range";
 import { useLiveStatus } from "../data/live";
+import type { RouteSelection } from "../data/routes";
+import type { HostSelection } from "../data/session-query";
+import type { SourceSelection } from "../data/sources";
 import type { TimeRange } from "../types";
 import { Segmented } from "../ui";
 import * as statsTheme from "../useSystemTheme";
@@ -9,6 +12,8 @@ import { CloseButton } from "./CloseButton";
 import { isDialogOpen, isTypingTarget } from "./keys";
 import { LiveChip } from "./LiveChip";
 import { type DashboardSection, NAV } from "./nav";
+import { ScopeFilters } from "./ScopeFilters";
+import { SourceFilter } from "./SourceFilter";
 import { ThemeToggle } from "./ThemeToggle";
 
 export interface ShellProps {
@@ -16,8 +21,17 @@ export interface ShellProps {
 	onSectionChange: (section: DashboardSection) => void;
 	range: TimeRange;
 	onRangeChange: (range: TimeRange) => void;
+	sources: SourceSelection;
+	onSourcesChange: (sources: SourceSelection) => void;
+	host: HostSelection;
+	onHostChange: (host: HostSelection) => void;
+	route: RouteSelection;
+	onRouteChange: (route: RouteSelection) => void;
 	children: ReactNode;
 }
+
+/** Pages whose data carries a host; every other page spans all hosts. */
+export const HOST_SCOPED_SECTIONS: readonly DashboardSection[] = ["sessions", "projects"];
 
 const RANGE_OPTIONS = TIME_RANGES.map((range, i) => ({
 	value: range,
@@ -28,9 +42,22 @@ const RANGE_OPTIONS = TIME_RANGES.map((range, i) => ({
 /**
  * Fixed glass topbar + naked sidebar framing one inset content panel. Owns
  * the global keyboard shortcuts: `1`–`8` pick a range, `g` then a letter jumps
- * to a page.
+ * to a page. The source, host and route filters sit in the topbar on wide
+ * screens and above the page content where the topbar has no room for them.
  */
-export function Shell({ section, onSectionChange, range, onRangeChange, children }: ShellProps) {
+export function Shell({
+	section,
+	onSectionChange,
+	range,
+	onRangeChange,
+	sources,
+	onSourcesChange,
+	host,
+	onHostChange,
+	route,
+	onRouteChange,
+	children,
+}: ShellProps) {
 	const [menuOpen, setMenuOpen] = useState(false);
 	const scrolled = useScrolled();
 	const { sync } = useLiveStatus();
@@ -41,6 +68,22 @@ export function Shell({ section, onSectionChange, range, onRangeChange, children
 		setMenuOpen(false);
 		window.scrollTo({ top: 0 });
 	};
+
+	const hostScoped = HOST_SCOPED_SECTIONS.includes(section);
+	const filters = (
+		<>
+			<ScopeFilters
+				range={range}
+				sources={sources}
+				host={host}
+				onHostChange={onHostChange}
+				route={route}
+				onRouteChange={onRouteChange}
+				hostScoped={hostScoped}
+			/>
+			<SourceFilter value={sources} onChange={onSourcesChange} />
+		</>
+	);
 
 	const progress = sync.phase === "syncing" ? (sync.total > 0 ? sync.current / sync.total : null) : undefined;
 
@@ -78,6 +121,7 @@ export function Shell({ section, onSectionChange, range, onRangeChange, children
 					<span className="topbar-hide-narrow">
 						<LiveChip />
 					</span>
+					<span className="topbar-sources">{filters}</span>
 					<Segmented options={RANGE_OPTIONS} value={range} onChange={onRangeChange} aria-label="Time range" />
 					<ThemeToggle store={statsTheme} className="btn" data-variant="ghost" data-icon="true" iconSize={15} />
 					<CloseButton />
@@ -125,7 +169,27 @@ export function Shell({ section, onSectionChange, range, onRangeChange, children
 			</nav>
 
 			<main className="shell-panel">
-				<div className="shell-content">{children}</div>
+				<div className="shell-content">
+					<div className="shell-sources">{filters}</div>
+					{host !== null && !hostScoped && (
+						<div className="scope-note" role="note">
+							<span>
+								Host filter <span className="mono">{host}</span> applies to Sessions and Projects; this page
+								spans every host.
+							</span>
+							<button
+								type="button"
+								className="btn"
+								data-size="sm"
+								data-variant="ghost"
+								onClick={() => onHostChange(null)}
+							>
+								<X size={13} /> Clear host
+							</button>
+						</div>
+					)}
+					{children}
+				</div>
 			</main>
 		</>
 	);

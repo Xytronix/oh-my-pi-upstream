@@ -2,8 +2,14 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
-import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
-import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
+import {
+	formatModelSelectorLabel,
+	formatModelSelectorValue,
+	MAX_THINKING_SUFFIX_OPTIONS,
+	parseModelString,
+	parseRoutedModelString,
+} from "../config/model-selector";
+import { formatModelString, formatModelStringWithRouting, preferDirectBifrostFallback } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { AUTO_THINKING, concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -33,6 +39,8 @@ export interface RetryFallbackSelector {
 	provider: string;
 	id: string;
 	thinkingLevel: ConfiguredThinkingLevel | undefined;
+	/** Original configured occurrence, retained when only its fallback transport is preferred. */
+	originalRaw?: string;
 }
 
 /** Minimal model lookup needed by fallback-chain resolution. */
@@ -50,6 +58,8 @@ export interface RetryFallbackResolutionContext {
 	chains: RetryFallbackChains;
 	getModelRole(role: string): string | undefined;
 	modelLookup: RetryFallbackModelLookup;
+	/** Host-scoped authenticated pool; absence keeps the configured transport unchanged. */
+	getAvailableModels?(): readonly Model[];
 }
 
 /** Active retry fallback state retained until the primary can be restored. */
@@ -60,6 +70,8 @@ export interface ActiveRetryFallbackState {
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
 	lastAppliedFallbackThinkingLevel: ConfiguredThinkingLevel | undefined;
 	pinned: boolean;
+	/** Why startup could not use the configured primary (e.g. `Model "x/y" not found`). */
+	reason?: string;
 	/**
 	 * Set once a turn on the fallback target settles successfully. Until then the
 	 * switch is only a routing decision — nothing has been produced by the new
@@ -165,14 +177,32 @@ export function parseRetryFallbackWildcard(
 	return { provider: template.slice(0, slash), idPrefix: template.slice(slash + 1) };
 }
 
-/** Formats a concrete model and thinking level as a fallback selector. */
-export function formatRetryFallbackSelector(model: Model, thinkingLevel: ThinkingLevel | undefined): string {
+/** Formats a concrete model with its configured thinking mode as a fallback-chain cursor. */
+export function formatRetryFallbackSelector(model: Model, thinkingLevel: ConfiguredThinkingLevel | undefined): string {
 	return formatModelSelectorValue(formatModelStringWithRouting(model), thinkingLevel);
 }
 
 /** Formats the model-only portion of a parsed fallback selector (`provider/id`, no thinking level). */
 export function formatRetryFallbackBaseSelector(selector: RetryFallbackSelector): string {
 	return `${selector.provider}/${selector.id}`;
+}
+
+/**
+ * A fallback selector as notices print it: `openrouter/z-ai/glm-4.7@fireworks · high`. It parses like the
+ * `/models` Roles rows (a literal id first, then `@upstream` routing in either authored order), so both
+ * name an entry alike; text that does not parse stays as written.
+ */
+export function formatRetryFallbackSelectorLabel(
+	selector: string,
+	modelLookup?: Pick<RetryFallbackModelLookup, "find">,
+): string {
+	const parsed = parseRoutedModelString(selector, {
+		...MAX_THINKING_SUFFIX_OPTIONS,
+		isLiteralModelId: (provider, id) => modelLookup?.find(provider, id) !== undefined,
+	});
+	if (!parsed) return selector;
+	const model = `${parsed.provider}/${parsed.id}`;
+	return formatModelSelectorLabel(parsed.upstream ? `${model}@${parsed.upstream}` : model, parsed.thinkingLevel);
 }
 
 /** Whether a provider is registered or configured for discovery. */
@@ -377,7 +407,7 @@ export function validateRetryFallbackChains(
 
 /** Returns the configured fallback-primary restoration policy. */
 export function getRetryFallbackRevertPolicy(settings: Settings): RetryFallbackRevertPolicy {
-	return cfgRetryFallbackRevertPolicy.get(settings) === "never" ? "never" : "cooldown-expiry";
+	return cfgRetryFallbackRevertPolicy.get(settings);
 }
 
 /** Whether `retry.fallbackOn` lets a failure walk the fallback chain. */
@@ -400,7 +430,12 @@ function getRetryFallbackPrimarySelector(
 	if (isRetryFallbackWildcardKey(chainKey)) return undefined;
 	if (isRetryFallbackModelKey(chainKey)) return parseRetryFallbackSelector(chainKey, context.modelLookup);
 	const configuredSelector = context.getModelRole(chainKey);
-	return configuredSelector ? parseRetryFallbackSelector(configuredSelector, context.modelLookup) : undefined;
+	if (!configuredSelector) return undefined;
+	for (const pattern of resolveConfiguredModelPatterns(configuredSelector, context)) {
+		const parsed = parseRetryFallbackSelector(pattern, context.modelLookup);
+		if (parsed) return parsed;
+	}
+	return undefined;
 }
 
 /** How a chain key's primary selector matches the current selector. */
@@ -444,6 +479,7 @@ function selectorMatchKind(
 	// `auto` fixes no effort, so as a key it applies at any effort, like a suffixless key.
 	if (level === undefined || level === AUTO_THINKING) return "base";
 	if (
+		matchedCurrent.thinkingLevel !== AUTO_THINKING &&
 		currentModel &&
 		resolveThinkingLevelForModel(currentModel, level) ===
 			resolveThinkingLevelForModel(currentModel, concreteThinkingLevel(matchedCurrent.thinkingLevel))
@@ -565,9 +601,9 @@ export function resolveRetryFallbackChainKey(
 
 /**
  * Parse one configured chain entry. A `provider/*` entry keeps the failing
- * model's id and swaps the provider (openrouter/x → google/x); an
+ * model's id and swaps the provider (google-antigravity/x → google/x); an
  * id-prefixed `provider/prefix/*` entry re-prefixes the failing model's
- * bare id instead (openrouter/google/* : google-vertex/x →
+ * bare id instead (openrouter/google/* : google-antigravity/x →
  * openrouter/google/x). Ids the target provider lacks are skipped by the
  * candidate loop's registry lookup.
  */
@@ -626,25 +662,57 @@ function getRetryFallbackEffectiveChain(
 		// primary, followed by the configured provider-level fallbacks.
 		if (parsedCurrent) {
 			chain.push(parsedCurrent);
-			seen.add(identity(parsedCurrent));
 		}
 	} else {
 		const primarySelector = getRetryFallbackPrimarySelector(context, chainKey);
 		if (primarySelector) {
 			chain.push(primarySelector);
-			seen.add(identity(primarySelector));
 		} else if ((chainKey === "default" || allowMissingPrimary) && parsedCurrent) {
 			chain.push(parsedCurrent);
-			seen.add(identity(parsedCurrent));
 		} else if (!allowMissingPrimary) {
 			return [];
 		}
 	}
+	const primary = chain[0];
+	const primaryIdentity = primary && formatRetryFallbackBaseSelector(primary);
+	if (primary) seen.add(identity(primary));
+	const available = context.getAvailableModels?.() ?? [];
 	for (const selector of context.chains[chainKey] ?? []) {
-		const parsed = parseRetryFallbackChainEntry(context, selector, parsedCurrent);
-		if (!parsed || seen.has(identity(parsed))) continue;
-		seen.add(identity(parsed));
-		chain.push(parsed);
+		const patterns = isRetryFallbackWildcardKey(selector)
+			? [selector]
+			: resolveConfiguredModelPatterns(selector, context);
+		for (const pattern of patterns) {
+			const parsed = parseRetryFallbackChainEntry(context, pattern, parsedCurrent);
+			if (!parsed) continue;
+			// A repeated primary alias must not manufacture a new direct attempt.
+			if (
+				primaryIdentity === formatRetryFallbackBaseSelector(parsed) &&
+				primary?.thinkingLevel === parsed.thinkingLevel
+			) {
+				continue;
+			}
+			const originalModel = context.modelLookup.find(parsed.provider, parsed.id);
+			const preferred = originalModel
+				? preferDirectBifrostFallback(
+						originalModel,
+						available,
+						parsed.thinkingLevel ?? parsedCurrent?.thinkingLevel,
+					)
+				: undefined;
+			const candidate =
+				preferred && preferred !== originalModel
+					? {
+							...parsed,
+							raw: formatModelSelectorValue(formatModelStringWithRouting(preferred), parsed.thinkingLevel),
+							provider: preferred.provider,
+							id: preferred.id,
+							originalRaw: parsed.raw,
+						}
+					: parsed;
+			if (seen.has(identity(candidate))) continue;
+			seen.add(identity(candidate));
+			chain.push(candidate);
+		}
 	}
 	return chain;
 }
@@ -682,22 +750,71 @@ export function findRetryFallbackCandidates(
 		parsedCurrent && currentPlainSelector && currentPlainSelector !== currentSelector
 			? formatRetryFallbackBaseSelector(parseRetryFallbackSelector(currentPlainSelector) ?? parsedCurrent)
 			: undefined;
-	const exactIndex = chain.findIndex(
-		selector => selector.raw === currentSelector || selector.raw === currentPlainSelector,
-	);
+	const withoutCurrent = (candidates: RetryFallbackSelector[]) =>
+		candidates.filter(candidate => {
+			const base = formatRetryFallbackBaseSelector(candidate);
+			return (
+				(base !== currentBaseSelector && base !== currentPlainBaseSelector) ||
+				(candidate.thinkingLevel !== undefined && candidate.thinkingLevel !== parsedCurrent.thinkingLevel)
+			);
+		});
+	// Match occurrences in order: a restored gateway transport and a later
+	// literal direct duplicate still represent the same configured attempt.
+	const exactIndex = chain.findIndex((selector, index) => {
+		if (
+			selector.raw === currentSelector ||
+			selector.raw === currentPlainSelector ||
+			selector.originalRaw === currentSelector ||
+			(currentPlainSelector !== undefined && selector.originalRaw === currentPlainSelector)
+		)
+			return true;
+		if (index === 0 || selector.thinkingLevel !== parsedCurrent.thinkingLevel) return false;
+		const source = context.modelLookup.find(selector.provider, selector.id);
+		const active = currentModel ?? context.modelLookup.find(parsedCurrent.provider, parsedCurrent.id);
+		return Boolean(
+			source &&
+			active &&
+			source !== active &&
+			preferDirectBifrostFallback(source, [active], selector.thinkingLevel) === active,
+		);
+	});
 	if (exactIndex >= 0) {
 		const candidatesAfter = chain.slice(exactIndex + 1);
-		return options?.wrapAround ? [...candidatesAfter, ...chain.slice(0, exactIndex)] : candidatesAfter;
+		return withoutCurrent(
+			options?.wrapAround ? [...candidatesAfter, ...chain.slice(0, exactIndex)] : candidatesAfter,
+		);
 	}
 	const baseIndex = currentBaseSelector
-		? chain.findIndex(selector => {
+		? chain.findIndex((selector, index) => {
 				const selectorBase = formatRetryFallbackBaseSelector(selector);
-				return selectorBase === currentBaseSelector || selectorBase === currentPlainBaseSelector;
+				const original =
+					selector.originalRaw && parseRetryFallbackSelector(selector.originalRaw, context.modelLookup);
+				const originalBase = original && formatRetryFallbackBaseSelector(original);
+				if (
+					selectorBase === currentBaseSelector ||
+					(currentPlainBaseSelector !== undefined && selectorBase === currentPlainBaseSelector) ||
+					originalBase === currentBaseSelector ||
+					(currentPlainBaseSelector !== undefined && originalBase === currentPlainBaseSelector)
+				) {
+					return true;
+				}
+				// A previously selected direct fallback keeps its occurrence even
+				// after auth/scope removes that counterpart from the available pool.
+				// This is position matching, never admission of another attempt.
+				const source = index > 0 && context.modelLookup.find(selector.provider, selector.id);
+				const active = currentModel ?? context.modelLookup.find(parsedCurrent.provider, parsedCurrent.id);
+				return Boolean(
+					source &&
+					active &&
+					source !== active &&
+					preferDirectBifrostFallback(source, [active], selector.thinkingLevel ?? parsedCurrent.thinkingLevel) ===
+						active,
+				);
 			})
 		: -1;
 	if (baseIndex >= 0) {
 		const candidatesAfter = chain.slice(baseIndex + 1);
-		return options?.wrapAround ? [...candidatesAfter, ...chain.slice(0, baseIndex)] : candidatesAfter;
+		return withoutCurrent(options?.wrapAround ? [...candidatesAfter, ...chain.slice(0, baseIndex)] : candidatesAfter);
 	}
-	return chain;
+	return withoutCurrent(chain);
 }

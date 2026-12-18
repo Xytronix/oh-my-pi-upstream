@@ -13,7 +13,10 @@ import {
 } from "../data/formatters";
 import { useQuery } from "../data/query";
 import { bucketAxis, rangeMeta } from "../data/range";
+import { formatRoute, type RouteSelection } from "../data/routes";
 import { densify, pivotSeries } from "../data/series";
+import type { SourceSelection } from "../data/sources";
+import { parseHash, sessionsHash } from "../data/useHashRoute";
 import { buildToolRows, type ToolRowView } from "../data/view-models";
 import type { TimeRange, ToolDashboardStats, ToolModelStats, ToolTimeSeriesPoint } from "../types";
 import {
@@ -39,6 +42,8 @@ import "./tools.css";
 export interface ToolsRouteProps {
 	active: boolean;
 	range: TimeRange;
+	sources: SourceSelection;
+	route: RouteSelection;
 }
 
 type CallMetric = "calls" | "errors";
@@ -56,8 +61,12 @@ const ATTRIBUTION_NOTE =
 
 const NO_CALLS = <EmptyState title="No tool calls in this range" />;
 
-export function ToolsRoute({ active, range }: ToolsRouteProps) {
-	const tools = useQuery(["tools", range], ({ signal }) => getToolDashboardStats(range, signal), { enabled: active });
+export function ToolsRoute({ active, range, sources, route }: ToolsRouteProps) {
+	const tools = useQuery(
+		["tools", range, sources, route],
+		({ signal }) => getToolDashboardStats(range, sources, route, signal),
+		{ enabled: active },
+	);
 	const [metric, setMetric] = useState<CallMetric>("calls");
 	const [hidden, toggleHidden] = useHiddenSeries();
 	const [pickedTool, setToolFilter] = useState<string | null>(null);
@@ -74,7 +83,7 @@ export function ToolsRoute({ active, range }: ToolsRouteProps) {
 		<div className="page">
 			<PageHeader
 				title="Tools"
-				description={`Which tools omp called in ${meta.windowLabel}, how often they failed, and what they cost.`}
+				description={`Which tools omp called in ${meta.windowLabel}${route === null ? "" : ` via ${formatRoute(route)}`}, how often they failed, and what they cost. Error counts open the sessions where the errors happened.`}
 			/>
 
 			<QueryView query={tools} skeleton={<ChartSkeleton height={112} />}>
@@ -359,18 +368,6 @@ function resultCharsColumn<T extends { resultChars: number }>(): Column<T> {
 	};
 }
 
-/** Error count beside an error-rate badge, toned by severity once any call failed. */
-function ErrorsCell({ errors, errorRate }: { errors: number; errorRate: number }) {
-	return (
-		<span className="row" style={{ gap: 8, justifyContent: "flex-end" }}>
-			<span className="num dim">{formatInteger(errors)}</span>
-			<Badge tone={errors > 0 ? errorRateTone(errorRate) : "neutral"} mono>
-				{formatErrorRate(errorRate)}
-			</Badge>
-		</span>
-	);
-}
-
 function buildToolColumns(
 	maxCalls: number,
 	colors: ReadonlyMap<string, string>,
@@ -415,7 +412,7 @@ function buildToolColumns(
 			title: "Calls whose result came back flagged as an error",
 			align: "right",
 			sort: row => row.errorRate,
-			render: row => <ErrorsCell errors={row.errors} errorRate={row.errorRate} />,
+			render: row => <ToolErrorsCell errors={row.errors} errorRate={row.errorRate} target={{ tool: row.tool }} />,
 		},
 		{
 			key: "args",
@@ -519,7 +516,13 @@ function ToolModelTable({
 				header: "Errors",
 				align: "right",
 				sort: row => row.errorRate,
-				render: row => <ErrorsCell errors={row.errors} errorRate={row.errorRate} />,
+				render: row => (
+					<ToolErrorsCell
+						errors={row.errors}
+						errorRate={row.errorRate}
+						target={{ tool: row.tool, model: knownIdentity(row.model), provider: knownIdentity(row.provider) }}
+					/>
+				),
 			},
 			resultCharsColumn(),
 			{
@@ -558,5 +561,58 @@ function ToolModelTable({
 			dense
 			empty={<EmptyState title={tool ? `No calls to ${tool} in this range` : "No tool calls in this range"} />}
 		/>
+	);
+}
+
+/** A recorded model/provider name usable as a session filter; tool calls without one link by tool only. */
+function knownIdentity(value: string): string | null {
+	return value && value !== "unknown" ? value : null;
+}
+
+/**
+ * Error count and rate; a nonzero count links to the Sessions page narrowed
+ * to the tool (and model), most tool errors first, under the current filters.
+ */
+function ToolErrorsCell({
+	errors,
+	errorRate,
+	target,
+}: {
+	errors: number;
+	errorRate: number;
+	target: { tool: string; model?: string | null; provider?: string | null };
+}) {
+	const content = (
+		<>
+			<span className="num dim">{formatInteger(errors)}</span>
+			<Badge tone={errors > 0 ? errorRateTone(errorRate) : "neutral"} mono>
+				{formatErrorRate(errorRate)}
+			</Badge>
+		</>
+	);
+	if (errors === 0) {
+		return (
+			<span className="row" style={{ gap: 8, justifyContent: "flex-end" }}>
+				{content}
+			</span>
+		);
+	}
+	const href = sessionsHash(parseHash(window.location.hash), {
+		tool: target.tool,
+		model: target.model ?? null,
+		provider: target.provider ?? null,
+		sort: "toolErrors",
+		order: "desc",
+	});
+	return (
+		<a
+			className="row tools-errors-link"
+			style={{ gap: 8, justifyContent: "flex-end" }}
+			href={href}
+			onClick={e => e.stopPropagation()}
+			title={`Sessions where ${target.model ? `${target.model} called ` : "the agent called "}${target.tool}, most tool errors first`}
+		>
+			{content}
+		</a>
 	);
 }

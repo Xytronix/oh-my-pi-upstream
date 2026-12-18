@@ -59,6 +59,7 @@ export const ENGINE_VERSION_FILE = "VERSION";
  */
 export const ABKIT_BUILD: BuildProduct = {
 	id: "abkit",
+	defaultOrigin: "https://build.stencil.so",
 	fileName: (host, version) => `abkit-${version}-${host.asset}.${host.windows ? "zip" : "tar.gz"}`,
 	trustedKeys: STENCIL_RELEASE_KEYS,
 };

@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { buildSessionTraceFromSnapshots } from "@oh-my-pi/omp-stats/trace";
 import type { SessionTrace } from "@oh-my-pi/omp-stats/types";
 import type { AgentState } from "@oh-my-pi/pi-agent-core";
-import { APP_NAME, isCompiledBinary, isEnoent, VERSION } from "@oh-my-pi/pi-utils";
+import { APP_NAME, isCompiledBinary, isEnoent, PACKAGE_VERSION } from "@oh-my-pi/pi-utils";
 import { COMMITTED_HEAD_CUSTOM_TYPE, type SessionEntry, type SessionHeader } from "../../session/session-entries";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionStorage } from "../../session/session-storage";
@@ -47,7 +47,7 @@ export function getTemplate(): string {
 		const escaped = viewer.replace(/<\/script/gi, match => `<\\/${match.slice(2)}`);
 		viewerScript = `<script>window.addEventListener("DOMContentLoaded",function(){\n${escaped}\n});</script>`;
 	} else {
-		const viewerUrl = `https://build.stencil.so/web/omp/${encodeURIComponent(VERSION)}/${viewerAsset.file}`;
+		const viewerUrl = `https://build.stencil.so/web/omp/${encodeURIComponent(PACKAGE_VERSION)}/${viewerAsset.file}`;
 		viewerScript = `<script defer src="${viewerUrl}" integrity="${viewerAsset.integrity}" crossorigin="anonymous" onerror="document.getElementById('viewer-status').textContent='Could not load the session viewer. Connect to the internet and reload this file.'"></script>`;
 	}
 	cachedTemplate = templateHtml

@@ -40,6 +40,17 @@ const host = await startHost({
 });
 ```
 
+## Inline images through tmux
+
+Through tmux, Kitty images require both graphics passthrough and a truecolor-capable client. Unicode placeholders encode image IDs in RGB foreground colors; a client advertised as only 256 colors can corrupt those IDs even when passthrough is enabled. From a supported outer terminal such as Ghostty or Kitty, target the intended window and attach with its actual capabilities:
+
+```sh
+tmux set-option -w -t your-session:your-window allow-passthrough on
+tmux -T RGB,usstyle attach-session -t your-session
+```
+
+Do not force these features for unsupported terminals. In tmux 3.4, an existing client's capability metadata is not reloaded by `refresh-client`; a correctly advertised additional attachment avoids restarting the application or detaching other clients. New clients need a fresh image transmission because tmux does not retain graphics payloads. An unknown outer terminal is not assumed to support Kitty merely because `TERM` contains `tmux` or `screen`.
+
 ## Testing
 
 - `bun run test:tern` (repo root) drives a headless Tern with a temporary profile. It clicks an autocomplete row, the effort ring, the model chip and a model result, then checks the model and draft. The regular test suite runs this on POSIX hosts with `tern` on `PATH`; the explicit command fails instead of skipping if unavailable. It does not access your panes or send a prompt.

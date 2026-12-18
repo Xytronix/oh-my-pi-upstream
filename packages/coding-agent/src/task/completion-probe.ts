@@ -209,6 +209,7 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 					},
 				}),
 				signal,
+				requestPurpose: "probe",
 				onUsage: message => {
 					if (!message.usage) return;
 					session.sessionManager.appendModelUsage(
@@ -220,6 +221,8 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 							usage: message.usage,
 							stopReason: message.stopReason,
 							errorMessage: message.errorMessage,
+							gatewayRequestId: message.gatewayRequestId,
+							gatewayRequestIds: message.gatewayRequestIds,
 							duration: message.duration,
 							ttft: message.ttft,
 							// The prompt is a rendered template, so only the reply is kept.

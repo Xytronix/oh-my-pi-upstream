@@ -53,6 +53,16 @@ describe("formatTaskResultSummary", () => {
 		},
 	);
 
+	it("retains non-binding routing advice on an untruncated result", () => {
+		const summary = formatTaskResultSummary(
+			{ ...settledResult("done"), suggestedProfile: "mechanical_edit" },
+			timing,
+		);
+		expect(summary).toContain("<routing-suggestion>");
+		expect(summary).toContain("mechanical_edit");
+		expect(summary).not.toContain("<meta");
+	});
+
 	it("previews an inline-sized report whose merge notice or error would overflow async delivery", () => {
 		// Async delivery cuts an envelope over its cap to a 4k head, which would drop
 		// the <merge-summary> after <output>: the parent's only pointer to an isolated

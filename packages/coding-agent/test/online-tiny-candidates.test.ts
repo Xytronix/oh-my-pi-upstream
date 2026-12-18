@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { getRoleInfo } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -8,19 +9,39 @@ import {
 	expandOnlineTinyModelFallbacks,
 } from "@oh-my-pi/pi-coding-agent/tiny/online-candidates";
 
-const localTiny = getBundledModel("local", "lfm2.5-230m")!;
-const primary = getBundledModel("google", "gemini-3.5-flash")!;
-const secondary = getBundledModel("openai", "gpt-4o-mini")!;
-const fallback = getBundledModel("google-vertex", "gemini-3.5-flash")!;
+function fixtureModel(provider: string, id: string, api: Model["api"] = "openai-completions"): Model {
+	return buildModel({
+		provider,
+		id,
+		name: id,
+		api,
+		baseUrl: "https://fixture.invalid",
+		input: ["text"],
+		reasoning: false,
+		supportsTools: true,
+		contextWindow: 128_000,
+		maxTokens: 4096,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	});
+}
+
+const localTiny: Model = {
+	...fixtureModel("local", "lfm2.5-230m", "local-inference"),
+	kind: "tiny",
+	supportsTools: false,
+};
+const primary = fixtureModel("google", "gemini-2.5-flash", "google-generative-ai");
+const secondary = fixtureModel("openai", "gpt-4o-mini");
+const fallback = fixtureModel("google-vertex", "gemini-2.5-flash", "google-vertex");
+const routed = fixtureModel("openrouter", "google/gemini-2.5-flash");
 const models = [primary, secondary, fallback];
 const primarySelector = `${primary.provider}/${primary.id}`;
 const localTinySelector = `${localTiny.provider}/${localTiny.id}`;
 const secondarySelector = `${secondary.provider}/${secondary.id}`;
 const fallbackSelector = `${fallback.provider}/${fallback.id}`;
+const routedSelector = `${routed.provider}/${routed.id}`;
 
 const roles = ["tiny", "smol"];
-const routed = getBundledModel("openrouter", "google/gemini-3.5-flash")!;
-const openrouter = "openrouter/google/gemini-3.5-flash";
 
 function candidates(
 	chains: Record<string, string[]>,
@@ -119,27 +140,27 @@ describe("online tiny fallback candidates", () => {
 	it("uses the most specific wildcard key for a routed model", () => {
 		const matches = routedCandidates(
 			{ "openrouter/*": [secondarySelector], "openrouter/google/*": ["google-vertex/*"] },
-			`${openrouter}@cerebras`,
+			`${routedSelector}@cerebras`,
 		);
 		expect(matches.map(candidate => formatModelStringWithRouting(candidate.model))).toEqual([
-			`${openrouter}@cerebras`,
+			`${routedSelector}@cerebras`,
 			fallbackSelector,
 		]);
 	});
 
 	it("keeps distinct routes for the same aggregator model", () => {
-		const matches = routedCandidates({}, `${openrouter}@cerebras`, `${openrouter}@openai`);
+		const matches = routedCandidates({}, `${routedSelector}@cerebras`, `${routedSelector}@openai`);
 		expect(matches.map(candidate => [candidate.role, formatModelStringWithRouting(candidate.model)])).toEqual([
-			["tiny", `${openrouter}@cerebras`],
-			["smol", `${openrouter}@openai`],
+			["tiny", `${routedSelector}@cerebras`],
+			["smol", `${routedSelector}@openai`],
 		]);
 	});
 
 	it("resolves an upstream route on a fallback selector", () => {
-		const matches = routedCandidates({ tiny: [`${openrouter}@cerebras`] }, primarySelector);
+		const matches = routedCandidates({ tiny: [`${routedSelector}@cerebras`] }, primarySelector);
 		expect(matches.map(candidate => formatModelStringWithRouting(candidate.model))).toEqual([
 			primarySelector,
-			`${openrouter}@cerebras`,
+			`${routedSelector}@cerebras`,
 		]);
 	});
 

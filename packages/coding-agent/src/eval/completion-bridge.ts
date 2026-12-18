@@ -17,7 +17,11 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, Effort, type Model, type Tool } from "@oh-my-pi/pi-ai";
-import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import {
+	clampSelectableThinkingLevelForModel,
+	clampThinkingLevelForModel,
+	getSupportedStandardEfforts,
+} from "@oh-my-pi/pi-catalog/model-thinking";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { extractTextContent, extractToolCall, parseJsonPayload } from "../commit/utils";
@@ -27,6 +31,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import {
 	expandRoleAlias,
+	filterAvailableModelsByEnabledPatterns,
 	extractExplicitThinkingSelector,
 	formatModelString,
 	formatModelStringWithRouting,
@@ -52,7 +57,7 @@ import { AUTO_THINKING, shouldDisableReasoning, toReasoningEffort } from "../thi
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { JsStatusEvent } from "./js/shared/types";
 
-import { cfgDisabledProviders } from "../config/model-settings";
+import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings";
 import { journalCompletion } from "../session/model-usage-journal";
 import { cfgRetry } from "../session/settings";
 
@@ -168,13 +173,13 @@ function reasoningForCandidate(
 	if (shouldDisableReasoning(normalizedLevel)) return { reasoning: undefined, disableReasoning: true };
 	const explicit = toReasoningEffort(normalizedLevel);
 	if (explicit !== undefined) {
-		return { reasoning: clampThinkingLevelForModel(model, explicit), disableReasoning: false };
+		return { reasoning: clampSelectableThinkingLevelForModel(model, explicit), disableReasoning: false };
 	}
 	// Bare nested entries inherit the failed candidate's effective effort
 	// instead of recomputing the tier default for a different model.
 	if (parent) {
 		if (parent.disableReasoning) return { reasoning: undefined, disableReasoning: true };
-		return { reasoning: clampThinkingLevelForModel(model, parent.reasoning), disableReasoning: false };
+		return { reasoning: clampSelectableThinkingLevelForModel(model, parent.reasoning), disableReasoning: false };
 	}
 	const requested = reasoningForTier(tier, model);
 	return {
@@ -304,7 +309,9 @@ function resolveTierCandidates(tier: CompletionTier, session: ToolSession): Comp
 	};
 	const primary =
 		tier === "default"
-			? (resolve(session.getActiveModelString?.() ?? session.getModelString?.()) ?? resolve(TIER_TO_PATTERN.default))
+			? (resolve(
+					session.getActiveModelSelector?.() ?? session.getActiveModelString?.() ?? session.getModelString?.(),
+				) ?? resolve(TIER_TO_PATTERN.default))
 			: resolve(TIER_TO_PATTERN[tier]);
 	if (!primary) return [];
 
@@ -370,6 +377,15 @@ function appendRetryFallbacks(
 				chains: getRetryFallbackChains(session.settings),
 				getModelRole: (name: string) => session.settings.getModelRole(name),
 				modelLookup: modelRegistry,
+				// Offline, wildcard chain entries expand over the active provider's models only.
+				getAvailableModels: () =>
+					filterAvailableModelsByEnabledPatterns(
+						lookup
+							.getAvailable()
+							.filter(model => !cfgDisabledProviders.get(session.settings).includes(model.provider)),
+						cfgEnabledModels.get(session.settings),
+						session.settings,
+					),
 			},
 			lookup,
 			settings: session.settings,

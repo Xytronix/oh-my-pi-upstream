@@ -92,7 +92,9 @@ describe("InputController.presentLargePasteMenu actions", () => {
 	it("wraps the paste in attachment XML collapsed to a chip, and submits the wrapped expansion", async () => {
 		const t = createContext({ choice: "Attach as a wrapped block" });
 		await t.controller.presentLargePasteMenu("line one\nline two", 2);
+		expect(t.insertTextAttachment).toHaveBeenCalledWith("line one\nline two", { wrapped: true });
 		expect(t.editor.richText()).toEqual([{ type: "paste", n: 1, content: "line one\nline two", wrapped: true }, " "]);
+		expect(t.editor.text()).not.toContain("line one");
 		const submitted = vi.fn();
 		t.editor.onSubmit = submitted;
 		t.editor.submit();
@@ -103,7 +105,12 @@ describe("InputController.presentLargePasteMenu actions", () => {
 	it.each(["Paste inline", undefined])("pastes inline for choice %p", async choice => {
 		const t = createContext({ choice });
 		await t.controller.presentLargePasteMenu("payload", 1);
-		expect(t.editor.richText()).toEqual([{ type: "paste", n: 1, content: "payload" }, " "]);
+		expect(t.insertTextAttachment).toHaveBeenCalledWith("payload");
+		expect(t.editor.expandedText()).toBe("payload ");
+		const submitted = vi.fn();
+		t.editor.onSubmit = submitted;
+		t.editor.submit();
+		expect(submitted.mock.calls[0]?.[0].trim()).toBe("payload");
 	});
 
 	it("inserts the raw text as editable text when selected", async () => {
@@ -131,6 +138,7 @@ describe("InputController.presentLargePasteMenu file attachment", () => {
 		await t.controller.presentLargePasteMenu("line one\nline two", 2);
 
 		expect(t.insertText).toHaveBeenCalledWith("local://paste-2.md ");
+		expect(t.editor.expandedText()).toBe("local://paste-2.md ");
 		expect(t.insertTextAttachment).not.toHaveBeenCalled();
 		expect(await saved("paste-1.md")).toBe("previous");
 		expect(await saved("paste-2.md")).toBe("line one\nline two");

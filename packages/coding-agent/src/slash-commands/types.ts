@@ -6,7 +6,7 @@ import type { ShowStatusOptions } from "../modes/view-model/chrome/status-notice
 import type { ConversationPosition } from "../modes/utils/conversation-position";
 import type { MCPManager } from "../mcp/manager";
 import type { MCPServerConfig } from "../mcp/types";
-import type { AgentSession } from "../session/agent-session";
+import type { AgentSession, PendingInputRecovery } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 
 /** Declarative subcommand definition for commands like /mcp. */
@@ -41,7 +41,21 @@ export interface BuiltinSlashCommand {
 	inlineHint?: string;
 	/** TUI-only dynamic status text for command-name autocomplete. Static `description` remains canonical for ACP/help. */
 	getTuiAutocompleteDescription?: (runtime: TuiSlashCommandRuntime) => string | undefined;
+	/**
+	 * How this command behaves when it is queued or steered mid-turn.
+	 *
+	 * - `instant` — read-only; runs immediately against live state and reports
+	 *   to the operator without entering the transcript or touching the turn.
+	 * - `boundary` (default) — mutates session state, so it applies in queue
+	 *   order at the next turn boundary rather than under a running request.
+	 * - `disruptive` — invalidates transcript state the running turn depends on
+	 *   (rewind/compact/clear); queued with an explicit warning, never silent.
+	 */
+	queueClass?: SlashCommandQueueClass;
 }
+
+/** Execution timing for a slash command submitted while a turn is in flight. */
+export type SlashCommandQueueClass = "instant" | "boundary" | "disruptive";
 
 /** Parsed slash-command text after stripping the leading "/". */
 export interface ParsedSlashCommand {
@@ -67,6 +81,14 @@ export interface SlashCommandRuntime {
 	cwd: string;
 	/** Cancellation of the host prompt/request, when supported. */
 	signal?: AbortSignal;
+	/** The originating host input still owns admission after asynchronous preparation. */
+	isCurrent?: () => boolean;
+	/** Settle the originating durable input before a terminal session command changes its journal. */
+	onSessionCommandConsumed?: () => void | Promise<void>;
+	/** The host's real raw dispatcher; omitted hosts cannot confirm raw compaction commands. */
+	dispatchPendingInput?: (input: PendingInputRecovery) => Promise<void>;
+	/** Validate the entire explicit selection before confirmation claims or dispatches any input. */
+	preflightPendingInputs?: (ids: string[]) => void;
 	/** Emit text to the operator. Only the TUI uses the status presentation options. */
 	output: (text: string, options?: ShowStatusOptions) => Promise<void> | void;
 	/** Display a rejected command without a success indicator. Text-only hosts use `output`. */
@@ -114,11 +136,18 @@ export interface SlashCommandRuntime {
 export interface TuiSlashCommandRuntime {
 	ctx: InteractiveModeContext;
 	/** Post-extension-hook attachments belonging to the submitted slash draft. */
-	input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
+	input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "queuedInputId"> & {
+		queuedInputIds?: string[];
+		queueOnly?: boolean;
+	};
 	/** An autocomplete action: no submitted draft, text or attachments to clear or restore. */
 	inline?: true;
 	/** The editor snapshot was cleared before asynchronous input hooks ran. */
 	draftDetached?: boolean;
+	/** Settle the originating durable input before a terminal session command changes its journal. */
+	onSessionCommandConsumed?: () => void | Promise<void>;
+	/** A prompt-bearing mode accepted this input; its provider receipt now owns completion. */
+	onPromptSubmitted?: () => void;
 	/** Submitted with the follow-up key from this conversation position: queue behind the active run. */
 	followUp?: ConversationPosition;
 }

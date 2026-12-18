@@ -353,6 +353,38 @@ An invalid `KIRO_API_REGION` is an error rather than a silent fallback. `/login 
 | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | `PI_ANTHROPIC_OAUTH_CALLBACK_PORT` | Anthropic callback port (default `54545`). Local login can fall back to a free port or request one with `0`. SSH broker login requires a fixed port and uses it on both ends of the tunnel. |
 
+### Custom OAuth clients
+
+Grok Build, Qoder and manual Windsurf sign-in require your own authorized OAuth client ID in `PI_AI_GROK_BUILD_CLIENT_ID`, `PI_AI_QODER_CLIENT_ID` and `PI_AI_WINDSURF_MANUAL_CLIENT_ID`, respectively.
+
+### Antigravity compatibility
+
+Use only an OAuth client you are authorized to use. Sign-in and refresh require `PI_AI_ANTIGRAVITY_CLIENT_ID` and `PI_AI_ANTIGRAVITY_CLIENT_SECRET`; no third-party OAuth credentials are bundled for this provider.
+
+| Variable                    | Default / behavior                                                                                                                                |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PI_AI_ANTIGRAVITY_SUBCLIENT` | `cli` identifies Antigravity requests as the `agy` CLI (`antigravity/cli/<version>`, version from the CLI updater's manifest for the host); any other value or unset identifies as the hub IDE app (`antigravity/hub/<version>`) |
+| `PI_AI_ANTIGRAVITY_VERSION` | Overrides the auto-discovered Antigravity user-agent version (re-checked hourly); when unset and discovery fails, the fallback is `2.34.0` for the hub and `1.5.14` for the CLI |
+| `PI_AI_ANTIGRAVITY_CL`      | Overrides Antigravity user-agent build changelist (`1005016104` for the hub, `1026970498` for the CLI if unset)                                   |
+| `PI_AI_ANTIGRAVITY_AUTH_METHOD` | Appends `; auth_method=<value>` to the Antigravity user agent and sends `authMethod` in `loadCodeAssist`/`onboardUser`; unset sends neither (the OAuth value is unverified) |
+| `PI_AI_ANTIGRAVITY_PURPOSE` | Appends `; purpose=<value>` to the Antigravity user agent; unset sends nothing (value unverified)                                                  |
+| `PI_AI_ANTIGRAVITY_LOAD_MODE` | Sends `mode` (e.g. `FULL_ELIGIBILITY_CHECK`) in Antigravity `loadCodeAssist`; unset omits it                                                    |
+| `PI_AI_ANTIGRAVITY_USER_TIER` | Tier sent as `entitlement.userTier` in Antigravity model discovery when the account's own tier is unknown; falls back to the native `AICODE_USER_TIER` |
+| `PI_AI_ANTIGRAVITY_LOCATION` | Location sent in Antigravity model discovery; falls back to the native `GOOGLE_CLOUD_LOCATION`, then `GOOGLE_CLOUD_REGION`; unset everywhere omits it |
+| `PI_AI_ANTIGRAVITY_CREDIT_TYPES` | Comma-separated `enabledCreditTypes` for Antigravity requests; unset sends `GOOGLE_ONE_AI` only for an account whose reported tier is known and not `free-tier` |
+| `PI_AI_ANTIGRAVITY_SERVICE_TIER` | Full proto path (e.g. `antigravity.<subclient>.env_<env>.tier_paid`) sent as the `X-Goog-Ext-525006001-Bin` header on Antigravity requests; unset sends no header (unverified) |
+| `PI_AI_ANTIGRAVITY_REFRESH` | When google-antigravity tokens are refreshed. `session` (default): behind a request about to use the account, and while an omp session (interactive, print or RPC) has google-antigravity selected or has sent a chat request with it, that session's one account is kept fresh as Google's agy CLI keeps its own: refreshed 5 minutes before Google's expiry and the model list fetched every 6 minutes, until the session ends; other pooled accounts are never refreshed, and nothing is sent while the provider's cooldown latch holds. Processes without a session (auth gateway, auth broker, `omp models`, `omp usage`) send nothing on their own: model discovery, usage probes and the broker sweep never mint a token. `on-use`: only behind a request. `always`: like every other OAuth provider; the broker sweep refreshes before expiry, and discovery and usage probes may refresh. Other values act as `session` |
+| `ANTIGRAVITY_PROJECT_ID`    | Native Antigravity override: replaces the stored Cloud Code Assist project on every request, model discovery, and the usage model-list fallback   |
+| `ANTIGRAVITY_TRAJECTORY_ID` | Native Antigravity override: a UUID used as the trajectory id of every new request identity (it links every account it is used with); other values are ignored |
+| `AICODE_ENDPOINT_URL`       | Native Antigravity override: model-discovery endpoint when discovery is handed no endpoint; a provider `baseUrl` (configured or from the catalog) wins |
+| `PI_AI_ANTIGRAVITY_OS`      | Overrides Antigravity user-agent os_type (unset: the native build for the host OS, `darwin`, `linux` or `windows`; other OSes report `linux`)     |
+| `PI_AI_ANTIGRAVITY_ARCH`    | Overrides Antigravity user-agent arch (unset: that build's arch; hub: `arm64` on macOS, `amd64` on Linux and Windows; CLI: `arm64` on macOS, else the host's `amd64`/`arm64`) |
+
+### Prompt perturbation
+
+| Variable                  | Default / behavior                                                                                                                                                                     |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+
 ### GitLab Duo
 
 | Variable                         | Default / behavior                                                                                                                                                                                                                                                                                               |
@@ -381,6 +413,7 @@ therefore completes through the paste-code path.
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `PI_CODEX_DEBUG`                            | `1`/`true` enables Codex provider debug logging                                                                                                                                                               |
 | `PI_CODEX_WEBSOCKET`                        | `1`/`true` enables websocket transport preference                                                                                                                                                             |
+| `PI_AI_CODEX_VERSION`                       | Overrides the Codex client version: its `MAJOR.MINOR.PATCH` is sent as `client_version`, the full value in the `codex_cli_rs/` User-Agent; when unset, the `@openai/codex` release from npm for `providers.clientVersionChannel`, falling back to `0.159.0` |
 | `PI_CODEX_RESPONSES_LITE`                   | `1`/`true` opts normal inference and remote compaction into Responses Lite; `0`/`false` forces the standard Responses body; unset defaults both to full Responses                                              |
 | `PI_OPENAI_STATEFUL`                        | Overrides the stateful-chaining default for the platform OpenAI Responses API (`previous_response_id`, forces `store: true`): on by default against api.openai.com, off elsewhere                             |
 | `PI_CODEX_WEBSOCKET_IDLE_TIMEOUT_MS`        | Positive integer override (default `300000`)                                                                                                                                                                  |
@@ -425,12 +458,12 @@ therefore completes through the paste-code path.
 | `DEEPSEEK_API_KEY`                                  | DeepSeek search provider (same key as DeepSeek models)                                                                                                         |
 | `PERPLEXITY_API_KEY`                                | Perplexity search provider API-key mode                                                                                                                        |
 | `PERPLEXITY_COOKIES`                                | Perplexity cookie-auth search mode                                                                                                                             |
-| `PI_PERPLEXITY_RESPONSES`                           | `1` selects the Perplexity Responses endpoint instead of Chat Completions                                                                                      |
 | `PI_PERPLEXITY_MODEL`                               | Perplexity consumer-subscription model preference (default `experimental`)                                                                                     |
-| `PI_PERPLEXITY_API_MODEL`                           | Perplexity direct API model override (default `sonar-pro`)                                                                                                     |
+| `PI_PERPLEXITY_API_MODEL`                           | Perplexity Agent API selection: effort level (default `low`), `provider/model` id, or legacy Sonar name mapped to an effort level                               |
 | `FIRECRAWL_API_KEY`                                 | Firecrawl search provider (keyless hosted search without a key, see below) and fetch reader backend (required)                                                 |
 | `FIRECRAWL_BASE_URL`                                | Firecrawl API endpoint override (`FIRECRAWL_API_URL` is a fallback alias)                                                                                      |
-| `TAVILY_API_KEY`                                    | Tavily search provider                                                                                                                                         |
+| `TAVILY_API_KEY`                                    | Tavily search provider (keyless mode without a key)                                                                                                            |
+| `SERPAPI_API_KEY`                                   | SerpApi search provider                                                                                                                                        |
 | `ZAI_API_KEY`                                       | z.ai search provider (also checks stored OAuth in `agent.db`)                                                                                                  |
 | `OPENAI_CODEX_OAUTH_TOKEN`                          | Codex search auth; alternatively use stored `openai-codex` OAuth in `agent.db`                                                                                 |
 | `OPENAI_API_KEY`                                    | OpenAI Responses search auth                                                                                                                                   |
@@ -439,9 +472,17 @@ therefore completes through the paste-code path.
 | `KAGI_API_KEY`                                      | Kagi search provider                                                                                                                                           |
 | `JINA_API_KEY`                                      | Jina search provider                                                                                                                                           |
 | `PARALLEL_API_KEY`                                  | Parallel search provider; without a key, uses the keyless public MCP (see below)                                                                               |
+| `STEEL_API_KEY`                                     | Steel URL reader (`POST /v1/scrape`) under `providers.fetch: steel`; reads pages a site refused                                                            |
+| `STEEL_BASE_URL`                                    | Self-hosted Steel Browser base URL for the URL reader; no key needed                                                                                           |
 | `OLLAMA_CLOUD_API_KEY`                              | Ollama web search provider                                                                                                                                     |
 | `SEARXNG_ENDPOINT`, `SEARXNG_TOKEN`                 | SearXNG endpoint and optional bearer token; fallbacks for `searxng.endpoint` / `searxng.token`, used when the setting is unset, `null`, or blank               |
 | `SEARXNG_BASIC_USERNAME`, `SEARXNG_BASIC_PASSWORD`  | SearXNG HTTP Basic Auth credentials; fallbacks used only when the matching `searxng.basic*` setting is unset or `null` (an empty string is a valid credential) |
+| `OPENALEX_API_KEY`                                  | Optional OpenAlex key for the `papers` provider (free; its own daily budget instead of the shared per-IP keyless one)                                          |
+| `SEMANTIC_SCHOLAR_API_KEY`                          | Optional Semantic Scholar key for the `papers` provider (dedicated rate instead of the shared, often rate-limited keyless pool)                                 |
+| `PAPERS_SOURCES`, `PAPERS_EMAIL`                    | Fallbacks for `papers.sources` (index list) and `papers.email` (polite-pool contact address), used when the setting is unset, `null`, or blank                 |
+| `SEC_EDGAR_USER_AGENT`                              | User agent for SEC EDGAR full-text search (`Name contact@example.com`, as SEC asks automated clients to declare); default `omp/<version>`                      |
+| `NOMINATIM_URL`                                     | OpenStreetMap `lookup` places: self-hosted Nominatim base URL; adds `osm` to the automatic order (otherwise only `providers.lookup = osm` uses the public one) |
+| `OVERPASS_URL`                                      | OpenStreetMap `lookup` places: Overpass interpreter URL instead of `https://overpass-api.de/api/interpreter`                                                   |
 
 Keyless Parallel, Exa, and hosted Firecrawl search can run in the automatic chain while `providers.webKeyless` is enabled (the default). Setting `providers.webKeyless=false` skips these keyless paths, including explicit `web` role and fallback entries; only a per-request selector such as `omp q --model web/exa "…"` can still run them. Keenable joins the automatic chain only with a credential; an explicit `web/keenable` candidate uses its public endpoint without one, subject to the same `providers.webKeyless` rule.
 
@@ -470,7 +511,7 @@ For an Anthropic catalog model, `searchAnthropic()` uses credentials in this ord
 
 ### TypeSafe judgments
 
-Small typed decisions the app makes about its own state (the `auto` thinking-level difficulty classifier, Smart unexpected-stop detection, git TUI AI staging, and `judge()` eval helper) use the `judge` model role. With a TypeSafe credential, the catalog discovers the account-visible judge roster from `GET /v1/models`—including `jev-latest` and `jev-preview` when advertised, alongside the seeded `jev-1.14.0` the alias-only listing omits—and the role selects an exact catalog model. The built-in judge chain is `typesafe/jev-1.14.0`, `openrouter/typesafe/jev-1.14`, `tiny`, `smol`, `default`, then the active-session model. Once the chain reaches a native System One model (TypeSafe directly or through OpenRouter), it only falls back to other native models: when every native judge fails, the judgment fails instead of degrading to a prompted chat or on-device model. Each failed candidate is logged as `judgment candidate failed`. Configure `modelRoles.judge` or `retry.fallbackChains.judge` to select `typesafe/jev-preview` or another judge candidate.
+Small typed decisions the app makes about its own state (the `auto` thinking-level difficulty classifier, Smart unexpected-stop detection, git TUI AI staging, and `judge()` eval helper) use the `judge` model role. With a TypeSafe credential, the catalog discovers the account-visible judge roster from `GET /v1/models`—including `jev-latest` and `jev-preview` when advertised, alongside the seeded `jev-1.14.0` the alias-only listing omits—and the role selects an exact catalog model. Every judge-role consumer attempts only native judgment-API candidates (`typesafe`, `openrouter-decisions`, `openai-decisions`, `google-decisions`, or `workers-ai-systemone`) in configured relative order. Eligibility does not depend on provider name, locality, or a JEV identity. No prompted chat/tiny or active-session fallback is added; exhausting eligible native candidates fails the judgment. Each failed candidate is logged as `judgment candidate failed`. Configure `modelRoles.judge` and `retry.fallbackChains.judge` to select the desired native candidates.
 
 | Variable                 | Default / behavior                                                                                                                                                                                                                                          |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -568,12 +609,14 @@ Shell subprocess filtering is separate (`packages/utils/src/env.ts`): it strips 
 | `PI_BROWSER_RELAY_KEEP_FRONT` | `0` stops the relay (macOS) from putting your app back in front when omp's input to a relay tab opens a popup; read when the relay starts, default on |
 | `PI_BROWSER_WEBKIT` | `0`/`1` switch for omp's own headless WebKit browser (the default browser when its engine is installed); overrides the `browser.webkit` setting, and `0` also refuses `app: "webkit"`. A missing engine in the default location is downloaded for `app: "webkit"`, and before Chrome for Testing when no browser is installed; without one the browser is managed Chromium |
 | `PI_BROWSER_WEBKIT_PATH` | omp's WebKit engine: its host executable (a file path is used as given), or an ABKit engine directory, which holds it as `ABHost` (`ABHost.exe` on Windows); wins over the `browser.webkitPath` setting and the installed engine (`~/.o2/lib/abkit/ABHost`, `ABHost.exe` on Windows). omp downloads a missing engine only into that default location, never into one this names |
+| `PI_SPOTLIGHT_RANKER`       | Overrides `spotlight.ranker`: `spotlight` ranks shaped output with Stencil, `judge` with the session's `judge` role, `auto` with Spotlight and the judge for the whole call when Spotlight cannot answer a chunk ([Spotlight experiment](./settings.md#spotlight-experiment)) |
 | `PI_SPOTLIGHT_EXPERIMENT`    | Boolean override of `spotlight.experiment.enabled` ([Spotlight experiment](./settings.md#spotlight-experiment))                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `PI_SPOTLIGHT_HOLDOUT`       | Overrides `spotlight.experiment.holdout`: the share (`0`–`1`) of would-be cuts the Spotlight experiment holds out at random, showing the model the plain output instead; values outside `0`–`1` are ignored ([Spotlight experiment](./settings.md#spotlight-experiment)) |
 | `PI_SPOTLIGHT_SCORE_FREE`    | Overrides `spotlight.experiment.scoreFree`: the share (`0`–`1`) of results not held out that the Spotlight experiment shapes by its no-score rules without calling Spotlight; values outside `0`–`1` are ignored ([Spotlight experiment](./settings.md#spotlight-experiment)) |
 | `PI_SPOTLIGHT_TOOLS`         | Overrides `spotlight.experiment.tools`: comma-separated names of the tools whose results the Spotlight experiment shapes and journals (`*` for every tool); a value naming none is ignored ([Spotlight experiment](./settings.md#spotlight-experiment)) |
 | `STENCIL_SPOTLIGHT_URL`      | Overrides `spotlight.url`, the Spotlight ranking endpoint (default `https://cloud.stencil.so/v1/spotlight`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `OMP_DAEMON_IDLE_GRACE_MS`   | Milliseconds the per-user daemon lingers, once no `omp` client is connected and no unit holds it, before it exits (default `3000`). Every unit that has not stopped holds the daemon, detached ones excepted: a persistent service, and a unit waiting out its own idle timeout after its last client left; text prediction and speech engines stay warm, and keep the daemon running, for up to 15 minutes after their last use. Read by the daemon when an `omp` process launches it, as a JavaScript number (`2.5` reads as `2.5`, `5s` is not a number); zero, negative, and non-numeric values use the default. The daemon starts without the launching project's `.env` values, so set this in the shell environment |
+| `OMP_MODEL_POLICY`           | `enforce` applies the [model policy](./settings.md#model-policy) CLI check to this `omp` process whatever `modelPolicy.cli` says (Supervisor and cron set it); `modelPolicy.mode` still decides refuse (exit `3`) or report. No effect while `modelPolicy.models` is empty |
 
 ### Hindsight memory backend
 
@@ -667,6 +710,8 @@ Values are read when each command starts, so the next command follows `/fork`, `
 
 `PI_TOOL_CALL_ID` matches the `toolCall` entry in `PI_SESSION_FILE` when the agent called `bash` itself (a subagent's call is in the subagent's own transcript). A `bash` call made from an `eval` cell through the tool bridge gets the bridge's generated id (`js-bash-…`), which no transcript entry carries; the transcript records the `eval` call instead.
 
+A non-empty `PI_TOOL_CALL_ID` also marks an `omp` process as an agent's child: under `modelPolicy.cli: agent-children` (the default) its `--model`/`--thinking` are checked against the [model policy](./settings.md#model-policy). See [Model policy guard](./cli-reference.md#model-policy-guard).
+
 ```bash
 echo "$PI_SESSION_ID"
 ```
@@ -738,6 +783,12 @@ The desktop protocol handler must route the host to the remote machine, percent-
 | `PUPPETEER_PROXY_IGNORE_CERT_ERRORS`   | Boolean-like flag launches Chromium with certificate errors ignored                      |
 | `CMUX_WORKSPACE_ID`, `CMUX_SURFACE_ID` | Target cmux workspace/surface when the browser opens a split                             |
 | `CMUX_RELAY_ID`, `CMUX_RELAY_TOKEN`    | cmux relay identity/auth fallback                                                        |
+| `STEEL_API_KEY`                        | Steel key for `browser.provider: steel` (a stored credential for `steel` wins)           |
+| `BROWSERBASE_API_KEY`                  | Browserbase key for `browser.provider: browserbase`                                      |
+| `BROWSERBASE_PROJECT_ID`               | Browserbase project for sessions and contexts (optional: inferred from the key)          |
+| `KERNEL_API_KEY`                       | Kernel key for `browser.provider: kernel`                                                |
+| `BROWSER_USE_API_KEY`                  | Browser Use key for `browser.provider: browser-use`                                      |
+| `STEEL_BASE_URL`, `BROWSERBASE_BASE_URL`, `KERNEL_BASE_URL`, `BROWSER_USE_BASE_URL` | Cloud browser API endpoint override (a self-hosted Steel, for example) |
 
 ---
 

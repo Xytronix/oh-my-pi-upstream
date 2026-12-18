@@ -312,6 +312,8 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 		setHistory: (registry, id, history, expectedSessionFile) => registry.setHistory(id, history, expectedSessionFile),
 		adoptProjectPaths: (registry, token, paths) => registry.adoptProjectPaths(token, paths),
 		setStatus: (registry, id, status, expected) => registry.setStatus(id, status, expected),
+		setSessionTitle: (registry, id, title, expected) => registry.setSessionTitle(id, title, expected),
+		markRunStarted: (registry, id, startedAt, expected) => registry.markRunStarted(id, startedAt, expected),
 		markResultAccepted: (registry, id, expected, responseAt) => registry.markResultAccepted(id, expected, responseAt),
 		staleAcceptedRuns: registry => registry.staleAcceptedRuns(),
 		setActivity: (registry, id, activity, expected) => registry.setActivity(id, activity, expected),

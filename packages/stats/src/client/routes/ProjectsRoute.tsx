@@ -1,211 +1,103 @@
-import { useDeferredValue, useMemo, useState } from "react";
-import { getFolderStats } from "../api";
-import { BarList } from "../charts";
-import {
-	formatCompact,
-	formatDurationMs,
-	formatErrorRate,
-	formatEstimatedCost,
-	formatFolder,
-	formatInteger,
-	formatPercent,
-	formatRelativeTime,
-} from "../data/formatters";
+import { useMemo } from "react";
+import { getUnifiedProjects } from "../api";
+import { formatAgo, formatCompact, formatInteger, formatTimestamp } from "../data/formatters";
 import { useQuery } from "../data/query";
 import { rangeMeta } from "../data/range";
-import { buildFolderRows, type FolderRowView } from "../data/view-models";
-import type { TimeRange } from "../types";
+import { formatRoute } from "../data/routes";
+import { effectiveSort, type ListQuery, type ListScope, PROJECT_PAGE_SIZE } from "../data/session-query";
+import { projectLabel } from "../data/sessions";
+import { describeSources } from "../data/sources";
+import type { UnifiedProjectSummary } from "../types";
 import {
 	Badge,
 	Card,
-	ChartSkeleton,
 	type Column,
 	EmptyState,
-	errorRateTone,
-	MeterCell,
 	PageHeader,
+	Pager,
 	QueryView,
-	SearchInput,
-	Stat,
-	StatGrid,
 	Table,
 	TableSkeleton,
+	UsageCost,
 } from "../ui";
-import "./projects.css";
+import "./sessions.css";
 
 export interface ProjectsRouteProps {
 	active: boolean;
-	range: TimeRange;
+	scope: ListScope;
+	list: ListQuery;
+	onListChange: (list: ListQuery) => void;
+	/** Hash of the Sessions page filtered to one project (`unknown` for sessions without one). */
+	sessionsHref: (projectId: string) => string;
 }
 
-/** Rows rendered before "Show all": keeps the first paint cheap with tens of thousands of folders. */
-const TABLE_LIMIT = 100;
-const TOP_LIMIT = 8;
+/** Models listed per project row. */
+const TOP_MODELS_SHOWN = 2;
 
-export function ProjectsRoute({ active, range }: ProjectsRouteProps) {
-	const folders = useQuery(["projects", range], ({ signal }) => getFolderStats(range, signal), { enabled: active });
-	const [search, setSearch] = useState("");
-	// Benchmarks and scratch sessions can leave tens of thousands of one-off temp folders; hide them by default.
-	const [hideTemporary, setHideTemporary] = useState(true);
-	const query = useDeferredValue(search.trim().toLowerCase());
+export function ProjectsRoute({ active, scope, list, onListChange, sessionsHref }: ProjectsRouteProps) {
+	const { range, sources, route, host } = scope;
+	const projects = useQuery(
+		["unified-projects", range, sources, route, host, list],
+		({ signal }) => getUnifiedProjects({ range, sources, route, host }, list, signal),
+		{ enabled: active },
+	);
 	const meta = rangeMeta(range);
-
-	const view = useMemo(() => buildFolderRows(folders.data ?? []), [folders.data]);
-	const scoped = useMemo(
-		() => (hideTemporary ? view.rows.filter(row => !row.temporary) : view.rows),
-		[view, hideTemporary],
-	);
-	const matching = useMemo(
-		() => (query ? scoped.filter(row => row.folder.toLowerCase().includes(query)) : scoped),
-		[scoped, query],
-	);
-	const top = useMemo(
-		() => ({
-			cost: [...scoped].sort((a, b) => b.totalCost - a.totalCost).slice(0, TOP_LIMIT),
-			requests: [...scoped].sort((a, b) => b.totalRequests - a.totalRequests).slice(0, TOP_LIMIT),
-		}),
-		[scoped],
-	);
-	const topEmpty = (
-		<EmptyState
-			title={view.rows.length === 0 ? "No project folders in this range" : "Only temporary folders in this range"}
-		/>
-	);
-	// Meter scales follow the whole range so a bar's length does not change while filtering.
-	const columns = useMemo(() => folderColumns(view.maxRequests, view.maxCost), [view]);
+	const sort = effectiveSort("projects", list);
+	const columns = useMemo(() => projectColumns(sessionsHref), [sessionsHref]);
+	const scopeLabel = [
+		sources === null ? null : `from ${describeSources(sources)}`,
+		host === null ? null : `on ${host}`,
+		route === null ? null : `via ${formatRoute(route)}`,
+	]
+		.filter(Boolean)
+		.join(" ");
 
 	return (
 		<div className="page">
-			<PageHeader title="Projects" description={`Usage by session folder in ${meta.windowLabel}.`} />
-
-			<QueryView query={folders} skeleton={<ChartSkeleton height={96} />}>
-				{() => (
-					<div data-stale={folders.stale}>
-						<StatGrid min={180}>
-							<Stat
-								label="Folders"
-								value={formatInteger(view.rows.length)}
-								hint={view.temporaryCount > 0 ? `${formatInteger(view.temporaryCount)} temporary` : undefined}
-							/>
-							<Stat
-								label="Requests"
-								value={formatInteger(view.totalRequests)}
-								hint={`${formatInteger(view.failedRequests)} failed`}
-							/>
-							<Stat
-								label="API-equivalent cost"
-								title="What this usage would cost at public API rates"
-								value={formatEstimatedCost(view.totalCost, view.unpricedRequests)}
-								hint={
-									view.unpricedRequests > 0 ? `${formatInteger(view.unpricedRequests)} unpriced` : undefined
-								}
-							/>
-							<Stat
-								label="Conversation tokens"
-								title="Uncached input + cache reads + cache writes + output"
-								value={formatCompact(view.conversationTokens)}
-							/>
-							<Stat
-								label="Cache rate"
-								title="Cache reads ÷ (uncached input + cache reads), across every folder"
-								value={formatPercent(view.cacheRate)}
-							/>
-						</StatGrid>
-					</div>
-				)}
-			</QueryView>
-
-			<div className="grid grid-2">
-				<Card index={1} title="Top by cost" description="Share of API-equivalent cost" stale={folders.stale}>
-					<QueryView
-						query={folders}
-						skeleton={<ChartSkeleton height={236} />}
-						isEmpty={() => top.cost.length === 0}
-						empty={topEmpty}
-					>
-						{() => (
-							<BarList
-								items={top.cost.map(row => ({
-									key: row.folder,
-									label: <span className="mono">{formatFolder(row.folder)}</span>,
-									value: row.totalCost,
-									display: `${formatEstimatedCost(row.totalCost, row.unpricedRequests)} · ${formatPercent(row.costShare)}`,
-									color: "var(--chart-secondary)",
-								}))}
-								onSelect={setSearch}
-							/>
-						)}
-					</QueryView>
-				</Card>
-				<Card index={2} title="Top by requests" description="Share of all requests" stale={folders.stale}>
-					<QueryView
-						query={folders}
-						skeleton={<ChartSkeleton height={236} />}
-						isEmpty={() => top.requests.length === 0}
-						empty={topEmpty}
-					>
-						{() => (
-							<BarList
-								items={top.requests.map(row => ({
-									key: row.folder,
-									label: <span className="mono">{formatFolder(row.folder)}</span>,
-									value: row.totalRequests,
-									display: `${formatInteger(row.totalRequests)} · ${formatPercent(row.requestShare)}`,
-								}))}
-								onSelect={setSearch}
-							/>
-						)}
-					</QueryView>
-				</Card>
-			</div>
+			<PageHeader
+				title="Projects"
+				description={`Canonical projects with sessions ${scopeLabel ? `${scopeLabel} ` : ""}in ${meta.windowLabel}. A git remote joins checkouts across hosts and worktrees; path-only projects stay on their host. Open a project for its sessions.`}
+			/>
 
 			<Card
-				index={3}
-				title="Folders"
+				index={1}
+				title="Projects"
 				description={
-					folders.data
-						? matching.length === view.rows.length
-							? `${formatInteger(view.rows.length)} folders`
-							: `${formatInteger(matching.length)} of ${formatInteger(view.rows.length)} folders`
-						: undefined
-				}
-				actions={
-					<>
-						{view.temporaryCount > 0 && (
-							<label className="check" title="Session folders under /tmp or /var/folders">
-								<input
-									type="checkbox"
-									checked={hideTemporary}
-									onChange={e => setHideTemporary(e.target.checked)}
-								/>
-								Hide temporary ({formatInteger(view.temporaryCount)})
-							</label>
-						)}
-						<SearchInput value={search} onChange={setSearch} placeholder="Filter folders…" width={240} />
-					</>
+					projects.data
+						? `${formatInteger(projects.data.total)} project${projects.data.total === 1 ? "" : "s"}, sorted on the server`
+						: "Loading projects…"
 				}
 				flush
-				stale={folders.stale}
+				stale={projects.stale}
+				footer={
+					projects.data && projects.data.total > 0 ? (
+						<Pager
+							page={list.page}
+							pageSize={PROJECT_PAGE_SIZE}
+							total={projects.data.total}
+							noun="projects"
+							disabled={projects.stale}
+							onPage={page => onListChange({ ...list, page })}
+						/>
+					) : undefined
+				}
 			>
-				<QueryView query={folders} skeleton={<TableSkeleton rows={10} />}>
-					{() => (
+				<QueryView query={projects} skeleton={<TableSkeleton rows={12} />}>
+					{data => (
 						<Table
-							rows={matching}
-							rowKey={row => row.folder}
+							rows={data.items}
+							rowKey={row => row.project.id ?? "unknown"}
 							columns={columns}
-							initialSort={{ key: "cost", dir: "desc" }}
-							limit={TABLE_LIMIT}
+							sortState={{ key: sort.sort, dir: sort.order }}
+							onSortChange={next => onListChange({ ...list, sort: next.key, order: next.dir, page: 1 })}
+							onRowClick={row => {
+								window.location.hash = sessionsHref(row.project.id ?? "unknown");
+							}}
 							dense
 							empty={
 								<EmptyState
-									title={view.rows.length === 0 ? "No project folders in this range" : "No folders match"}
-									hint={
-										view.rows.length === 0
-											? "Try a longer range."
-											: hideTemporary && view.temporaryCount > 0
-												? "Temporary folders are hidden."
-												: undefined
-									}
+									title={`No projects in ${meta.windowLabel}`}
+									hint="Clear a filter or pick a wider range."
 								/>
 							}
 						/>
@@ -216,105 +108,157 @@ export function ProjectsRoute({ active, range }: ProjectsRouteProps) {
 	);
 }
 
-function folderColumns(maxRequests: number, maxCost: number): Column<FolderRowView>[] {
+/** Secondary line of a project: its remote, else its single checkout, else its identity. */
+function projectDetail(row: UnifiedProjectSummary): string {
+	const remote = row.project.gitRemote?.replace(/^(?:https?:\/\/|ssh:\/\/|git@)/u, "").replace(/\.git$/u, "");
+	if (remote) return remote;
+	if (row.project.cwd) return row.project.cwd;
+	if (row.cwds.length > 1) return `${formatInteger(row.cwds.length)} checkouts`;
+	return row.project.id ?? "no project identity";
+}
+
+function projectColumns(sessionsHref: (projectId: string) => string): Column<UnifiedProjectSummary>[] {
 	return [
 		{
-			key: "folder",
-			header: "Folder",
-			sort: row => row.folder,
+			key: "name",
+			header: "Project",
+			sortable: true,
 			render: row => (
-				<span className="row projects-folder" title={row.folder || "(root)"}>
-					<span className="mono truncate">{formatFolder(row.folder)}</span>
-					{row.temporary && <Badge>temp</Badge>}
+				<span className="stack" style={{ gap: 0 }}>
+					<a
+						className="cell-primary truncate projects-name projects-link"
+						href={sessionsHref(row.project.id ?? "unknown")}
+						onClick={e => e.stopPropagation()}
+						title={`Sessions of this project\n${row.project.id ?? "Unknown project"}`}
+					>
+						{row.project.id === null ? <span className="dim">Unknown project</span> : projectLabel(row.project)}
+					</a>
+					<span
+						className="cell-secondary mono truncate projects-name"
+						title={[...row.cwds, ...row.gitRoots].join("\n") || undefined}
+					>
+						{projectDetail(row)}
+					</span>
+				</span>
+			),
+		},
+		{
+			key: "hosts",
+			header: "Hosts",
+			render: row => (
+				<span className="projects-hosts">
+					{row.hosts.map(value => (
+						<Badge key={value} mono>
+							{value}
+						</Badge>
+					))}
+				</span>
+			),
+		},
+		{
+			key: "sessions",
+			header: "Sessions",
+			sortable: true,
+			align: "right",
+			render: row => (
+				<span
+					className="stack"
+					style={{ gap: 0, alignItems: "flex-end" }}
+					title={`${formatInteger(row.rootSessions)} root · ${formatInteger(row.subagentSessions)} subagent`}
+				>
+					<span className="num">{formatInteger(row.sessions)}</span>
+					{row.subagentSessions > 0 && (
+						<span className="cell-secondary num">{formatInteger(row.subagentSessions)} subagent</span>
+					)}
 				</span>
 			),
 		},
 		{
 			key: "requests",
 			header: "Requests",
+			sortable: true,
 			align: "right",
-			sort: row => row.totalRequests,
 			render: row => (
-				<span title={`${formatPercent(row.requestShare)} of all requests`}>
-					<MeterCell value={row.totalRequests} max={maxRequests} display={formatInteger(row.totalRequests)} />
-				</span>
-			),
-		},
-		{
-			key: "cost",
-			header: "Cost",
-			title: "API-equivalent cost at public API rates",
-			align: "right",
-			sort: row => row.totalCost,
-			render: row => (
-				<span title={`${formatPercent(row.costShare)} of all cost`}>
-					<MeterCell
-						value={row.totalCost}
-						max={maxCost}
-						display={formatEstimatedCost(row.totalCost, row.unpricedRequests)}
-						color="var(--chart-secondary)"
-					/>
+				<span className="stack" style={{ gap: 0, alignItems: "flex-end" }}>
+					<span className="num">{formatInteger(row.requests)}</span>
+					{row.failedRequests > 0 && (
+						<span className="cell-secondary num">{formatCompact(row.failedRequests)} failed</span>
+					)}
 				</span>
 			),
 		},
 		{
 			key: "tokens",
 			header: "Tokens",
+			sortable: true,
+			align: "right",
 			title: "Uncached input + cache reads + cache writes + output",
-			align: "right",
-			sort: row => row.conversationTokens,
 			render: row => (
-				<span className="num" title={formatInteger(row.conversationTokens)}>
-					{formatCompact(row.conversationTokens)}
+				<span className="num" title={formatInteger(row.totalTokens)}>
+					{formatCompact(row.totalTokens)}
 				</span>
 			),
 		},
 		{
-			key: "cacheRate",
-			header: "Cache rate",
-			title: "Cache reads ÷ (uncached input + cache reads)",
+			key: "cost",
+			header: "Cost",
+			sortable: true,
 			align: "right",
-			sort: row => row.cacheRate,
-			render: row => <span className="num">{formatPercent(row.cacheRate)}</span>,
+			title: "API-equivalent cost; hover a cell for its pricing provenance",
+			render: row => <UsageCost usage={row} />,
 		},
 		{
-			key: "cacheSavings",
-			header: "Cache savings",
-			title: "Prompt-input cost saved versus billing the same tokens uncached",
-			align: "right",
-			sort: row => row.cacheSavings,
-			render: row => (
-				<span className={`num ${row.cacheSavings < 0 ? "tone-bad" : "muted"}`}>
-					{formatPercent(row.cacheSavings)}
-				</span>
-			),
+			key: "models",
+			header: "Top models",
+			title: "Busiest models by requests",
+			render: row =>
+				row.topModels.length === 0 ? (
+					<span className="dim">–</span>
+				) : (
+					<span className="projects-models" title={row.models.join("\n")}>
+						{row.topModels.slice(0, TOP_MODELS_SHOWN).map(model => (
+							<span key={model.model} className="projects-model">
+								<span className="mono truncate">{model.model}</span>
+								<span className="num dim">{formatCompact(model.requests)}</span>
+							</span>
+						))}
+						{row.models.length > TOP_MODELS_SHOWN && (
+							<span className="cell-secondary">+{formatInteger(row.models.length - TOP_MODELS_SHOWN)} more</span>
+						)}
+					</span>
+				),
 		},
 		{
-			key: "errorRate",
-			header: "Errors",
+			key: "toolErrors",
+			header: "Tool errors",
+			sortable: true,
 			align: "right",
-			sort: row => row.errorRate,
-			render: row => (
-				<span title={`${formatInteger(row.failedRequests)} failed`}>
-					<Badge tone={row.failedRequests > 0 ? errorRateTone(row.errorRate) : "neutral"} mono>
-						{formatErrorRate(row.errorRate)}
-					</Badge>
-				</span>
-			),
+			render: row =>
+				row.toolCalls === 0 ? (
+					<span className="dim">–</span>
+				) : (
+					<span
+						className="num"
+						title={`${formatInteger(row.toolErrors)} of ${formatInteger(row.toolCalls)} tool calls failed`}
+					>
+						<span className={row.toolErrors > 0 ? "tone-bad" : "dim"}>{formatCompact(row.toolErrors)}</span>
+						<span className="dim"> / {formatCompact(row.toolCalls)}</span>
+					</span>
+				),
 		},
 		{
-			key: "duration",
-			header: "Avg duration",
-			align: "right",
-			sort: row => row.avgDuration ?? -1,
-			render: row => <span className="num">{formatDurationMs(row.avgDuration)}</span>,
-		},
-		{
-			key: "last",
+			key: "endedAt",
 			header: "Last active",
+			sortable: true,
 			align: "right",
-			sort: row => row.lastTimestamp,
-			render: row => <span className="dim">{formatRelativeTime(row.lastTimestamp)}</span>,
+			render: row =>
+				row.endedAt === null ? (
+					<span className="dim">–</span>
+				) : (
+					<span className="muted" title={formatTimestamp(row.endedAt)}>
+						{formatAgo(row.endedAt)}
+					</span>
+				),
 		},
 	];
 }

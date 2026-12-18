@@ -15,6 +15,8 @@ import type { AgentMessage } from "./types";
 export interface LiveSteeringQueue {
 	/** Resolves once steering is queued or `signal` aborts; never consumes. */
 	wait(signal: AbortSignal): Promise<void>;
+	/** Non-consuming queue check, when the host exposes one. */
+	hasPending?(): boolean | Promise<boolean>;
 	/** Dequeues the next steering batch. */
 	take(signal: AbortSignal): Promise<AgentMessage[]>;
 	/**
@@ -34,6 +36,10 @@ export class LiveSteeringChannel implements LiveSteering {
 
 	constructor(queue: LiveSteeringQueue) {
 		this.#queue = queue;
+	}
+
+	hasPending(): boolean | Promise<boolean> {
+		return this.deferred.length > 0 || (this.#queue.hasPending?.() ?? false);
 	}
 
 	wait(signal: AbortSignal): Promise<void> {

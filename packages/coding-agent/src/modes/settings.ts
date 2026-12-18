@@ -700,7 +700,7 @@ export const cfgTuiAutoGraph = register({
 		group: "Display",
 		label: "Auto-Graph Tables",
 		description:
-			"Draw a chart under numeric tables in the agent's answers, in your theme's colors, on terminals that show graphics",
+			"Draw a chart under numeric tables in the agent's answers, in your theme's colors; terminals that show no graphics get it in text cells",
 		options: [
 			{
 				value: "auto",
@@ -1033,6 +1033,39 @@ export const cfgDisplayToolActivity = register({
 				description: "One row per call: time, status, tool and intent; no arguments or output",
 			},
 			{ value: "hidden", label: "Hidden", description: "Hide tool calls and results from the transcript" },
+		],
+	},
+});
+
+export const cfgDisplayAutoCollapseToolActivity = register({
+	id: "display.autoCollapseToolActivity",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Auto-Collapse Older Activity",
+		description:
+			"Fold finished tool activity above each new prompt into one-line rows (cards you opened stay open; the collapse-older key does it on demand)",
+	},
+});
+
+export const cfgDisplayAutoCollapseKeepTurns = register({
+	id: "display.autoCollapseKeepTurns",
+	type: "number",
+	default: 3,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Turns Kept Unfolded",
+		description:
+			"With Auto-Collapse Older Activity on, how many recent turns keep their own rows; settled turns above them fold into one 'Worked for … · N turns' row (a turn still running or ended by an error stays)",
+		options: [
+			{ value: "0", label: "Never", description: "Every turn keeps its own rows." },
+			{ value: "1", label: "1 turn" },
+			{ value: "3", label: "3 turns", description: "Default." },
+			{ value: "5", label: "5 turns" },
+			{ value: "10", label: "10 turns" },
 		],
 	},
 });
@@ -1851,7 +1884,7 @@ export const cfgMagicKeywordsEnabled = register({
 		tab: "interaction",
 		group: "Magic Keywords",
 		label: "Magic Keywords",
-		description: `Enable hidden notices for standalone ${MAGIC_KEYWORDS.map(keyword => keyword.word).join(", ")} keywords`,
+		description: `Enable the standalone ${MAGIC_KEYWORDS.map(keyword => keyword.word).join(", ")} magic keywords`,
 	},
 });
 

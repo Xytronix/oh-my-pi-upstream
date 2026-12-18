@@ -38,7 +38,13 @@ describe("stats sync serial mode", () => {
 		await writeSessionFile(false);
 		const workerSpy = vi.spyOn(globalThis, "Worker");
 
-		expect(await syncAllSessions({ workers: 1 })).toEqual({ processed: 1, files: 1 });
+		// Registering the session metadata is a distinct cache-invalidating change.
+		expect(await syncAllSessions({ workers: 1 })).toEqual({
+			processed: 1,
+			files: 1,
+			externalChanges: 1,
+			passes: { reconcile: true, reprice: true },
+		});
 		const overall = getOverallStats();
 		expect(overall.totalRequests).toBe(1);
 		expect(overall.totalCost).toBeGreaterThan(0);
@@ -84,7 +90,7 @@ describe("stats sync serial mode", () => {
 		await fs.mkdir(path.join(folder, "node_modules", "dep"), { recursive: true });
 		await fs.copyFile(session, path.join(folder, "node_modules", "dep", "session.jsonl"));
 
-		expect(await syncAllSessions({ workers: 1 })).toEqual({ processed: 1, files: 1 });
+		expect(await syncAllSessions({ workers: 1 })).toMatchObject({ processed: 1, files: 1 });
 		expect(getOverallStats().totalRequests).toBe(1);
 	});
 
@@ -94,7 +100,11 @@ describe("stats sync serial mode", () => {
 		vi.spyOn(process, "platform", "get").mockReturnValue("linux");
 		const workerSpy = vi.spyOn(globalThis, "Worker");
 
-		expect(await syncAllSessions({ workers: 2 })).toEqual({ processed: 0, files: 0 });
+		expect(await syncAllSessions({ workers: 2 })).toEqual({
+			processed: 0,
+			files: 0,
+			passes: { reconcile: false, reprice: false },
+		});
 		await fs.appendFile(session, "\n");
 		await syncAllSessions({ files: [session] });
 		expect(workerSpy).not.toHaveBeenCalled();

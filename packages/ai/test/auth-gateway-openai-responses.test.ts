@@ -173,7 +173,7 @@ describe("openai-responses parseRequest", () => {
 		expect(params.reasoning).toEqual({ summary: "detailed" });
 	});
 
-	it("treats documented null controls as omitted and rejects null in non-nullable fields", () => {
+	it("treats documented null controls as omitted", () => {
 		const parsed = parseRequest({
 			model: "m",
 			input: "hi",
@@ -187,7 +187,9 @@ describe("openai-responses parseRequest", () => {
 		}
 		expect(parsed.options.reasoning).toBe(Effort.Low);
 		expect(parseRequest({ model: "m", input: "hi", reasoning: null }).options).not.toHaveProperty("reasoning");
-		expect(() => parseRequest({ model: "m", input: "hi", prompt_cache_key: null })).toThrow(/prompt_cache_key/);
+	});
+
+	it("still rejects malformed non-null controls", () => {
 		expect(() => parseRequest({ model: "m", input: "hi", temperature: "0.5" })).toThrow(/temperature/);
 	});
 
@@ -289,6 +291,33 @@ describe("openai-responses parseRequest", () => {
 		},
 	])("rejects $name", ({ body, error }) => {
 		expect(() => parseRequest({ model: "gpt-5.6-sol", ...body })).toThrow(error);
+	});
+
+	it("treats nullable request fields re-serialized as null by proxies as unset", () => {
+		const parsed = parseRequest({
+			model: "gpt-5.6-sol",
+			input: "hi",
+			instructions: null,
+			reasoning: { effort: "low", summary: null },
+			max_output_tokens: null,
+			temperature: null,
+			top_p: null,
+			previous_response_id: null,
+			parallel_tool_calls: null,
+			prompt_cache_key: null,
+			service_tier: null,
+			store: null,
+			tool_choice: null,
+			truncation: null,
+			user: null,
+		});
+
+		expect(parsed.options.reasoning).toBe(Effort.Low);
+		expect(parsed.options.hideThinkingSummary).toBeUndefined();
+		expect(parsed.options.maxOutputTokens).toBeUndefined();
+		expect(parsed.options.temperature).toBeUndefined();
+		expect(parsed.context.messages).toHaveLength(1);
+		expect(() => parseRequest({ model: "gpt-5.6-sol", input: "hi", reasoning: null })).not.toThrow();
 	});
 
 	it("preserves canonical multimodal order and nullable fallback sources", () => {
@@ -690,7 +719,7 @@ describe("openai-responses encodeResponse", () => {
 			created_at: 1_700_000_000,
 			usage: {
 				input_tokens: 20,
-				input_tokens_details: { cached_tokens: 4 },
+				input_tokens_details: { cached_tokens: 4, cache_write_tokens: 6 },
 				output_tokens: 20,
 				output_tokens_details: { reasoning_tokens: 5 },
 				total_tokens: 40,

@@ -1,7 +1,45 @@
-import { isBareIdReferenceProvider } from "../compat/behavior";
-import { isZeroCostXaiOAuthReference } from "../identity/reference";
-import { getBundledModels, getBundledProviders } from "../models";
-import type { Api, Model, ModelSpec } from "../types";
+import { isBareIdReferenceProvider, pricingPeerFor } from "../compat/behavior";
+import { isXaiOAuthSubscriptionReference } from "../identity/reference";
+import { getBundledModel, getBundledModels, getBundledProviders } from "../models";
+import { hasTokenPrice } from "../pricing";
+import type { Api, Model, ModelCost, ModelSpec } from "../types";
+
+/**
+ * Priced card of the first peer row serving the exact id (or its declared
+ * alias) under a provider's `pricing-peer` rule. Zero-cost peers are not a
+ * pricing source.
+ */
+export function findPricingPeerCost(
+	provider: string,
+	modelId: string,
+	find: (peerProvider: string, peerId: string) => Pick<Model<Api>, "cost"> | undefined,
+): ModelCost | undefined {
+	const peer = pricingPeerFor(provider, modelId);
+	if (!peer) return undefined;
+	for (const candidateId of peer.peerId !== modelId ? [peer.peerId, modelId] : [modelId]) {
+		for (const peerProvider of peer.peers) {
+			const cost = find(peerProvider, candidateId)?.cost;
+			if (cost && hasTokenPrice(cost)) return { ...cost };
+		}
+	}
+	return undefined;
+}
+
+/**
+ * A `pricing-peer` provider's catalog rows are subscription seats that carry
+ * no per-token price of their own, so a zero card there is a placeholder, not
+ * a free rate: it takes the exact-id first-party rate, or is marked unknown
+ * when no priced first-party row exists. An earlier unknown placeholder is
+ * re-priced once a first-party rate appears. Other providers' cards pass through.
+ */
+export function subscriptionSeatCost(model: Pick<Model<Api>, "provider" | "id" | "cost">): ModelCost {
+	if (hasTokenPrice(model.cost) || !pricingPeerFor(model.provider, model.id)) return model.cost;
+	return (
+		findPricingPeerCost(model.provider, model.id, (peerProvider, peerId) =>
+			getBundledModel(peerProvider as Parameters<typeof getBundledModel>[0], peerId),
+		) ?? (model.cost.unknown === true ? model.cost : { ...model.cost, unknown: true })
+	);
+}
 
 /**
  * Project a built `Model` back to spec stage: `compat` becomes the verbatim
@@ -34,7 +72,9 @@ export function createBundledReferenceMap<TApi extends Api>(
 ): Map<string, ModelSpec<TApi>> {
 	const references = new Map<string, ModelSpec<TApi>>();
 	for (const model of getBundledModels(provider)) {
-		references.set(model.id, toModelSpec(model as Model<TApi>));
+		const spec = toModelSpec(model as Model<TApi>);
+		const cost = subscriptionSeatCost(spec);
+		references.set(model.id, cost === spec.cost ? spec : { ...spec, cost });
 	}
 	return references;
 }
@@ -53,7 +93,7 @@ function getGlobalReferences(): Map<string, Model<Api>> {
 			const candidate = model as Model<Api>;
 			// Gateway-specific metadata must remain provider-local when proxy
 			// discovery resolves references by bare model id.
-			if (!isBareIdReferenceProvider(candidate.provider) || isZeroCostXaiOAuthReference(candidate)) {
+			if (!isBareIdReferenceProvider(candidate.provider) || isXaiOAuthSubscriptionReference(candidate)) {
 				continue;
 			}
 			const existing = references.get(candidate.id);

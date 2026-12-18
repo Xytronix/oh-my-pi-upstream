@@ -1,8 +1,8 @@
 import { providerEntry } from "../compat/providers";
 import { CHARM_HYPER_API_BASE_URL, normalizeCharmHyperBaseUrl } from "../wire/charm-hyper";
-import { CODEX_BASE_URL, isOfficialCodexApiUrl } from "../wire/codex";
-import { getCodexClientVersion } from "../wire/codex-version";
+import { CODEX_BASE_URL, getCodexClientVersion, isOfficialCodexApiUrl } from "../wire/codex";
 import { CURSOR_DEFAULT_BASE_URL } from "../wire/cursor";
+import { devinCliVersion } from "../wire/devin";
 import { type AccountScope, factoryDroidModelCacheProviderId } from "../wire/factory-droid";
 import { PERSONAL_GITHUB_COPILOT_BASE_URL } from "../wire/github-copilot";
 import { decodeKiroCredential, kiroCredentialCacheScope } from "../wire/kiro";
@@ -161,12 +161,13 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// Codex backend rejects) was cached as authoritative and hid plain Codex
 			// models for the full TTL. Gateway namespaces keep their rows, since
 			// `/models` is still a valid roster route there.
+			const clientVersion = getCodexClientVersion();
 			const baseUrl = options.baseUrl?.trim().replace(/\/+$/, "");
-			if (!baseUrl || baseUrl === CODEX_BASE_URL) return `${providerId}:models-v2:${getCodexClientVersion()}`;
+			if (!baseUrl || baseUrl === CODEX_BASE_URL) return `${providerId}:models-v2:${clientVersion}`;
 			if (isOfficialCodexApiUrl(baseUrl)) {
-				return `${providerId}:models-v2:${getCodexClientVersion()}:${Bun.hash(baseUrl).toString(36)}`;
+				return `${providerId}:models-v2:${clientVersion}:${Bun.hash(baseUrl).toString(36)}`;
 			}
-			return `${providerId}:${getCodexClientVersion()}:${Bun.hash(baseUrl).toString(36)}`;
+			return `${providerId}:${clientVersion}:${Bun.hash(baseUrl).toString(36)}`;
 		}
 		case "kiro": {
 			// An undecodable credential gets its own namespace, never a shared one.
@@ -185,15 +186,16 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// Cursor catalogs are entitlement-, admin-policy-, and privacy-mode
 			// scoped. A credential switch must never reuse another account's
 			// authoritative model rows.
-			// v3 invalidates zero-price rows written before rich lanes were priced
-			// from the KDL rate card; v4 keys the scope on the token's stable
-			// account subject instead of the rotating JWT; v5 drops rows that still
-			// mark the account default `isProviderDefault`, which startup now honors.
-			// v6 refetches rosters written while rich variants were gated on GetUsableModels slugs, which hid models Cursor serves (GLM 5.3, Grok 4.7).
-			const baseUrl = (options.baseUrl ?? CURSOR_DEFAULT_BASE_URL).replace(/\/+$/, "");
+			// v8 replaces parameter-string picker identities with friendly context/fast
+			// lanes and invalidates zero-price rows written before rich lanes were
+			// priced from the KDL rate card. The scope is the token's stable account
+			// subject, not the rotating JWT.
+			// v9 refetches rosters written while rich variants were gated on
+			// GetUsableModels slugs, which hid models Cursor serves (GLM 5.3, Grok 4.7).
+			const baseUrl = (options.baseUrl ?? CURSOR_DEFAULT_BASE_URL).replace(/\/+$/g, "");
 			const apiKey = options.apiKey ?? "";
 			const scope = `${jwtCredentialSubject(apiKey) ?? apiKey}\u0000${baseUrl}`;
-			return `cursor:rich-models-v6:${Bun.hash(scope).toString(36)}`;
+			return `cursor:rich-models-v9:${Bun.hash(scope).toString(36)}`;
 		}
 		case "charm-hyper": {
 			// Discovery is authoritative for this gateway, so a warm cache is served
@@ -338,9 +340,11 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// `permission_denied: no API providers are available`.
 			// v3: rows cached before discovery read `ModelInfo.maxTokens` hold a
 			// 200K window on every model.
+			// The backend gates the roster on the client version, so a roster
+			// fetched under another identified version is refetched.
 			// v4: rows cached before discovery dropped Fusion pairings and folded
 			// `-fast` lanes into `priorityLane` list 1000+ duplicate rows.
-			return "devin:models-v4";
+			return `devin:models-v4:${devinCliVersion()}`;
 		default:
 			return providerId;
 	}

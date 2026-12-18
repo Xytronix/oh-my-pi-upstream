@@ -34,10 +34,11 @@
  * Overrides are partial at every depth. Plain-object overrides merge onto the
  * default (getters preserved), so `session: { isStreaming: true }` keeps the
  * stub's other members; class instances replace the default wholesale.
- * `viewSession` aliases `session` unless overridden separately. Function
- * members keep their real signature, so a signature drift in `AgentSession`
- * or `InteractiveModeContext` fails `bun check` here instead of at runtime
- * across every fixture.
+ * `viewSession` aliases `session` unless overridden separately. `focusedWorker`
+ * defaults to unfocused, and `restoreWorkerDraft` records restoration requests.
+ * Tests exercising draft ownership must use SessionFocusController. Function members keep their real signature,
+ * so a signature drift in `AgentSession` or `InteractiveModeContext` fails
+ * `bun check` here instead of at runtime across every fixture.
  *
  * When a controller starts reading a new member, add its default here.
  * `settings` is the process-wide singleton when a test has run
@@ -45,6 +46,8 @@
  * that also import the module-level `settings` need the global initialized.
  */
 import { vi } from "bun:test";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { FigureCell } from "../../src/ui/transcript/figures/svg";
 import { isSettingsInitialized, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
@@ -55,6 +58,7 @@ import { AppFrame } from "../../src/modes/interactive/frame";
 import { TranscriptPresenter } from "../../src/modes/interactive/transcript";
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
 import { cfgTerminalShowImages, type ToolActivityMode, usageItems } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgReadToolResultPreview } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import type {
 	InteractiveModeContext,
 	PresentOptions,
@@ -160,6 +164,15 @@ export function createSessionStub(
 		},
 		modelRegistry: {},
 		getToolByName: () => undefined,
+		buildToolContext: (): AgentToolContext => ({
+			sessionManager,
+			settings: sessionSettings,
+			modelRegistry: stub.modelRegistry as ModelRegistry,
+			model: stub.model,
+			isIdle: () => !stub.isStreaming,
+			hasQueuedMessages: () => stub.queuedMessageCount > 0,
+			abort: vi.fn(),
+		}),
 		hasBuiltInTool: () => true,
 		getLastAssistantMessage: () => undefined,
 		agent: {
@@ -184,6 +197,16 @@ export function createSessionStub(
 		getAsyncJobSnapshot: () => null,
 		requests: new RequestMonitor(),
 		subscribe: vi.fn(() => () => {}),
+		getPendingInputRecovery: () => [],
+		hasUnconfirmedGoalActivation: () => false,
+		stagePendingInput: vi.fn(async () => crypto.randomUUID()),
+		updatePendingInputDispatch: vi.fn(async () => {}),
+		markPendingInputInFlight: vi.fn(async () => {}),
+		completePendingInput: vi.fn(async () => {}),
+		cancelPendingInputs: vi.fn(async () => {}),
+		releasePendingInput: vi.fn(),
+		dropQueuedMessages: vi.fn(),
+		peekLastQueuedInputId: () => undefined,
 		subscribeRunState: vi.fn(() => () => {}),
 		onBeforeSessionSwitchHooks: vi.fn(() => () => {}),
 	} satisfies SessionOverrides;
@@ -296,6 +319,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		setRunningSubagents: vi.fn(() => false),
 		setSession: vi.fn(),
 		previewSettings: vi.fn(),
+		setWorker: vi.fn(),
 	};
 	const present = (factory: () => JSXNode, options?: PresentOptions) => {
 		const block = options?.before
@@ -342,6 +366,8 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		transcriptEntry: vi.fn((...args: Parameters<TranscriptPresenter["transcriptEntry"]>) =>
 			presenter().transcriptEntry(...args),
 		),
+		collapseOlderToolActivity: vi.fn(() => presenter().collapseOlder(true)),
+		showTranscriptSearch: vi.fn(),
 		presentMessage: vi.fn((...args: Parameters<TranscriptPresenter["presentMessage"]>) =>
 			presenter().presentMessage(...args),
 		),
@@ -376,6 +402,8 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		commandSession: () => viewSession ?? session,
 		sessionManager,
 		focusedAgentId: undefined,
+		focusedWorker: undefined,
+		restoreWorkerDraft: vi.fn(),
 		settings: contextSettings,
 		mcpManager: undefined,
 		oauthManualInput: new OAuthManualInputManager(),
@@ -386,6 +414,8 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		},
 		set toolOutputExpanded(value: boolean) {
 			display.toolOutputExpanded.set(value);
+			// Mirroring the mode: expanding opens every fold group's span too.
+			if (value) transcriptPresenter?.expandFoldGroups();
 		},
 		get toolActivity() {
 			return display.toolActivity();
@@ -435,6 +465,8 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		optimisticUserMessageSignature: undefined,
 		optimisticSkillMessagePending: false,
 		locallySubmittedUserSignatures: new Set<string>(),
+		compactionQueuedMessages: [],
+		pendingInputAdmissionEpoch: 0,
 		mcpTestEscapeHandlers: new Set<() => void>(),
 		keybindings: KeybindingsManager.inMemory(),
 		dictationSpaceHold: vi.fn(),
@@ -464,6 +496,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		showHookInput: vi.fn(async () => undefined),
 		invalidateSecretsAutocomplete: vi.fn(),
 		showHookSelector: vi.fn(async () => undefined),
+		showHookConfirm: vi.fn(async () => false),
 		addMessageToChat: vi.fn(() => []),
 		showCommandReport: vi.fn(),
 		requestShutdown: vi.fn(),
@@ -471,7 +504,6 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		runYieldCompaction: vi.fn(),
 		handlePlanApproval: vi.fn(async () => {}),
 		yieldCompaction: undefined,
-		compactionQueuedMessages: [],
 		shutdownRequested: false,
 		rebuildChatFromMessages: vi.fn(),
 		renderInitialMessages: vi.fn(async () => {}),
@@ -487,6 +519,10 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		replaceOptimisticUserMessage: vi.fn(),
 		reconcileOptimisticSkillMessage: vi.fn(),
 		flushCompactionQueue: vi.fn(async () => {}),
+		queueCompactionMessage: vi.fn(async () => {}),
+		dispatchPendingInput: vi.fn(async () => {}),
+		showPendingInputRecoveryNotice: vi.fn(),
+		handleDequeue: vi.fn(async () => {}),
 		flushPendingModelSwitch: vi.fn(async () => {}),
 		reloadTodos: vi.fn(async () => {}),
 		setTodos: vi.fn(),
@@ -515,9 +551,12 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				figureCell: signal<FigureCell | undefined>(undefined),
 				figureRows: signal<number | undefined>(undefined),
 				tableCharts: signal(true),
+				subagentView: () => built.focusedAgentId !== undefined,
 				shellVisualization: signal(true),
 				mcpMarkdown: signal(false),
-				readPreview: signal(false),
+				readPreview: signal(cfgReadToolResultPreview.get(contextSettings)),
+				autoCollapseOlder: display.autoCollapseOlder,
+				autoCollapseKeepTurns: display.autoCollapseKeepTurns,
 				usageItems: signal(usageItems(contextSettings)),
 			},
 			pendingShellRuns: new ViewList(),
@@ -550,6 +589,8 @@ export interface ContextDisplay {
 	readonly hideThinkingBlock: Signal<boolean>;
 	readonly proseOnlyThinking: Signal<boolean>;
 	readonly expandThinkingBlocks: Signal<boolean>;
+	readonly autoCollapseOlder: Signal<boolean>;
+	readonly autoCollapseKeepTurns: Signal<number>;
 }
 
 const displays = new WeakMap<object, ContextDisplay>();
@@ -561,6 +602,8 @@ function createDisplay(): ContextDisplay {
 		hideThinkingBlock: signal(false),
 		proseOnlyThinking: signal(true),
 		expandThinkingBlocks: signal(false),
+		autoCollapseOlder: signal(false),
+		autoCollapseKeepTurns: signal(0),
 	};
 }
 

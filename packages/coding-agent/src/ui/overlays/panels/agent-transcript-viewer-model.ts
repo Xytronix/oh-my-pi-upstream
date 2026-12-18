@@ -10,7 +10,7 @@
  * read-only.
  */
 import type * as fs from "node:fs";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { getPreservedArchive } from "@oh-my-pi/snapcompact";
 import type { CustomMessageContent } from "../../../session/messages";
 import {
@@ -21,12 +21,24 @@ import {
 import { pairedIdleCompaction } from "../../../session/transcript/idle-compaction-marker";
 import type { CompactionSummary } from "../../transcript/messages/summaries";
 import { type Accessor, signal, untrack } from "@oh-my-pi/pi-tui";
-import { formatDuration, logger } from "@oh-my-pi/pi-utils";
+import { formatDuration, inflateGzipContent, inflateGzipContentSync, logger } from "@oh-my-pi/pi-utils";
 import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../../atoms";
 import type { Settings } from "../../../config/settings";
+import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
+import type { AgentRecordLike, OwnedSupervisorJobs } from "../../../registry/agent-hub-types";
+import type { ObservableSession } from "../../../task/session-observer-registry";
 import { formatModelString } from "../../../config/model-resolver";
-import type { AgentHubRemote } from "../../../modes/view-model/overlays/agent-hub";
+import type { AgentHubRemote, AgentHubRemoteTranscript } from "../../../modes/view-model/overlays/agent-hub";
+import {
+	type AgentDisplayState,
+	type AgentRuntime,
+	agentDisplayState,
+	agentPresentation,
+	agentRuntime,
+	leadsWithId,
+	progressMetrics,
+} from "../../../modes/view-model/overlays/agent-hub-projection";
 import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import type { SentPrompt } from "../../transcript/messages/user-message";
 import type {
@@ -50,12 +62,28 @@ type ViewerEntry =
 	| Extract<AgentTranscriptEntry, { type: "message" | "compaction" }>
 	| { readonly type: "jobResult"; readonly at: number; readonly data: JobResultData };
 
-/** The registry entry the viewer reads. */
-export interface ViewerAgentRef {
+/** The registry entry the viewer reads; the optional fields carry identity, execution and timing. */
+export interface ViewerAgentRef extends Partial<
+	Pick<
+		AgentRecordLike,
+		"id" | "displayName" | "sessionTitle" | "peer" | "execution" | "external" | "lifecycle" | "history" | "session"
+	>
+> {
 	readonly kind: string;
 	readonly status: ViewerAgentStatus;
 	readonly parentId?: string;
 	readonly sessionFile?: string | null;
+}
+
+/** Header identity, true state and actual run timing; the agent id stays the viewer's address. */
+export interface ViewerPresentation {
+	readonly primary: string;
+	/** Companion of {@link primary}: the readable name beside a native id, or the id beside an external name. */
+	readonly secondary?: string;
+	readonly title?: string;
+	readonly route?: string;
+	readonly state: AgentDisplayState;
+	readonly runtime?: AgentRuntime;
 }
 
 /**
@@ -97,6 +125,8 @@ export interface AgentTranscriptViewerDeps {
 			  }
 			| undefined;
 	};
+	/** Local Supervisor prompts require durable ownership, separately from transcript access. */
+	readonly supervisorOwned?: OwnedSupervisorJobs;
 	/** Revive+prompt path of messageable local agents (lazy). */
 	readonly lifecycle?: () => {
 		ensureLive(
@@ -139,6 +169,8 @@ export type ViewerBlock =
 			readonly kind: "user";
 			readonly id: string;
 			readonly synthetic: boolean;
+			/** Host-attributed input (an agent's IRC steer or follow-up): drawn as a labelled card, raw text behind the fold. */
+			readonly agentInput?: UserMessage;
 			readonly liveSteered: boolean;
 	  })
 	| {
@@ -233,6 +265,8 @@ export class AgentTranscriptViewerModel {
 	model: string | undefined;
 	/** Send failure shown above the draft. */
 	notice: string | undefined;
+	/** The last owned Supervisor prompt was accepted; shown in place of a notice. */
+	delivered = false;
 	draft: LineValue = { text: "", cursor: 0 };
 	/** Terminal body scroll (logical rows) and whether it sticks to the end. */
 	scroll = 0;
@@ -282,10 +316,30 @@ export class AgentTranscriptViewerModel {
 
 	#metaSignature(): string {
 		const ref = this.ref();
+		const view = this.presentation();
+		// A live runtime is clocked from its start; only a settled span changes the signature.
+		const runtime = view?.runtime
+			? view.runtime.live
+				? ["live", Math.round((Date.now() - view.runtime.ms) / 1000)]
+				: ["ran", view.runtime.ms]
+			: undefined;
 		const progress = this.progress();
 		// A running agent's time advances every poll: compare it as the stats row shows it, so the row redraws only when that text changes.
 		const shown = progress && { ...progress, durationMs: formatDuration(progress.durationMs) };
-		return JSON.stringify([ref?.status, ref?.kind, ref?.parentId, ref?.sessionFile, shown]);
+		return JSON.stringify([
+			ref?.status,
+			ref?.kind,
+			ref?.parentId,
+			ref?.sessionFile,
+			view?.primary,
+			view?.secondary,
+			view?.title,
+			view?.route,
+			view?.state.label,
+			runtime,
+			this.sendable,
+			shown,
+		]);
 	}
 
 	touch(): void {
@@ -296,11 +350,50 @@ export class AgentTranscriptViewerModel {
 		return this.deps.registry.get(this.deps.agentId);
 	}
 
-	/** Advisors are read-only; every other agent revives on send. */
+	/**
+	 * Advisors are read-only; native agents revive on send. A local external execution
+	 * takes prompts only through its durable owner's steer capability; a collab guest
+	 * may prompt a connected running job through the host.
+	 */
 	get sendable(): boolean {
 		const ref = this.ref();
 		if (!ref || ref.kind === "advisor") return false;
+		if (ref.kind === "external") {
+			return this.deps.remote
+				? ref.status === "running" && ref.execution?.connection !== "disconnected"
+				: this.deps.supervisorOwned?.capabilities(this.deps.agentId).steer.available === true;
+		}
 		return Boolean(this.deps.remote || this.deps.lifecycle);
+	}
+
+	/** Revoking send permission must not hide or strand an existing draft. */
+	get editable(): boolean {
+		return this.sendable || this.draft.text.length > 0;
+	}
+
+	/** Whether the agent runs outside this process (a Supervisor job or another peer). */
+	get external(): boolean {
+		return this.ref()?.kind === "external";
+	}
+
+	/** Identity, true state and actual run timing for the header. */
+	presentation(): ViewerPresentation | undefined {
+		const ref = this.ref();
+		if (!ref) return undefined;
+		const record = { ...ref, id: this.deps.agentId, displayName: ref.displayName ?? "" } as AgentRecordLike;
+		const observed = this.deps.observers?.getSession(this.deps.agentId) as ObservableSession | undefined;
+		const identity = agentPresentation(record);
+		const id = sanitizeDisplaySingleLine(this.deps.agentId);
+		const name = identity.name;
+		const native = leadsWithId(record);
+		return {
+			primary: name && !native ? name : id,
+			secondary: name ? (native ? ` · ${name}` : ` ${id}`) : undefined,
+			title: identity.title,
+			route: identity.route,
+			state: agentDisplayState(record),
+			runtime: agentRuntime(record, observed, progressMetrics(observed) ?? ref.history?.metrics),
+		};
 	}
 
 	/** The latest progress; a running agent's elapsed time advances from the snapshot's arrival, as snapshots that would only advance the clock are not sent. */
@@ -313,7 +406,7 @@ export class AgentTranscriptViewerModel {
 
 	/** What the body says while there are no messages. */
 	placeholder(): string {
-		if (this.deps.remote) {
+		if (this.deps.remote || this.external) {
 			if (this.remoteError) return this.remoteError;
 			if (this.remoteUnavailable) return "Transcript lives on the host — not available.";
 			return this.hasRemoteData ? "No messages yet." : "Loading transcript from host…";
@@ -322,6 +415,11 @@ export class AgentTranscriptViewerModel {
 	}
 
 	/** The error shown above the draft: a send failure, else a remote read error under shown messages. */
+	/** Success line in place of a notice: an owned Supervisor prompt was accepted. */
+	deliveredNotice(): string | undefined {
+		return this.delivered && !this.shownNotice() ? "Prompt delivered to Supervisor." : undefined;
+	}
+
 	shownNotice(): string | undefined {
 		return this.notice ?? (this.remoteError && untrack(this.blocks).length > 0 ? this.remoteError : undefined);
 	}
@@ -350,7 +448,7 @@ export class AgentTranscriptViewerModel {
 
 	#refresh(allowAsync: boolean): void {
 		if (this.#disposed) return;
-		if (this.deps.remote) {
+		if (this.deps.remote || this.external) {
 			this.#fetchRemote();
 			return;
 		}
@@ -407,9 +505,10 @@ export class AgentTranscriptViewerModel {
 			this.#loading = true;
 			promises
 				.readFile(file)
-				.then(data => {
+				.then(async data => {
+					const content = await inflateGzipContent(data);
 					this.#loading = false;
-					if (!this.#disposed) this.#applyFull(file, stat, data);
+					if (!this.#disposed) this.#applyFull(file, stat, data, content);
 				})
 				.catch((error: unknown) => {
 					// The state stays: the next poll retries.
@@ -419,19 +518,27 @@ export class AgentTranscriptViewerModel {
 			return;
 		}
 		try {
-			this.#applyFull(file, stat, this.deps.transcript.fs.readFileSync(file));
+			const data = this.deps.transcript.fs.readFileSync(file);
+			this.#applyFull(file, stat, data, inflateGzipContentSync(data));
 		} catch (error) {
 			logger.debug("transcript viewer: read failed", { error: String(error) });
 		}
 	}
 
-	#applyFull(file: string, stat: fs.Stats, data: Buffer): void {
+	/**
+	 * `data` is the file's bytes, `content` their inflation when gc compressed the
+	 * file. Size and sentinels track the on-disk bytes: nothing appends to a
+	 * gzip-content file (a writer inflates it first, under a new inode), so an
+	 * idle poll stays idle and a rewrite still reloads.
+	 */
+	#applyFull(file: string, stat: fs.Stats, data: Buffer, content: Uint8Array): void {
 		// Identity and mtime after the read: the file may have grown since the stat.
 		let after = stat;
 		try {
 			after = this.deps.transcript.fs.statSync(file);
 		} catch {}
-		const { complete, pending } = splitComplete(data.toString("utf-8"));
+		const text = Buffer.from(content.buffer, content.byteOffset, content.byteLength).toString("utf-8");
+		const { complete, pending } = splitComplete(text);
 		this.#localUnavailable = "";
 		this.#local = {
 			path: file,
@@ -470,15 +577,27 @@ export class AgentTranscriptViewerModel {
 
 	#fetchRemote(): void {
 		const remote = this.deps.remote;
-		if (!remote || this.#remoteInFlight) return;
+		// A local external execution reads through its owner's controls; a guest through the host.
+		const external = remote ? undefined : this.ref()?.external;
+		if (this.#remoteInFlight) return;
+		if (!external && !remote) {
+			if (!this.remoteUnavailable) {
+				this.remoteUnavailable = true;
+				this.touch();
+			}
+			return;
+		}
 		const from = this.#remoteBytes;
 		const token = ++this.#remoteToken;
 		this.#remoteInFlight = true;
 		// `from` is 0 or the end of a whole record parsed: the host starts the viewer over when a rewrite moved it,
 		// or replaced the file `#remoteFile` names.
-		remote
-			.readTranscript(this.deps.agentId, from, { atRecordStart: true, file: this.#remoteFile })
-			.then(result => {
+		(external
+			? external.readTranscript(from)
+			: remote!.readTranscript(this.deps.agentId, from, { atRecordStart: true, file: this.#remoteFile })
+		)
+			// An external backend's page names no file: it starts over through `reset` instead.
+			.then((result: AgentHubRemoteTranscript | null) => {
 				if (token !== this.#remoteToken || this.#disposed) return;
 				this.#remoteInFlight = false;
 				if (!result) {
@@ -496,29 +615,37 @@ export class AgentTranscriptViewerModel {
 					this.touch();
 					return;
 				}
-				if (result.newSize < from) {
-					// The host's transcript rotated or was rewritten: start over.
+				if (result.reset || result.newSize < from) {
+					// A new generation, or a host transcript that rotated or was rewritten: drop the stale rows.
 					this.#remoteBytes = 0;
 					this.#remoteFile = undefined;
 					this.remoteError = "";
 					this.hasRemoteData = false;
 					this.model = undefined;
 					this.#rebuild([]);
-					this.#fetchRemote();
-					return;
+					// An explicit reset carries the replacement in this page; a legacy shrink
+					// notification requires another read from zero.
+					if (!result.reset) {
+						this.#fetchRemote();
+						return;
+					}
 				}
 				this.remoteUnavailable = false;
 				this.remoteError = "";
 				this.hasRemoteData = true;
-				const { complete } = splitComplete(result.text);
-				this.#remoteBytes = from + Buffer.byteLength(complete, "utf-8");
+				const { complete, pending } = splitComplete(result.text);
+				// newSize includes the backend's generation base; the incomplete trailing line stays unread.
+				this.#remoteBytes = result.newSize - Buffer.byteLength(pending, "utf-8");
 				this.#remoteFile = result.file;
 				const parsed = complete ? this.#messages(this.deps.transcript.parseEntries(complete)) : [];
 				if (parsed.length > 0) this.#append(parsed);
 				else this.touch();
 			})
 			.catch((error: unknown) => {
-				if (token === this.#remoteToken) this.#remoteInFlight = false;
+				if (token !== this.#remoteToken || this.#disposed) return;
+				this.#remoteInFlight = false;
+				this.remoteError = error instanceof Error ? error.message : String(error);
+				this.touch();
 				logger.warn("transcript viewer: remote fetch failed", { id: this.deps.agentId, error: String(error) });
 			});
 	}
@@ -598,6 +725,7 @@ export class AgentTranscriptViewerModel {
 						text: richTextToPlainCopy(richText),
 						richText,
 						synthetic: message.synthetic ?? false,
+						...(message.attribution === "agent" ? { agentInput: message } : {}),
 						timestamp: message.timestamp,
 						liveSteered: message.liveSteered === true,
 						images,
@@ -683,7 +811,7 @@ export class AgentTranscriptViewerModel {
 
 	/** Esc: clear a non-empty draft, else close. */
 	escape(): void {
-		if (this.draft.text.trim() !== "") {
+		if (this.draft.text.length > 0) {
 			this.draft = { text: "", cursor: 0 };
 			this.touch();
 			return;
@@ -692,16 +820,44 @@ export class AgentTranscriptViewerModel {
 	}
 
 	submit(): void {
-		const text = this.draft.text.trim();
+		if (!this.sendable) {
+			// The draft outlives the permission it was written under: keep it editable, send nothing.
+			this.notice = "Prompt is no longer available for this agent.";
+			this.delivered = false;
+			this.touch();
+			return;
+		}
+		const draft = this.draft.text;
+		const text = draft.trim();
 		this.draft = { text: "", cursor: 0 };
 		this.touch();
 		if (!text) return;
 		this.notice = undefined;
+		this.delivered = false;
 		const id = this.deps.agentId;
+		const owned = this.deps.supervisorOwned;
+		if (this.external && !this.deps.remote && owned) {
+			void owned
+				.prompt(id, text)
+				.then(() => {
+					if (!this.#disposed) this.delivered = true;
+				})
+				.catch((error: unknown) => {
+					if (this.#disposed) return;
+					this.notice = error instanceof Error ? error.message : String(error);
+					// A rejected prompt returns to the draft unless a new one was started.
+					if (this.draft.text.length === 0) this.draft = { text: draft, cursor: draft.length };
+				})
+				.finally(() => {
+					if (!this.#disposed) this.touch();
+				});
+			return;
+		}
 		if (this.deps.remote) {
 			this.deps.remote.chat(id, text);
 			return;
 		}
+		if (this.external) return;
 		const lifecycle = this.deps.lifecycle;
 		if (!lifecycle) return;
 		void (async () => {
@@ -746,7 +902,7 @@ export class AgentTranscriptViewerModel {
 			return true;
 		}
 		// Typing a message takes every key; an empty draft leaves them to scrolling.
-		if (!this.sendable || this.draft.text.trim() === "") {
+		if (!this.editable || this.draft.text.trim() === "") {
 			const page = Math.max(1, this.bodyHeight);
 			const delta: Record<string, number> = {
 				up: -1,
@@ -771,7 +927,7 @@ export class AgentTranscriptViewerModel {
 				return true;
 			}
 		}
-		if (this.sendable && getKeybindings().matchesId(id, "tui.input.submit")) {
+		if (this.editable && getKeybindings().matchesId(id, "tui.input.submit")) {
 			this.submit();
 			return true;
 		}

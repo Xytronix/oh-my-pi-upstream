@@ -20,12 +20,12 @@
 import { type Accessor, computed, type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import "../styles/dock";
 import { TodoChecklist, type TodoHudModel } from "./todo";
-import { RetryHint, WorkingRow, type WorkingSpec } from "./working";
+import { type RetryAction, RetryHint, WorkingRow, type WorkingSpec } from "./working";
 
 /** What occupies the status row. */
 export type StatusRow =
 	| { readonly kind: "working"; readonly spec: WorkingSpec }
-	| { readonly kind: "retry"; readonly retryKey: string };
+	| { readonly kind: "retry"; readonly retryKey: string; readonly action?: RetryAction };
 
 /** A compaction running in the background: it takes the status row only while no turn holds it. */
 export interface BackgroundRun {
@@ -99,7 +99,7 @@ export function StatusHud(props: { readonly model: StatusHudModel; readonly now?
 				return row.kind === "working" ? (
 					<WorkingRow spec={row.spec} now={props.now} onInterrupt={() => model.onInterrupt?.()} />
 				) : (
-					<RetryHint retryKey={row.retryKey} />
+					<RetryHint retryKey={row.retryKey} action={row.action} />
 				);
 			}}
 		</col>

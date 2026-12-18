@@ -118,7 +118,9 @@ function isCoalescable(frame: HostFrame): boolean {
  *   callers must surface it and stop polling instead of hot retrying.
  * Transient failures (timeout, session end) resolve `null` and are retryable.
  */
-export type TranscriptResult = { kind: "rows"; text: string; newSize: number } | { kind: "error"; message: string };
+export type TranscriptResult =
+	| { kind: "rows"; text: string; newSize: number; reset?: boolean }
+	| { kind: "error"; message: string };
 
 interface PendingTranscript {
 	resolve: (result: TranscriptResult | null) => void;
@@ -543,7 +545,12 @@ export class GuestClient {
 					pending.resolve(
 						frame.error !== undefined
 							? { kind: "error", message: frame.error }
-							: { kind: "rows", text: frame.text, newSize: frame.newSize },
+							: {
+									kind: "rows",
+									text: frame.text,
+									newSize: frame.newSize,
+									...(frame.reset === undefined ? {} : { reset: frame.reset }),
+								},
 					);
 				}
 				break;

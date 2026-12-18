@@ -41,6 +41,8 @@ import type { TreeLookRow, TreeLookTerm } from "../../styles/pickers/tree";
 import { editLine, type LineState } from "../settings/line-edit";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { matchesAppInterrupt, matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
+import { formatModelSelectorLabel } from "../../../config/model-selector";
+import { parseConfiguredThinkingLevel } from "../../../thinking/levels";
 import { collectBlocks, type Target, targetCopy, turnPreview } from "./copy-selector";
 import { closeAction, PICKER_KEY, pickerAction } from "./select-sheet";
 import { confirmKbd } from "../../keys/hints";
@@ -116,6 +118,7 @@ const SETTINGS_ENTRIES: Readonly<Record<string, true>> = {
 	sampling_change: true,
 	title_change: true,
 	credential_pin: true,
+	model_switch: true,
 	session_init: true,
 	ttsr_injection: true,
 	mode_change: true,
@@ -221,7 +224,10 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 		case "model_preset": {
 			if (record.preset === null) return [{ t: "[model preset: none]", s: "dim" }];
 			const name = sanitizeTreeField(String(record.preset));
-			const modified = record.roles !== undefined || record.defaultThinkingLevel !== undefined;
+			const modified =
+				record.roles !== undefined ||
+				record.defaultThinkingLevel !== undefined ||
+				record.modelRoleFast !== undefined;
 			return [{ t: `[model preset: ${name}${modified ? " (modified)" : ""}]`, s: "dim" }];
 		}
 		case "custom": {
@@ -242,6 +248,17 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 			return [
 				{ t: `[credential pin: ${sanitizeTreeField(providerDisplayName(String(record.provider)))}]`, s: "dim" },
 			];
+		case "model_switch": {
+			const from = formatModelSelectorLabel(
+				sanitizeTreeField(String(record.from)),
+				typeof record.effortFrom === "string" ? parseConfiguredThinkingLevel(record.effortFrom) : undefined,
+			);
+			const to = formatModelSelectorLabel(
+				sanitizeTreeField(String(record.to)),
+				typeof record.effortTo === "string" ? parseConfiguredThinkingLevel(record.effortTo) : undefined,
+			);
+			return [{ t: `[model switch: ${from} -> ${to}]`, s: "dim" }];
+		}
 		default:
 			return [{ t: `[${record.type.replaceAll("_", " ")}]`, s: "dim" }];
 	}

@@ -3,10 +3,11 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { createMediaGatewayRequest, type MediaGatewayContext } from "../images/gateway-request";
 import { readOpenAIErrorEnvelope } from "../utils/openai-http";
 import type { EmbeddingRequest, EmbeddingResult } from "./types";
 
-export interface EmbeddingOptions {
+export interface EmbeddingOptions extends MediaGatewayContext {
 	apiKey: ApiKey;
 	fetch?: FetchImpl;
 	signal?: AbortSignal;
@@ -89,9 +90,10 @@ export async function embedOpenAI(
 	request: EmbeddingRequest,
 	options: EmbeddingOptions,
 ): Promise<EmbeddingResult> {
-	const fetchImpl = options.fetch ?? fetch;
+	const gateway = createMediaGatewayRequest(model, options, "embeddings");
+	const fetchImpl = gateway.fetch;
 	const body = {
-		model: model.id,
+		model: model.requestModelId ?? model.id,
 		input: request.input,
 		encoding_format: request.encodingFormat,
 		...(request.dimensions !== undefined && { dimensions: request.dimensions }),
@@ -100,9 +102,14 @@ export async function embedOpenAI(
 	const response = await withAuth(
 		options.apiKey,
 		async key => {
+			const configuredHeaders = model.resolveHeaders ? await model.resolveHeaders(options.signal) : model.headers;
+			const headers = new Headers(configuredHeaders);
+			headers.set("Authorization", `Bearer ${key}`);
+			headers.set("Accept", "application/json");
+			headers.set("Content-Type", "application/json");
 			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/embeddings`, {
 				method: "POST",
-				headers: { Authorization: `Bearer ${key}`, Accept: "application/json", "Content-Type": "application/json" },
+				headers,
 				body: JSON.stringify(body),
 				signal: options.signal,
 			});
@@ -120,9 +127,9 @@ export async function embedOpenAI(
 			{ provider: model.provider, kind: "envelope" },
 		);
 	}
-	return {
+	return gateway.result({
 		embeddings: decodeEmbeddings(parsed.data, model),
 		model: parsed.model,
 		usage: decodeUsage(model, parsed.usage),
-	};
+	});
 }

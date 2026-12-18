@@ -4,8 +4,11 @@
  * hub key dim at the right edge; then the agents as a dim tree, one cell
  * further in: `⟳ Id: description` in accent (the `⟳` muted while the agent
  * only waits on its own agents or jobs; the id bold, a dim `⟦type⟧`
- * badge, a model badge ahead of the id), or the id and a muted assignment
- * preview; a preview row under it (`└ grep: pattern`, the tool muted while
+ * badge unless it is a Supervisor job, a model badge ahead of the id), or the
+ * id and a muted assignment preview; then the muted session title after a dash and the
+ * dim Supervisor machine when they fit, and a reserved tail at the right of
+ * the row (` · completed · draining` muted, ` · 3m` run time dim) that long
+ * labels never push off; a preview row under it (`└ grep: pattern`, the tool muted while
  * live, dim with its ✔/✘ once done, `· 6.2s` in warning past five seconds);
  * then the dim expander. Every row is cut to the width. Clicks on an agent's
  * rows send `subagents.focus=<id>`, on the expander `subagents.toggle`.
@@ -29,14 +32,23 @@ const MIN_DETAIL = 8;
 /** Widest detail. */
 const MAX_DETAIL = 40;
 
-/** `label` is the entry's own id segment; nesting is drawn by the tree. */
-function headLine(theme: Theme, entry: SubagentEntry, width: number, label: string): string {
+/** `label` is the entry's own id segment (a Supervisor job's name); nesting is drawn by the tree. */
+function headLine(theme: Theme, entry: SubagentEntry, rowWidth: number, label: string): string {
 	const accent = (text: string): string => theme.fg("accent", text);
+	const dim = (text: string): string => theme.fg("dim", text);
+	const sep = theme.symbols.symbol("sep.dot");
+	// Actual state and run time are reserved first so long labels can never push them off.
+	const tailParts = [
+		entry.state ? theme.fg("muted", entry.state) : undefined,
+		entry.runtime ? dim(entry.runtime) : undefined,
+	].filter((part): part is string => part !== undefined);
+	const tail = tailParts.length > 0 ? `${dim(sep)}${tailParts.join(dim(sep))}` : "";
+	const width = visibleWidth(tail) * 2 <= rowWidth ? rowWidth - visibleWidth(tail) : rowWidth;
 	const dot = theme.fg(entry.waiting ? "muted" : "accent", theme.symbols.symbol("status.running"));
 	const id = truncate(label, Math.max(0, width - 2));
 	const type = entry.agent?.trim();
 	const badge =
-		type && type !== "task"
+		!entry.supervisor && type && type !== "task"
 			? truncate(
 					` ${theme.fg("dim", `${theme.symbols.symbol("format.bracketLeft")}${type}${theme.symbols.symbol("format.bracketRight")}`)}`,
 					Math.max(0, width - 2 - visibleWidth(id)),
@@ -54,11 +66,19 @@ function headLine(theme: Theme, entry: SubagentEntry, width: number, label: stri
 		const room = width - visibleWidth(line) - 1;
 		if (room > 0) line += ` ${theme.fg("muted", truncate(entry.preview, room))}`;
 	}
-	return truncate(line, width, "");
+	if (entry.title) {
+		const room = width - visibleWidth(line) - 3;
+		if (room >= MIN_DETAIL) line += theme.fg("muted", ` \u2014 ${truncate(entry.title, room)}`);
+	}
+	if (entry.host) {
+		const host = dim(` ${entry.host}`);
+		if (visibleWidth(line) + visibleWidth(host) <= width) line += host;
+	}
+	return width < rowWidth ? `${truncate(line, width, "")}${tail}` : truncate(line, rowWidth, "");
 }
 
 interface SubagentTreeNode {
-	readonly label: string;
+	label: string;
 	entry?: SubagentEntry;
 	children: SubagentTreeNode[];
 }
@@ -84,7 +104,11 @@ function buildSubagentForest(entries: readonly SubagentEntry[]): SubagentTreeNod
 			if (separator === -1) break;
 			segmentStart = separator + 1;
 		}
-		if (parent) parent.entry = entry;
+		if (parent) {
+			parent.entry = entry;
+			// A Supervisor job reads by its name, never its random job id.
+			if (entry.name) parent.label = sanitizeText(entry.name);
+		}
 	}
 	return roots;
 }

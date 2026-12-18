@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 
 import * as path from "node:path";
+import nativesPackageJson from "../../natives/package.json" with { type: "json" };
+import { importForkAddons } from "../../natives/scripts/ensure-addon";
 import { compileCodingAgent } from "./compile-binary";
 
 const packageDir = path.join(import.meta.dir, "..");
@@ -59,9 +61,28 @@ async function main(): Promise<void> {
 		Bun.env.BUN_NO_CODESIGN_MACHO_BINARY !== "1";
 	const outName = crossBuild ? `omp-${crossBuild.id}` : "omp";
 	const outputPath = path.join(packageDir, "dist", outName);
+	const native = crossBuild ?? { platform: process.platform, arch: process.arch };
 	// Generate inside the try so the finally always restores the empty checked-in
 	// placeholders (stats client archive, docs index) even on failure.
 	try {
+		// Fork-built addons (the farm natives build's addons/ dir) replace whatever
+		// packages/natives/native holds; the embed step warns about any addon that
+		// still lacks fork capabilities.
+		const forkAddonsDir = Bun.env.PI_NATIVES_FORK_ADDONS_DIR?.trim();
+		if (forkAddonsDir) {
+			const platformTag = `${native.platform}-${native.arch}`;
+			const imported = await importForkAddons(
+				forkAddonsDir,
+				path.join(repoRoot, "packages", "natives", "native"),
+				platformTag,
+				nativesPackageJson.version,
+			);
+			console.log(
+				imported.length > 0
+					? `Using fork-built ${imported.join(", ")} from ${forkAddonsDir}`
+					: `WARNING: PI_NATIVES_FORK_ADDONS_DIR=${forkAddonsDir} holds no fork addon for ${platformTag}`,
+			);
+		}
 		await runCommand(["bun", "--cwd=../stats", "run", "gen:stats"]);
 		// Embed metadata for the same content-addressed viewer used by source exports.
 		// Generate here too for clean checkouts that skipped install hooks.
@@ -70,7 +91,7 @@ async function main(): Promise<void> {
 			repoRoot,
 			entrypoint: path.join(packageDir, "src", "cli.ts"),
 			outfile: outputPath,
-			native: crossBuild ?? { platform: process.platform, arch: process.arch },
+			native,
 			target: crossBuild?.target,
 			executablePath: Bun.env.BUN_COMPILE_EXECUTABLE_PATH || undefined,
 			skipBuiltinCodesign: shouldAdhocSign,

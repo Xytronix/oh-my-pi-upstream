@@ -152,6 +152,34 @@ describe("Agent hub row ordering", () => {
 		expect(rendered).toContain("No agents in this session");
 		expect(rendered).toContain("Finished, parked, and killed subagents remain with the session");
 		expect(rendered).toContain("Resume that session with omp-dev --continue, or spawn a task here.");
+		expect(rendered).not.toContain("No agents match this filter");
+	});
+
+	it("distinguishes a filtered empty roster from an empty session until the name search clears", () => {
+		const hub = makeHub(new AgentRegistry());
+		hub.handleInput("/");
+		hub.handleInput("q");
+		const filtered = text(hub);
+		expect(filtered).toContain("No agents match this filter");
+		expect(filtered).toContain("Press f for All, or Esc to clear the name search.");
+		expect(filtered).not.toContain("No agents in this session");
+
+		hub.handleInput("\u001b");
+		const cleared = text(hub);
+		expect(cleared).toContain("No agents in this session");
+		expect(cleared).not.toContain("No agents match this filter");
+	});
+
+	it.each([
+		{ filter: "running", keys: ["f"] },
+		{ filter: "history", keys: ["f", "f"] },
+	])("renders a filtered empty state with an active $filter status filter", ({ keys }) => {
+		const hub = makeHub(new AgentRegistry());
+		for (const key of keys) hub.handleInput(key);
+		const rendered = text(hub);
+		expect(rendered).toContain("No agents match this filter");
+		expect(rendered).toContain("Press f for All, or Esc to clear the name search.");
+		expect(rendered).not.toContain("No agents in this session");
 	});
 
 	it("captures initial ranking when agents load after empty construction", () => {
@@ -628,7 +656,7 @@ describe("Agent hub row ordering", () => {
 		expect(explicitBlock).not.toContain("Quick");
 	});
 
-	it("switches between inline Flat and By parent projections with selection preserved", () => {
+	it("opens parent groups by default and preserves the selected child when toggling the flat roster", () => {
 		vi.useFakeTimers();
 		const agents = new AgentRegistry();
 		reg(agents, "Parent", { parentId: "Main" }, 1_000);
@@ -637,24 +665,25 @@ describe("Agent hub row ordering", () => {
 		const hub = makeHub(agents);
 		const selectedBg = currentTheme().bgSgr("selectedBg");
 
-		expect(renderedAgentIds(hub)).toEqual(["Child", "Peer", "Parent"]);
+		// By parent is the default projection.
+		expect(renderedAgentIds(hub)).toEqual(["Parent", "Child", "Peer"]);
+		hub.handleInput("j");
 		expect(selectedAgentId(hub)).toBe("Child");
-		const flat = text(hub);
-		expect(flat).toContain("Flat");
-		expect(flat).toContain("By parent");
+		const byParent = text(hub);
+		expect(byParent).toContain("Flat");
+		expect(byParent).toContain("By parent");
 
 		// Hovering paints the row; toggling the projection drops the hover highlight.
 		const childRow = hub.lines().findIndex(line => rosterEntryMatch(rosterCell(line))?.[3] === "Child");
 		hub.handleInput(`\x1b[<35;4;${childRow + 1}M`);
 		expect(headerLine(hub, "Child")).toContain(selectedBg);
 		hub.handleInput("t");
-		expect(renderedAgentIds(hub)).toEqual(["Parent", "Child", "Peer"]);
+		expect(renderedAgentIds(hub)).toEqual(["Child", "Peer", "Parent"]);
 		expect(selectedAgentId(hub)).toBe("Child");
-		expect(headerLine(hub, "Parent")).not.toContain(selectedBg);
 		expect(headerLine(hub, "Child")).not.toContain(selectedBg);
 
 		hub.handleInput("t");
-		expect(renderedAgentIds(hub)).toEqual(["Child", "Peer", "Parent"]);
+		expect(renderedAgentIds(hub)).toEqual(["Parent", "Child", "Peer"]);
 		expect(selectedAgentId(hub)).toBe("Child");
 	});
 
@@ -665,8 +694,8 @@ describe("Agent hub row ordering", () => {
 		reg(agents, "P1", { parentId: "Main" }, 1_000);
 		reg(agents, "C0", { parentId: "P1" }, 1_100);
 		reg(agents, "P2", { parentId: "Main" }, 2_000);
+		// The hub opens grouped by parent.
 		const hub = makeHub(agents);
-		hub.handleInput("t");
 		expect(renderedAgentIds(hub)).toEqual(["P2", "P1", "C0"]);
 		expect(selectedAgentId(hub)).toBe("P2");
 
@@ -703,7 +732,6 @@ describe("Agent hub row ordering", () => {
 			agents.setActivity(id, `${id} task`);
 		}
 		const hub = makeHub(agents);
-		hub.handleInput("t");
 
 		expect(Bun.stripANSI(headerLine(hub, "First"))).toContain("├── ⟳ First");
 		expect(Bun.stripANSI(headerLine(hub, "Grandchild"))).toContain("│   └── ⟳ Grandchild");
@@ -757,12 +785,37 @@ describe("Agent hub row ordering", () => {
 		expect([tests, docs, bench].every(drawnInOwnColour)).toBe(true);
 	});
 
+	it("keeps tree rails aligned when sibling activity reverses the registration order", () => {
+		setSize(120, 32);
+		const agents = new AgentRegistry();
+		for (const [id, parentId, at] of [
+			["Parent", "Main", 1_000],
+			["First", "Parent", 2_000],
+			["Grandchild", "First", 3_000],
+			["Last", "Parent", 4_000],
+		] as const) {
+			reg(agents, id, { parentId }, at);
+			agents.setActivity(id, `${id} task`);
+		}
+		const hub = makeHub(agents);
+
+		expect(renderedAgentIds(hub)).toEqual(["Parent", "Last", "First", "Grandchild"]);
+		expect(Bun.stripANSI(headerLine(hub, "Last"))).toContain("├── ⟳ Last");
+		expect(Bun.stripANSI(headerLine(hub, "First"))).toContain("└── ⟳ First");
+		const [last, first, grandchild] = ["Last", "First", "Grandchild"].map(id =>
+			renderedRosterEntry(hub, id, 120).split("\n").slice(1),
+		);
+		for (const lines of [last, first, grandchild]) expect(lines).toHaveLength(2);
+		expect(last!.every(line => line.startsWith("  │   "))).toBe(true);
+		expect(first!.every(line => line.startsWith("      │ "))).toBe(true);
+		expect(grandchild!.every(line => !line.includes("│"))).toBe(true);
+	});
+
 	it("keeps cyclic parent links renderable in tree mode", () => {
 		const agents = new AgentRegistry();
 		reg(agents, "CycleA", { parentId: "CycleB" });
 		reg(agents, "CycleB", { parentId: "CycleA" });
 		const hub = makeHub(agents);
-		hub.handleInput("t");
 		const rendered = text(hub);
 		expect(rendered).toContain("CycleA");
 		expect(rendered).toContain("CycleB");
@@ -797,6 +850,54 @@ describe("Agent hub row ordering", () => {
 		for (const line of hub.render(80)) expect(visibleWidth(line)).toBeLessThanOrEqual(80);
 		hub.handleInput("\x1b");
 		expect(text(hub, 80)).toContain("Roster");
+	});
+
+	it("keeps the selected historical agent visible in a short viewport", () => {
+		setSize(120, 8);
+		const agents = new AgentRegistry();
+		reg(agents, "Finished", { status: "idle" });
+		reg(agents, "Stopped", { status: "aborted" });
+		const hub = makeHub(agents);
+		hub.handleInput("f");
+		hub.handleInput("f");
+		hub.handleInput("j");
+		expect(selectedAgentId(hub)).toBe("Stopped");
+		expect(renderedAgentIds(hub)).toContain("Stopped");
+		expect(hub.render(120).length).toBeLessThanOrEqual(8);
+	});
+
+	it("keeps aborted and settled agents discoverable through all and history filters", () => {
+		setSize(120, 40);
+		const agents = new AgentRegistry();
+		for (const [id, status] of [
+			["Working", "running"],
+			["Finished", "idle"],
+			["Failed", "parked"],
+			["Stopped2", "aborted"],
+		] as const) {
+			reg(agents, id, { parentId: "Main", status });
+		}
+		const observers = observersWith(
+			{ id: "Finished", kind: "subagent", label: "Finished", status: "completed", lastUpdate: Date.now() },
+			{ id: "Failed", kind: "subagent", label: "Failed", status: "failed", lastUpdate: Date.now() },
+		);
+		const hub = makeHub(agents, { observers });
+		expect(renderedAgentIds(hub)).toEqual(["Working", "Finished", "Failed", "Stopped2"]);
+		hub.handleInput("f");
+		expect(renderedAgentIds(hub)).toEqual(["Working"]);
+		hub.handleInput("f");
+		expect(renderedAgentIds(hub)).toEqual(["Finished", "Failed", "Stopped2"]);
+		expect(renderedRosterEntry(hub, "Failed", 120)).toContain("failed");
+		expect(renderedRosterEntry(hub, "Stopped2", 120)).toContain("aborted");
+		hub.handleInput("t");
+		expect(renderedAgentIds(hub)).toEqual(["Finished", "Failed", "Stopped2"]);
+		hub.handleInput("/");
+		for (const key of "Stopped2") hub.handleInput(key);
+		hub.handleInput("\r");
+		expect(renderedAgentIds(hub)).toEqual(["Stopped2"]);
+		hub.handleInput("\x1b");
+		hub.handleInput("f");
+		expect(renderedAgentIds(hub)).toEqual(["Working", "Finished", "Failed", "Stopped2"]);
 	});
 
 	it("renders and operates the unified Activity view with transcript deep-links", () => {

@@ -4,9 +4,10 @@ import type { Provider } from "../types";
 import { isWithinUsageReserve, resolveUsedFraction } from "../usage";
 import type {
 	CredentialRankingContext,
+	CredentialRankingStrategy,
 	UsageCredential,
-	UsageFetchContext,
 	UsageFetchParams,
+	UsageLimit,
 	UsageReport,
 } from "../usage";
 import type { RankingStrategyResolver } from "../usage/registry";
@@ -30,9 +31,9 @@ import type {
 } from "./types";
 import { buildRefreshableOauthCredential, mergeRefreshedUsageCredential } from "./usage";
 import type { UsageService } from "./usage";
-import { REMOTE_REFRESH_SENTINEL } from "./types";
-import { oauthUsageRequest, usageCacheIdentity, usageRequest } from "./usage-cache";
-import type { UsageRequestDescriptor } from "./usage-cache";
+import { REMOTE_REFRESH_SENTINEL, STATIC_KEY_CREDENTIAL_ID } from "./types";
+import { buildUsageCredential, oauthUsageRequest, usageCacheIdentity, usageRequest } from "./usage-cache";
+import type { UsageCache, UsageRequestDescriptor } from "./usage-cache";
 import { isUsageLimitExhausted, reserveUsageLimits, usageReportMetadataValue } from "./usage-report";
 
 /** Dependencies for model pool health and stored credential probes. */
@@ -44,6 +45,7 @@ export interface CredentialHealthDeps {
 	blocks: CredentialBlocks;
 	affinity: SessionAffinity;
 	usage: UsageService;
+	cache: UsageCache;
 	refresher: OAuthRefresher;
 	overrides: KeyOverrides;
 	strategies: RankingStrategyResolver;
@@ -85,14 +87,101 @@ export class CredentialHealth implements HealthApi {
 		};
 	}
 
+	#modelUsagePool(provider: Provider, kind: "oauth" | "api_key"): Array<{ entry: StoredCredential; index: number }> {
+		return this.#deps.pool
+			.entries(provider)
+			.map((entry, index) => ({ entry, index }))
+			.filter(({ entry }) =>
+				kind === "oauth"
+					? entry.credential.type === "oauth"
+					: entry.credential.type === "api_key" && entry.credential.source === "login",
+			);
+	}
+
+	/** Read known quota state without network I/O, key commands, or credential rotation. */
+	depleted(provider: Provider, options: Pick<ModelUsageHealthOptions, "modelId" | "baseUrl"> = {}): boolean {
+		return this.#depletion(provider, options) !== undefined;
+	}
+
+	/**
+	 * When a {@link depleted} model is next expected to serve: the soonest time one
+	 * eligible credential's block and exhausted windows have all reset. `undefined`
+	 * while the model is not depleted, or while some credential's reset is unknown.
+	 */
+	depletedUntil(
+		provider: Provider,
+		options: Pick<ModelUsageHealthOptions, "modelId" | "baseUrl"> = {},
+	): number | undefined {
+		return this.#depletion(provider, options)?.resetsAt;
+	}
+
+	/** The depletion {@link depleted} reads, with its reset time when every credential's is known; `undefined` when not depleted. */
+	#depletion(
+		provider: Provider,
+		options: Pick<ModelUsageHealthOptions, "modelId" | "baseUrl">,
+	): { resetsAt?: number } | undefined {
+		const origin = this.#deps.keys.source(provider);
+		const strategy = this.#deps.strategies(provider);
+		if (!origin || !strategy || (origin.kind !== "oauth" && origin.kind !== "api_key")) return undefined;
+		const pool = this.#modelUsagePool(provider, origin.kind);
+		if (pool.length === 0) return undefined;
+		const context: CredentialRankingContext = { modelId: options.modelId };
+		const scopes = credentialBlockScopesForRequest(strategy, context, strategy.blockScope?.(context));
+		const now = Date.now();
+		const planGate = strategy.planGate?.(context);
+		const refusePaidOverage = this.#deps.policies.paidOverage === "never";
+		let eligible = 0;
+		let soonest: number | undefined;
+		let unknownReset = false;
+		for (const { entry, index } of pool) {
+			const request = usageRequest(
+				provider,
+				buildUsageCredential(entry.credential),
+				this.#deps.store.getUsageReport ? undefined : options.baseUrl,
+			);
+			const cached = this.#deps.cache.getStale<UsageReport | null>(this.#deps.cache.reportKey(request));
+			const report = cached?.value;
+			if (planGate && planGate(report ?? null) === false) continue;
+			eligible += 1;
+			const providerKey = providerTypeKey(provider, entry.credential.type);
+			const blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, index, scopes);
+			if (blockedUntil !== undefined && blockedUntil > now) {
+				soonest = Math.min(soonest ?? blockedUntil, blockedUntil);
+				continue;
+			}
+			if (!report || !cached) return undefined;
+			const limits = reserveUsageLimits(strategy, report, context);
+			const exhausted = limits.filter(limit => {
+				const reset = limit.window?.resetsAt;
+				if (reset !== undefined && reset <= now && report.fetchedAt < reset) return false;
+				// Keep a known exhausted window until its reset, not merely until the polling cache expires.
+				if (cached.expiresAt <= now && (reset === undefined || reset <= now)) return false;
+				return isUsageLimitExhausted(limit) || (refusePaidOverage && isAllowanceSpent(limit));
+			});
+			if (exhausted.length === 0) return undefined;
+			// The credential serves again once every exhausted window has reset.
+			let resetsAt = 0;
+			for (const limit of exhausted) {
+				const reset = limit.window?.resetsAt;
+				if (reset === undefined || reset <= now) unknownReset = true;
+				else resetsAt = Math.max(resetsAt, reset);
+			}
+			if (resetsAt > 0) soonest = Math.min(soonest ?? resetsAt, resetsAt);
+		}
+		if (eligible === 0) return undefined;
+		return unknownReset || soonest === undefined ? {} : { resetsAt: soonest };
+	}
+
 	/**
 	 * Inspect the credential pool that {@link getApiKey} would use for one model
 	 * without advancing round-robin state or changing session stickiness.
 	 *
 	 * Pool aggregation is deliberately conservative: one healthy sibling makes
 	 * the model healthy, while any unknown sibling prevents a depleted/reserve
-	 * conclusion. Static runtime/config/env credentials return unknown because
-	 * they bypass the managed account pool.
+	 * conclusion. Static runtime/config/env credentials bypass the managed
+	 * account pool, so they return unknown unless the provider's usage adapter
+	 * reads the quota of exactly the key inference sends (`usesRequestKey`):
+	 * that key is then the one implicit account.
 	 */
 	async model(provider: Provider, options: ModelUsageHealthOptions): Promise<ModelUsageHealth> {
 		options.signal?.throwIfAborted();
@@ -100,24 +189,22 @@ export class CredentialHealth implements HealthApi {
 		const strategy = this.#deps.strategies(provider);
 		const usageProvider = this.#deps.usage.providerFor(provider);
 		const canFetchOAuthUsage = usageProvider !== undefined || this.#deps.store.getUsageReport !== undefined;
-		if (
-			!origin ||
-			(origin.kind !== "oauth" && origin.kind !== "api_key") ||
-			(strategy === undefined && (origin.kind !== "oauth" || !canFetchOAuthUsage))
-		) {
+		const reserveFraction = Number.isFinite(options.reserveFraction)
+			? Math.max(0, Math.min(1, options.reserveFraction))
+			: this.#deps.policies.defaultReservePct / 100;
+		// `auth.paidOverage=never`: an account whose allowance is spent cannot serve,
+		// so it is depleted rather than merely inside its reserve.
+		const refusePaidOverage = strategy !== undefined && this.#deps.policies.paidOverage === "never";
+		if (!origin) return { state: "unknown", accounts: [] };
+		if (origin.kind !== "oauth" && origin.kind !== "api_key") {
+			if (usageProvider?.usesRequestKey !== true) return { state: "unknown", accounts: [] };
+			return this.#requestKeyHealth(provider, strategy, reserveFraction, refusePaidOverage, options);
+		}
+		if (strategy === undefined && (origin.kind !== "oauth" || !canFetchOAuthUsage)) {
 			return { state: "unknown", accounts: [] };
 		}
 
-		const stored = this.#deps.pool.entries(provider).map((entry, index) => ({
-			entry,
-			index,
-		}));
-		const oauthPool = stored.filter(({ entry }) => entry.credential.type === "oauth");
-		const apiKeyPool = stored.filter(({ entry }) => entry.credential.type === "api_key");
-		const loginApiKeyPool = apiKeyPool.filter(
-			({ entry }) => entry.credential.type === "api_key" && entry.credential.source === "login",
-		);
-		const pool = origin.kind === "oauth" ? oauthPool : loginApiKeyPool;
+		const pool = this.#modelUsagePool(provider, origin.kind);
 		if (pool.length === 0) return { state: "unknown", accounts: [] };
 		const sessionCredential = this.#deps.affinity.get(provider, options.sessionId);
 		const selectedCredentialId =
@@ -132,9 +219,6 @@ export class CredentialHealth implements HealthApi {
 		const planEligibilityByCredential = new Map<number, boolean | undefined>();
 		const blockScope = strategy?.blockScope?.(rankingContext);
 		const blockScopes = credentialBlockScopesForRequest(strategy, rankingContext, blockScope);
-		const reserveFraction = Number.isFinite(options.reserveFraction)
-			? Math.max(0, Math.min(1, options.reserveFraction))
-			: this.#deps.policies.defaultReservePct / 100;
 
 		const resolveReserveFraction = (entry: StoredCredential): number => {
 			const policy = this.#deps.policies.forCredential(provider, entry.credential);
@@ -189,35 +273,17 @@ export class CredentialHealth implements HealthApi {
 					};
 				}
 				if (!report) return { credentialId: entry.id, credentialType, state: "unknown" };
-
-				// `known` already dropped limits whose window reset after the report was fetched.
-				const limits = reserveUsageLimits(strategy, report, rankingContext);
-				if (limits.length === 0) return { credentialId: entry.id, credentialType, state: "unknown" };
-				const activeExhausted = limits.filter(limit => isUsageLimitExhausted(limit));
-				if (activeExhausted.length > 0) {
-					const futureResets = activeExhausted
-						.map(limit => limit.window?.resetsAt)
-						.filter((resetsAt): resetsAt is number => resetsAt !== undefined && resetsAt > nowMs);
-					return {
-						credentialId: entry.id,
-						credentialType,
-						state: "depleted",
-						resetsAt: futureResets.length > 0 ? Math.min(...futureResets) : undefined,
-					};
-				}
-
-				const usedFractions = limits
-					.map(resolveUsedFraction)
-					.filter((fraction): fraction is number => fraction !== undefined);
-				if (usedFractions.length === 0) {
-					return { credentialId: entry.id, credentialType, state: "unknown" };
-				}
-				const remainingFraction = Math.max(0, 1 - Math.max(...usedFractions));
 				return {
 					credentialId: entry.id,
 					credentialType,
-					state: isWithinUsageReserve(remainingFraction, resolveReserveFraction(entry)) ? "reserve" : "healthy",
-					remainingFraction,
+					...reportAccountHealth(
+						report,
+						strategy,
+						rankingContext,
+						resolveReserveFraction(entry),
+						refusePaidOverage,
+						nowMs,
+					),
 				};
 			}),
 		);
@@ -233,6 +299,54 @@ export class CredentialHealth implements HealthApi {
 		if (accounts.some(account => account.state === "unknown")) return { state: "unknown", accounts };
 		if (accounts.some(account => account.state === "reserve")) return { state: "reserve", accounts };
 		return { state: "depleted", accounts };
+	}
+
+	/**
+	 * Health of the static key inference sends, read through a usage adapter
+	 * that reports on that exact key. No pool row backs it, so no block,
+	 * affinity, or per-credential policy applies: its own report decides. A
+	 * failed refresh reads as unknown instead of replaying the previous report.
+	 */
+	async #requestKeyHealth(
+		provider: Provider,
+		strategy: CredentialRankingStrategy | undefined,
+		reserveFraction: number,
+		refusePaidOverage: boolean,
+		options: ModelUsageHealthOptions,
+	): Promise<ModelUsageHealth> {
+		const apiKey = await this.#deps.keys.peek(provider);
+		if (!apiKey) return { state: "unknown", accounts: [] };
+		let report: UsageReport | null;
+		try {
+			report = await raceSignal(
+				this.#deps.usage.report(
+					provider,
+					{ type: "api_key", key: apiKey },
+					{
+						baseUrl: options.baseUrl,
+						timeoutMs: this.#deps.usage.requestTimeoutMs,
+						signal: options.signal,
+						retainLastGoodOnFailure: false,
+					},
+				),
+				options.signal,
+				"usage fetch aborted",
+			);
+		} catch (error) {
+			if (options.signal?.aborted) throw error;
+			report = null;
+		}
+		const rankingContext: CredentialRankingContext = { modelId: options.modelId };
+		if (strategy?.planGate?.(rankingContext)?.(report) === false) return { state: "depleted", accounts: [] };
+		const account: ModelUsageAccountHealth = {
+			credentialId: STATIC_KEY_CREDENTIAL_ID,
+			credentialType: "api_key",
+			selected: true,
+			...(report
+				? reportAccountHealth(report, strategy, rankingContext, reserveFraction, refusePaidOverage, Date.now())
+				: { state: "unknown" }),
+		};
+		return { state: account.state, accounts: [account] };
 	}
 	/**
 	 * Probe each stored credential against its provider's auth-verifying usage
@@ -267,10 +381,6 @@ export class CredentialHealth implements HealthApi {
 		const timeoutMs = options?.timeoutMs ?? this.#deps.usage.requestTimeoutMs;
 		const completionProbe = options?.completionProbe;
 		const completionTimeoutMs = options?.completionTimeoutMs ?? timeoutMs;
-		const ctx: UsageFetchContext = {
-			fetch: this.#deps.usage.fetch,
-			logger: this.#deps.usage.logger,
-		};
 
 		const results: CredentialHealthResult[] = [];
 		for (const row of stored) {
@@ -378,7 +488,10 @@ export class CredentialHealth implements HealthApi {
 				base.reason = `usage probe for ${row.provider} does not validate credentials`;
 			} else {
 				try {
-					const report = await providerImpl.fetchUsage(params, ctx);
+					const report = await providerImpl.fetchUsage(params, {
+						fetch: this.#deps.usage.fetchFor(row.provider, params.baseUrl),
+						logger: this.#deps.usage.logger,
+					});
 					if (report === null) {
 						base.reason = "usage probe returned no data for this credential";
 					} else {
@@ -428,4 +541,48 @@ export class CredentialHealth implements HealthApi {
 
 		return results;
 	}
+}
+
+/** Whether a limit's renewable allowance is fully used, even if paid overage would still serve it. */
+function isAllowanceSpent(limit: UsageLimit): boolean {
+	const usedFraction = resolveUsedFraction(limit);
+	return usedFraction !== undefined && usedFraction >= 1;
+}
+
+/** One account's usage state from its report, against the limits that gate the requested model. */
+function reportAccountHealth(
+	report: UsageReport,
+	strategy: CredentialRankingStrategy | undefined,
+	rankingContext: CredentialRankingContext,
+	reserveFraction: number,
+	refusePaidOverage: boolean,
+	nowMs: number,
+): Pick<ModelUsageAccountHealth, "state" | "remainingFraction" | "resetsAt"> {
+	const limits = reserveUsageLimits(strategy, report, rankingContext);
+	if (limits.length === 0) return { state: "unknown" };
+
+	const currentLimits = limits.filter(limit => {
+		const resetsAt = limit.window?.resetsAt;
+		return resetsAt === undefined || resetsAt > nowMs || report.fetchedAt >= resetsAt;
+	});
+	if (currentLimits.length === 0) return { state: "unknown" };
+	const activeExhausted = currentLimits.filter(
+		limit => isUsageLimitExhausted(limit) || (refusePaidOverage && isAllowanceSpent(limit)),
+	);
+	if (activeExhausted.length > 0) {
+		const futureResets = activeExhausted
+			.map(limit => limit.window?.resetsAt)
+			.filter((resetsAt): resetsAt is number => resetsAt !== undefined && resetsAt > nowMs);
+		return { state: "depleted", resetsAt: futureResets.length > 0 ? Math.min(...futureResets) : undefined };
+	}
+
+	const usedFractions = currentLimits
+		.map(resolveUsedFraction)
+		.filter((fraction): fraction is number => fraction !== undefined);
+	if (usedFractions.length === 0) return { state: "unknown" };
+	const remainingFraction = Math.max(0, 1 - Math.max(...usedFractions));
+	return {
+		state: isWithinUsageReserve(remainingFraction, reserveFraction) ? "reserve" : "healthy",
+		remainingFraction,
+	};
 }

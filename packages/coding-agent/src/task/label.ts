@@ -1,6 +1,7 @@
 /**
  * Tiny-model UI labels for spawned subagents.
  */
+import type { InferenceSessionContext } from "@oh-my-pi/pi-ai";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
@@ -12,7 +13,7 @@ import { labelEchoesHandle } from "./task-details";
 
 const TASK_LABEL_SYSTEM_PROMPT = prompt.render(taskLabelSystemPrompt);
 
-/** Compresses a delegated assignment into a one-sentence UI label via the tiny title model — fired by the executor spawn path because the task wire schema no longer carries a `description`; null on empty input or failure. `onUsage` receives every request that ran, for the spawning session's usage journal. */
+/** Compresses a delegated assignment into a one-sentence UI label via the tiny title model — fired by the executor spawn path because the task wire schema no longer carries a `description`; null on empty input or failure. `onUsage` receives every request that ran, for the spawning session's usage journal; `inferenceSession` attributes the request to its requester. */
 export async function generateTaskLabel(
 	assignment: string,
 	registry: ModelRegistry,
@@ -22,6 +23,7 @@ export async function generateTaskLabel(
 	parentActiveModelPattern?: string,
 	parentActiveProvider?: string,
 	onUsage?: TitleUsageReporter,
+	inferenceSession?: InferenceSessionContext | Promise<InferenceSessionContext>,
 ): Promise<string | null> {
 	const text = assignment.trim();
 	if (!text) return null;
@@ -44,6 +46,7 @@ export async function generateTaskLabel(
 			TASK_LABEL_SYSTEM_PROMPT,
 			signal,
 			undefined,
+			await inferenceSession,
 			onUsage,
 		);
 		if (!label || labelEchoesHandle(sessionId, label)) return null;

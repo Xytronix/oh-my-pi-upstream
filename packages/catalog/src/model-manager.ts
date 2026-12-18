@@ -10,8 +10,16 @@ import {
 	getBundledProviderModelHash,
 	isBundledModelSlice,
 } from "./models";
-import { TimeBasedCostShape } from "./pricing";
-import { type Api, type Model, modelKind, type ModelSpec, type Provider } from "./types";
+import { LongContextTiersShape, TimeBasedCostShape } from "./pricing";
+import {
+	type Api,
+	type Model,
+	type ModelCost,
+	modelKind,
+	type ModelSpec,
+	type Provider,
+	type TokenCostLeg,
+} from "./types";
 import { isRecord } from "./utils";
 
 /** Cache age after which a discovered roster is stale, unless a manager sets `cacheTtlMs`. */
@@ -24,10 +32,10 @@ const NON_AUTHORITATIVE_RETRY_MS = 5 * 60 * 1000;
 export type ModelRefreshStrategy = "online" | "offline" | "online-if-uncached";
 
 /**
- * Hook for loading and mapping stencil.so fallback data into canonical model objects.
+ * Hook for loading and mapping models.dev fallback data into canonical model objects.
  */
 export interface ModelsDevFallback<TApi extends Api = Api, TPayload = unknown> {
-	/** Fetches raw fallback payload (for example from stencil.so). */
+	/** Fetches raw fallback payload (for example from models.dev). */
 	fetch(signal?: AbortSignal): Promise<TPayload>;
 	/** Maps payload into provider models. */
 	map(payload: TPayload, providerId: Provider): readonly ModelSpec<TApi>[];
@@ -67,12 +75,6 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	/** When true, live reasoning capability replaces the fallback, including an explicit false. */
 	dynamicReasoningAuthoritative?: boolean;
 	/**
-	 * When true, a live per-million price replaces the fallback even when it is
-	 * an explicit `0` (a free model or a dropped cache-write charge). Without it,
-	 * a zero discovery price is treated as unknown and the bundled rate is kept.
-	 */
-	dynamicCostAuthoritative?: boolean;
-	/**
 	 * When true, a static row's display name wins over the cached or live row
 	 * for the same id, so a model keeps one name before and after discovery.
 	 * Set from the provider's `keep-bundled-names` catalog entry.
@@ -105,9 +107,12 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	 * command-backed credentials that must wait until an actual request.
 	 */
 	restoreCachedHeaders?: (model: Readonly<Model>) => Pick<Model, "headers" | "resolveHeaders"> | undefined;
-	/** Optional dynamic endpoint fetcher. */
+	/**
+	 * Optional dynamic endpoint fetcher. A result passed through
+	 * {@link markPartialDynamicModels} is a subset of the provider's catalog.
+	 */
 	fetchDynamicModels?: (signal?: AbortSignal) => Promise<readonly ModelSpec<TApi>[] | null>;
-	/** Optional stencil.so fallback hook. */
+	/** Optional models.dev fallback hook. */
 	modelsDev?: ModelsDevFallback<TApi, TModelsDevPayload>;
 	/** Clock override for deterministic tests. */
 	now?: () => number;
@@ -255,7 +260,7 @@ function restoreCachedModelHeaders<TApi extends Api>(
 
 /**
  * Resolves provider models with source precedence:
- * static -> cached fallback -> stencil.so -> dynamic.
+ * static -> cached fallback -> models.dev -> dynamic.
  *
  * Later sources override earlier ones by model id. Cached rows participate only
  * when at least one configured remote source did not refresh successfully.
@@ -382,7 +387,6 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const mergeAuthority: DynamicMergeAuthority = {
 		input: options.dynamicInputAuthoritative ?? false,
 		reasoning: options.dynamicReasoningAuthoritative ?? false,
-		cost: options.dynamicCostAuthoritative ?? false,
 		staticNames: options.keepStaticNames ? new Map(staticModels.map(model => [model.id, model.name])) : undefined,
 	};
 	const [fetchedModelsDevModels, dynamicFetch] = shouldFetchFromNetwork
@@ -401,12 +405,17 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const shouldUseFreshCacheAsAuthoritative =
 		strategy === "online-if-uncached" && hasUsableFreshCache && hasAuthoritativeCache;
 	const dynamicFetchSucceeded = fetchedDynamicModels !== null;
+	// A partial roster adds its rows but never stands for the whole catalog: it
+	// prunes nothing, keeps prior cached rows, and is cached non-authoritative.
+	const dynamicFetchPartial = dynamicFetch?.partial === true;
 	const anyRemoteFetchSucceeded = modelsDevFetchSucceeded || dynamicFetchSucceeded;
 	const allConfiguredRemoteFetchesSucceeded =
 		hasRemoteFetcher &&
+		!dynamicFetchPartial &&
 		(!hasModelsDevFetcher || modelsDevFetchSucceeded) &&
 		(!hasDynamicFetcher || dynamicFetchSucceeded);
-	const authoritativeDynamicFetchSucceeded = dynamicModelsAuthoritative && dynamicFetchSucceeded;
+	const authoritativeDynamicFetchSucceeded =
+		dynamicModelsAuthoritative && dynamicFetchSucceeded && !dynamicFetchPartial;
 	const remoteResolutionComplete = authoritativeDynamicFetchSucceeded || allConfiguredRemoteFetchesSucceeded;
 	const preparedCacheModels = remoteResolutionComplete
 		? []
@@ -427,6 +436,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	// models.dev snapshots may be empty for one provider and remain authoritative.
 	const cacheAuthoritative = hasDynamicFetcher
 		? dynamicFetchSucceeded &&
+			!dynamicFetchPartial &&
 			dynamicModels.length > 0 &&
 			(dynamicModelsAuthoritative || !hasModelsDevFetcher || modelsDevFetchSucceeded)
 		: modelsDevFetchSucceeded;
@@ -588,14 +598,28 @@ async function fetchModelsDev<TApi extends Api, TModelsDevPayload>(
 	}
 }
 
-/** The endpoint's catalog (`models: null` when it answered none), and why it threw, if it did. */
+const partialDynamicResults = new WeakSet<object>();
+
+/**
+ * Mark a `fetchDynamicModels` result as covering only part of the provider's
+ * catalog (e.g. some accounts were not read). The manager then merges it
+ * without pruning, keeps prior cached rows, and caches it non-authoritative so
+ * the short retry applies.
+ */
+export function markPartialDynamicModels<T extends readonly object[]>(models: T): T {
+	partialDynamicResults.add(models);
+	return models;
+}
+
+/** The endpoint's catalog (`models: null` when it answered none), whether it is partial, and why it threw, if it did. */
 async function fetchDynamicModels<TApi extends Api>(
 	fetcher: (signal?: AbortSignal) => Promise<readonly ModelSpec<TApi>[] | null>,
 	signal?: AbortSignal,
-): Promise<{ models: DiscoveredModelSet<TApi> | null; error?: string }> {
+): Promise<{ models: DiscoveredModelSet<TApi> | null; partial?: boolean; error?: string }> {
 	try {
 		const models = await fetcher(signal);
-		return { models: models === null ? null : await buildDiscoveredModelSpecs<TApi>(models) };
+		if (models === null) return { models: null };
+		return { models: await buildDiscoveredModelSpecs<TApi>(models), partial: partialDynamicResults.has(models) };
 	} catch (error) {
 		return { models: null, error: error instanceof Error ? error.message : String(error) };
 	}
@@ -641,7 +665,11 @@ function prepareCacheModelsForStaticMismatch<TApi extends Api>(
 		if (droppedIds?.has(model.id)) {
 			continue;
 		}
-		sanitizedModels.push(staticIds?.has(model.id) ? { ...model, contextWindow: null, maxTokens: null } : model);
+		sanitizedModels.push(
+			model.cursorRequestedModels === undefined && staticIds?.has(model.id)
+				? { ...model, contextWindow: null, maxTokens: null }
+				: model,
+		);
 	}
 	return sanitizedModels;
 }
@@ -661,7 +689,6 @@ function mergeCatalogMetrics<TApi extends Api>(
 interface DynamicMergeAuthority {
 	readonly input: boolean;
 	readonly reasoning: boolean;
-	readonly cost: boolean;
 	/** Static display names by id that override dynamic rows (`keepStaticNames`). */
 	readonly staticNames: ReadonlyMap<string, string> | undefined;
 }
@@ -767,7 +794,13 @@ function mergeDynamicModel<TApi extends Api>(
 	// bundled reference's image support and the agent would go on sending
 	// images to a now text-only route.
 	const endpointChanged = existingModel.baseUrl !== dynamicModel.baseUrl;
-	const dynamicInputAuthoritative = endpointChanged || authority.input;
+	const authoritativeCursor = dynamicModel.cursorRequestedModels !== undefined;
+	const dynamicInputAuthoritative =
+		endpointChanged ||
+		authority.input ||
+		authoritativeCursor ||
+		(existingModel.provider === "github-copilot" && dynamicModel.provider === "github-copilot") ||
+		(existingModel.provider === "deepinfra" && dynamicModel.provider === "deepinfra");
 	const supportsImage = dynamicInputAuthoritative
 		? dynamicModel.input.includes("image")
 		: existingModel.input.includes("image") || dynamicModel.input.includes("image");
@@ -777,14 +810,17 @@ function mergeDynamicModel<TApi extends Api>(
 	const mergedInput: ("text" | "image" | "audio")[] = ["text"];
 	if (supportsImage) mergedInput.push("image");
 	if (supportsAudio) mergedInput.push("audio");
-	// Providers with authoritative reasoning metadata must not regain a
-	// stale bundled dial after explicitly reporting no reasoning. Others
-	// retain the additive fallback for discovery that omits capabilities.
+	// Explicit live capability metadata must not regain a stale bundled dial.
+	// Other discovery rows retain the additive fallback for omitted metadata.
 	// A provisional ladder's derived `reasoning: true` is missing evidence,
 	// not capability, so it neither overrides nor joins the other side.
+	const dynamicReasoningAuthoritative =
+		authority.reasoning ||
+		authoritativeCursor ||
+		(existingModel.provider === "synthetic" && dynamicModel.provider === "synthetic");
 	const liveReasoning = dynamicModel.thinking?.unverified ? undefined : dynamicModel.reasoning;
 	const fallbackReasoning = existingModel.thinking?.unverified ? undefined : existingModel.reasoning;
-	const reasoning = authority.reasoning
+	const reasoning = dynamicReasoningAuthoritative
 		? (liveReasoning ?? fallbackReasoning)
 		: liveReasoning === true || fallbackReasoning === true
 			? true
@@ -814,6 +850,32 @@ function mergeDynamicModel<TApi extends Api>(
 		staticCompat && dynamicModel.compatConfig
 			? { ...staticCompat, ...dynamicModel.compatConfig }
 			: (dynamicModel.compatConfig ?? staticCompat);
+	// Per leg, the side that quotes a rate wins, discovery first: a quoted
+	// discovery `0` replaces an older positive rate, and an unquoted discovery
+	// leg keeps the existing card's rate (known or unknown) instead of
+	// overwriting it.
+	const cost: ModelCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const unknownLegs: TokenCostLeg[] = [];
+	for (const leg of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+		const useDynamic = !isUnknownCostLeg(dynamicModel.cost, leg);
+		cost[leg] = useDynamic ? dynamicModel.cost[leg] : existingModel.cost[leg];
+		// An unquoted leg carries 0, whatever number the unknown side held.
+		if (!useDynamic && isUnknownCostLeg(existingModel.cost, leg)) {
+			cost[leg] = 0;
+			unknownLegs.push(leg);
+		}
+	}
+	if (longContextCost) cost.longContext = longContextCost;
+	if (timeBasedCost) cost.timeBased = timeBasedCost;
+	for (const extra of ["internalReasoning", "perRequest", "perImage", "perWebSearch"] as const) {
+		const value = dynamicModel.cost[extra] ?? existingModel.cost[extra];
+		if (value !== undefined) cost[extra] = value;
+	}
+	// A synthesized placeholder stays unknown only while no source supplied a
+	// rate: an authoritative card on either side (priced or explicitly free)
+	// replaces it, so the merge never turns two placeholders into a free card.
+	if (unknownLegs.length === 4) cost.unknown = true;
+	else if (unknownLegs.length > 0) cost.unknownLegs = unknownLegs;
 	// A live row that trusts only its own thinking (e.g. CoralBricks' advertised
 	// ladder) must not inherit the fallback's dial. Cached rows lose an
 	// explicit `thinking: undefined` to JSON, so the spread alone would.
@@ -833,17 +895,21 @@ function mergeDynamicModel<TApi extends Api>(
 		// `buildModel` re-derives a provisional ladder from the merged evidence;
 		// carried over, it would erase that evidence (see `resolveModelPolicy`).
 		thinking: thinking?.unverified ? undefined : thinking,
-		input: mergedInput,
-		cost: {
-			input: preferDiscoveryCost(dynamicModel.cost.input, existingModel.cost.input, authority.cost),
-			output: preferDiscoveryCost(dynamicModel.cost.output, existingModel.cost.output, authority.cost),
-			cacheRead: preferDiscoveryCost(dynamicModel.cost.cacheRead, existingModel.cost.cacheRead, authority.cost),
-			cacheWrite: preferDiscoveryCost(dynamicModel.cost.cacheWrite, existingModel.cost.cacheWrite, authority.cost),
-			...(longContextCost ? { longContext: longContextCost } : {}),
-			...(timeBasedCost ? { timeBased: timeBasedCost } : {}),
-		},
-		contextWindow: preferDiscoveryLimit(dynamicModel.contextWindow, existingModel.contextWindow),
+		input: dynamicInputAuthoritative ? dynamicModel.input : mergedInput,
+		cost,
+		contextWindow: authoritativeCursor
+			? dynamicModel.contextWindow
+			: preferDiscoveryLimit(dynamicModel.contextWindow, existingModel.contextWindow),
 		maxTokens: preferDiscoveryLimit(dynamicModel.maxTokens, existingModel.maxTokens),
+		...(authoritativeCursor
+			? {
+					thinking: dynamicModel.thinking,
+					requestModelId: dynamicModel.requestModelId,
+					maxContextWindow: undefined,
+					cursorMaxMode: undefined,
+					cursorMaxModeRoutes: undefined,
+				}
+			: {}),
 		headers: resolveHeaders
 			? undefined
 			: dynamicModel.headers
@@ -855,15 +921,8 @@ function mergeDynamicModel<TApi extends Api>(
 	} as ModelSpec<TApi>);
 }
 
-/**
- * A zero discovery price usually means "not reported", so the fallback wins
- * unless the provider declared its live prices authoritative (`zeroIsPrice`).
- */
-function preferDiscoveryCost(discoveryCost: number, fallbackCost: number, zeroIsPrice: boolean): number {
-	if (Number.isFinite(discoveryCost) && (discoveryCost > 0 || (zeroIsPrice && discoveryCost === 0))) {
-		return discoveryCost;
-	}
-	return fallbackCost;
+function isUnknownCostLeg(cost: ModelCost, leg: TokenCostLeg): boolean {
+	return cost.unknown === true || cost.unknownLegs?.includes(leg) === true;
 }
 
 function preferDiscoveryName(discoveryName: string, fallbackName: string, modelId: string): string {
@@ -940,10 +999,10 @@ const ModelSpecShape = type({
 	// Providers such as Azure resolve the deployment endpoint at request time.
 	baseUrl: "string",
 	"reasoning?": "boolean | undefined",
-	input: "('text' | 'image' | 'audio')[] > 0",
+	input: "('text' | 'image' | 'audio')[]",
 	cost: FiniteTokenCost.and({
 		"timeBased?": TimeBasedCostShape.or("undefined"),
-		"longContext?": FiniteTokenCost.and({ inputThreshold: "number > 0" }).or("undefined"),
+		"longContext?": LongContextTiersShape.or("undefined"),
 	}),
 	contextWindow: "number > 0 | null",
 	maxTokens: "number > 0 | null",

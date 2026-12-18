@@ -6,13 +6,37 @@
  * writes this projection as a custom entry instead, which `buildSessionContext`
  * skips, so the refusal stays inspectable in the JSONL without reaching any
  * later request.
+ *
+ * A provider prompt-policy denial is not such a refusal: it is a terminal
+ * provider error, see {@link isProviderPolicyDenial}.
  */
 import { basename } from "node:path";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { rawHttpRequestDumpPath } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import type { SessionEntry } from "./session-entries";
 
 export const PROVIDER_REFUSAL_CUSTOM_TYPE = "provider_refusal";
+
+/** `stopDetails.category` of a provider prompt-policy denial (with `type: "refusal"`). */
+export const PROVIDER_POLICY_CATEGORY = "provider_policy";
+
+/**
+ * The provider refused the prompt under its usage policy (Codex "your prompt was
+ * flagged…", "This content was flagged for possible cybersecurity risk.", "Request
+ * blocked."). The provider has decided: no retry, credential
+ * rotation, model fallback or quota wait may resend the prompt. A turn from before
+ * the stamp matches on the provider's own error envelope; model and user text
+ * never count.
+ */
+export function isProviderPolicyDenial(
+	message: Pick<AssistantMessage, "stopReason" | "stopDetails" | "errorMessage">,
+): boolean {
+	if (message.stopReason !== "error") return false;
+	const details = message.stopDetails;
+	if (details?.type === "refusal" && details.category === PROVIDER_POLICY_CATEGORY) return true;
+	return AIError.isPromptPolicyRefusal(message.errorMessage);
+}
 
 /** What a refused turn looked like when the provider stopped it. */
 export interface ProviderRefusalData {

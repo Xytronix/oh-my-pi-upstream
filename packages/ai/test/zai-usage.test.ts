@@ -12,9 +12,12 @@ const OAUTH: UsageFetchParams["credential"] = {
 };
 const HOUR = 60 * 60 * 1000;
 
-/** Fetch serving `payload` for the quota route; records the last Authorization header. */
-function makeCtx(payload: unknown, sink: { authorization?: string } = {}): UsageFetchContext {
+type Sink = { authorization?: string; urls?: string[] };
+
+/** Fetch serving `payload` for the quota route; records the last Authorization header and every URL. */
+function makeCtx(payload: unknown, sink: Sink = {}): UsageFetchContext {
 	const fetch: FetchImpl = async (input, init) => {
+		sink.urls?.push(String(input));
 		sink.authorization = new Headers(init?.headers).get("Authorization") ?? undefined;
 		const modelUsage = String(input).includes("/api/monitor/usage/model-usage");
 		return Response.json(modelUsage ? { success: true, data: {} } : payload);
@@ -26,7 +29,7 @@ async function fetchLimits(
 	limits: unknown[],
 	extra: Record<string, unknown> = {},
 	credential = API_KEY,
-	sink?: { authorization?: string },
+	sink?: Sink,
 ): Promise<UsageReport> {
 	const report = await zaiUsageProvider.fetchUsage!(
 		{ provider: "zai", credential, signal: undefined },
@@ -79,7 +82,7 @@ describe("zai usage provider", () => {
 	});
 
 	it("fetches quota for an oauth sign-in credential using the minted key as the auth header", async () => {
-		const sink: { authorization?: string } = {};
+		const sink: Sink & { urls: string[] } = { urls: [] };
 		const report = await fetchLimits(
 			[{ type: "TOKENS_LIMIT", percentage: 82, nextResetTime: 1782656863894, unit: 3, number: 5 }],
 			{},
@@ -88,8 +91,103 @@ describe("zai usage provider", () => {
 		);
 		expect(report.limits[0]?.id).toBe("zai:tokens:5h");
 		expect(report.metadata?.accountId).toBe("acc-1");
-		// Minted id.secret key sent verbatim (no Bearer prefix), same as the paste path.
-		expect(sink.authorization).toBe("minted-id.minted-secret");
+		// Minted id.secret on api.z.ai accepts both auth schemes; Bearer is required
+		// by the zcode-plan gateway, so it is sent uniformly.
+		expect(sink.authorization).toBe("Bearer minted-id.minted-secret");
+		expect(sink.urls[0]).toBe("https://api.z.ai/api/monitor/usage/quota/limit");
+	});
+
+	it("routes ZCode JWT credentials to the zcode-plan balance endpoint with a Bearer header", async () => {
+		const sink: Sink & { urls: string[] } = { urls: [] };
+		const credential: UsageFetchParams["credential"] = {
+			type: "oauth",
+			accessToken: "zcode-jwt",
+			apiEndpoint: "https://zcode.z.ai/api/v1/zcode-plan/anthropic",
+			accountId: "acc-1",
+			email: "user@example.com",
+		};
+		const report = await zaiUsageProvider.fetchUsage!(
+			// catalog baseUrl must NOT pull the request back to api.z.ai
+			{ provider: "zai", credential, baseUrl: "https://api.z.ai/api/anthropic", signal: undefined },
+			makeCtx(
+				{
+					code: 0,
+					success: true,
+					data: {
+						plans: [{ name: "Start Plan", plan_id: "start-plan", status: "active" }],
+						balances: [
+							{
+								entitlement_id: "prompts-5h",
+								show_name: "Start Plan Prompts",
+								total_units: 100,
+								used_units: 25,
+								remaining_units: 75,
+								period_end: 1782656863,
+								capabilities: ["model:glm-5.3"],
+							},
+						],
+					},
+				},
+				sink,
+			),
+		);
+
+		expect(sink.urls).toEqual(["https://zcode.z.ai/api/v1/zcode-plan/billing/balance?app_version=3.7.7"]);
+		expect(sink.authorization).toBe("Bearer zcode-jwt");
+		expect(report).not.toBeNull();
+		expect(report!.limits).toHaveLength(1);
+		expect(report!.limits[0]?.id).toBe("zai:requests:start-plan");
+		expect(report!.limits[0]?.label).toBe("ZAI Start Plan Prompts");
+		expect(report!.limits[0]?.amount.usedFraction).toBe(0.25);
+		expect(report!.limits[0]?.window?.resetsAt).toBe(1782656863 * 1000);
+		expect(report!.metadata?.plans).toEqual([{ name: "Start Plan", plan_id: "start-plan", status: "active" }]);
+	});
+
+	it("sends a stable UUID device id, without which the zcode-plan balance endpoint answers 400", async () => {
+		const mids: string[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			const mid = new Headers(init?.headers).get("X-Device-Mid") ?? "";
+			mids.push(mid);
+			if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(mid)) {
+				return Response.json({ code: 3001, msg: "Invalid request parameters." }, { status: 400 });
+			}
+			return Response.json({
+				code: 0,
+				data: {
+					plans: [],
+					balances: [{ entitlement_id: "daily", show_name: "Start Plan", total_units: 10, used_units: 1 }],
+				},
+			});
+		};
+		const credential: UsageFetchParams["credential"] = {
+			type: "oauth",
+			accessToken: "zcode-jwt",
+			apiEndpoint: "https://zcode.z.ai/api/v1/zcode-plan/anthropic",
+		};
+		const params = { provider: "zai", credential, signal: undefined } as const;
+		const first = await zaiUsageProvider.fetchUsage!(params, { fetch });
+		await zaiUsageProvider.fetchUsage!(params, { fetch });
+
+		expect(first?.limits).toHaveLength(1);
+		expect(mids[0]).toBe(mids[1]);
+	});
+
+	it("reads the zcode-plan endpoint out of a JSON-wrapped oauth access token", async () => {
+		const sink: Sink & { urls: string[] } = { urls: [] };
+		const credential: UsageFetchParams["credential"] = {
+			type: "oauth",
+			accessToken: JSON.stringify({
+				token: "zcode-jwt",
+				apiEndpoint: "https://zcode.z.ai/api/v1/zcode-plan/anthropic",
+			}),
+		};
+		await zaiUsageProvider.fetchUsage!(
+			{ provider: "zai", credential, signal: undefined },
+			makeCtx({ code: 0, success: true, data: { plans: [], balances: [] } }, sink),
+		);
+
+		expect(sink.urls[0]).toContain("https://zcode.z.ai/api/v1/zcode-plan/billing/balance");
+		expect(sink.authorization).toBe("Bearer zcode-jwt");
 	});
 
 	it("parses GLM Coding Plan credit windows (5h + weekly) and the plan tier", async () => {

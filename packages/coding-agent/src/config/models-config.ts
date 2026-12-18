@@ -4,6 +4,7 @@
 
 import type { FluentType } from "@oh-my-pi/omptype";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import { isJudgmentApi } from "@oh-my-pi/pi-ai/judgment/native";
 import { AXES } from "@oh-my-pi/pi-catalog/compat/axes";
 import { type ModelKind, servedKinds } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, once } from "@oh-my-pi/pi-utils";
@@ -28,6 +29,7 @@ export type ProviderValidationMode = "models-config" | "runtime-register";
 export interface ProviderValidationModel {
 	id: string;
 	api?: Api;
+	baseUrl?: string;
 	kind?: ModelKind;
 	contextWindow?: number;
 	supportsTools?: boolean;
@@ -248,13 +250,21 @@ function validateDeclaredModelsRoute(
 	config: ProviderValidationConfig,
 	mode: ProviderValidationMode,
 ) {
-	if (!config.baseUrl) {
+	// A native per-model route may reuse stored/environment provider credentials.
+	// Ordinary chat providers and runtime registration retain their existing contract.
+	const selfContainedNative =
+		mode === "models-config" &&
+		config.models.every(model => !!model.api && isJudgmentApi(model.api) && !!model.baseUrl);
+	if (!config.baseUrl && !selfContainedNative) {
 		throw new Error(`Provider ${providerName}: "baseUrl" is required when defining custom models.`);
 	}
 	const requiresAuth =
 		mode === "runtime-register"
 			? !config.apiKey && !config.oauthConfigured
-			: !config.apiKey && (config.auth ?? "apiKey") !== "none" && (config.auth ?? "apiKey") !== "oauth";
+			: !selfContainedNative &&
+				!config.apiKey &&
+				(config.auth ?? "apiKey") !== "none" &&
+				(config.auth ?? "apiKey") !== "oauth";
 	if (requiresAuth) {
 		throw new Error(
 			mode === "runtime-register"

@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -51,36 +50,73 @@ describe("isUnexpectedStopCandidate", () => {
 });
 
 describe("classifyUnexpectedStop", () => {
-	it("uses a reasoning-safe online classifier budget when the catalog disables reasoning", async () => {
-		const baseModel = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!baseModel) throw new Error("Expected bundled Claude Sonnet 4.5 model");
-		const model = { ...baseModel, reasoning: false };
-		const settings = Settings.isolated({ modelRoles: { judge: `${model.provider}/${model.id}` } });
-		const registry = makeRegistry([model], { [model.provider]: "test-key" });
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "YES" }],
-		} as never);
+	it.each([
+		{ name: "without a request", request: undefined, expectedRequest: undefined },
+		{
+			name: "with a trimmed request",
+			request: "  Explain only; do not edit. \n",
+			expectedRequest: "Explain only; do not edit.",
+		},
+		{ name: "with a bounded request", request: "x".repeat(2100), expectedRequest: "x".repeat(2000) },
+		{ name: "without a whitespace-only request", request: " \n\t ", expectedRequest: undefined },
+	])(
+		"uses a configured native SystemOne judge independently of the provider name ($name)",
+		async ({ name, request, expectedRequest }) => {
+			const message = `I will continue with the next command (${name}).`;
+			const model = {
+				id: "native-stop",
+				name: "Native stop judge",
+				api: "typesafe",
+				provider: "stop-provider",
+				baseUrl: "https://stop-native.test",
+				kind: "judge",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128_000,
+				maxTokens: 4096,
+			} as Model<Api>;
+			const settings = Settings.isolated({ modelRoles: { judge: `${model.provider}/${model.id}` } });
+			const registry = makeRegistry([model], { [model.provider]: "native-key" });
+			const completion = vi.spyOn(ai, "completeSimple");
+			const onUsage = vi.fn();
+			const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(
+				asGlobalFetch(async (url, init) => {
+					expect(String(url)).toBe("https://stop-native.test/v1/systemone");
+					const body = JSON.parse(String(init?.body));
+					expect(body.model).toBe(model.id);
+					expect(body.state).toEqual({
+						...(expectedRequest ? { request: expectedRequest } : {}),
+						message,
+					});
+					expect(body.questions.stopped.type).toBe("noul");
+					expect(new Headers(init?.headers).get("authorization")).toBe("Bearer native-key");
+					return Response.json({
+						model: model.id,
+						answers: { stopped: { type: "noul", noul: 0.9 } },
+						usage: { input_tokens: 10, output_tokens: 1 },
+					});
+				}),
+			);
 
-		const result = await classifyUnexpectedStop(
-			{ message: "I will continue with the next command." },
-			{
-				settings,
-				registry,
-				sessionId: "session-1",
-			},
-		);
-		const options = completeSimpleMock.mock.calls[0]?.[2] as
-			| { disableReasoning?: boolean; maxTokens?: number }
-			| undefined;
-
-		expect(result).toBe(true);
-		// Must exceed Anthropic's 1024-token minimum thinking budget so a LiteLLM/Vertex
-		// Anthropic route (which downgrades the disabled request to the lowest reasoning
-		// effort) still satisfies `max_tokens > thinking.budget_tokens` (issue #8610).
-		expect(options?.disableReasoning).toBe(true);
-		expect(options?.maxTokens).toBeGreaterThan(1024);
-	});
+			expect(
+				await classifyUnexpectedStop(
+					{ message, request },
+					{
+						settings,
+						registry,
+						sessionId: "native-stop-session",
+						onUsage,
+					},
+				),
+			).toBe(true);
+			expect(fetcher).toHaveBeenCalledTimes(1);
+			expect(onUsage).toHaveBeenCalledWith(
+				expect.objectContaining({ role: "judge", api: "typesafe", provider: model.provider, model: model.id }),
+			);
+			expect(completion).not.toHaveBeenCalled();
+		},
+	);
 
 	it("uses the selected TypeSafe judge and thresholds the yes-probability", async () => {
 		const jev = {
@@ -110,7 +146,7 @@ describe("classifyUnexpectedStop", () => {
 				expect(body.questions.stopped.type).toBe("noul");
 				expect(new Headers(init?.headers).get("authorization")).toBe("Bearer ts-key");
 				return Response.json({
-					model: "jev-latest",
+					model: "jev-1.13.0",
 					answers: { stopped: { type: "noul", noul: 0.31 } },
 					usage: { input_tokens: 10, output_tokens: 1 },
 				});

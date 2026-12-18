@@ -5,8 +5,8 @@ import type { OAuthPrompt } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import { withAuthStorage } from "./helpers/uai9";
 
-const provider = "openai-codex";
-const warning = "This login may put the account at risk.";
+// The real auth rules give google-antigravity a `login-warning`; it is also paused, so the pause is lifted here.
+const provider = "google-antigravity";
 
 it.each([
 	["y", false],
@@ -15,9 +15,7 @@ it.each([
 	const definition = registry.getProviderDefinition(provider);
 	if (!definition) throw new Error(`Missing definition for ${provider}`);
 	const providerLogin = mock(async () => ({ access: "acc", refresh: "ref", expires: Date.now() + 3_600_000 }));
-	using _warning = spyOn(compatAuth, "providerLoginWarning").mockImplementation(id =>
-		id === provider ? warning : undefined,
-	);
+	using _paused = spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
 	const original = registry.getProviderDefinition;
 	using _provider = spyOn(registry, "getProviderDefinition").mockImplementation(id =>
 		id === provider ? { ...definition, login: providerLogin } : original(id),
@@ -33,7 +31,7 @@ it.each([
 		});
 		if (accepted) await login;
 		else await expect(login).rejects.toBeInstanceOf(AIError.LoginCancelledError);
-		expect(prompts).toEqual([expect.objectContaining({ message: expect.stringContaining(warning) })]);
+		expect(prompts).toEqual([expect.objectContaining({ message: expect.stringContaining("own risk") })]);
 		expect(providerLogin).toHaveBeenCalledTimes(accepted ? 1 : 0);
 		expect(storage.credentials.list(provider)).toHaveLength(accepted ? 1 : 0);
 	});

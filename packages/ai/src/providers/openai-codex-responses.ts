@@ -6,11 +6,12 @@ import {
 	applyCodexResidencyHeader,
 	CODEX_BASE_URL,
 	codexRoutingHint,
+	codexUserAgent,
+	ensureCodexClientVersion,
 	getCodexAccountId,
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
-import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
 import {
 	$env,
 	$flag,
@@ -23,7 +24,6 @@ import {
 	logger,
 	readSseJson,
 	structuredCloneJSON,
-	USER_AGENT,
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as AIError from "../error";
@@ -189,6 +189,7 @@ import {
 	videoReadCallStreamingBlock,
 	videoReadToolArgs,
 } from "./openai-shared";
+import { applyInferenceHeaders, isBifrostGateway, setHeader } from "./inference-headers";
 import {
 	isResponsesWebSocketProgressEvent,
 	ResponsesWebSocketConnection,
@@ -752,7 +753,6 @@ interface CodexRequestContext {
 	baseUrl: string;
 	url: string;
 	requestHeaders: Record<string, string>;
-	codexClientVersion: string;
 	transportSessionId?: string;
 	providerSessionState?: CodexProviderSessionState;
 	isolatedTransportState?: CodexProviderSessionState;
@@ -1331,8 +1331,17 @@ function createCodexRequestContext(
 	const url = resolveCodexResponsesUrl(baseUrl);
 
 	const transportSessionId = normalizeOpenAIPromptCacheKey(options?.sessionId);
-	const codexClientVersion = getCodexClientVersion();
 	const requestHeaders = { ...model.headers, ...options?.headers };
+	if (options?.headers) {
+		for (const name in options.headers) setHeader(requestHeaders, name, options.headers[name]);
+	}
+	applyInferenceHeaders(requestHeaders, {
+		provider: model.provider,
+		baseUrl,
+		protocol: "openai",
+		sessionId: options?.sessionId,
+		inferenceSession: options?.inferenceSession,
+	});
 	const rawRequestDump: RawHttpRequestDump = {
 		provider: model.provider,
 		api: model.api,
@@ -1404,7 +1413,6 @@ function createCodexRequestContext(
 		turnState,
 		responsesLite,
 		requestMetadata,
-		codexClientVersion,
 		transformedBody,
 		rawRequestDump,
 	};
@@ -1416,6 +1424,11 @@ async function buildCodexRequestContext(
 	options: OpenAICodexResponsesOptions | undefined,
 ): Promise<CodexRequestContext> {
 	const body = await buildCodexRequestBody(model, context, options, getOpenAIPromptCacheKey(options));
+	// The backend gates models on the client version; a process that skipped
+	// discovery (fresh model cache) must still send the current one. The npm
+	// registry is not Codex, so the lookup goes through the global fetch: a
+	// caller's transport only carries provider requests.
+	await ensureCodexClientVersion(fetch, options?.signal);
 	return createCodexRequestContext(model, body, options, {
 		isolateCompactionTransport: true,
 		startNewTurn: options?.codexCompaction ? undefined : !isCodexWithinTurnContinuation(context),
@@ -1644,6 +1657,7 @@ export async function openCodexCompactionEventStream(
 		transport: CodexTransport;
 	};
 	try {
+		await ensureCodexClientVersion(fetch, options.signal);
 		requestContext = createCodexRequestContext(model, toCodexRequestBody(body), options, {
 			isolateCompactionTransport: false,
 		});
@@ -1775,7 +1789,6 @@ async function openCodexWebSocketTransport(
 		requestContext.requestHeaders,
 		requestContext.accountId,
 		requestContext.apiKey,
-		requestContext.codexClientVersion,
 		requestContext.transportSessionId,
 		"websocket",
 		websocketState,
@@ -2012,7 +2025,6 @@ async function openCodexSseTransport(
 				state,
 				requestContext.turnState,
 				requestContext.responsesLite,
-				requestContext.codexClientVersion,
 				requestContext.requestMetadata,
 				requestSetup.requestSignal,
 				requestSetup.firstEventTimeoutMs,
@@ -2029,9 +2041,7 @@ async function openCodexSseTransport(
 	const canAppendBeforeRequest = state?.canAppend === true;
 	let wireBody = body;
 	const replacementWireBody = await options?.onPayload?.(wireBody, model);
-	if (replacementWireBody !== undefined) {
-		wireBody = replacementWireBody as RequestBody;
-	}
+	if (replacementWireBody !== undefined) wireBody = replacementWireBody as RequestBody;
 	recordCodexTurnRequestDiagnostics(state, wireBody, "sse", canAppendBeforeRequest);
 	// SSE turns never chain, so later reads need only the per-turn knobs (summary
 	// delivery, service tier); copying the whole transcript would be wasted work.
@@ -3377,7 +3387,6 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 						baseUrl: model.baseUrl || CODEX_BASE_URL,
 						url: "",
 						requestHeaders: {},
-						codexClientVersion: getCodexClientVersion(),
 						turnState: {},
 						responsesLite: options?.responsesLite === true,
 						transformedBody: { model: model.id },
@@ -3421,6 +3430,8 @@ export async function prewarmOpenAICodexResponses(
 		| "apiKey"
 		| "headers"
 		| "sessionId"
+		| "inferenceSession"
+		| "requestPurpose"
 		| "signal"
 		| "preferWebsockets"
 		| "providerSessionState"
@@ -3450,7 +3461,7 @@ export async function prewarmOpenAICodexResponses(
 	if (!shouldUseCodexWebSocket(model, state, options?.preferWebsockets)) return;
 	const metadataSession = getOrCreateCodexMetadataSessionState(transportSessionId, providerSessionState);
 	const turnState = getOrCreateCodexTurnState(metadataSession, sessionKey);
-	const codexClientVersion = getCodexClientVersion();
+	await ensureCodexClientVersion(fetch, options?.signal);
 	const requestIdentity = createCodexCompatibilityIdentity(metadataSession);
 	const attestation = await getCodexAttestationHeader(accountId);
 	const routedRequest: Pick<RequestBody, "model" | "service_tier"> = {
@@ -3458,13 +3469,23 @@ export async function prewarmOpenAICodexResponses(
 	};
 	applyOpenAIServiceTier(routedRequest, options?.serviceTier, model);
 	dropUnofferedServiceTier(routedRequest, model, accountId);
+	const requestHeaders = { ...model.headers };
+	if (options?.headers) {
+		for (const name in options.headers) setHeader(requestHeaders, name, options.headers[name]);
+	}
+	applyInferenceHeaders(requestHeaders, {
+		provider: model.provider,
+		baseUrl,
+		protocol: "openai",
+		sessionId: options?.sessionId,
+		inferenceSession: options?.inferenceSession,
+	});
 	const headers = logger.time(
 		"prewarmCodex:createHeaders",
 		createCodexHeaders,
-		{ ...model.headers, ...options?.headers },
+		requestHeaders,
 		accountId,
 		apiKey,
-		codexClientVersion,
 		promptCacheKey,
 		"websocket",
 		state,
@@ -3588,6 +3609,8 @@ function shouldUseCodexWebSocket(
 	state: CodexWebSocketSessionState | undefined,
 	preferWebsockets?: boolean,
 ): boolean {
+	// Gateway log identities are HTTP-attempt scoped; pooled sockets cannot send a fresh header per turn.
+	if (isBifrostGateway(model)) return false;
 	// Explicitly disabled by the model or session state.
 	if (model.preferWebsockets === false) return false;
 	// Explicitly disabled by the session state.
@@ -4246,7 +4269,6 @@ async function openCodexSseEventStream(
 	state: CodexWebSocketSessionState | undefined,
 	turnState: CodexTurnStateCell,
 	responsesLite: boolean,
-	codexClientVersion: string,
 	requestMetadata: CodexRequestMetadata | undefined,
 	signal: AbortSignal | undefined,
 	firstEventTimeoutMs: number | undefined,
@@ -4260,7 +4282,6 @@ async function openCodexSseEventStream(
 		requestHeaders,
 		accountId,
 		apiKey,
-		codexClientVersion,
 		sessionId,
 		"sse",
 		state,
@@ -4323,6 +4344,9 @@ async function openCodexSseEventStream(
 			defaultDelayMs: attempt => CODEX_RETRY_DELAY_MS * (attempt + 1),
 			maxDelayMs: CODEX_RATE_LIMIT_BUDGET_MS,
 			fetch: fetchAttempt,
+			// A 5xx (e.g. a relaying gateway's 502) carrying an explicit prompt-policy
+			// refusal fails identically on every attempt.
+			shouldRetryResponse: (_response, bodyText) => !AIError.isPromptPolicyRefusal(bodyText),
 			timeout: false,
 		});
 	} catch (error) {
@@ -4367,7 +4391,6 @@ function createCodexHeaders(
 	initHeaders: Record<string, string> | undefined,
 	accountId: string | undefined,
 	accessToken: string,
-	codexClientVersion: string,
 	sessionId?: string,
 	transport: CodexTransport = "sse",
 	state?: CodexWebSocketSessionState,
@@ -4399,21 +4422,32 @@ function createCodexHeaders(
 	} else {
 		headers.delete(OPENAI_HEADERS.ATTESTATION);
 	}
-	// codex-rs sends `OpenAI-Beta` only on the WebSocket handshake; HTTP carries none.
+	// codex-rs sends `OpenAI-Beta` only on the WebSocket handshake
+	// (`responses_websockets=2026-02-06`); the SSE path carries no beta header
+	// at all, so setting one there would mark the request as a foreign client.
 	headers.delete(OPENAI_HEADERS.BETA);
 	if (transport === "websocket") {
 		headers.set(OPENAI_HEADERS.BETA, OPENAI_HEADER_VALUES.BETA_RESPONSES_WEBSOCKETS_V2);
 	}
 	headers.set(OPENAI_HEADERS.ORIGINATOR, OPENAI_HEADER_VALUES.ORIGINATOR_CODEX);
-	headers.set(OPENAI_HEADERS.VERSION, codexClientVersion);
-	headers.set("User-Agent", USER_AGENT);
+	// `version` is not a Codex request header: codex-rs pins its client version
+	// through the `User-Agent` and the `/models?client_version=` query only.
+	headers.delete(OPENAI_HEADERS.VERSION);
+	headers.set("User-Agent", codexUserAgent());
+	// codex-rs advertises its enabled session features on every Responses
+	// request (`build_responses_headers`), not just on compaction calls;
+	// `remote_compaction_v2` is on by default in the shipped client.
+	headers.set(OPENAI_HEADERS.CODEX_BETA_FEATURES, OPENAI_HEADER_VALUES.REMOTE_COMPACTION_V2);
+	// Rebuild provider-owned session affinity rather than retaining caller headers
+	// (including the retired underscore `conversation_id`).
+	headers.delete("conversation_id");
+	headers.delete(OPENAI_HEADERS.SESSION_ID);
 	if (sessionId) {
 		// The backend derives prompt-cache affinity from `session-id` (codex-rs
 		// `responses_session_id`); a side request shares its parent's.
 		headers.set(OPENAI_HEADERS.SESSION_ID, requestMetadata?.affinitySessionId ?? sessionId);
 		headers.set("x-client-request-id", sessionId);
 	} else {
-		headers.delete(OPENAI_HEADERS.SESSION_ID);
 		headers.delete("x-client-request-id");
 	}
 	headers.delete(OPENAI_HEADERS.INSTALLATION_ID);
@@ -4879,6 +4913,10 @@ export function isRetryableCodexFailureEvent(rawEvent: Record<string, unknown>):
 	if (event instanceof type.errors) {
 		return false;
 	}
+	// An explicit prompt-policy refusal stays terminal even under a retryable code
+	// (`server_error`) or wording; judged on the formatted text so a bare
+	// `Request blocked.` counts only inside Codex's own envelope.
+	if (AIError.isPromptPolicyRefusal(formatCodexFailure(rawEvent) ?? undefined)) return false;
 	const error = event.error ?? event.response?.error;
 	const code = error?.code ?? error?.type ?? event.code;
 	if (code && CODEX_RETRYABLE_EVENT_CODES.has(code.toLowerCase())) {

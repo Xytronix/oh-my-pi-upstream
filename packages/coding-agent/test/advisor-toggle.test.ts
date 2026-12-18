@@ -10,6 +10,7 @@ import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mo
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
+import { cfgAdvisorDisabled } from "@oh-my-pi/pi-coding-agent/config/fork-settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -163,6 +164,28 @@ describe("AgentSession advisor toggle", () => {
 			await manager.close();
 		}
 	}
+
+	it("hard disable prevents explicit session activation", () => {
+		cfgAdvisorDisabled.override(session.settings, true);
+		session.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		expect(session.setAdvisorEnabled(true)).toBe(false);
+		expect(session.isAdvisorEnabled()).toBe(false);
+		expect(session.getAdvisorAgent()).toBeUndefined();
+	});
+
+	it("hard disable stops an active advisor rather than restarting it", () => {
+		enableAdvisor();
+		expect(session.isAdvisorActive()).toBe(true);
+		cfgAdvisorDisabled.override(session.settings, true);
+		expect(session.setAdvisorEnabled(true)).toBe(false);
+		expect(session.isAdvisorActive()).toBe(false);
+	});
+
+	it("starts with advisor disabled", () => {
+		expect(session.isAdvisorActive()).toBe(false);
+		expect(session.isAdvisorEnabled()).toBe(false);
+		expect(session.formatAdvisorStatus()).toBe("Advisor is disabled.");
+	});
 
 	it("toggles the advisor and its runtime on and off", () => {
 		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
@@ -931,7 +954,7 @@ describe("AgentSession advisor toggle", () => {
 		const adviseTool = advisorAgent.state.tools.find(tool => tool.name === "advise");
 		if (!(adviseTool instanceof advisorModule.AdviseTool)) throw new Error("Expected advisor advise tool");
 		adviseTool.beginUpdate(true);
-		const deferred = await adviseTool.execute("deferred-before-quota", { note, severity: "nit" });
+		const deferred = await adviseTool.execute("deferred-before-quota", { action: "advise", note, severity: "nit" });
 		expect(deferred.content.length).toBeGreaterThan(0);
 		// A note deferred behind an in-progress turn holds only a reservation:
 		// out of the primary transcript until the terminal-boundary flush.
@@ -1116,7 +1139,11 @@ describe("AgentSession advisor toggle", () => {
 			expect(advisorPrompt()).toContain(`max ${budget} non-blockers/update (\`blocker\` exempt)`);
 			tool.beginUpdate(true);
 			for (let i = 1; i <= budget + 1; i++) {
-				const result = await tool.execute(`${prefix}-${i}`, { note: `${prefix} note ${i}`, severity: "concern" });
+				const result = await tool.execute(`${prefix}-${i}`, {
+					action: "advise",
+					note: `${prefix} note ${i}`,
+					severity: "concern",
+				});
 				expect(JSON.stringify(result.content)).toContain(
 					i > budget ? "budget is spent" : "Queued for the end of the turn",
 				);

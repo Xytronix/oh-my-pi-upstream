@@ -107,7 +107,7 @@ function paintTask(node: UiNode, cx: PaintContext): Block {
 	} else {
 		const details: TaskToolDetails = facts.details;
 		const tally = runTally(details.results);
-		const failed = tally.aborted + tally.failed > 0;
+		const failed = facts.isError === true || tally.aborted + tally.failed > 0;
 		outcome = facts.isPartial ? "pending" : failed ? "error" : tally.mergeFailed > 0 ? "warning" : "success";
 		if (failed) border = "error";
 		const count = details.results.length > 0 ? details.results.length : (details.progress?.length ?? 0);

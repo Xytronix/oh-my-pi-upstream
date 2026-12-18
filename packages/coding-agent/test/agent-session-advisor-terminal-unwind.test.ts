@@ -99,7 +99,9 @@ it.each(cases)("routes late %s advice (%j), then live %p advice, stop %p", async
 	const terminalCalls = live === undefined ? 2 : stop ? 3 : 4;
 	const marker = `LIVE_${live}_MARKER`;
 	const review = hold({
-		content: [{ type: "toolCall", id: "late-1", name: "advise", arguments: { note: "LATE", severity } }],
+		content: [
+			{ type: "toolCall", id: "late-1", name: "advise", arguments: { action: "advise", note: "LATE", severity } },
+		],
 	});
 	const continuationCall = hold({ content: ["continuation answer"] });
 	const nextCall = hold({ content: ["next answer"] });
@@ -138,7 +140,7 @@ it.each(cases)("routes late %s advice (%j), then live %p advice, stop %p", async
 			continuationCall.release();
 			await aborted;
 		}
-		await advise.execute("live-continuation", { note: marker, severity: live });
+		await advise.execute("live-continuation", { action: "advise", note: marker, severity: live });
 		continuationCall.release();
 	}
 	await run;
@@ -157,7 +159,7 @@ it.each(cases)("routes late %s advice (%j), then live %p advice, stop %p", async
 	// A new user run also consumes live advice at its next provider request.
 	const nextRun = session.prompt("NEXT_USER_CONTEXT_MARKER");
 	await nextCall.reached;
-	await advise.execute("live-next", { note: "live next-turn concern", severity: "concern" });
+	await advise.execute("live-next", { action: "advise", note: "live next-turn concern", severity: "concern" });
 	nextCall.release();
 	await nextRun;
 	await session.waitForIdle();
@@ -174,7 +176,8 @@ it("continues once on a late nit at advisor.continueSeverity=nit without re-revi
 		settings: { "advisor.continueSeverity": "nit" },
 		primary: { responses: [{ content: ["terminal answer"] }, { content: ["continuation answer"] }] },
 		advisor: { handler: { content: ["advisor quiet"] } },
-		onTerminalTurnEnd: () => advise.execute("late-nit", { note: "LATE_NIT_MARKER", severity: "nit" }),
+		onTerminalTurnEnd: () =>
+			advise.execute("late-nit", { action: "advise", note: "LATE_NIT_MARKER", severity: "nit" }),
 	});
 
 	await session.prompt("answer in one line");

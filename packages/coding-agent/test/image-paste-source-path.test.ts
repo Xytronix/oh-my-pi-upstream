@@ -30,11 +30,16 @@ const png = () => Buffer.from(TINY_PNG, "base64");
 
 function createPasteContext(sessionManager: SessionManager) {
 	const editor = new Composer();
+	const session = { sessionManager };
 	const ctx = {
 		composer: editor,
 		shell: { focused: () => editor.field },
 		showStatus: vi.fn(),
+		session,
+		viewSession: session,
 		sessionManager,
+		focusedWorker: undefined,
+		restoreWorkerDraft() {},
 	} as unknown as InteractiveModeContext;
 	return { ctx, editor };
 }

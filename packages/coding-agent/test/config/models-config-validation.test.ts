@@ -88,6 +88,16 @@ describe("ModelsConfigSchema model fields", () => {
 	});
 });
 
+describe("native declarations retain ordinary chat validation", () => {
+	test("mixing native metadata into a chat provider does not waive its authentication requirement", () => {
+		const mixed = [
+			{ id: "grok-4", api: "openai-completions" as const },
+			{ id: "native-model", api: "typesafe" as const, baseUrl: "https://native.invalid" },
+		];
+		expect(() => validateProviderConfiguration("mixed", { baseUrl, models: mixed }, "models-config")).toThrow();
+	});
+});
+
 describe("model kind must match its api", () => {
 	type Models = ProviderValidationConfig["models"];
 	const validate = (config: Omit<ProviderValidationConfig, "baseUrl">) => () =>

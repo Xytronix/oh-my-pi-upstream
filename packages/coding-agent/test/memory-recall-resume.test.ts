@@ -28,7 +28,6 @@ import type { MemoryPromptPreparation } from "@oh-my-pi/pi-coding-agent/memory-b
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
-import { filterRelevantMemories } from "@oh-my-pi/pi-coding-agent/mnemopi/relevance";
 import {
 	getMnemopiScopedDbPaths,
 	getMnemopiSessionState,
@@ -63,7 +62,7 @@ function tempDir(): TempDir {
 /** What a process's session runs on, for tests of automatic recall's relevance filter. */
 interface ProcessOptions {
 	/** The judge-role chain the relevance filter asks. */
-	automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
+	automaticRecallJudge?: Pick<ChainJudge, "withSystemOneCandidate">;
 	/** Resolves the judge role, which decides whether `auto` filters. */
 	modelRegistry?: ModelRegistry;
 	/** The session's model. */
@@ -748,35 +747,6 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 		expect(live.lastRecallSnippet).toBeUndefined();
 	});
 
-	it("asks an on-device judge one memory at a time", async () => {
-		const dir = await foreignStore(CURATED);
-		const local = memoryRelevanceJudge(() => "relevant", "local");
-		const live = startProcess(dir, newSession(dir), FILTERED, { automaticRecallJudge: local });
-		const { block } = await firstTurn(live);
-		expect(block).toContain("ops wiki");
-		expect(block).toContain(FOREIGN_FACT);
-		expect(local.requests.length).toBeGreaterThan(1);
-		expect(local.requests.every(questions => questions === 1)).toBe(true);
-	});
-
-	it("keeps what an on-device judge answered before the deadline", async () => {
-		const answering = memoryRelevanceJudge(() => "relevant", "local");
-		let requests = 0;
-		// The first memory is answered at once; the second outlives the deadline.
-		const slow: Judge = {
-			label: "slow",
-			judge: (request, options) => {
-				if (requests++ === 0) return answering.judge(request, options);
-				const { promise, reject } = Promise.withResolvers<never>();
-				options?.signal?.addEventListener("abort", () => reject(options.signal?.reason));
-				return promise;
-			},
-		};
-		const candidates = [{ content: "The deploy host is alpha-7." }, { content: CURATED }];
-		const kept = await filterRelevantMemories(PROMPT, candidates, judgeChain(slow, "local"), { timeoutMs: 50 });
-		expect(kept).toEqual([candidates[0]]);
-	});
-
 	describe("mnemopi.recallRelevance", () => {
 		const JEV = getBundledModel("typesafe", "jev-latest");
 		if (!JEV) throw new Error("Expected the bundled TypeSafe judge model");
@@ -792,30 +762,35 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 			return { dir, judge };
 		}
 
-		/** A model registry where TypeSafe, a native judgment API, has credentials. */
-		function judgeRegistry(): ModelRegistry {
+		/** A model registry where TypeSafe, a native judgment API, has credentials unless `credentialed` is false. */
+		function judgeRegistry(credentialed = true): ModelRegistry {
 			const authStorage = createInMemoryAuthStorage();
-			authStorage.keys.setRuntime("typesafe", "ts-key");
+			if (credentialed) authStorage.keys.setRuntime("typesafe", "ts-key");
 			return new ModelRegistry(authStorage, "/nonexistent/memory-recall-models.yml");
 		}
 
+		// The fork's judge chain keeps every credentialed native candidate behind a local judge role,
+		// so `auto` finds no native judge only when none has credentials.
 		it.each([
-			["off", NATIVE_JUDGE],
-			["auto", LOCAL_JUDGE],
-		])("recalls every match without a judge call when %s and the judge role is %s", async (mode, judgeRole) => {
-			const { dir, judge } = await mixedStore();
-			const live = startProcess(
-				dir,
-				newSession(dir),
-				{ "mnemopi.recallRelevance": mode, modelRoles: { judge: judgeRole } },
-				{ automaticRecallJudge: judge, modelRegistry: judgeRegistry() },
-			);
-			const { block } = await firstTurn(live);
-			expect(block).toContain("ops wiki");
-			expect(block).toContain("cooking class");
-			expect(judge.requests).toEqual([]);
-			expect(live.session.emitNotice).not.toHaveBeenCalled();
-		});
+			["off", NATIVE_JUDGE, true],
+			["auto", LOCAL_JUDGE, false],
+		])(
+			"recalls every match without a judge call when %s and the judge role is %s",
+			async (mode, judgeRole, credentialed) => {
+				const { dir, judge } = await mixedStore();
+				const live = startProcess(
+					dir,
+					newSession(dir),
+					{ "mnemopi.recallRelevance": mode, modelRoles: { judge: judgeRole } },
+					{ automaticRecallJudge: judge, modelRegistry: judgeRegistry(credentialed) },
+				);
+				const { block } = await firstTurn(live);
+				expect(block).toContain("ops wiki");
+				expect(block).toContain("cooking class");
+				expect(judge.requests).toEqual([]);
+				expect(live.session.emitNotice).not.toHaveBeenCalled();
+			},
+		);
 
 		it.each([
 			["", {}, undefined],
@@ -832,19 +807,6 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 			expect(block).toContain("ops wiki");
 			expect(block).not.toContain("cooking class");
 			expect(judge.requests).toEqual([2]);
-		});
-
-		it("never asks a judge that is not native when auto", async () => {
-			const { dir } = await mixedStore();
-			const local = memoryRelevanceJudge(() => "relevant", "local");
-			const live = startProcess(
-				dir,
-				newSession(dir),
-				{ "mnemopi.recallRelevance": "auto", modelRoles: { judge: NATIVE_JUDGE } },
-				{ automaticRecallJudge: local, modelRegistry: judgeRegistry() },
-			);
-			expect((await firstTurn(live)).block).toBeUndefined();
-			expect(local.requests).toEqual([]);
 		});
 	});
 
@@ -899,7 +861,11 @@ describe("Hindsight recall across a resume", () => {
 			bankId,
 			recallTags,
 			config: { ...config, ...overrides },
-			session: { sessionManager, subscribe: () => () => {} } as never,
+			session: {
+				sessionManager,
+				settings: Settings.isolated({ "memory.backend": "hindsight", "decision.contextSelect.mode": "off" }),
+				subscribe: () => () => {},
+			} as never,
 			banksSet: new Set(),
 		});
 	}

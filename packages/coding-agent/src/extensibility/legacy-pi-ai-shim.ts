@@ -30,7 +30,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { clampSelectableThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	calculateCost,
 	getBundledModel,
@@ -86,7 +86,7 @@ export function StringEnum<T extends string | number>(
 /** Clamp a historical Pi thinking level against OMP's model metadata. */
 export function clampThinkingLevel<TApi extends Api>(model: Model<TApi>, level: Effort | "off"): Effort | "off" {
 	if (level === "off") return "off";
-	return clampThinkingLevelForModel(model, level) ?? "off";
+	return clampSelectableThinkingLevelForModel(model, level) ?? "off";
 }
 
 /**

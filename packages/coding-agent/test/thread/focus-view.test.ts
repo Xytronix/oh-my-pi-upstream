@@ -32,6 +32,7 @@ import { SubagentWorker } from "../../src/thread/subagent-worker";
 import { cfgTasksTodoClearDelay } from "../../src/tools/settings";
 import { TODO_HUD_STATE_CUSTOM_TYPE } from "../../src/tools/todo";
 import { Composer } from "../../src/ui/composer/composer";
+import { Transcript } from "../../src/ui/shell/transcript";
 import { statusSegs } from "../../src/ui/status/status-line";
 import type { FocusProbe, FocusProbeGlobals } from "../fixtures/focus-view-worker";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
@@ -131,6 +132,10 @@ function focusHarness(): FocusHarness {
 			return focus.controller?.target ?? main;
 		},
 		unsubscribe: undefined,
+		// The composer whose draft the focus controller saves and restores per agent.
+		composer: new Composer(),
+		// The transcript a view switch hands off (scrollback kept) before replaying the focused view.
+		shell: { transcript: new Transcript() },
 		eventController: {
 			handleEvent: async (event: AgentSessionEvent) => {
 				if (event.type === "agent_start")
@@ -142,7 +147,6 @@ function focusHarness(): FocusHarness {
 			restorePendingReply() {},
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
-			markViewIdle() {},
 			retargetView() {},
 			compactionWorkingSpec: () => undefined,
 			clearStaleAutoCompactionSpec() {},
@@ -188,7 +192,11 @@ function focusHarness(): FocusHarness {
 }
 
 /** The composer's submit path with `view` focused, as `InputController` dispatches it. */
-function composerFor(view: AgentViewSession, focusedAgentId: string) {
+function composerFor(
+	view: AgentViewSession,
+	focusedAgentId: string,
+	focusedWorker: InteractiveModeContext["focusedWorker"],
+) {
 	const showError = vi.fn();
 	const editor = new Composer();
 	const ctx = {
@@ -198,6 +206,7 @@ function composerFor(view: AgentViewSession, focusedAgentId: string) {
 		session: { isStreaming: false, isCompacting: false, extensionRunner: undefined, queuedMessageCount: 0 },
 		viewSession: view,
 		focusedAgentId,
+		focusedWorker,
 		compactionQueuedMessages: [],
 		locallySubmittedUserSignatures: new Set<string>(),
 		showError,
@@ -243,7 +252,7 @@ describe("focused view of a worker-homed agent session", () => {
 		expect(remote.isStreaming).toBe(true);
 		expect(textOf(remote.agent.state.streamMessage)).toBe("Hel");
 
-		const composer = composerFor(remote, "W1");
+		const composer = composerFor(remote, "W1", view.controller.worker);
 		await composer.submit("steer from the composer");
 		expect(composer.showError).not.toHaveBeenCalled();
 		expect((await probe.report("W1")).steering).toEqual(["steer from the composer"]);

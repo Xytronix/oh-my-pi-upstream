@@ -153,31 +153,45 @@ export function syntheticSummary(text: string): string {
 	return `${syntheticLabel(text)} · ${formatBytes(Buffer.byteLength(text, "utf-8"))} · ${lines} line${lines === 1 ? "" : "s"}`;
 }
 
+/** Rows a collapsed synthetic input's {@link SyntheticMessage} `preview` shows at most. */
+export const SYNTHETIC_PREVIEW_LINES = 4;
+
 /**
  * A collapsed synthetic (agent-attributed) input in a replayed transcript,
  * such as the advisor's `Session update` dumps: a muted collapsible card
  * whose head is a one-line summary; the (possibly huge) body is only built
- * while expanded.
+ * while expanded. A `preview` (an IRC steer's message, a system reminder's
+ * body) shows under the head while collapsed, clamped to
+ * {@link SYNTHETIC_PREVIEW_LINES} rows.
  */
 export function SyntheticMessage(props: {
 	richText: readonly RichTextPart[];
+	/** The head; defaults to the input's {@link syntheticSummary}. */
+	label?: string;
+	/** Readable Markdown shown while collapsed, in place of the raw body. */
+	preview?: string;
+	/** Expanded, the body is shown verbatim (dim plain text), not as Markdown: host protocol traffic. */
+	raw?: boolean;
 	imageLinks?: readonly (string | undefined)[];
 	expanded: Reactive<boolean>;
 	onToggle?: (expanded: boolean) => void;
 }): JSXNode {
 	const { expanded, toggle } = cardExpansion(props.expanded, props.onToggle);
+	const preview = props.preview?.trim() ? props.preview : undefined;
 	const richText = attachmentLinks(props.richText, props.imageLinks);
 	return (
 		<card
 			role="omp.user.synthetic"
 			tone="muted"
-			head={[{ t: syntheticSummary(richTextToPlainCopy(richText)), s: "dim" }]}
+			head={[{ t: props.label ?? syntheticSummary(richTextToPlainCopy(richText)), s: "dim" }]}
 			collapsible
 			collapsed={() => !expanded()}
+			preview={preview === undefined ? undefined : { lines: SYNTHETIC_PREVIEW_LINES }}
 			onToggle={toggle}
 		>
-			<Show when={expanded}>
+			<Show when={expanded} fallback={preview === undefined ? undefined : <md text={preview} />}>
 				{() => {
+					if (props.raw) return <text spans={[{ t: richTextToPlainCopy(richText), s: "dim" }]} wrap="word" />;
 					const display = richTextToMarkdownView(richText);
 					return (
 						<md text={display.text} marks={display.marks} term={{ synthetic: true, chips: display.termChips }} />

@@ -79,6 +79,7 @@ function createDelayedSession(finalText: string, { defaultPlanMode = false } = {
 			session.state.messages.push(assistantText(finalText));
 			return true;
 		},
+		getModelReport: () => ({ switches: [] }),
 		prepareForHeadlessAdvisorDrain: () => {
 			advisorDrainPrepared = true;
 		},
@@ -114,6 +115,7 @@ function createCatchupSession(reply: AgentMessage, onCatchup?: () => void) {
 			dispose: async () => {
 				state.disposed = true;
 			},
+			getModelReport: () => ({ switches: [] }),
 		},
 		reply,
 	);
@@ -121,6 +123,11 @@ function createCatchupSession(reply: AgentMessage, onCatchup?: () => void) {
 }
 
 const failure = () => assistantText("", { stopReason: "error", errorMessage: "primary request failed" });
+
+/** Stderr without the `omp: ran` model report line every run writes last. */
+function errWithoutModelReport(stdio: CapturedStdio): string {
+	return stdio.err().replace(/^omp: ran .*\n/gm, "");
+}
 
 describe("print mode working indicator", () => {
 	let stdio: CapturedStdio;
@@ -147,6 +154,21 @@ describe("print mode working indicator", () => {
 		}
 	}
 
+	it("disables advisors for the headless run so stale review content cannot become the answer", async () => {
+		let advisorEnabled: boolean | undefined;
+		const delayed = createDelayedSession("final answer");
+		Object.assign(delayed.session, {
+			setAdvisorEnabled: (enabled: boolean) => {
+				advisorEnabled = enabled;
+				return enabled;
+			},
+		});
+		await runDelayed(delayed, { mode: "text" }, () => {
+			expect(advisorEnabled).toBe(false);
+		});
+		expect(stdio.out()).toBe("final answer\n");
+	});
+
 	it("does not enter startup plan mode in headless print mode and warns instead (#8272)", async () => {
 		const delayed = createDelayedSession("final answer", { defaultPlanMode: true });
 		await runDelayed(delayed, { mode: "text" }, () => {
@@ -172,9 +194,16 @@ describe("print mode working indicator", () => {
 			expect(stdio.out()).toBe("");
 			expect(delayed.textOutputCommitted()).toBe(false);
 		});
-		expect(stdio.err()).toBe("Working...\n");
+		expect(errWithoutModelReport(stdio)).toBe("Working...\n");
 		expect(stdio.out()).toContain("final answer\n");
 		expect(delayed.textOutputCommitted()).toBe(true);
+		// Every run ends with exactly one model report line on stderr.
+		const reportLines = stdio
+			.err()
+			.split("\n")
+			.filter(line => line.startsWith("omp: ran "));
+		expect(reportLines).toHaveLength(1);
+		expect(stdio.err().endsWith(`${reportLines[0]}\n`)).toBe(true);
 	});
 
 	it("does not write the working indicator in JSON mode", async () => {
@@ -197,7 +226,7 @@ describe("print mode working indicator", () => {
 				source: CREDENTIAL_DISABLED_NOTICE_SOURCE,
 			});
 		});
-		expect(stdio.err()).toBe(`Working...\nWarning: ${signedOut}\n`);
+		expect(errWithoutModelReport(stdio)).toBe(`Working...\nWarning: ${signedOut}\n`);
 		expect(stdio.out()).toBe("final answer\n");
 	});
 
@@ -253,11 +282,12 @@ describe("print mode working indicator", () => {
 				dispose: async () => {
 					disposed = true;
 				},
+				getModelReport: () => ({ switches: [] }),
 			},
 			failure(),
 		);
 		expect(await runPrintMode(session, { mode: "json", initialMessage: "hello" })).toBe(1);
 		expect(disposed).toBe(true);
-		expect(stdio.err()).toBe("");
+		expect(errWithoutModelReport(stdio)).toBe("");
 	});
 });

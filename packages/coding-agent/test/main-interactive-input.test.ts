@@ -58,25 +58,25 @@ function createMode(options: { pendingStart?: boolean; skillCommands?: Map<strin
 	};
 }
 
+const skillPromptBuilder = { buildUserSkillPrompt: buildSkillPromptMessage };
+
 function createSession(prompt: () => Promise<boolean> = async () => true, isStreaming = false) {
 	return {
-		buildUserSkillPrompt: buildSkillPromptMessage,
+		...skillPromptBuilder,
 		prompt: vi.fn(prompt),
-		promptCustomMessage: vi.fn(async () => true),
+		promptCustomMessage: vi.fn(async (_message: unknown, _options?: unknown) => true),
 		resume: vi.fn(async () => {}),
 		isStreaming,
 	};
 }
 
+function createInput(overrides: Partial<SubmittedUserInput> = {}): SubmittedUserInput {
+	return { text: "hello", images: undefined, cancelled: false, started: false, ...overrides };
+}
+
 /** Submit `input` and return the mode and session it ran against. */
 async function submit(input: Partial<SubmittedUserInput>, mode = createMode(), session = createSession()) {
-	const submitted: SubmittedUserInput = {
-		text: "hello",
-		images: undefined,
-		cancelled: false,
-		started: false,
-		...input,
-	};
+	const submitted = createInput(input);
 	await submitInteractiveInput(mode, session, submitted);
 	return { mode, session, input: submitted };
 }
@@ -95,7 +95,10 @@ describe("submitInteractiveInput", () => {
 	});
 
 	it("skips prompting when optimistic submission was cancelled before start", async () => {
-		const { mode, session, input } = await submit({}, createMode({ pendingStart: false }));
+		const { mode, session, input } = await submit(
+			{ queuedInputId: "cancelled-pending-id" },
+			createMode({ pendingStart: false }),
+		);
 		expect(mode.markPendingSubmissionStarted).toHaveBeenCalledWith(input);
 		expect(session.prompt).not.toHaveBeenCalled();
 		expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
@@ -164,7 +167,7 @@ describe("submitInteractiveInput", () => {
 		const filePath = path.join(skillDir, ".omp", "recap.md");
 		const skill: Skill = { name: "recap", description: "", filePath, baseDir: skillDir, source: "test" };
 		const { mode, session } = await submit(
-			{ text: "/skill:recap what changed" },
+			{ text: "/skill:recap what changed", queuedInputId: "durable-skill-id" },
 			createMode({ skillCommands: new Map([["skill:recap", skill]]) }),
 		);
 		expect(session.prompt).not.toHaveBeenCalled();
@@ -175,8 +178,9 @@ describe("submitInteractiveInput", () => {
 				display: true,
 				details: expect.objectContaining({ name: "recap", args: "what changed" }),
 			}),
-			expect.objectContaining({ streamingBehavior: "followUp" }),
+			expect.objectContaining({ streamingBehavior: "followUp", queuedInputId: "durable-skill-id" }),
 		);
+		expect(JSON.stringify(session.promptCustomMessage.mock.calls[0]?.[0])).not.toContain("durable-skill-id");
 		// The row paints before the awaited dispatch, so a slow preflight does not
 		// leave a loop iteration invisible (issue #8895).
 		expect(mode.renderOptimisticSkillMessage).toHaveBeenCalledWith(
@@ -185,4 +189,139 @@ describe("submitInteractiveInput", () => {
 		);
 		expect(mode.showError).not.toHaveBeenCalled();
 	});
+});
+
+it("main-loop handoff keeps the staged UUID and queue intent without putting recovery metadata in text", async () => {
+	const mode = createMode();
+	const session = {
+		...skillPromptBuilder,
+		prompt: vi.fn(async (_text: string, _options?: unknown) => true),
+		promptCustomMessage: vi.fn(async () => true),
+		resume: vi.fn(async () => {}),
+		isStreaming: true,
+	};
+	const input = createInput({
+		text: "human follow-up",
+		queuedInputId: "original-submission-uuid",
+		streamingBehavior: "steer",
+	});
+	await submitInteractiveInput(mode, session, input);
+	expect(session.prompt).toHaveBeenCalledWith("human follow-up", {
+		images: undefined,
+		streamingBehavior: "steer",
+		queuedInputId: "original-submission-uuid",
+	});
+	expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
+	expect(mode.showError).not.toHaveBeenCalled();
+});
+
+// Prepared synthetic groups replay through AgentSession.confirmPendingInputs, not editor submissions.
+for (const kind of ["plain", "custom"] as const) {
+	it(`main awaits queue-only ${kind} admission with the durable UUID and original mode`, async () => {
+		const mode = createMode();
+		const admitted = Promise.withResolvers<void>();
+		const finishEnqueue = Promise.withResolvers<void>();
+		const dispatch = vi.fn(async (_message: unknown, _options?: unknown) => {
+			admitted.resolve();
+			await finishEnqueue.promise;
+			return true;
+		});
+		const session = {
+			...skillPromptBuilder,
+			prompt: dispatch,
+			promptCustomMessage: dispatch,
+			resume: vi.fn(async () => {}),
+			isStreaming: false,
+		};
+		const input = createInput({
+			text: "Recovered kickoff",
+			queuedInputId: "recovered-main-id",
+			queueOnly: true,
+			streamingBehavior: "steer",
+			...(kind === "custom" ? { customType: "goal-continuation" } : {}),
+		});
+		const submitted = submitInteractiveInput(mode, session, input);
+		await admitted.promise;
+		expect(dispatch.mock.calls[0]?.[1]).toEqual(
+			expect.objectContaining({
+				queueOnly: true,
+				queuedInputId: input.queuedInputId,
+				streamingBehavior: "steer",
+			}),
+		);
+		if (kind === "custom") {
+			expect(dispatch.mock.calls[0]?.[0]).toEqual(expect.objectContaining({ attribution: "agent", display: false }));
+		}
+		expect(mode.finishPendingSubmission).not.toHaveBeenCalled();
+		finishEnqueue.resolve();
+		await submitted;
+		expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
+		expect(mode.showError).not.toHaveBeenCalled();
+	});
+}
+
+it("main keeps the implicit saved queue mode for a recovered mode-wrapper handoff", async () => {
+	const mode = createMode();
+	const session = {
+		...skillPromptBuilder,
+		prompt: vi.fn(async (_text: string, _options?: unknown) => true),
+		promptCustomMessage: vi.fn(async () => true),
+		resume: vi.fn(async () => {}),
+		isStreaming: false,
+	};
+	await submitInteractiveInput(
+		mode,
+		session,
+		createInput({
+			queuedInputId: "wrapper-uuid",
+			queueOnly: true,
+		}),
+	);
+	expect(session.prompt).toHaveBeenCalledWith("hello", {
+		images: undefined,
+		streamingBehavior: undefined,
+		queuedInputId: "wrapper-uuid",
+		queueOnly: true,
+	});
+});
+
+it("main forwards queue-only skill recovery without painting a RAM-only optimistic row", async () => {
+	const skillDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-recovered-skill-"));
+	cleanupDirs.push(skillDir);
+	const filePath = path.join(skillDir, "recap.md");
+	await Bun.write(filePath, "---\nname: recap\n---\nSummarize recent changes.\n");
+	const skill: Skill = { name: "recap", description: "", filePath, baseDir: skillDir, source: "test" };
+	const skillCommands = new Map<string, Skill>();
+	skillCommands.set("skill:recap", skill);
+	const mode = createMode({ skillCommands });
+	const admitted = Promise.withResolvers<void>();
+	const finishEnqueue = Promise.withResolvers<void>();
+	const session = {
+		...skillPromptBuilder,
+		prompt: vi.fn(async () => true),
+		promptCustomMessage: vi.fn(async (_message: unknown, _options?: unknown) => {
+			admitted.resolve();
+			await finishEnqueue.promise;
+			return true;
+		}),
+		resume: vi.fn(async () => {}),
+		isStreaming: false,
+	};
+	const input = createInput({
+		text: "/skill:recap what changed",
+		queuedInputId: "recovered-skill-id",
+		queueOnly: true,
+	});
+	const submitted = submitInteractiveInput(mode, session, input);
+	await admitted.promise;
+	expect(session.promptCustomMessage).toHaveBeenCalledWith(
+		expect.objectContaining({ customType: SKILL_PROMPT_MESSAGE_TYPE, attribution: "user" }),
+		expect.objectContaining({ queuedInputId: input.queuedInputId, queueOnly: true, streamingBehavior: undefined }),
+	);
+	expect(mode.renderOptimisticSkillMessage).not.toHaveBeenCalled();
+	expect(mode.finishPendingSubmission).not.toHaveBeenCalled();
+	finishEnqueue.resolve();
+	await submitted;
+	expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
+	expect(mode.showError).not.toHaveBeenCalled();
 });

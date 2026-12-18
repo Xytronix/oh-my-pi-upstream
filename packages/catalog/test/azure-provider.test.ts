@@ -22,7 +22,7 @@ describe("azure catalog provider", () => {
 		expect(DEFAULT_MODEL_PER_PROVIDER.azure).toBe("gpt-5.5");
 	});
 
-	test("stencil.so descriptor keeps only OpenAI-family Responses models, baseUrl resolved at runtime", () => {
+	test("models.dev descriptor keeps only OpenAI-family Responses models, baseUrl resolved at runtime", () => {
 		const payload = {
 			azure: {
 				models: {

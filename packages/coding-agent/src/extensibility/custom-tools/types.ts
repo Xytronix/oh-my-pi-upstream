@@ -18,7 +18,7 @@ import type {
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
-import type { FetchImpl, Model, Static, TSchema } from "@oh-my-pi/pi-ai";
+import type { FetchImpl, InferenceSessionContext, Model, Static, TSchema } from "@oh-my-pi/pi-ai";
 import type { RenderResultOptions } from "../../tools/details/renderer";
 import type { logger as PiLogger } from "@oh-my-pi/pi-utils";
 import type { Rule } from "../../capability/rule";
@@ -88,6 +88,8 @@ export interface CustomToolAPI {
 export interface CustomToolContext {
 	/** Session manager (read-only) */
 	sessionManager: ReadonlySessionManager;
+	/** Real requester attribution, independent of provider or tool-state session ids. */
+	getInferenceSessionContext?: () => Promise<InferenceSessionContext>;
 	/** Model registry - use for API key resolution and model retrieval */
 	modelRegistry: ModelRegistry;
 	/** Current model (may be undefined if no model is selected yet) */
@@ -153,6 +155,8 @@ export type CustomToolSessionEvent =
 	| {
 			reason: "ttsr_triggered";
 			rules: Rule[];
+			/** The rules matched but did not fire: a `/ttsr` command suspended them. */
+			overridden?: boolean;
 	  }
 	| {
 			reason: "todo_reminder";

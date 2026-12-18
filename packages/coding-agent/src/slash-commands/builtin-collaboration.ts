@@ -6,6 +6,7 @@ import { CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
 import { type CollabHostSnapshot, listCollabHosts } from "../collab/registry";
 import { settings } from "../config/settings";
+import { cfgStatsJournaledGatewayClients } from "../config/fork-settings";
 import { parseExportArgs } from "../export/html/args";
 import { shareSession } from "../export/share";
 import type { InteractiveModeContext } from "../modes/types";
@@ -241,7 +242,9 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				// Lazy: the stats dashboard (server + sqlite) loads on demand only,
 				// matching src/cli/stats-cli.ts, to keep CLI startup fast.
 				const { formatStatsDashboardUrl, startServer } = await import("@oh-my-pi/omp-stats");
-				const { hostname, port } = await startServer();
+				const { hostname, port } = await startServer(undefined, undefined, {
+					journaledGatewayClients: cfgStatsJournaledGatewayClients.get(runtime.settings),
+				});
 				await runtime.output(
 					`${formatStatsDashboardUrl(hostname, port)}/#/traces?s=${encodeURIComponent(sessionFile)}`,
 				);

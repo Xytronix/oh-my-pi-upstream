@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { PROVIDER_DESCRIPTORS, resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { openaiCodexModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
-import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
+import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex";
 
 const scope = (providerId: string, apiKey?: string, baseUrl?: string) =>
 	resolveModelCacheProviderId(providerId, { apiKey, baseUrl });

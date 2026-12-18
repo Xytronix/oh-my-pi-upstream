@@ -1,5 +1,7 @@
 import { type PipeStreams, type ShellFsDirEntry, ShellFsFileType } from "@oh-my-pi/pi-natives";
 import { formatBytes, formatDuration, logger, sanitizeText, spillUrl, truncate } from "@oh-my-pi/pi-utils";
+import { formatAgentPeer } from "../irc/irc-types";
+import { type AgentActivitySnapshot, agentActivityDuration } from "../tools/details/wait";
 import type { AsyncJob } from "../async";
 import { jobOutputSources, type JobOutputSource, jobStreamUri } from "../async/job-output";
 import { resolveTailSelector } from "../tools/read-selector";
@@ -47,19 +49,38 @@ import type {
 
 import { cfgLaunchEnabled } from "../tools/settings";
 
+/**
+ * One agent row shared by the listing and the single-agent read: readable identity with
+ * the raw id, the execution state (a finished job awaiting result delivery reads
+ * `done · draining`, never running) and actual run time rather than registration age.
+ */
+function agentSummary(agent: AgentActivitySnapshot): string {
+	const identity = formatAgentPeer(agent.id, { name: agent.name, title: agent.sessionTitle, route: agent.route });
+	const state = agent.status && agent.status !== "running" ? `${agent.status} · draining` : "running";
+	return `${identity} [task] ${state} · ${agentActivityDuration(agent)} — ${agent.activity ?? "agent"}${agentStaleNote(agent)}`;
+}
+
 type ProcTarget =
-	| { id: string; action: "stdin" | "mode" | "kill" }
+	| { id: string; action: "stdin" | "raw" | "mode" | "kill" }
 	/** `proc://<id>/streams` lists a bash job's streams (pipes, redirected files); `/streams/<n>` reads one. */
 	| { id: string; action: "streams"; stream?: number };
 
 const STREAMS_PATH = /^\/streams(?:\/(\d+))?\/?$/;
 
+/**
+ * `proc://<id>` sends a line (Enter appended when missing); `proc://<id>/raw`
+ * sends the content exactly, for keystrokes and partial input.
+ */
 function target(url: InternalUrl): ProcTarget {
 	const path = url.rawPathname ?? url.pathname;
 	const streams = STREAMS_PATH.exec(path);
-	if (url.search || url.hash || (!streams && path !== "" && path !== "/" && path !== "/mode" && path !== "/kill"))
+	if (
+		url.search ||
+		url.hash ||
+		(!streams && path !== "" && path !== "/" && path !== "/mode" && path !== "/kill" && path !== "/raw")
+	)
 		throw new Error(
-			`Invalid proc:// URL: ${url.rawHref ?? url.href}. Use proc://, proc://<id>, proc://<id>/streams[/<n>], proc://<id>/kill, or proc://<id>/mode.`,
+			`Invalid proc:// URL: ${url.rawHref ?? url.href}. Use proc://, proc://<id>, proc://<id>/raw, proc://<id>/streams[/<n>], proc://<id>/kill, or proc://<id>/mode.`,
 		);
 	const id = url.rawHost;
 	if (id.includes("/") || id === "." || id === "..") throw new Error(`Invalid process id: ${id}`);
@@ -67,7 +88,10 @@ function target(url: InternalUrl): ProcTarget {
 		if (!id) throw new Error("proc://<id>/streams needs a job id, e.g. proc://cargo-build/streams");
 		return { id, action: "streams", stream: streams[1] === undefined ? undefined : Number(streams[1]) };
 	}
-	return { id, action: path === "/mode" ? "mode" : path === "/kill" ? "kill" : "stdin" };
+	return {
+		id,
+		action: path === "/mode" ? "mode" : path === "/kill" ? "kill" : path === "/raw" ? "raw" : "stdin",
+	};
 }
 
 /** `proc://<id>/kill`: cancels a job, agent, or service; ignores content and touches no files. */
@@ -81,9 +105,11 @@ function killCall(id: string): string {
 }
 
 /** Reading a write-only action never acts (reads may be speculative); the error names the write that does. */
-function writeOnlyError(id: string, action: "kill" | "mode"): string {
+function writeOnlyError(id: string, action: "kill" | "mode" | "raw"): string {
 	if (action === "kill")
 		return `proc://${id}/kill is write-only; reading it did not stop anything. To cancel ${id}, ${killCall(id)}; read proc://${id} for its status.`;
+	if (action === "raw")
+		return `proc://${id}/raw is write-only; reading it sent nothing. To send exact stdin bytes, call write with ${JSON.stringify({ path: `proc://${id}/raw`, content: "<bytes>" })}; read proc://${id} for its output.`;
 	return `proc://${id}/mode is write-only; modes and stdin are services-only, not available for in-process jobs or agents. To set a service's mode, call write with ${JSON.stringify({ path: `proc://${id}/mode`, content: "persist" })} (persist, session, or detached); read proc://${id} for its current mode.`;
 }
 
@@ -392,10 +418,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 					const intent = job.intent ? `${job.intent} — ` : "";
 					return `${job.id} [${job.type}] ${jobState(job)} ${duration} — ${intent}${job.label.replace(/\s+/g, " ")}${progress}`;
 				}),
-				...runningAgentsOutsideJobs(session).map(
-					agent =>
-						`${agent.id} [task] running up ${formatDuration(agent.ageMs)} — ${agent.activity ?? "agent"}${agentStaleNote(agent)}`,
-				),
+				...runningAgentsOutsideJobs(session).map(agent => agentSummary(agent)),
 				...services.map(service => serviceStatus(service)),
 				...(servicesError ? [`Services unavailable (daemon): ${servicesError}`] : []),
 			];
@@ -430,7 +453,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			if (job.status === "running") {
 				const details = job.latestDetails;
 				if (typeof details?.output === "string") lines.push(details.output);
-				if (job.type === "task") lines.push(`agent://${job.agentId ?? job.id}`);
+				if (job.type === "task" || job.agentId !== undefined) lines.push(`agent://${job.agentId ?? job.id}`);
 				const artifact = details?.meta?.truncation?.artifactId;
 				if (artifact) lines.push(spillUrl(artifact));
 			} else if (job.type === "task") {
@@ -445,13 +468,9 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		}
 		const agent = runningAgentsOutsideJobs(session).find(item => item.id === id);
 		if (agent)
-			return textResource(
-				url,
-				`${agent.id} [task] — running — ${agent.activity ?? "agent"}${agentStaleNote(agent)}\nhistory://${agent.id}`,
-				undefined,
-				false,
-				{ agents: [agent] },
-			);
+			return textResource(url, `${agentSummary(agent)}\nhistory://${agent.id}`, undefined, false, {
+				agents: [agent],
+			});
 		const evicted = session.asyncJobManager?.getEvictedJob(id, { ownerId: session.getAgentId?.() ?? undefined });
 		if (evicted) return textResource(url, describeEvictedJob(evicted));
 		if (servicesError)
@@ -466,7 +485,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		if (action === "streams") throw new Error(`proc://${id}/streams is read-only`);
 		if (!id)
 			throw new Error(
-				"Write requires proc://<service> for stdin, proc://<id>/kill, or proc://<service>/mode; stdin and modes are services-only.",
+				"Write requires proc://<service> or proc://<service>/raw for stdin, proc://<id>/kill, or proc://<service>/mode; stdin and modes are services-only.",
 			);
 		const ownerId = session.getAgentId?.() ?? undefined;
 		// Stamped before the daemon lookup below: a job that settles while that
@@ -514,9 +533,9 @@ export class ProcProtocolHandler implements ProtocolHandler {
 				details: { proc: { action: "mode", daemon: updated, mode }, touchesNoFiles: true },
 			};
 		}
-		if (action === "stdin") {
+		if (action === "stdin" || action === "raw") {
 			if (!service) throw new Error(`Service not found: ${id}`);
-			const updated = await sendService(session, id, content, context?.signal);
+			const updated = await sendService(session, id, content, context?.signal, { exact: action === "raw" });
 			return {
 				content: [{ type: "text", text: `Sent input to ${serviceStatus(updated)}` }],
 				details: { proc: { action: "stdin", daemon: updated, input: content }, touchesNoFiles: true },

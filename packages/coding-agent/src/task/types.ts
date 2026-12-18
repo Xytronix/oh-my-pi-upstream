@@ -1,12 +1,46 @@
-import type { AgentSource } from "./task-details";
+import { type BaseType, type } from "@oh-my-pi/omptype";
+import { type Usage } from "@oh-my-pi/pi-ai";
+import type { AgentProgress, AgentSource, SingleResult } from "./task-details";
 export { TASK_SUBAGENT_PROGRESS_CHANNEL, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "./session-observer-registry";
 export type { SubagentProgressPayload, SubagentLifecyclePayload, SubagentRunEnd } from "./session-observer-registry";
-import { type BaseType, type FluentType, type } from "@oh-my-pi/omptype";
-import { $env, isRecord } from "@oh-my-pi/pi-utils";
+import { $env } from "@oh-my-pi/pi-utils";
 
 import type { ServiceTierInheritSettingValue } from "../config/service-tier";
 import type { AgentSessionEvent } from "../session/agent-session";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+
+export type { AgentProgress, AgentSource, SingleResult, TaskItem, TaskParams } from "./task-details";
+export { LABEL_MAX, oneLineLabel } from "./task-details";
+
+/**
+ * Enforcement policy for a structured subagent output schema.
+ *
+ * `permissive` preserves legacy retry-budget overrides; `strict` turns every
+ * invalid final payload, including an exhausted retry override, into a failed
+ * `schema_violation` result.
+ */
+export type StructuredSubagentSchemaMode = "permissive" | "strict";
+
+/** Origin of the schema selected for a structured subagent invocation. */
+export type StructuredSubagentSchemaSource = "caller" | "agent" | "session" | "none";
+
+/** Final validation state of a structured subagent invocation. */
+export type StructuredSubagentValidationStatus = "valid" | "invalid" | "unavailable";
+
+/**
+ * Parsed structured completion and its schema-validation metadata.
+ *
+ * `data` is present whenever a payload could be assembled or parsed, even when
+ * strict validation rejects it. `error` explains unavailable or invalid
+ * validation without requiring consumers to parse presentation text.
+ */
+export interface StructuredSubagentOutput {
+	source: StructuredSubagentSchemaSource;
+	mode: StructuredSubagentSchemaMode;
+	status: StructuredSubagentValidationStatus;
+	data?: unknown;
+	error?: string;
+}
 
 const parseNumber = (value: string | undefined, defaultValue: number): number => {
 	if (value) {
@@ -37,25 +71,8 @@ export interface SubagentEventPayload {
 
 // Keep this explicit: ArkType serializes `unknown` as a boolean subschema, which llama.cpp grammars reject.
 const outputSchemaInputSchema = type("object | boolean | string | null");
-// Coarse per-spawn thinking effort; must stay in sync with TASK_EFFORTS in ../thinking.
-const effortRule = '"lo" | "med" | "hi"' as const;
-
-/**
- * Keep a batch item's `model` key through undeclared-key deletion: argument
- * validation re-attaches only root keys, so without this an undeclared
- * `tasks[].model` (per-call model disabled) is deleted before execute()
- * instead of reaching the preflight refusal, leaving the child on its own
- * model while the caller believes it pinned another. Other stale item keys are
- * still deleted, and the wire schema is unchanged.
- */
-function keepItemModelKey<T, I>(item: FluentType<T, I>): FluentType<unknown, I> {
-	return item.onUndeclaredKey("ignore").pipe((input: unknown): unknown => {
-		const out: unknown = item(input);
-		if (out instanceof type.errors || !isRecord(out) || !isRecord(input)) return out;
-		if (Object.hasOwn(input, "model") && !Object.hasOwn(out, "model")) out.model = input.model;
-		return out;
-	});
-}
+// Opt-in typed worker report (`src/worker-result.ts`); replaces `outputSchema` for the spawn.
+const workerResultInputSchema = type('"status" | "lean4"');
 
 export const taskItemSchema = type({
 	"name?": "string",
@@ -64,9 +81,13 @@ export const taskItemSchema = type({
 	solutionSpace: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
+	"workerResult?": workerResultInputSchema,
+	"images?": "string[]",
 	"tools?": "string[]",
+	"model?": "string",
+	"fallback?": '"none"',
 	"wake?": '"each" | "all"',
-	"+": "delete",
+	"+": "reject",
 });
 const taskItemSchemaIsolated = type({
 	"name?": "string",
@@ -75,10 +96,14 @@ const taskItemSchemaIsolated = type({
 	solutionSpace: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
+	"workerResult?": workerResultInputSchema,
+	"images?": "string[]",
 	"tools?": "string[]",
+	"model?": "string",
+	"fallback?": '"none"',
 	"isolated?": "boolean",
 	"wake?": '"each" | "all"',
-	"+": "delete",
+	"+": "reject",
 });
 
 export const taskSchema = type({
@@ -88,9 +113,14 @@ export const taskSchema = type({
 	solutionSpace: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
+	"workerResult?": workerResultInputSchema,
+	"images?": "string[]",
 	"tools?": "string[]",
+	"model?": "string",
+	"fallback?": '"none"',
 	"isolated?": "boolean",
-	"+": "delete",
+	"deliver?": '"now" | "idle"',
+	"+": "reject",
 });
 const taskSchemaNoIsolation = type({
 	"name?": "string",
@@ -99,12 +129,18 @@ const taskSchemaNoIsolation = type({
 	solutionSpace: "string",
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
+	"workerResult?": workerResultInputSchema,
+	"images?": "string[]",
 	"tools?": "string[]",
-	"+": "delete",
+	"model?": "string",
+	"fallback?": '"none"',
+	"deliver?": '"now" | "idle"',
+	"+": "reject",
 });
 function guardBatchAgent(schema: BaseType): BaseType {
-	// Inspect the input before undeclared-key deletion can erase the requested agent.
+	// Inspect the input before undeclared-key rejection so a misplaced agent gets actionable guidance.
 	return schema.in
+		.onUndeclaredKey("ignore")
 		.narrow((params, ctx) => {
 			if (params !== null && typeof params === "object" && Object.hasOwn(params, "agent")) {
 				return ctx.reject("a batch with `agent` specified in `tasks[].agent`, not at the top level");
@@ -118,16 +154,18 @@ const taskSchemaBatch = guardBatchAgent(
 	type.raw({
 		context: "string",
 		"wake?": '"each" | "all"',
-		tasks: keepItemModelKey(taskItemSchemaIsolated).array(),
-		"+": "delete",
+		"deliver?": '"now" | "idle"',
+		tasks: taskItemSchemaIsolated.array(),
+		"+": "reject",
 	}),
 );
 const taskSchemaBatchNoIsolation = guardBatchAgent(
 	type.raw({
 		context: "string",
 		"wake?": '"each" | "all"',
-		tasks: keepItemModelKey(taskItemSchema).array(),
-		"+": "delete",
+		"deliver?": '"now" | "idle"',
+		tasks: taskItemSchema.array(),
+		"+": "reject",
 	}),
 );
 const ALL_TASK_SCHEMAS = [taskSchema, taskSchemaNoIsolation, taskSchemaBatch, taskSchemaBatchNoIsolation] as const;
@@ -152,7 +190,6 @@ function createTaskSchema(options: {
 	isolationEnabled: boolean;
 	batchEnabled: boolean;
 	defaultAgent: string;
-	effortEnabled: boolean;
 	evalToolsEnabled: boolean;
 	structured: boolean;
 	steps: boolean;
@@ -160,16 +197,22 @@ function createTaskSchema(options: {
 }): BaseType {
 	const agent = taskAgentSchemaRule(options.defaultAgent);
 	const taskFields = options.steps ? { steps: "string[]" } : { task: "string" };
-	const effortField = options.effortEnabled ? { "effort?": effortRule } : {};
 	const schemaFields = options.structured
 		? { "outputSchema?": outputSchemaInputSchema, "schemaMode?": '"permissive" | "strict"' }
 		: {};
+	// Declared regardless of `task.structured`: the opt-in forces its own strict result contract.
+	const workerResultField = { "workerResult?": workerResultInputSchema };
 	const toolsField = options.evalToolsEnabled ? { "tools?": "string[]" } : {};
-	// `model` is declared only when the caller may send it: a per-call selector
-	// while `task.perCallModel` allows task calls. An
-	// undeclared `model` still reaches preflight (root keys survive lenient
-	// validation; batch items keep it via keepItemModelKey) and is refused there.
-	const gatedFields = options.perCallModel ? { "model?": "string" } : {};
+	// Keep `model` declared even when disabled so preflight can explain the setting.
+	// Widen it to a list only when task calls accept per-call models.
+	const modelFields = { "model?": options.perCallModel ? "string | string[]" : "string" };
+	// `fallback` stays declared for every shape: "none" pins a spawn to its resolved
+	// primary even when no `model` selector is given.
+	const fallbackField = { "fallback?": '"none"' };
+	// Waves only exist across the items of one call, so the single-spawn
+	// forms omit the field entirely (`"all"` would be a dead `"each"`).
+	const wakeField = { "wake?": '"each" | "all"' };
+	const deliverField = { "deliver?": '"now" | "idle"' };
 	if (options.batchEnabled) {
 		if (options.isolationEnabled) {
 			const item = type.raw({
@@ -177,20 +220,23 @@ function createTaskSchema(options: {
 				agent,
 				...taskFields,
 				solutionSpace: "string",
-				...effortField,
 				...schemaFields,
+				...workerResultField,
+				"images?": "string[]",
 				...toolsField,
-				...gatedFields,
+				...modelFields,
+				...fallbackField,
 				"isolated?": "boolean",
-				"wake?": '"each" | "all"',
-				"+": "delete",
+				...wakeField,
+				"+": "reject",
 			});
 			return guardBatchAgent(
 				type.raw({
 					context: "string",
-					"wake?": '"each" | "all"',
-					tasks: keepItemModelKey(item).array(),
-					"+": "delete",
+					...wakeField,
+					...deliverField,
+					tasks: item.array(),
+					"+": "reject",
 				}),
 			);
 		}
@@ -199,19 +245,22 @@ function createTaskSchema(options: {
 			agent,
 			...taskFields,
 			solutionSpace: "string",
-			...effortField,
 			...schemaFields,
+			...workerResultField,
+			"images?": "string[]",
 			...toolsField,
-			...gatedFields,
-			"wake?": '"each" | "all"',
-			"+": "delete",
+			...modelFields,
+			...fallbackField,
+			...wakeField,
+			"+": "reject",
 		});
 		return guardBatchAgent(
 			type.raw({
 				context: "string",
-				"wake?": '"each" | "all"',
-				tasks: keepItemModelKey(item).array(),
-				"+": "delete",
+				...wakeField,
+				...deliverField,
+				tasks: item.array(),
+				"+": "reject",
 			}),
 		);
 	}
@@ -221,12 +270,15 @@ function createTaskSchema(options: {
 			agent,
 			...taskFields,
 			solutionSpace: "string",
-			...effortField,
 			...schemaFields,
+			...workerResultField,
+			"images?": "string[]",
 			...toolsField,
-			...gatedFields,
+			...modelFields,
+			...fallbackField,
 			"isolated?": "boolean",
-			"+": "delete",
+			...deliverField,
+			"+": "reject",
 		});
 	}
 	return type.raw({
@@ -234,11 +286,14 @@ function createTaskSchema(options: {
 		agent,
 		...taskFields,
 		solutionSpace: "string",
-		...effortField,
 		...schemaFields,
+		...workerResultField,
+		"images?": "string[]",
 		...toolsField,
-		...gatedFields,
-		"+": "delete",
+		...modelFields,
+		...fallbackField,
+		...deliverField,
+		"+": "reject",
 	});
 }
 
@@ -246,6 +301,7 @@ function createTaskSchema(options: {
 export function getTaskSchema(options: {
 	isolationEnabled: boolean;
 	batchEnabled: boolean;
+	/** Ignored legacy option; thinking levels are selected through model selectors. */
 	effortEnabled?: boolean;
 	/** Advertise the `tools` field for eval-defined tools (`eval.tools.enabled`, default on). */
 	evalToolsEnabled?: boolean;
@@ -254,26 +310,25 @@ export function getTaskSchema(options: {
 	/** Advertise `steps` instead of `task` (`task.steps`); default off. */
 	steps?: boolean;
 	defaultAgent?: string;
-	/** Advertise the per-call `model` field (`task.perCallModel` allows task calls); default off. */
+	/** `modelPolicy.select` accepts `model` on task calls: declare it as one selector or an ordered list. */
 	perCallModel?: boolean;
 }): TaskToolSchemaInstance {
 	const defaultAgent = options.defaultAgent ?? "task";
-	const effortEnabled = options.effortEnabled ?? false;
 	const evalToolsEnabled = options.evalToolsEnabled ?? true;
 	const structured = options.structured ?? true;
 	const steps = options.steps ?? false;
 	const perCallModel = options.perCallModel ?? false;
-	if (defaultAgent === "task" && !effortEnabled && evalToolsEnabled && structured && !steps && !perCallModel) {
+	if (defaultAgent === "task" && evalToolsEnabled && structured && !steps && !perCallModel) {
 		if (options.batchEnabled) return options.isolationEnabled ? taskSchemaBatch : taskSchemaBatchNoIsolation;
 		return options.isolationEnabled ? taskSchema : taskSchemaNoIsolation;
 	}
-	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? "effort" : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "model" : "nomodel"}:${defaultAgent}`;
+	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "percall" : "fixed"}:${defaultAgent}`;
 	const cached = taskSchemaCache.get(key);
 	if (cached) return cached;
 	const schema = createTaskSchema({
-		...options,
+		isolationEnabled: options.isolationEnabled,
+		batchEnabled: options.batchEnabled,
 		steps,
-		effortEnabled,
 		evalToolsEnabled,
 		structured,
 		defaultAgent,
@@ -328,4 +383,37 @@ export interface AgentDefinition {
 	advisor?: boolean | string;
 	source: AgentSource;
 	filePath?: string;
+}
+
+/** Details extracted from a subagent `yield` tool call for final-result assembly and task rendering. */
+export interface YieldItem {
+	data?: unknown;
+	status?: "success" | "aborted";
+	error?: string;
+	/** A string label is terminal; a non-empty array of labels is incremental. */
+	type?: string | string[];
+	/** True when an incremental workpool yield completed every item in its batch. */
+	complete?: boolean;
+	/**
+	 * Set by the in-tool yield validator when it exhausted its retry budget and
+	 * accepted schema-invalid data anyway. The executor preserves that override
+	 * during post-mortem validation.
+	 */
+	schemaOverridden?: boolean;
+}
+
+/** Tool details for TUI rendering */
+export interface TaskToolDetails {
+	projectAgentsDir: string | null;
+	results: SingleResult[];
+	totalDurationMs: number;
+	/** Aggregated usage across all subagents. */
+	usage?: Usage;
+	outputPaths?: string[];
+	progress?: AgentProgress[];
+	async?: {
+		state: "running" | "completed" | "failed";
+		jobId: string;
+		type: "task";
+	};
 }

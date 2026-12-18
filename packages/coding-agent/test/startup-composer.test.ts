@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as path from "node:path";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -7,12 +8,13 @@ import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { resolveStartupDefaultStatus } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { beginStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
+import { beginStartupComposer, updateStartupComposerStatus } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
 import {
 	applyStartupComposerPreferences,
 	type ComposerLease,
@@ -616,6 +618,71 @@ describe("startup prepaint frame", () => {
 
 		term.type("still editable");
 		await term.waitFor(rows => rows.some(row => row.includes("still editable")));
+	});
+
+	it("resolves the startup default only while a prepaint composer is pending", () => {
+		const registry = { getAvailable: vi.fn(() => []), isUsingSubscription: () => false };
+		const resolve = () => resolveStartupDefaultStatus(settings, registry, { primaryOnly: true });
+		// Headless and non-TTY launches never prepaint; the model catalog stays untouched.
+		updateStartupComposerStatus(resolve);
+		expect(registry.getAvailable).not.toHaveBeenCalled();
+
+		// A prepaint frame without a predicted bar has nothing to refresh either.
+		term = createModeTerminal({ columns: 80, rows: 24 });
+		beginStartupComposer({ preferences: config, driver: term.memory.options, cache: false });
+		updateStartupComposerStatus(resolve);
+		expect(registry.getAvailable).not.toHaveBeenCalled();
+		stopPendingStartupComposer();
+
+		beginStartupComposer({
+			preferences: config,
+			driver: term.memory.options,
+			cache: false,
+			status: {
+				settings: { preset: "default" },
+				facts: {
+					model: { id: "prophet-9", name: "Prophet 9", thinking: true, contextWindow: 200_000 },
+					usingSubscription: false,
+					autoCompact: true,
+					context: { tokens: 6_000, window: 200_000, percent: 3 },
+				},
+			},
+		});
+		updateStartupComposerStatus(resolve);
+		expect(registry.getAvailable).toHaveBeenCalledTimes(1);
+	});
+
+	it("repaints the predicted model with the resolved default, dropping the cached model's fast tier", async () => {
+		term = createModeTerminal({ columns: 100, rows: 24 });
+		beginStartupComposer({
+			driver: term.memory.options,
+			version: "9.9.9",
+			cache: false,
+			preferences: config,
+			status: {
+				settings: { preset: "custom", leftSegments: ["model"], rightSegments: [] },
+				facts: {
+					model: { id: "prophet-9", name: "Prophet 9", thinking: true, contextWindow: 200_000 },
+					thinkingLevel: "high",
+					usingSubscription: false,
+					autoCompact: true,
+					fastTier: "priority",
+					compaction: { thresholdPercent: 80, speculationPercent: null },
+					context: { tokens: 0, window: 200_000, percent: 0 },
+				},
+			},
+		});
+		await term.waitFor(rows => rows.some(row => row.includes("Prophet 9")));
+		const resolved = getBundledModel("anthropic", "claude-opus-4-6");
+		updateStartupComposerStatus(() => ({
+			model: resolved,
+			thinkingLevel: "low",
+			autoThinking: false,
+			usingSubscription: false,
+		}));
+		await term.waitFor(
+			rows => rows.some(row => row.includes("Opus")) && !rows.some(row => row.includes("Prophet 9")),
+		);
 	});
 
 	it("starts a fullscreen session on the alternate screen without erasing the shell's scrollback", async () => {

@@ -1,7 +1,10 @@
 import { type } from "@oh-my-pi/omptype";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import type { AgentProgress as WireAgentProgress } from "@oh-my-pi/pi-wire";
+import type { ModelSelectionTier } from "../config/model-selector";
+import { sanitizeDisplayLabel } from "../extensibility/inventory/display-text";
 import type { HandedOffJob } from "../session/agent-session-types";
+import type { WorkerResult, WorkerResultMode } from "../worker-result";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 
@@ -80,20 +83,28 @@ export interface TaskItem {
 	name?: string;
 	/** Agent type to run this item (e.g. "scout"). Defaults to the spawn policy's default agent. */
 	agent?: string;
-	/** One exact per-call model, gated by `task.perCallModel`. */
-	model?: string;
+	/** Per-call model (exact ids or configured `@role`s, one or an ordered list), gated by `modelPolicy.select`. */
+	model?: string | string[];
+	/**
+	 * `"none"` pins the spawn to its resolved primary model: no retry-fallback traversal on
+	 * usage limits or provider errors, no auth substitution, promotion, prewalk or server-side
+	 * fallback. Conflicts with an ordered `model` list — the list IS a fallback order.
+	 */
+	fallback?: "none";
 	/** Inline instructions; exactly one of task or steps is required. */
 	task?: string;
 	/** Ordered stages sent instead of `task` (`task.steps`), each once the child delivered the previous (several share a prompt past four). */
 	steps?: string[];
 	/** How open-ended the work is; required by the schema and the child's sole `auto` thinking classification input. */
 	solutionSpace?: string;
-	/** Per-spawn thinking effort: lowest/middle/highest level the resolved model supports. Overrides the agent's default selector (e.g. `auto`). */
-	effort?: "lo" | "med" | "hi";
 	/** Caller-provided output schema; its presence overrides the selected agent's schema. */
 	outputSchema?: unknown;
 	/** Validation behavior for a caller-provided or inherited output schema. */
 	schemaMode?: "permissive" | "strict";
+	/** Opt-in typed worker report; the spawn yields a validated {@link WorkerResult} instead of an `outputSchema` payload. */
+	workerResult?: WorkerResultMode;
+	/** Explicit image locators resolved in the parent; omitted images are never inherited. */
+	images?: string[];
 	/** Eval-defined tool names exposed to this child. */
 	tools?: string[];
 	/** Run this spawn in an isolated worktree (batch form; flat form carries it top-level). */
@@ -114,19 +125,23 @@ export interface TaskParams {
 	/** Agent type to spawn (flat form); omitted values resolve from the session spawn policy. */
 	agent?: string;
 	/** See {@link TaskItem.model}. */
-	model?: string;
+	model?: string | string[];
+	/** See {@link TaskItem.fallback}. */
+	fallback?: "none";
 	/** The work (flat form). */
 	task?: string;
 	/** Ordered stages (flat form); see {@link TaskItem.steps}. */
 	steps?: string[];
 	/** How open-ended the work is (flat form); see {@link TaskItem.solutionSpace}. */
 	solutionSpace?: string;
-	/** Per-spawn thinking effort (flat form): lowest/middle/highest level the resolved model supports. */
-	effort?: "lo" | "med" | "hi";
 	/** Caller-provided output schema; its presence overrides the selected agent's schema. */
 	outputSchema?: unknown;
 	/** Validation behavior for a caller-provided or inherited output schema. */
 	schemaMode?: "permissive" | "strict";
+	/** See {@link TaskItem.workerResult} (flat form). */
+	workerResult?: WorkerResultMode;
+	/** Explicit image locators for the flat-form child; see {@link TaskItem.images}. */
+	images?: string[];
 	/** Eval-defined tool names exposed to the flat-form child. */
 	tools?: string[];
 	/** Batch form (`task.batch`): one subagent per item. */
@@ -140,25 +155,33 @@ export interface TaskParams {
 	 * briefly for the others and delivers them in batches. Per-item `wake` overrides it.
 	 */
 	wake?: "each" | "all";
+	/**
+	 * `"now"` (default) wakes this agent for each background result (or batch); `"idle"` never wakes it: results
+	 * wait for the next turn that runs anyway, or for `wait`. Subagents deliver now.
+	 */
+	deliver?: "now" | "idle";
 }
 
 /**
  * One-line, length-capped label safe for a single roster line, a registry
- * `displayName`, or a system-prompt field. Collapses every run of whitespace
- * AND control/format characters — including U+0085 NEL, ESC/ANSI, and the
- * zero-width separators that `\s` misses — to a single space, then caps length.
+ * `displayName`, or a system-prompt field. Complete ANSI/OSC sequences are removed,
+ * then every run of whitespace AND control/format characters — including U+0085 NEL,
+ * BEL, tabs, and the zero-width separators that `\s` misses — becomes a single space
+ * ({@link sanitizeDisplayLabel}), then the length is capped.
  * So untrusted text (a generated task label, a peer activity gist) can neither
  * break the line, inject prompt structure, nor smuggle terminal escapes. Caps at
  * `max` characters (clamped to >= 1; default `LABEL_MAX`), appending an ellipsis when truncated.
  */
 export function oneLineLabel(text: string, max = LABEL_MAX): string {
-	const oneLine = text.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
+	const oneLine = sanitizeDisplayLabel(text);
 	const cap = Math.max(1, max);
 	// Count/cut by code point, not UTF-16 code unit, so truncation can never
 	// split an astral character into a lone surrogate.
 	const chars = [...oneLine];
 	return chars.length > cap ? `${chars.slice(0, cap - 1).join("")}…` : oneLine;
 }
+
+export { displayToolArgs, summarizeToolArgs, supervisorAgentName } from "../tools/agent-name";
 
 /** A code review finding reported by the reviewer agent */
 export interface ReviewFinding {
@@ -228,6 +251,8 @@ export interface AgentProgress extends WireAgentProgress {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	selectionTier?: ModelSelectionTier;
+	suggestedProfile?: string;
 	/** Provider/id including routing, with no added thinking suffix. */
 	resolvedModelIdentity?: string;
 	/** Explicit thinking metadata; never inferred from the model identity. */
@@ -267,7 +292,17 @@ export interface AgentProgress extends WireAgentProgress {
 		delayMs: number;
 		errorMessage: string;
 		startedAtMs: number;
+		/**
+		 * Set while the run waits for a confirmed provider quota reset after its normal retries
+		 * and fallbacks ran out: which automatic continuation (1..2) of the assignment the wait
+		 * leads to. Absent on an ordinary inter-attempt retry wait.
+		 */
+		recoveryAttempt?: number;
+		/** Absolute epoch ms at which the run's wall-clock cap (`task.maxRuntimeMs`) stops it, when one applies. */
+		deadlineMs?: number;
 	};
+	/** Automatic quota continuations the assignment consumed so far (1..2); absent before the first. */
+	quotaRecoveries?: number;
 	/**
 	 * Terminal retry failure surfaced once the subagent gave up retrying
 	 * (e.g. retry-after exceeded the cap, or all attempts exhausted). Carries
@@ -320,6 +355,11 @@ export interface SingleResult {
 	 * selected an output schema or strict schema mode.
 	 */
 	structuredOutput?: StructuredSubagentOutput;
+	/**
+	 * The child's validated worker report, present only when the spawn opted in via `workerResult` and the
+	 * run itself succeeded. It is the worker's claim, separate from the run outcome; it authorizes nothing.
+	 */
+	workerResult?: { mode: WorkerResultMode; report: WorkerResult };
 	durationMs: number;
 	/** Cumulative input + output + cacheWrite tokens across all turns. Excludes cacheRead (re-reads cached context every turn, making cumulative sum misleading). */
 	tokens: number;
@@ -332,6 +372,7 @@ export interface SingleResult {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	suggestedProfile?: string;
 	/** Resolved model display string in the form `<provider>/<id>`, optionally suffixed with `:<thinkingLevel>` when the level was set explicitly. Omitted from tool-result JSON when undefined to keep wire payloads small. */
 	resolvedModel?: string;
 	/** Retains the unambiguous identity from {@link AgentProgress.resolvedModelIdentity}. */
@@ -342,6 +383,26 @@ export interface SingleResult {
 	resolvedModelIsFallback?: boolean;
 	/** Mirrors {@link AgentProgress.resolvedModelRoute} onto the settled result. */
 	resolvedModelRoute?: string;
+	/**
+	 * Requested versus served model and effort of the child session, with every
+	 * fallback hop and policy finding (coding-agent `ModelReport`). Rendered as
+	 * the `<model .../>` line of the model-facing result.
+	 */
+	modelReport?: {
+		requested?: string;
+		ran?: string;
+		effort?: string;
+		effortRequested?: string;
+		switches: Array<{
+			from: string;
+			to: string;
+			effortFrom?: string;
+			effortTo?: string;
+			reason: string;
+			kind: "usage" | "auth" | "retry" | "gateway";
+		}>;
+		policyViolations?: string[];
+	};
 	/** Retains {@link AgentProgress.advisor} after the advised session is disposed. */
 	advisor?: boolean;
 	error?: string;

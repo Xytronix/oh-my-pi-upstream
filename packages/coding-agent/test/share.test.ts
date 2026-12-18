@@ -188,6 +188,28 @@ describe("buildShareSnapshot", () => {
 		expect(init).toHaveProperty("workPoolYieldItems");
 	});
 
+	test("redacts the header git branch and includes it in the regex collision pre-scan", () => {
+		const secret = "branchleak-ABCDE";
+		const header = { gitBranch: `feature/${secret}` };
+		const flat = snapshot([messageEntry("e1", null, "work")], redactor(secret), header);
+		expect(flat).not.toContain(secret);
+		// The branch still reaches the share, just obfuscated; the source header is untouched.
+		expect(flat).toContain("feature/");
+		expect(header.gitBranch).toBe(`feature/${secret}`);
+
+		// The header title is redacted first, so its friendly placeholder is minted before
+		// `gitBranch` is reached: without `gitBranch` in the whole-snapshot pre-scan, the
+		// friendly prefix spells out the sanitized shape of the regex secret only `gitBranch` carries.
+		const prescan = snapshot(
+			[messageEntry("e1", null, "work")],
+			new SecretObfuscator([plain("OTHERSECRET", "TOKABC123"), { type: "regex", content: "tok_[a-z0-9]+" }]),
+			{ title: "investigating OTHERSECRET", gitBranch: "feature/tok_abc123" },
+		);
+		expect(prescan).not.toContain("OTHERSECRET");
+		expect(prescan).not.toContain("tok_abc123");
+		expect(prescan).not.toContain("TOKABC123_");
+	});
+
 	test("redacts tool calls, errors, and bash metadata and drops opaque provider replay", () => {
 		const secret = "asst-secret-ABCDE";
 		const entries = [

@@ -352,10 +352,12 @@ export interface RetryFallbackSucceededEvent {
 // TTSR / Todo Reminders
 // ============================================================================
 
-/** Fired when TTSR rule matching interrupts generation */
+/** Fired when TTSR rule matching interrupts generation, or, with `overridden`, when a rule matched while a `/ttsr` command suspended it */
 export interface TtsrTriggeredEvent {
 	type: "ttsr_triggered";
 	rules: Rule[];
+	/** The rules matched but did not fire: a `/ttsr` command suspended them. */
+	overridden?: boolean;
 }
 
 /** Fired when todo reminder logic detects unfinished todos */

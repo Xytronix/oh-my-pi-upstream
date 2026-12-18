@@ -8,6 +8,7 @@
  */
 import { toError } from "@oh-my-pi/pi-utils";
 import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
+import { IrcBus } from "../irc/bus";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
 import type { ExtensionError, ExtensionMode, ExtensionUIContext } from "../extensibility/extensions/types";
 import type { AgentSession } from "../session/agent-session";
@@ -15,7 +16,7 @@ import { computeSessionContextBreakdownWithSavings } from "../session/context-us
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 
 /** Action name for an extension-originated send failure. */
-export type ExtensionSendAction = "extension_send" | "extension_send_user";
+export type ExtensionSendAction = "extension_send" | "extension_send_user" | "extension_send_irc";
 
 export interface InitializeExtensionsOptions {
 	/** Reports an error thrown by an extension-initiated send. */
@@ -118,6 +119,19 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 					reportSendError("extension_send_user", toError(e));
 				});
 				return sendTask;
+			},
+			sendIrc: (to, body, ircOptions) => {
+				const from = ircOptions?.from ?? session.getAgentId?.() ?? "extension";
+				void IrcBus.global()
+					.send({ from, to, body, replyTo: ircOptions?.replyTo })
+					.then(receipt => {
+						if (receipt.outcome === "failed") {
+							reportSendError("extension_send_irc", new Error(receipt.error ?? `IRC send to ${to} failed`));
+						}
+					})
+					.catch(e => {
+						reportSendError("extension_send_irc", e instanceof Error ? e : new Error(String(e)));
+					});
 			},
 			appendEntry: (customType, data) => {
 				session.sessionManager.appendCustomEntry(customType, data);

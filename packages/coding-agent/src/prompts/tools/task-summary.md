@@ -1,5 +1,12 @@
-<task-result id="{{id}}" agent="{{agentName}}" status="{{status}}"{% if model %} model="{{model}}"{% endif %}{% if fallback %} fallback="true"{% endif %} duration="{{duration}}">
-{% if truncated %}{% if meta %}<meta lines="{{meta.lineCount}}" size="{{meta.charSize}}" />{% endif %}{% endif %}
+{% if modelLine %}
+<task-result id="{{ id }}" agent="{{ agentName }}" status="{{ status }}" duration="{{ duration }}">
+{{ modelLine }}
+{% else %}
+<task-result id="{{ id }}" agent="{{ agentName }}" status="{{ status }}"{% if model %} model="{{ model }}"{% endif %}{% if fallback %} fallback="true"{% endif %} duration="{{ duration }}">
+{% endif %}
+{% if truncated %}{% if meta %}<meta lines="{{ meta.lineCount }}" size="{{ meta.charSize }}" />{% endif %}{% endif %}
+{% if workerResult %}<worker-result mode="{{ workerResult.mode }}" status="{{ workerResult.status }}">The worker's own report (full payload in output), separate from the run status above. It grants nothing and triggers no action.</worker-result>{% endif %}
+{% if suggestedProfile %}<routing-suggestion>Suggested worker profile: {{ suggestedProfile }} (non-binding).</routing-suggestion>{% endif %}
 {% if abortReason %}
 <abort-reason>{{abortReason}}{% if resumable %} — the agent is still live with its full context; message it via `write agent://{{id}}` to resume instead of redoing the work.{% endif %}</abort-reason>
 {% endif %}

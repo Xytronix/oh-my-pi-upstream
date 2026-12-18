@@ -4,6 +4,7 @@ import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybind
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { ComposerOwner, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { imageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
@@ -365,13 +366,14 @@ describe("InputController keybinding setup", () => {
 	function withCompactionQueue(options: InputContextOptions = {}) {
 		const t = createContext(options);
 		const handleCompactCommand = vi.fn(async (_instructions?: string, _mode?: string) => "ok" as const);
-		const queueCompactionMessage = vi.fn((text: string, mode: string, _images?: unknown, _options?: unknown) => {
-			t.ctx.compactionQueuedMessages.push({ text, mode: mode as "steer" | "followUp" });
-		});
+		// The real compaction queue, so held input goes through durable admission.
+		const helpers = new UiHelpers(t.ctx);
+		const queueCompactionMessage = vi.fn(helpers.queueCompactionMessage.bind(helpers));
 		Object.assign(t.ctx, {
 			yieldCompaction: undefined,
 			handleCompactCommand,
 			queueCompactionMessage,
+			flushCompactionQueue: helpers.flushCompactionQueue.bind(helpers),
 			runYieldCompaction: vi.fn(),
 			sessionManager: {
 				getSessionId: () => "session-1",
@@ -390,6 +392,8 @@ describe("InputController keybinding setup", () => {
 			session: {
 				isStreaming: true,
 				getQueuedMessages: () => ({ steering: [...steering], followUp: [...followUp], liveSteered: 0 }),
+				peekLastQueuedInputId: () =>
+					steering.length > 0 ? "steering-input" : followUp.length > 0 ? "earlier-follow-up-input" : undefined,
 				popLastQueuedMessage: () => {
 					const text = steering.pop() ?? followUp.pop();
 					return text === undefined ? undefined : { text };
@@ -417,6 +421,11 @@ describe("InputController keybinding setup", () => {
 		expect(session.prompt).not.toHaveBeenCalled();
 		expect(queueCompactionMessage).toHaveBeenCalledWith("now continue", "followUp", undefined, {
 			preserveDraft: true,
+			queuedInputId: "queued-input-id",
+			rawText: "now continue",
+			imageLinks: undefined,
+			rawImages: undefined,
+			rawImageLinks: undefined,
 			richText: ["now continue"],
 		});
 
@@ -428,7 +437,7 @@ describe("InputController keybinding setup", () => {
 		const restored: string[] = [];
 		for (let i = 0; i < 4; i++) {
 			editor.setText("");
-			controller.handleDequeue();
+			await controller.handleDequeue();
 			restored.push(editor.text());
 		}
 		expect(restored).toEqual([
@@ -438,6 +447,10 @@ describe("InputController keybinding setup", () => {
 			"sent before the compaction",
 		]);
 		expect(ctx.yieldCompaction).toBeUndefined();
+		// Each restore durably cancels only the entry it pops.
+		expect(session.cancelPendingInputs).toHaveBeenNthCalledWith(1, ["steering-input"]);
+		expect(session.cancelPendingInputs).toHaveBeenNthCalledWith(2, ["queued-input-id"]);
+		expect(session.cancelPendingInputs).toHaveBeenNthCalledWith(3, ["earlier-follow-up-input"]);
 	});
 
 	it("still compacts at once for a follow-up /compact while idle", async () => {
@@ -478,6 +491,11 @@ describe("InputController keybinding setup", () => {
 			else
 				expect(queueCompactionMessage).toHaveBeenCalledWith("after the compaction", "followUp", undefined, {
 					preserveDraft: true,
+					queuedInputId: "queued-input-id",
+					rawText: "after the compaction",
+					imageLinks: undefined,
+					rawImages: undefined,
+					rawImageLinks: undefined,
 					richText: ["after the compaction"],
 				});
 		}
@@ -508,11 +526,50 @@ describe("InputController keybinding setup", () => {
 	});
 
 	it("hands input queued during a compaction back to the editor on a session reset", () => {
-		const { ctx, editor } = withCompactionQueue();
-		ctx.compactionQueuedMessages.push({ text: "typed while compacting", mode: "followUp" });
+		const { ctx, editor, session } = withCompactionQueue();
+		ctx.compactionQueuedMessages.push({
+			queuedInputId: "compaction-input",
+			text: "typed while compacting",
+			mode: "followUp",
+		});
 		new InputController(ctx).restoreCompactionQueueToEditor();
 		expect(editor.text()).toBe("typed while compacting");
 		expect(ctx.compactionQueuedMessages).toEqual([]);
+		expect(session.releasePendingInput).toHaveBeenCalledWith("compaction-input");
+	});
+
+	it("marks follow-up submissions as local, staging a durable receipt only while streaming", async () => {
+		for (const streaming of [true, false]) {
+			const { ctx, editor, session } = createContext({ session: { isStreaming: streaming } });
+			const text = streaming ? "follow up after current response" : "plain idle submit";
+			editor.setText(text);
+			await new InputController(ctx).handleFollowUp();
+			expect(ctx.locallySubmittedUserSignatures.has(`${text}\u00000`)).toBe(true);
+			expect(session.prompt).toHaveBeenCalledWith(
+				text,
+				streaming
+					? {
+							streamingBehavior: "followUp",
+							queuedInputId: "queued-input-id",
+							humanTyped: true,
+							images: undefined,
+							richText: [text],
+						}
+					: { images: undefined, humanTyped: true, richText: [text] },
+			);
+		}
+	});
+
+	it.each([false, true])("surfaces and recovers from a follow-up dispatch failure (streaming=%p)", async streaming => {
+		const { ctx, editor, session } = createContext({ session: { isStreaming: streaming } });
+		session.prompt.mockRejectedValueOnce(new Error("boom"));
+		editor.setText("doomed submit");
+		// Caught and surfaced, not rethrown: the keybinding's fire-and-forget call never raises.
+		await new InputController(ctx).handleFollowUp();
+		expect(ctx.showError).toHaveBeenCalledWith("boom");
+		expect(editor.text()).toBe("doomed submit");
+		// A failed delivery must not leave a stale signature suppressing the next attempt's editor clear.
+		expect(ctx.locallySubmittedUserSignatures.has("doomed submit\u00000")).toBe(false);
 	});
 
 	it("counts a follow-up as dispatched once the session admits it", async () => {
@@ -562,6 +619,8 @@ describe("InputController keybinding setup", () => {
 			richText: ["for the new conversation"],
 			streamingBehavior: "followUp",
 			images: undefined,
+			queuedInputId: "queued-input-id",
+			humanTyped: true,
 		});
 		expect(editor.text()).toBe("/compact");
 	});
@@ -577,6 +636,8 @@ describe("InputController keybinding setup", () => {
 		expect(session.prompt).toHaveBeenCalledWith("c", {
 			streamingBehavior: "steer",
 			images: undefined,
+			humanTyped: true,
+			queuedInputId: undefined,
 			richText: ["c"],
 		});
 	});
@@ -585,14 +646,22 @@ describe("InputController keybinding setup", () => {
 describe("InputController image paste into an image-accepting prompt", () => {
 	let settingsState: SettingsTestState | undefined;
 	let tempDir: TempDir;
+	let sshEnvironment: Array<readonly [string, string | undefined]> = [];
 
 	beforeEach(async () => {
+		// Over SSH a vanished path skips the clipboard fallback; pin a local terminal.
+		sshEnvironment = ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"].map(key => [key, process.env[key]] as const);
+		for (const [key] of sshEnvironment) delete process.env[key];
 		settingsState = beginSettingsTest();
 		await Settings.init({ inMemory: true });
 		tempDir = await TempDir.create("omp-prompt-image-");
 	});
 
 	afterEach(async () => {
+		for (const [key, value] of sshEnvironment) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
 		restoreSettingsTestState(settingsState);
 		settingsState = undefined;
 		await tempDir.remove();

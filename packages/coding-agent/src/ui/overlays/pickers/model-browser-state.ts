@@ -19,6 +19,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { getFactoryDroidCreditRate } from "@oh-my-pi/pi-catalog/models";
+import { formatModelPrice } from "@oh-my-pi/pi-catalog/utils";
 import { batch, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { sanitizeText, formatNumber } from "@oh-my-pi/pi-utils";
@@ -26,12 +27,14 @@ import type { TspPickerGroup, TspPickerItem, TspText } from "@oh-my-pi/pi-wire";
 import {
 	buildSearchAffinity,
 	formatCostDetail,
-	formatCostPair,
 	type HeldRole,
 	hasTieredPerf,
 	heldRoles,
 	heldRolesByModel,
 	inProviderScope,
+	ARTIFICIAL_ANALYSIS_URL,
+	catalogMetricAttribution,
+	intelligenceMetricName,
 	isFreeModel,
 	MODEL_PICKER_COLUMNS,
 	type ModelBrowserItem,
@@ -41,12 +44,13 @@ import {
 	type ModelSearchIndex,
 	measuredPerf,
 	modelIdentityKey,
+	modelMark,
 	modelSearchText,
 	nextCreditRateNote,
 	nextPriceChange,
 	parseProviderScopedQuery,
 	pickerPrice,
-	providerMark,
+	rowPrice,
 	recentBlockLength,
 	type RoleAssignments,
 	roleChipLabel,
@@ -56,6 +60,8 @@ import {
 	tieredPerf,
 	thinkingDotToken,
 } from "../../../modes/view-model/overlays/model-browser";
+import type { FastServiceTier } from "../../../config/service-tier";
+import { formatUsageBlock } from "../../../config/model-selector";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { fuzzyHits, fuzzyRank } from "../../../utils/fuzzy";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
@@ -100,7 +106,8 @@ function perfText(item: ModelBrowserItem, measured: MeasuredPerf | undefined, mo
 		return `${tps}${tier}`;
 	}
 	const tps = item.model.tps;
-	return tps != null && Number.isFinite(tps) && tps > 0 ? `~${formatTps(tps)}` : "";
+	if (tps == null || !Number.isFinite(tps) || tps <= 0) return "";
+	return `~${formatTps(tps)}${item.model.catalogMetricSources?.tps ? " AA" : ""}`;
 }
 
 /** Every input a picker row reads besides its item (and the service tier, kept per row). */
@@ -124,8 +131,20 @@ interface PickerRowStore extends PickerRowKey {
 	until: number;
 	readonly held: Map<string, HeldRole[]>;
 	readonly tiers: TieredPerf;
-	/** Each row with the service tier its perf was looked up under and the session tokens it flags (0: none). */
-	readonly rows: Map<ModelBrowserItem, { row: TspPickerItem; tier: string | undefined; overContext: number }>;
+	/**
+	 * Each row with the service tier its perf was looked up under, the session tokens it flags
+	 * (0: none), the fast tier it marks and whether it carries the policy mark.
+	 */
+	readonly rows: Map<
+		ModelBrowserItem,
+		{
+			row: TspPickerItem;
+			tier: string | undefined;
+			overContext: number;
+			fastTier: FastServiceTier | undefined;
+			granted: boolean;
+		}
+	>;
 }
 
 /**
@@ -205,6 +224,14 @@ export interface ModelRowView {
 	/** The context window the session exceeds (`4.1k`); undefined when it fits. */
 	readonly overContext?: string;
 	readonly intelligence?: number;
+	/** The intelligence score comes from Artificial Analysis (drawn with an `AA` mark). */
+	readonly intelligenceAttributed?: boolean;
+	/** Why the model is unusable now (`usage exhausted, resets in 3d`); the row stays pickable, marked. */
+	readonly usageBlock?: string;
+	/** The fast tier the session runs the model at (the statusline's fast/rocket mark). */
+	readonly fastTier?: FastServiceTier;
+	/** Listed in `modelPolicy.models` (the /models hub marks grants while the policy is active). */
+	readonly granted?: boolean;
 	/** Context window (`200k`); undefined when unknown. */
 	readonly ctx?: string;
 	readonly cost: string;
@@ -267,6 +294,12 @@ export interface ModelBrowserOptions {
 	readonly markOverContext?: boolean;
 	/** Host empty-state text (provider discovery status), with its indent. */
 	readonly emptyText?: () => string | undefined;
+	/** Whether `model` is billed via subscription/OAuth: its price reads `(sub)`. */
+	readonly isSubscription?: (model: Model) => boolean;
+	/** The fast tier the session runs `model` at: its rows carry a fast/ultrafast mark. */
+	readonly fastTier?: (model: Model) => FastServiceTier | undefined;
+	/** Whether `model` is granted by the model policy: its rows carry a policy mark. */
+	readonly granted?: (model: Model) => boolean;
 }
 
 /** Keys the browser takes from the query field. */
@@ -293,6 +326,9 @@ export class ModelBrowserState {
 	readonly #focused = signal(true);
 	readonly #contextTokens: number;
 	readonly #emptyText: (() => string | undefined) | undefined;
+	readonly #isSubscription: (model: Model) => boolean;
+	readonly #fastTier: (model: Model) => FastServiceTier | undefined;
+	readonly #granted: (model: Model) => boolean;
 	#affinity: SearchAffinity = { models: new Map(), providers: new Map() };
 	readonly #searchIndex?: ModelSearchIndex;
 	#ranker: { source: readonly BrowserRow[]; affinity: SearchAffinity; ranker: ModelItemRanker } | undefined;
@@ -321,6 +357,9 @@ export class ModelBrowserState {
 		const tokens = options.currentContextTokens ?? 0;
 		this.#contextTokens = Number.isFinite(tokens) && tokens > 0 ? Math.floor(tokens) : 0;
 		this.#emptyText = options.emptyText;
+		this.#isSubscription = options.isSubscription ?? (() => false);
+		this.#fastTier = options.fastTier ?? (() => undefined);
+		this.#granted = options.granted ?? (() => false);
 		this.#syncAffinity();
 	}
 
@@ -644,10 +683,16 @@ export class ModelBrowserState {
 	/** The detail line's facts after the name: badges, window, output, price, capabilities, speed, credits, blurb. */
 	detailFacts(
 		item: ModelBrowserItem,
-		options: { badges: boolean; description: boolean; symbol?: (key: string) => string },
+		options: { badges: boolean; description: boolean; attribution?: boolean; symbol?: (key: string) => string },
 	): string[] {
 		const model = item.model;
 		const facts: string[] = [];
+		if (item.usageBlock) facts.push(formatUsageBlock(item.usageBlock));
+		const measured = this.measured(item);
+		if (options.attribution) {
+			const attribution = catalogMetricAttribution(model, !measured);
+			if (attribution) facts.push(`Artificial Analysis: ${attribution}`);
+		}
 		if (options.badges) {
 			if (model.isNew) facts.push("new");
 			if (model.isBeta) facts.push("beta");
@@ -655,17 +700,19 @@ export class ModelBrowserState {
 		}
 		if (model.contextWindow) facts.push(`${tokenCount(model.contextWindow)} ctx`);
 		if (model.maxTokens) facts.push(`${tokenCount(model.maxTokens)} out`);
-		facts.push(formatCostDetail(model));
+		facts.push(this.#isSubscription(model) ? `${formatModelPrice(model.cost, true)} per M` : formatCostDetail(model));
 		if (model.reasoning) facts.push("reasoning");
 		if (model.input.includes("image")) facts.push("vision");
 		const int = intelligenceOf(model);
-		if (int !== undefined) facts.push(`${(options.symbol ?? glyph)("icon.intelligence")} ${int}`);
-		const measured = this.measured(item);
+		if (int !== undefined)
+			facts.push(
+				`${(options.symbol ?? glyph)("icon.intelligence")} ${int}${model.catalogMetricSources?.int ? " AA" : ""}`,
+			);
 		if (measured) {
 			facts.push(`~${formatTps(measured.perf.tps)}${measured.tier ? ` ${measured.tier}` : ""}`);
 			if (measured.perf.ttftMs !== null) facts.push(`${formatTtft(measured.perf.ttftMs)} ttft`);
 		} else if (model.tps != null && Number.isFinite(model.tps) && model.tps > 0) {
-			facts.push(`~${formatTps(model.tps)}`);
+			facts.push(`~${formatTps(model.tps)}${model.catalogMetricSources?.tps ? " AA" : ""}`);
 		}
 		const credits = nextCreditRateNote(model);
 		if (credits) facts.push(credits);
@@ -695,6 +742,7 @@ export class ModelBrowserState {
 	rowView(item: ModelBrowserItem): ModelRowView {
 		const model = item.model;
 		const window = model.contextWindow ?? 0;
+		const fastTier = this.#fastTier(model);
 		const displayName = this.#displayName(item);
 		return {
 			selector: item.selector,
@@ -705,8 +753,12 @@ export class ModelBrowserState {
 			current: item.selector === this.#current(),
 			...(this.isOverContext(item) ? { overContext: tokenCount(window) } : {}),
 			...(intelligenceOf(model) !== undefined ? { intelligence: intelligenceOf(model) } : {}),
+			...(model.catalogMetricSources?.int ? { intelligenceAttributed: true } : {}),
+			...(item.usageBlock ? { usageBlock: formatUsageBlock(item.usageBlock) } : {}),
+			...(fastTier ? { fastTier } : {}),
+			...(this.#granted(model) ? { granted: true } : {}),
 			...(window > 0 ? { ctx: tokenCount(window) } : {}),
-			cost: formatCostPair(model),
+			cost: rowPrice(model, this.#isSubscription(model)),
 			perf: { tps: this.perfCell(item, "tps"), full: this.perfCell(item, "full") },
 		};
 	}
@@ -742,7 +794,7 @@ export class ModelBrowserState {
 				? {
 						facts: [
 							this.#pickerNames() && selected.provider !== "" ? selected.selector : selected.model.name,
-							...this.detailFacts(selected, { badges: true, description: true, symbol }),
+							...this.detailFacts(selected, { badges: true, description: true, attribution: true, symbol }),
 						],
 						...(this.isOverContext(selected)
 							? { overContext: [tokenCount(this.#contextTokens), tokenCount(selected.model.contextWindow ?? 0)] }
@@ -791,17 +843,32 @@ export class ModelBrowserState {
 		return store;
 	}
 
-	/** `item`'s row from `store`, built when missing or when the service tier picking its perf or its context flag moved. */
+	/**
+	 * `item`'s row from `store`, built when missing or when the service tier picking its perf, its
+	 * context flag, its fast-tier mark or its policy mark moved.
+	 */
 	#pickerItem(item: ModelBrowserItem, store: PickerRowStore): TspPickerItem {
 		const tier = store.tiers.has(item.selector) ? this.source.serviceTierFor?.(item.model) : undefined;
 		const overContext = this.isOverContext(item) ? this.#contextTokens : 0;
+		const fastTier = this.#fastTier(item.model);
+		const granted = this.#granted(item.model);
 		const cached = store.rows.get(item);
-		if (cached && cached.tier === tier && cached.overContext === overContext) return cached.row;
+		if (
+			cached &&
+			cached.tier === tier &&
+			cached.overContext === overContext &&
+			cached.fastTier === fastTier &&
+			cached.granted === granted
+		)
+			return cached.row;
 		const model = item.model;
 		store.until = Math.min(store.until, nextPriceChange(model));
 		const facts: Record<string, TspText | number> = {};
 		const int = intelligenceOf(model);
-		if (int !== undefined) facts.int = String(int);
+		if (int !== undefined)
+			facts.int = model.catalogMetricSources?.int
+				? [{ t: String(int) }, { t: " AA", s: "link", href: ARTIFICIAL_ANALYSIS_URL }]
+				: String(int);
 		const speed = perfText(item, measuredPerf(store.perf, item, tier, store.tiers), "tps")
 			.replace(/\s*t\/s\s*/, " ")
 			.trim();
@@ -816,6 +883,15 @@ export class ModelBrowserState {
 				title: `Context ${tokenCount(this.#contextTokens)} exceeds this model's limit; picking it compacts first`,
 			});
 		}
+		if (item.usageBlock) {
+			badges.push({
+				text: "exhausted",
+				tone: "warning",
+				title: `${formatUsageBlock(item.usageBlock)} · picking it switches this session anyway`,
+			});
+		}
+		if (fastTier) badges.push(fastTierBadge(fastTier));
+		if (granted) badges.push({ text: "policy", tone: "success", title: "Listed in modelPolicy.models" });
 		if (model.isNew) badges.push({ text: "new", tone: "accent" });
 		if (model.isBeta) badges.push({ text: "beta", tone: "warning" });
 		if (isFreeModel(model)) badges.push({ text: "free", tone: "success" });
@@ -833,12 +909,14 @@ export class ModelBrowserState {
 		const label = this.pickerLabel(item);
 		const title = [
 			...(item.provider !== "" && label !== item.selector ? [item.selector] : []),
-			...(model.int != null && Number.isFinite(model.int) ? [`Intelligence ${Math.round(model.int)}`] : []),
+			...(model.int != null && Number.isFinite(model.int)
+				? [`${intelligenceMetricName(model)} ${Math.round(model.int)}`]
+				: []),
 		].join(" · ");
 		const row: TspPickerItem = {
 			id: item.selector,
 			label,
-			mark: providerMark(model.provider),
+			mark: modelMark(model),
 			mono: true,
 			...(quickRole ? { detail: `${model.provider}/${model.id}` } : {}),
 			facts,
@@ -846,7 +924,7 @@ export class ModelBrowserState {
 			...(chips.length > 0 ? { chips } : {}),
 			...(title ? { title } : {}),
 		};
-		store.rows.set(item, { row, tier, overContext });
+		store.rows.set(item, { row, tier, overContext, fastTier, granted });
 		return row;
 	}
 
@@ -1198,4 +1276,14 @@ export function thinkingGlyph(level: ConfiguredThinkingLevel, symbol: (key: stri
 	const levelSymbol = symbol(`thinking.${level === "auto" ? "autoPending" : level}`);
 	const space = levelSymbol.indexOf(" ");
 	return space < 0 ? levelSymbol : levelSymbol.slice(0, space);
+}
+
+/** The picker badge marking the fast tier the session runs a model at (browser and Roles rows). */
+export function fastTierBadge(tier: FastServiceTier): { text: string; tone: "accent"; title: string } {
+	const ultra = tier === "ultrafast";
+	return {
+		text: ultra ? "ultrafast" : "fast",
+		tone: "accent",
+		title: `${ultra ? "Ultrafast" : "Fast"} mode is on for this model this session`,
+	};
 }

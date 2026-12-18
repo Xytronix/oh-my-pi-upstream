@@ -40,6 +40,7 @@ function createCwdContext(sourceDir: string, options: { streaming?: boolean; sho
 		workspaceCwd: sourceDir,
 		artifactCwd: sourceDir,
 		executedCwds: [] as string[],
+		sessionId: "bash-session",
 		completedBtwVisible: true,
 		gateHeld: false,
 	};
@@ -68,6 +69,7 @@ function createCwdContext(sourceDir: string, options: { streaming?: boolean; sho
 		},
 		sessionManager: {
 			getCwd: () => state.cwd,
+			getSessionId: () => state.sessionId,
 			captureState: vi.fn(() => ({ cwd: state.cwd, sessionDir: "/tmp/bash-sessions" })),
 			restoreState: vi.fn((snapshot: { cwd: string }) => {
 				state.cwd = snapshot.cwd;
@@ -223,8 +225,8 @@ describe("bash shortcut command", () => {
 		expect(rows()).toContain("[Image: [image/png] 1x1]");
 	});
 
-	it("forwards composer keystrokes to a running PTY command until it exits (#17210)", async () => {
-		const { ctx, executeBash, run } = createCwdContext("/tmp");
+	it("forwards PTY keystrokes only while the owning main session is focused (#17210)", async () => {
+		const { ctx, executeBash, run, state } = createCwdContext("/tmp");
 		let interceptors: ((event: InputEvent) => boolean)[] = [];
 		let globalExpansions = 0;
 		const ctrlO = key("ctrl+o", "\x0f");
@@ -269,12 +271,23 @@ describe("bash shortcut command", () => {
 			pressed.dialog = press({ type: "key", key: key("n", "n", "n") });
 			pressed.dialogPaste = press({ type: "paste", paste: { text: "dialog only" } });
 			focused = field;
+			// A focused worker keeps its own draft: passthrough drops at its next key.
+			Object.assign(ctx, { focusedAgentId: "worker" });
+			pressed.worker = press({ type: "key", key: key("w", "w", "w") });
+			expect(passthrough).toBe(false);
+			Object.assign(ctx, { focusedAgentId: undefined });
+			pressed.returnedToMain = press({ type: "key", key: key("m", "m", "m") });
+			expect(passthrough).toBe(true);
+			state.sessionId = "another-main-session";
+			pressed.otherSession = press({ type: "key", key: key("s", "s", "s") });
+			expect(passthrough).toBe(false);
 			return bashResult(undefined, { output: "ANSWER=y" });
 		});
 
 		await run("read -k 1 answer");
 		expect(passthrough).toBe(false);
-		expect(written).toEqual(["y", "\x0f", "\x1b[200~a\nβ\tc\x1b[201~", "\r"]);
+
+		expect(written).toEqual(["y", "\x0f", "\x1b[200~a\nβ\tc\x1b[201~", "\r", "m"]);
 		expect(globalExpansions).toBe(0);
 		// Esc stays the cancel key; mouse reports and focused dialogs keep their input.
 		expect(pressed).toEqual({
@@ -286,6 +299,9 @@ describe("bash shortcut command", () => {
 			mouse: false,
 			dialog: false,
 			dialogPaste: false,
+			worker: false,
+			returnedToMain: true,
+			otherSession: false,
 		});
 		// After exit the global Ctrl+O shortcut works again.
 		expect(press({ type: "key", key: ctrlO })).toBe(false);

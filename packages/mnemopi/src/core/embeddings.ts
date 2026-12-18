@@ -4,6 +4,7 @@ import * as nodePath from "node:path";
 import { type ApiKey, getOpenRouterHeaders, withAuth } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
+import { withGatewayRequestHeaders } from "@oh-my-pi/pi-catalog/wire/bifrost";
 import {
 	$env,
 	$flag,
@@ -588,6 +589,9 @@ async function embedApiBatch(
 	const allowRemote = activeEmbeddingOptions()?.allowRemote;
 	if (allowRemote?.(baseUrl) === false) return null;
 	const isCustom = !hostMatchesUrl(baseUrl, "openrouter");
+	const runtimeOptions = getMnemopiRuntimeOptions();
+	const gateway = runtimeOptions?.embeddings?.gateway;
+	const inferenceSession = gateway ? await runtimeOptions?.getInferenceSessionContext?.() : undefined;
 	const apiKey = embeddingApiKey();
 	if (!isCustom && !embeddingKeyConfigured(apiKey)) {
 		return null;
@@ -619,9 +623,20 @@ async function embedApiBatch(
 				maxAttempts: 3,
 				defaultDelayMs: attempt => 2 ** attempt * 1000,
 				shouldRetryResponse: (_response, detail) => !OVERSIZE_INPUT_PATTERN.test(detail),
-				fetch: (input, init) => {
+				fetch: (input: string | URL | Request, init?: RequestInit) => {
 					if (allowRemote?.(baseUrl) === false) throw new Error("Remote embedding provider is not allowed");
-					return fetch(input, init);
+					return fetch(
+						input,
+						gateway
+							? withGatewayRequestHeaders(input, init, {
+									provider: "bifrost",
+									gateway,
+									baseUrl,
+									inferenceSession,
+									requestPurpose: "embedding",
+								})
+							: init,
+					);
 				},
 			});
 			if (res.status === 401) {

@@ -140,8 +140,9 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 	it("restores the pre-plan routed model and thinking level when a plan session resumes", async () => {
 		await createHarness({ settings: { "compaction.enabled": false } });
 		harness!.authStorage.keys.setRuntime("openrouter", "test-key");
+		// The fork catalog publishes no OpenRouter effort ladder for claude-sonnet-4.5; 4.6 carries `high`.
 		const routedModel = resolveExactModelIdentity(
-			"openrouter/anthropic/claude-sonnet-4.5@anthropic",
+			"openrouter/anthropic/claude-sonnet-4.6@anthropic",
 			session.modelRegistry,
 		);
 		if (!routedModel) throw new Error("Expected routed sonnet model");
@@ -154,7 +155,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 			type: "mode_change",
 			mode: "plan",
 			data: {
-				prePlanModelIdentity: "openrouter/anthropic/claude-sonnet-4.5@anthropic",
+				prePlanModelIdentity: "openrouter/anthropic/claude-sonnet-4.6@anthropic",
 				prePlanThinkingLevel: "high",
 			},
 		});
@@ -366,7 +367,8 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 	// An internal reset (/clear) leaves plan mode despite plan.defaultOnStartup (#14653);
 	// /new starts a fresh session that the setting puts back into plan mode (#15627).
 	it.each([
-		["handleClearCommand", "none", ["read"], "claude-sonnet-4-5"],
+		// Fork: no model assertion after /clear (the fork dropped it).
+		["handleClearCommand", "none", ["read"], undefined],
 		["handleNewCommand", "plan", ["read", "write"], "claude-sonnet-4-6"],
 	] as const)("%s starts a session in mode %s", async (command, sessionMode, tools, modelId) => {
 		await createHarness({ settings: PLAN_ROLE, write: "builtin" });
@@ -383,7 +385,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		expect(session.getPlanModeState()?.enabled === true).toBe(planning);
 		expect(session.peekPlanProposalHandler() !== undefined).toBe(planning);
 		expect(session.getActiveToolNames()).toEqual([...tools]);
-		expect(session.model?.id).toBe(modelId);
+		if (modelId) expect(session.model?.id).toBe(modelId);
 	});
 
 	it("preserves the restored model when resuming an active plan session", async () => {

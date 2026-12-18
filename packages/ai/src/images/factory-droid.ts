@@ -7,6 +7,7 @@ import { factoryDroidImageRoute } from "../providers/factory-droid";
 import { googleStreamChunkError } from "../providers/google-shared";
 import type { GenerateContentResponse } from "../providers/google-types";
 import geminiSystemTemplate from "./factory-droid-gemini-system.md" with { type: "text" };
+import { createMediaGatewayRequest } from "./gateway-request";
 import { type GeminiImageResponse, geminiImageResult } from "./google-generative-ai";
 import {
 	decodeImageResponse,
@@ -94,7 +95,8 @@ export async function generateFactoryDroidImage(
 	request: ImageGenerationRequest,
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
-	const fetchImpl = options.fetch ?? fetch;
+	const gateway = createMediaGatewayRequest(model, options, "image");
+	const fetchImpl = gateway.fetch;
 	const inputImages = request.inputImages ?? [];
 	const auth = trackIdentities(options.apiKey);
 	const result = await withAuth(
@@ -175,7 +177,7 @@ export async function generateFactoryDroidImage(
 						{ provider: model.provider, kind: finishReason ? "output" : "incomplete-stream" },
 					);
 				}
-				return { ...geminiImageResult(chunks), blockReason };
+				return { ...geminiImageResult(model, chunks), blockReason };
 			}
 
 			const body = {
@@ -191,13 +193,13 @@ export async function generateFactoryDroidImage(
 				`${route.baseUrl}${inputImages.length > 0 ? "/images/edits" : "/images/generations"}`,
 				{ method: "POST", headers, body: JSON.stringify(body), signal: options.signal },
 			);
-			return decodeImageResponse(await parseImageApiResponse(model, response), fetchImpl, options.signal);
+			return decodeImageResponse(model, await parseImageApiResponse(model, response), fetchImpl, options.signal);
 		},
 		{ signal: options.signal },
 	);
 	if (result.images.length > 0) {
 		const { blockReason: _blockReason, ...images } = result;
-		return images;
+		return gateway.result(images);
 	}
 	const detail = result.blockReason
 		? `the prompt was blocked (${result.blockReason})`

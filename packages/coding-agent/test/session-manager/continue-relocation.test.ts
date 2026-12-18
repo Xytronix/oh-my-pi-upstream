@@ -285,8 +285,14 @@ describe("SessionManager.continueRecent relocation", () => {
 		const oldFile = await persist(cwdA);
 		// A write while another live process owns the session moves it off to a sibling that continues it.
 		const owner = await SessionManager.open(oldFile, undefined, ownedElsewhere(await headerId(oldFile)));
-		owner.appendMessage({ role: "user", content: "after the move-off", timestamp: 2 });
-		await owner.close();
+		// Copies tie on their newest turn's millisecond timestamp, and a tie keeps the named file: move off a second later.
+		setSystemTime(Date.now() + 1_000);
+		try {
+			owner.appendMessage({ role: "user", content: "after the move-off", timestamp: 2 });
+			await owner.close();
+		} finally {
+			setSystemTime();
+		}
 		const sibling = owner.getSessionFile() ?? "";
 		const newId = owner.getSessionId();
 		expect(sibling).not.toBe(oldFile);

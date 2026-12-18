@@ -26,9 +26,9 @@ export function captureFetch(captured: CapturedRequest[], chunks: string[], resp
 	if (!frames.some(frame => frame.startsWith("event:"))) frames.push("data: [DONE]");
 	const body = `${frames.join("\n\n")}\n\n`;
 	return mock(async (url: string | URL | Request, init?: RequestInit) => {
-		const rawHeaders = (init?.headers ?? {}) as Record<string, string>;
-		const headers: Record<string, string> = {};
-		for (const [key, value] of Object.entries(rawHeaders)) headers[key.toLowerCase()] = value;
+		const headers = Object.fromEntries(
+			new Headers(init?.headers ?? (url instanceof Request ? url.headers : undefined)),
+		);
 		const rawBody = init?.body;
 		const bodyText =
 			typeof rawBody === "string"

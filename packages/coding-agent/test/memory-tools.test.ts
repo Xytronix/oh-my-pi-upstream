@@ -105,12 +105,17 @@ interface RegisterStateOptions {
 	recallTagsMatch?: "any" | "all" | "any_strict" | "all_strict";
 	config?: Partial<HindsightConfig>;
 	emitNotice?: (...args: unknown[]) => void;
+	/** The session's settings; the state reads them at retain time. */
+	settings?: Settings;
 }
 
 function registerState(opts: RegisterStateOptions = {}): HindsightSessionState {
+	const client = new HindsightApi({ baseUrl: "http://localhost:8888" });
+	vi.spyOn(client, "createBank").mockResolvedValue({});
+	const settings = opts.settings ?? Settings.isolated({ "memory.backend": "hindsight" });
 	const state = new HindsightSessionState({
 		sessionId: TEST_SESSION_ID,
-		client: new HindsightApi({ baseUrl: "http://localhost:8888" }),
+		client,
 		bankId: "test-bank",
 		retainTags: opts.retainTags,
 		recallTags: opts.recallTags,
@@ -118,6 +123,7 @@ function registerState(opts: RegisterStateOptions = {}): HindsightSessionState {
 		config: { ...loadHindsightConfig(Settings.isolated()), scoping: "global", globalScope: false, ...opts.config },
 		session: {
 			sessionId: TEST_SESSION_ID,
+			settings,
 			sessionManager: { getEntries: () => [] } as never,
 			emitNotice: opts.emitNotice ?? (() => {}),
 			getHindsightSessionState: () => registeredState,

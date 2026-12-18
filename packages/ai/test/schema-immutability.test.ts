@@ -21,6 +21,44 @@ it("normalizes frozen tool parameters without modifying caller-owned required fi
 	expect(parameters.properties.extra).toEqual({});
 });
 
+it("preserves cyclic wire schemas until serialization rejects the non-JSON graph", () => {
+	const parameters: Record<string, unknown> = { type: "object", description: "root" };
+	parameters.properties = { self: parameters };
+	Object.freeze(parameters);
+	const wire = toolWireSchema({ name: "cyclic", description: "", parameters });
+	expect(wire).not.toBe(parameters);
+	expect((wire.properties as Record<string, unknown>).self).toBe(wire);
+	expect(() => JSON.stringify(wire)).toThrow();
+	const stripped = stripSchemaDescriptions(wire);
+	expect((stripped.properties as Record<string, unknown>).self).toBe(stripped);
+	expect(stripped.description).toBeUndefined();
+	expect(parameters.description).toBe("root");
+});
+
+it("normalizes acyclic branches while retaining array cycles for serialization diagnostics", () => {
+	const branches: unknown[] = [];
+	branches.push(branches);
+	const parameters = { type: "object", properties: { open: {} }, anyOf: branches };
+	const wire = toolWireSchema({ name: "array-cycle", description: "", parameters });
+	const wireBranches = wire.anyOf as unknown[];
+	expect(wireBranches[0]).toBe(wireBranches);
+	expect((wire.properties as Record<string, unknown>).open).toBe(true);
+	expect(() => JSON.stringify(wire)).toThrow();
+	expect(parameters.properties.open).toEqual({});
+});
+
+it("wire-normalizes shared schema nodes without treating them as cycles", () => {
+	const leaf = Object.freeze({ type: "string" });
+	const parameters = Object.freeze({
+		type: "object",
+		properties: Object.freeze({ first: leaf, second: leaf }),
+	});
+	expect(toolWireSchema({ name: "shared", description: "", parameters })).toEqual({
+		type: "object",
+		properties: { first: { type: "string" }, second: { type: "string" } },
+	});
+});
+
 it("strips annotations from sealed and nonextensible shared schema nodes", () => {
 	const leaf = Object.preventExtensions({ type: "string", description: "value" });
 	const schema = Object.seal({ type: "object", description: "root", properties: { a: leaf, b: leaf } });

@@ -39,7 +39,9 @@ describe("openai-codex refresh_reason", () => {
 		["openai-codex-device", "auth-recovery", "unauthorized_recovery"],
 	] as const)("%s reports refresh reason %s as %s", async (provider, reason, expected) => {
 		const tokens = { access_token: ACCESS, refresh_token: "rt_new", expires_in: 3600 };
-		const form = new URLSearchParams(await refreshBody(provider, () => Response.json(tokens), reason));
+		// Fork: the Codex refresh posts codex-rs' JSON body, not a form.
+		const body = await refreshBody(provider, () => Response.json(tokens), reason);
+		const form = new URLSearchParams(JSON.parse(body) as Record<string, string>);
 		expect(form.get("grant_type")).toBe("refresh_token");
 		expect(form.get("refresh_token")).toBe("rt_old");
 		expect(form.get("refresh_reason")).toBe(expected);

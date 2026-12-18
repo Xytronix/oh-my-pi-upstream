@@ -110,8 +110,10 @@ describe("EventController — run paused on outside work", () => {
 		report.mockClear();
 		await emit(yieldedPause());
 
+		// The run goes on: nothing reports a settled status. Model activity settles
+		// while only outside work can resume the run; the named wait owns the row.
 		expect(report).not.toHaveBeenCalled();
-		expect(markActivityEnd).not.toHaveBeenCalled();
+		expect(markActivityEnd).toHaveBeenCalledTimes(1);
 		expect(ensureWorkingRow).toHaveBeenCalled();
 		for (const name of ["bg_1", "bg_2", "Scout"]) expect(rowLabel()).toContain(name);
 		expect(controller.isAwaitingAsyncWork()).toBe(true);
@@ -137,11 +139,14 @@ describe("EventController — run paused on outside work", () => {
 		const { ctx, controller, emit, abort, end } = makeAwaitingContext(["bg_1"]);
 		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
 		const markActivityEnd = vi.spyOn(ctx.statusLine, "markActivityEnd");
+		const syncRetryHintRow = vi.spyOn(ctx, "syncRetryHintRow");
 		const notify = vi.spyOn(terminalSession, "notifyTerminal").mockImplementation(() => {});
 		const predict = vi.spyOn(controller.composerPrediction, "request");
 		controller.subscribeToAgent();
 		await emit(yieldedPause());
-		expect(markActivityEnd).not.toHaveBeenCalled();
+		// Model activity settles now, but the interruptible background wait is not a completed run.
+		expect(markActivityEnd).toHaveBeenCalledTimes(1);
+		expect(syncRetryHintRow).not.toHaveBeenCalled();
 
 		await controller.stopAwaitingAsyncWork();
 		expect(abort).toHaveBeenCalledWith({ reason: USER_INTERRUPT_LABEL });
@@ -149,7 +154,9 @@ describe("EventController — run paused on outside work", () => {
 		await emit(agentEnd([assistantMessage()]));
 
 		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
-		expect(markActivityEnd).toHaveBeenCalledTimes(1);
+		// Torn down at the run's end, with the job still pending — not when it finishes.
+		expect(markActivityEnd).toHaveBeenCalledTimes(2);
+		expect(syncRetryHintRow).toHaveBeenCalledTimes(1);
 		expect(controller.isAwaitingAsyncWork()).toBe(false);
 		expect(notify).not.toHaveBeenCalled();
 		expect(predict).not.toHaveBeenCalled();

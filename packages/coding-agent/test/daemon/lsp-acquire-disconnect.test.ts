@@ -1,10 +1,14 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
 import * as os from "node:os";
+import * as path from "node:path";
 import type { ModuleClient, ModuleContext } from "../../src/daemon/module";
 import { lspModule } from "../../src/daemon/modules/lsp";
 import { LSP_ACQUIRE_METHOD, type LspAcquireResult, lspInstanceKey, muxServerKey } from "../../src/lsp/mux/protocol";
 
-const SERVER = { command: "fake-language-server", args: [], cwd: os.tmpdir() };
+// A project directory, not the shared temp root itself, which is refused as an LSP workspace.
+const PROJECT_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "lsp-acquire-disconnect-"));
+const SERVER = { command: "fake-language-server", args: [], cwd: PROJECT_DIR };
 /** No units yet: every instance key is free unless reserved. */
 const CONTEXT = { unit: () => undefined } as unknown as ModuleContext;
 
@@ -14,6 +18,10 @@ function acquire(from: ModuleClient): Promise<LspAcquireResult> {
 
 afterEach(async () => {
 	await lspModule.dispose?.();
+});
+
+afterAll(() => {
+	fs.rmSync(PROJECT_DIR, { recursive: true, force: true });
 });
 
 describe("lsp acquire after its client disconnected", () => {

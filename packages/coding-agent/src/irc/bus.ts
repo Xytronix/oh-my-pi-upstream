@@ -9,13 +9,58 @@
  * boundary (see AgentSession.deliverIrcMessage).
  */
 
-import { type IrcDeliveryReceipt, type IrcMessage } from "./irc-types";
+import {
+	formatAgentPeer,
+	parseAgentPeerMetadata,
+	type AgentPeerMetadata,
+	type IrcDeliveryReceipt,
+	type IrcMessage as SharedIrcMessage,
+} from "./irc-types";
+import { agentPresentation } from "../modes/view-model/overlays/agent-hub-projection";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { CustomMessage } from "../session/messages";
 import { agentMesh } from "./mesh";
 import { parsePeerAddress } from "./mesh-protocol";
+import { appendAttachmentLines, externalAttachmentLines, type IrcAttachment } from "./attachments";
+export { type IrcAttachment };
+
+/**
+ * Bus-local message shape: the shared peer-message wire type plus the
+ * in-process attachment metadata this fork's senders carry.
+ */
+export interface IrcMessage extends SharedIrcMessage {
+	/**
+	 * Files the sender attached, already persisted in this process's blob
+	 * store. Metadata only: in-process peers share the store, so a local leg
+	 * carries no bytes and the recipient materializes native content blocks
+	 * from `blobId`. Stripped on every external leg — see
+	 * {@link prepareExternalMessage}.
+	 */
+	attachments?: IrcAttachment[];
+}
+
+export type { IrcDeliveryReceipt };
+
+export interface IrcSendOptions {
+	expectsReply?: boolean;
+	timeoutMs?: number;
+	signal?: AbortSignal;
+	/**
+	 * Rewrite the body for an external transport only, immediately before
+	 * `deliverExternal`. Local delivery legs never see it, so a local send
+	 * stays byte-identical. The hub uses it to snapshot sender-local
+	 * references (`local://`, file paths) that are dead links in the
+	 * recipient's process.
+	 */
+	prepareExternalBody?: (message: IrcMessage) => Promise<string>;
+	/**
+	 * Sender's own session id, filled by the bus from the registry for external
+	 * legs. Supervisor uses it to refuse a target that resolves to the sender.
+	 */
+	senderSessionId?: string;
+}
 
 interface IrcWaiter {
 	filter: IrcWaitFilter;
@@ -83,10 +128,32 @@ export interface UnansweredSend {
 /** A message awaiting delivery; local-only sends never fall through to a peer tunnel. */
 export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { localOnly?: boolean };
 
+/**
+ * Outbound form for an external transport. Attachment bytes live in *this*
+ * host's blob store, which the recipient's process cannot read, so the leg
+ * carries descriptor lines in the body and no attachment metadata at all —
+ * a dangling `blobId` would otherwise render as a missing blob over there.
+ */
+async function prepareExternalMessage(message: IrcMessage, opts?: IrcSendOptions): Promise<IrcMessage> {
+	const rewritten = opts?.prepareExternalBody
+		? { ...message, body: await opts.prepareExternalBody(message) }
+		: message;
+	if (!rewritten.attachments?.length) return rewritten;
+	const { attachments, ...rest } = rewritten;
+	return { ...rest, body: appendAttachmentLines(rest.body, externalAttachmentLines(attachments)) };
+}
+
+/** Capture known identity now so later registry changes cannot rewrite a message's history. */
+export function snapshotAgentPeer(ref: AgentRef | undefined): AgentPeerMetadata | undefined {
+	if (!ref) return undefined;
+	const peer = agentPresentation(ref);
+	return peer.name || peer.title || peer.route ? peer : undefined;
+}
+
 /** Public surface of the process-global IRC bus, implemented locally on main and by a proxy in workers. */
 export interface IrcBusApi {
 	/** Fire-and-forget delivery; the receipt reports how the message reached the recipient. */
-	send(msg: IrcSend): Promise<IrcDeliveryReceipt>;
+	send(msg: IrcSend, opts?: IrcSendOptions): Promise<IrcDeliveryReceipt>;
 	/** Whether `from` successfully sent `to` anything, progress included, at or after `sinceTs`. */
 	sentSince(from: string, to: string, sinceTs: number): boolean;
 	/** Agents `from` messaged directly at or after `sinceTs` that have not answered since. */
@@ -200,12 +267,18 @@ export class IrcBus implements IrcBusApi {
 	 * `wait`/`inbox` and inflate unread counts. Only a failed live hand-off
 	 * is buffered for the recipient to drain later.
 	 */
-	async send({ localOnly, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
-		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
+	async send({ localOnly, ...msg }: IrcSend, opts?: IrcSendOptions): Promise<IrcDeliveryReceipt> {
+		const message: IrcMessage = {
+			...msg,
+			fromPeer: parseAgentPeerMetadata(msg.fromPeer) ?? snapshotAgentPeer(this.#registry.get(msg.from)),
+			toPeer: parseAgentPeerMetadata(msg.toPeer) ?? snapshotAgentPeer(this.#registry.get(msg.to)),
+			id: Snowflake.next(),
+			ts: Date.now(),
+		};
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
-		const receipt = await this.#deliver(message, { localOnly });
+		const receipt = await this.#deliver(message, { localOnly }, opts);
 		if (receipt.outcome !== "failed") {
 			if (message.progress) {
 				this.#record(this.#lastProgress, message.from, message.to, mark);
@@ -217,7 +290,7 @@ export class IrcBus implements IrcBusApi {
 				}
 			}
 		}
-		return receipt;
+		return message.toPeer ? { ...receipt, toPeer: message.toPeer } : receipt;
 	}
 
 	attachReceiver(agentId: string, receive: IrcReceiver): () => void {
@@ -315,7 +388,11 @@ export class IrcBus implements IrcBusApi {
 		return this.#lastReply.get(from)?.get(to)?.ts;
 	}
 
-	async #deliver(message: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {
+	async #deliver(
+		message: IrcMessage,
+		options: { localOnly?: boolean },
+		opts?: IrcSendOptions,
+	): Promise<IrcDeliveryReceipt> {
 		const ref = this.#registry.get(message.to);
 		const mesh = ref || options.localOnly ? undefined : agentMesh();
 		const peer = mesh && parsePeerAddress(message.to);
@@ -338,6 +415,42 @@ export class IrcBus implements IrcBusApi {
 				outcome: "failed",
 				error: `Agent "${message.to}" is a read-only advisor transcript and cannot be messaged.`,
 			};
+		}
+		// External peers have no local session or lifecycle. Their transport waits
+		// for acceptance only, unless this send explicitly requests an ack.
+		if (ref.kind === "external") {
+			try {
+				if (!ref.deliverExternal) throw new Error(`Agent "${message.to}" has no external transport.`);
+				const senderSessionId = this.#registry.get(message.from)?.session?.sessionManager?.getSessionId?.();
+				if (senderSessionId && ref.execution?.sessionId === senderSessionId) {
+					throw new Error(`Agent "${message.to}" is your own session; a session cannot message itself.`);
+				}
+				const outbound = await prepareExternalMessage(message, opts);
+				const body = await ref.deliverExternal(outbound, senderSessionId ? { ...opts, senderSessionId } : opts);
+				if (opts?.expectsReply && body && !opts.signal?.aborted) {
+					const reply: IrcMessage = {
+						id: Snowflake.next(),
+						from: ref.id,
+						to: message.from,
+						fromPeer: message.toPeer,
+						toPeer: message.fromPeer,
+						body,
+						ts: Date.now(),
+						replyTo: message.id,
+					};
+					const waiter = this.#takeMatchingWaiter(reply);
+					if (waiter) waiter.resolve(reply);
+					else this.#enqueue(reply);
+				}
+				this.#relayToMainUi(message);
+				return { to: message.to, outcome: "injected" };
+			} catch (error) {
+				return {
+					to: message.to,
+					outcome: "failed",
+					error: error instanceof Error ? error.message : String(error),
+				};
+			}
 		}
 
 		// An agent without a local session (an extension runs it elsewhere) takes messages through its receiver.
@@ -570,13 +683,16 @@ export class IrcBus implements IrcBusApi {
 		const record: CustomMessage = {
 			role: "custom",
 			customType: "irc:relay",
-			content: `[IRC \`${message.from}\` → \`${message.to}\`]\n\n${message.body}`,
+			content: `[IRC ${formatAgentPeer(message.from, message.fromPeer)} → ${formatAgentPeer(message.to, message.toPeer)}]\n\n${message.body}`,
 			display: true,
 			details: {
 				from: message.from,
 				...(message.fromLabel ? { fromLabel: message.fromLabel } : {}),
 				to: message.to,
+				fromPeer: message.fromPeer,
+				toPeer: message.toPeer,
 				body: message.body,
+				replyTo: message.replyTo,
 			},
 			attribution: "agent",
 			timestamp: message.ts,

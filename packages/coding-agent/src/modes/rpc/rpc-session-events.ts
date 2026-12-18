@@ -4,13 +4,38 @@
  */
 import type { AssistantMessage, AssistantMessageEvent } from "@oh-my-pi/pi-ai";
 import type { AgentSessionEvent } from "../../session/agent-session";
+import { toRpcGoalState } from "./rpc-goal";
 import { toWireEvent, type WireSessionEvent } from "../../session/loop-end-wire";
 import type {
 	RpcAgentSessionEventFrame,
 	RpcDeltaAssistantMessageEvent,
+	RpcGoalUpdatedEventFrame,
 	RpcMessageUpdates,
 	RpcProjectedSessionEventFrame,
+	RpcToolCallMetadata,
 } from "./rpc-types";
+
+function textField(value: unknown): string | undefined {
+	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/** Identity of the tool card at this index, copied off the snapshot delta mode otherwise drops. */
+function toolCallMetadata(event: AssistantMessageEvent): RpcToolCallMetadata | undefined {
+	if (event.type !== "toolcall_start" && event.type !== "toolcall_delta") return undefined;
+	const block = event.partial.content[event.contentIndex];
+	if (block?.type !== "toolCall") return undefined;
+	const id = textField(block.id);
+	const name = textField(block.name);
+	if (!id && !name) return undefined;
+	const intent = textField(block.intent);
+	const customWireName = textField(block.customWireName);
+	return {
+		id: id ?? "",
+		name: name ?? "",
+		...(intent ? { intent } : {}),
+		...(customWireName ? { customWireName } : {}),
+	};
+}
 
 /**
  * The shell of a block a `*_start` opens. The snapshot behind a start event is cloned when the agent loop consumes the
@@ -41,10 +66,14 @@ function toDelta(event: AssistantMessageEvent): RpcDeltaAssistantMessageEvent {
 			return { ...rest, message: partial };
 		}
 		case "text_delta":
-		case "thinking_delta":
-		case "toolcall_delta": {
+		case "thinking_delta": {
 			const { partial: _partial, ...increment } = event;
 			return increment;
+		}
+		case "toolcall_delta": {
+			const { partial: _partial, ...increment } = event;
+			const metadata = toolCallMetadata(event);
+			return metadata ? { ...increment, toolCallMetadata: metadata } : increment;
 		}
 		case "text_end": {
 			// `content` already carries the text; the block adds only what it cannot (the signature).
@@ -70,7 +99,12 @@ function toDelta(event: AssistantMessageEvent): RpcDeltaAssistantMessageEvent {
 		default: {
 			const { partial, ...rest } = event;
 			const block = openedBlock(partial.content[event.contentIndex]);
-			return block === undefined ? rest : { ...rest, block };
+			const metadata = toolCallMetadata(event);
+			return {
+				...rest,
+				...(block === undefined ? {} : { block }),
+				...(metadata ? { toolCallMetadata: metadata } : {}),
+			};
 		}
 	}
 }
@@ -91,7 +125,6 @@ export class RpcSessionEventForwarder {
 	constructor(output: (frame: RpcProjectedSessionEventFrame) => void) {
 		this.#output = output;
 	}
-
 	/** Forward only the listed event types; `null` forwards everything. Returns the active selection. */
 	setFilter(events: readonly string[] | null, messageUpdates: RpcMessageUpdates = "full"): string[] | null {
 		this.#filter = events === null ? undefined : new Set(events);
@@ -102,6 +135,7 @@ export class RpcSessionEventForwarder {
 	forward(event: AgentSessionEvent): void {
 		const frame = this.#stamp(toWireEvent(event));
 		if (this.#filter && !this.#filter.has(frame.type)) return;
+		// Delta reduces message_update only. message_start stays a full snapshot so a consumer can seed before the first increment.
 		if (frame.type === "message_update" && this.#messageUpdates === "delta") {
 			this.#output({
 				...frame,
@@ -115,6 +149,17 @@ export class RpcSessionEventForwarder {
 
 	#stamp(event: WireSessionEvent): RpcAgentSessionEventFrame {
 		switch (event.type) {
+			case "auto_retry_start":
+			case "auto_retry_end":
+				// Explicitly decline recovery on the wire. An absent field means the
+				// sender predates provider-timed recovery and has not classified it.
+				return event.quotaResetAtMs === undefined ? { ...event, quotaResetAtMs: 0 } : event;
+			case "goal_updated": {
+				const frame: RpcGoalUpdatedEventFrame = { type: "goal_updated", goal: event.goal };
+				const state = toRpcGoalState(event.state);
+				if (state) frame.state = state;
+				return frame;
+			}
 			case "message_start": {
 				const messageId = this.#mintMessageId();
 				this.#openMessageIds.push(messageId);

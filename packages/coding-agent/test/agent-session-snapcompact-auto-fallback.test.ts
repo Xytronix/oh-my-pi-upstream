@@ -372,6 +372,9 @@ describe("automatic soft-compaction summary retry ownership", () => {
 		vi.spyOn(SessionMaintenance.prototype, "resolveCompactionModelCandidates").mockReturnValue([
 			harness.session.model!,
 		]);
+		// The fork tags compaction requests with the inference session context, whose project id is resolved
+		// once per cwd with real I/O; resolve it now so the fake-timer schedule below only drives retry waits.
+		await harness.session.getInferenceSessionContext();
 		vi.useFakeTimers();
 		vi.spyOn(Math, "random").mockReturnValue(0);
 		const startedAt = performance.now();

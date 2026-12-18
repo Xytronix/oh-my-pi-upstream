@@ -16,7 +16,8 @@ export interface DrawerProps {
 
 /**
  * Right-side glass sheet over a scrim, portalled to `document.body`. Esc and
- * scrim clicks close it; focus returns to the opener.
+ * scrim clicks close it (only the topmost of stacked drawers); focus returns
+ * to the opener.
  */
 export function Drawer({ open, onClose, title, subtitle, actions, width, children }: DrawerProps) {
 	const onCloseRef = useRef(onClose);
@@ -28,6 +29,9 @@ export function Drawer({ open, onClose, title, subtitle, actions, width, childre
 		const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		panelRef.current?.focus();
 		const onKey = (e: KeyboardEvent) => {
+			// Stacked drawers (a request over its session): Esc closes only the topmost.
+			const drawers = document.querySelectorAll(".drawer");
+			if (drawers[drawers.length - 1] !== panelRef.current) return;
 			if (e.key === "Escape") {
 				e.preventDefault();
 				onCloseRef.current();

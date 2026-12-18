@@ -8,6 +8,8 @@ import { formatKeyHint } from "../ui/keys/hints";
 import { truncateToWidth } from "../utils/text-width";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { cfgStatsJournaledGatewayClients } from "../config/fork-settings";
+import { Settings } from "../config/settings";
 import { openStandaloneJudge } from "../judgment/standalone";
 import { openTernPage } from "../tools/browser/tern/user-page";
 import { openPath } from "../utils/open";
@@ -82,12 +84,16 @@ export async function runStatsCommand(cmd: StatsCommandArgs): Promise<void> {
 		startServer,
 		syncAllSessions,
 	} = await import("@oh-my-pi/omp-stats");
+	const journaledGatewayClients = cfgStatsJournaledGatewayClients.get(await Settings.loadReadOnly());
 
 	// One-shot reports need fully ingested, fully rolled-up data before printing.
 	if (cmd.json || cmd.summary) {
 		const progress = createSyncProgressReporter();
 		process.stderr.write("Syncing session files...\n");
-		const { processed, files } = await syncAllSessions({ onProgress: progress.onProgress });
+		const { processed, files } = await syncAllSessions({
+			onProgress: progress.onProgress,
+			journaledGatewayClients,
+		});
 		progress.finish();
 		await refreshRollups();
 		const total = await getTotalMessageCount();
@@ -109,6 +115,8 @@ export async function runStatsCommand(cmd: StatsCommandArgs): Promise<void> {
 	const cwd = process.cwd();
 	const { hostname, port, reused } = await startServer(cmd.port, cmd.host, {
 		judge: async () => (await openStandaloneJudge(cwd, "stats_frustration")).judge,
+		journaledGatewayClients,
+		ingest: true,
 	});
 	const url = formatStatsDashboardUrl(hostname, port);
 	console.log(chalk.green(`Dashboard available at: ${url}`));

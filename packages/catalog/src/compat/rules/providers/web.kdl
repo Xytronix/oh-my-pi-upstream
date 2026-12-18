@@ -83,6 +83,13 @@ provider "web" {
 			limits
 			supports-tools #false
 		}
+		model "serpapi" name="SerpApi" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
 		model "firecrawl" name="Firecrawl" {
 			reasoning #false
 			input "text"
@@ -177,6 +184,110 @@ provider "web" {
 		// Vertical engine: searches Hacker News only, so it stays out of the
 		// `web` role defaults and runs when a query is scoped to news.ycombinator.com.
 		model "hackernews" name="Hacker News" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		// Bifrost MCP gateway engines, plus the keyless `papers` scholarly
+		// aggregate. Outside the `web` role defaults, so they run only when a
+		// request names them or the user lists `web/<id>` in the chain; the
+		// vertical corpora (papers, x, context7) and the metered answer engines
+		// (grok, opera) still refuse automatic admission in their providers.
+		model "papers" name="Academic Papers" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "x" name="X (Twitter)" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "grok" name="Grok Web" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "context7" name="Context7" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "opera" name="Opera Neon" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		// SerpApi verticals (one engine each, answered as Markdown) and the
+		// YouTube transcript reader; explicit-only in their providers.
+		model "serpapi-scholar" name="Google Scholar (SerpApi)" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "serpapi-news" name="Google News (SerpApi)" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "serpapi-patents" name="Google Patents (SerpApi)" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "serpapi-forums" name="Google Forums (SerpApi)" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "serpapi-transcript" name="YouTube Transcript (SerpApi)" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		// Vertical engine: Firecrawl's Developer Index (issues, PRs, READMEs,
+		// curated docs). Keyless and explicit-only in its provider.
+		model "firecrawl-dev" name="Firecrawl Developer Index" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		// Vertical engine: searches SEC EDGAR filing text only, so it stays out of the
+		// `web` role defaults and runs when a query is scoped to EDGAR filings (sec.gov/Archives).
+		model "sec" name="SEC EDGAR" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		// Vertical engine: searches news coverage of the last three months only, so
+		// it stays out of the `web` role defaults and runs when a role or selector names it.
+		model "gdelt" name="GDELT" {
 			reasoning #false
 			input "text"
 			cost input=0 output=0 cache-read=0 cache-write=0

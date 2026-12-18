@@ -35,7 +35,7 @@ import { BlobStore, terminalBlobFiles } from "../../session/blob-store";
 import { setTerminalSymbolPreset } from "../../ui/theme/service";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { getKeybindings } from "../../config/keybindings/keybindings";
-import { configuredProviderIcon, PROVIDER_ICON_SIDE, ternLogo } from "../../config/provider-icons";
+import { configuredProviderIcon, modelMarkProvider, PROVIDER_ICON_SIDE, ternLogo } from "../../config/provider-icons";
 import type { ComposerBarItem } from "../../config/status-line-schema";
 import { Composer, ComposerChips } from "../../ui/composer";
 import { editInEditorLive, getTernEditorCommand } from "../../utils/external-editor";
@@ -393,8 +393,9 @@ export class AppFrame {
 		// Facts change every token; the chip rebuilds only when the mark itself does.
 		const providerIcon = computed(
 			(): { provider: string; icon?: string; blob?: string } | undefined => {
-				const provider = view.facts().model?.provider;
-				if (!this.#barLive()?.providerIcon?.() || !provider) return undefined;
+				const model = view.facts().model;
+				if (!this.#barLive()?.providerIcon?.() || !model?.provider) return undefined;
+				const provider = modelMarkProvider({ provider: model.provider, id: model.id });
 				const logo = ternLogo(provider);
 				const mark = configuredProviderIcon(provider) ?? (logo ? { icon: logo } : undefined);
 				return mark && { provider, ...mark };
@@ -423,8 +424,8 @@ export class AppFrame {
 			),
 			// The model chip. With `statusLine.compactThinkingLevel` the effort ring stands in for its icon
 			// (it keeps its own tooltip and click); otherwise the level gets a chip of its own. With
-			// `composer.providerIcon`, the provider's icon (its configured one, else Tern's logo, else none) takes
-			// the model glyph's place.
+			// `composer.providerIcon`, the provider's icon (its configured one, else Tern's logo, else none; a
+			// gateway row's maker or engine per `modelMarkProvider`) takes the model glyph's place.
 			model: (
 				<row
 					key="model"

@@ -488,19 +488,29 @@ it.each(["TUI", "headless"] as const)(
 		delete Bun.env.PI_NO_TITLE;
 		const automatic = Promise.withResolvers<string | null>();
 		const manual = Promise.withResolvers<string | null>();
+		const automaticStarted = Promise.withResolvers<void>();
+		const manualStarted = Promise.withResolvers<void>();
 		const applied = Promise.withResolvers<void>();
 		const unsubscribe = sessionManager.onSessionNameChanged(() => applied.resolve());
 		const generate = vi
 			.spyOn(tinyTitleClient, "generate")
-			.mockImplementationOnce(() => automatic.promise)
-			.mockImplementationOnce(() => manual.promise);
+			.mockImplementationOnce(() => {
+				automaticStarted.resolve();
+				return automatic.promise;
+			})
+			.mockImplementationOnce(() => {
+				manualStarted.resolve();
+				return manual.promise;
+			});
 		let pending: Promise<unknown> | undefined;
 		try {
 			// A TITLE_SYSTEM.md override keeps the automatic title on the title model
 			// (no reply fork), so both titles race through `generate`.
 			session.setTitleSystemPrompt("Name the session in 3-6 words.");
 			await session.prompt("Repair cache invalidation after writes");
+			await automaticStarted.promise;
 			pending = execute("/rename");
+			await manualStarted.promise;
 			expect(generate).toHaveBeenCalledTimes(2);
 			automatic.resolve("Initial automatic title");
 			await applied.promise;

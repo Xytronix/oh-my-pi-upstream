@@ -1,6 +1,8 @@
 import { logger } from "@oh-my-pi/pi-utils";
+import { providerRefreshesOnUseOnly } from "@oh-my-pi/pi-catalog/compat/auth";
 import * as AIError from "../error";
-import { getOAuthApiKey, getOAuthProvider } from "../registry/oauth";
+import { decodeJwtPayload } from "../registry/engine/common";
+import { getOAuthApiKey, getOAuthProvider, normalizeOAuthCredentialExpiry } from "../registry/oauth";
 import type { Provider } from "../types";
 import type { CredentialRankingContext, CredentialRankingStrategy, PlanGate, UsageLimit, UsageReport } from "../usage";
 import { isWithinUsageReserve } from "../usage";
@@ -60,6 +62,12 @@ function isAbandonedRefresh(error: unknown): boolean {
 	return error instanceof Error && error.name === "AbortError";
 }
 
+/** Issuer (`iss`) of a stored access token, trailing slashes stripped; undefined when undecodable. */
+function storedAccessTokenIssuer(token: string): string | undefined {
+	const iss = decodeJwtPayload(token)?.iss;
+	return typeof iss === "string" && iss.length > 0 ? iss.replace(/\/+$/, "") : undefined;
+}
+
 /** OAuth bearer and credential chosen for a request, with its durable row id when available. */
 export type OAuthResolutionResult = {
 	apiKey: string;
@@ -95,6 +103,15 @@ export type TryOAuthOptions = {
 	allowFallback?: boolean;
 	/** Receives a non-definitive refresh failure that left this credential unusable; the caller filters for retryable ones. */
 	onTransientRefreshFailure?: (error: unknown) => void;
+	/**
+	 * `auth.paidOverage=never`: refuse this credential when its usage proves the
+	 * renewable allowance spent (serving would draw on paid overage). Unknown usage never refuses.
+	 */
+	refusePaidOverage?: boolean;
+	/** Called when {@link refusePaidOverage} turned this credential away. */
+	onPaidOverageRefused?: () => void;
+	/** Called when `refresh: "valid-only"` turned this credential away because its token needs a refresh. */
+	onRefreshSkipped?: () => void;
 	/** The session's sticky when selection began; see {@link SessionAffinity.recordSelection}. */
 	sessionBasis?: SessionCredential;
 };
@@ -437,16 +454,22 @@ export class CredentialSelector {
 		strategy: CredentialRankingStrategy | undefined,
 		/** A plan or service-tier gate reads each account's report, so even a lone account is checked. */
 		gatesOnAccountReport: boolean,
-	): { policyReserveEnabled: boolean; checkUsage: boolean } {
+	): { policyReserveEnabled: boolean; refusePaidOverage: boolean; checkUsage: boolean } {
 		const hasAccountPolicy = credentials.some(
 			({ credential }) => this.#deps.policies.forCredential(provider, credential) !== undefined,
 		);
 		const canFetchPolicyUsage = strategy !== undefined || this.#deps.usage.canFetchOAuthUsage(provider);
 		const policyReserveEnabled = hasAccountPolicy && canFetchPolicyUsage;
+		// The strategy defines the provider's renewable allowance; without one there
+		// is no proof an account would serve on paid overage.
+		const refusePaidOverage = strategy !== undefined && this.#deps.policies.paidOverage === "never";
 		return {
 			policyReserveEnabled,
+			refusePaidOverage,
+			// Refusing paid overage needs usage even for a lone account.
 			checkUsage:
-				(strategy !== undefined || policyReserveEnabled) && (credentials.length > 1 || gatesOnAccountReport),
+				(strategy !== undefined || policyReserveEnabled) &&
+				(credentials.length > 1 || gatesOnAccountReport || refusePaidOverage),
 		};
 	}
 
@@ -708,7 +731,19 @@ export class CredentialSelector {
 		);
 		// A session restriction drops every other account before ranking, pins,
 		// and the fallback passes below, so none of them can route back to it.
-		const credentials = stored.filter(entry => this.#deps.affinity.allows(provider, sessionId, entry.credential));
+		// An issuer restriction drops rows the same way, before ranking, the preflight refresh
+		// pass, and every tryOAuth fallback below, so a filtered row's refresh token never leaves
+		// the store on this call. Both restrictions must pass for a row to be eligible.
+		const allowedIssuers =
+			options?.accessTokenIssuers !== undefined
+				? new Set(options.accessTokenIssuers.map(issuer => issuer.replace(/\/+$/, "")))
+				: undefined;
+		const credentials = stored.filter(entry => {
+			if (!this.#deps.affinity.allows(provider, sessionId, entry.credential)) return false;
+			if (allowedIssuers === undefined) return true;
+			const issuer = storedAccessTokenIssuer(entry.credential.access);
+			return issuer !== undefined && allowedIssuers.has(issuer);
+		});
 
 		if (credentials.length === 0) return undefined;
 		// Ranking and preflight both await provider work; preserve the row each
@@ -747,7 +782,7 @@ export class CredentialSelector {
 		const hasPriorityPolicy = credentials.some(
 			({ credential }) => this.#deps.policies.forCredential(provider, credential)?.priority !== undefined,
 		);
-		const { policyReserveEnabled, checkUsage } = this.#oauthUsagePolicy(
+		const { policyReserveEnabled, refusePaidOverage, checkUsage } = this.#oauthUsagePolicy(
 			provider,
 			credentials,
 			strategy,
@@ -783,8 +818,9 @@ export class CredentialSelector {
 			((policyReserveEnabled || tierDiscriminates) && !sessionPinIsExplicit);
 		// A warm automatic pin whose allowance is spent keeps serving on paid overage
 		// (Codex credits) and is never blocked, so check it and rank when spent: a
-		// sibling with renewable allowance left must take over (#13889). tryOAuth
-		// reads this same report for the pin, so it is handed on below.
+		// sibling with renewable allowance left must take over (#13889), and with
+		// `auth.paidOverage=never` the pin is refused outright. tryOAuth reads this
+		// same report for the pin, so it is handed on below.
 		const sessionPreferredUsage =
 			checkUsage && !rankDespitePin && !sessionPinIsExplicit && sessionPreferredCredential
 				? await this.#deps.usage.known(provider, sessionPreferredCredential, options)
@@ -862,6 +898,7 @@ export class CredentialSelector {
 		const recordTransientRefreshFailure = (error: unknown): void => {
 			if (AIError.retriable(AIError.classify(error))) transientRefreshFailure = error;
 		};
+		let paidOverageRefused = false;
 
 		const sessionPreferredCandidate = candidates.findIndex(
 			candidate =>
@@ -935,6 +972,15 @@ export class CredentialSelector {
 		const forceRefreshIndex = options?.forceRefresh
 			? (sessionPreferredIndex ?? candidates[0]?.selection.index)
 			: undefined;
+		// An on-use-only provider (`refresh { on-use-only #true }`) mints a token
+		// only behind a request that is about to use it. The preflight cannot know
+		// which candidate the final pass will reach — filters, blocks and failed
+		// attempts move it — and a preflight for an account nothing uses is exactly
+		// the request-less rotation that links a pool, so it refreshes none of them.
+		// `tryOAuth` still refreshes the credential it actually serves with, and a
+		// forced recovery keeps the preflight because that path must re-mint a token
+		// that still looks fresh.
+		const onUseOnlyPreflight = providerRefreshesOnUseOnly(provider);
 		// Candidate IDs were captured before ranking. Their synchronous rebinds
 		// share one provider re-list; resyncs after refresh await re-read the store.
 		let preflightRows: StoredAuthCredential[] | undefined;
@@ -960,6 +1006,8 @@ export class CredentialSelector {
 					(rejectedAccess === undefined || candidate.selection.credential.access !== rejectedAccess);
 				const hasFreshAccess = Date.now() + oauthRefreshSkewMs(provider) < candidate.selection.credential.expires;
 				if ((!force || syncedPeerCredential) && hasFreshAccess) return;
+				// On-use-only: no request is about to use any of these yet; see above.
+				if (onUseOnlyPreflight && !force) return;
 				if (
 					this.#deps.blocks.isScopeBlocked(
 						provider,
@@ -1128,6 +1176,7 @@ export class CredentialSelector {
 			}
 			for (const candidate of pass.allowBlocked ? lastResortCandidates : candidates) {
 				if (preflightFailures.has(candidate)) continue;
+				if (!this.#deps.affinity.allows(provider, sessionId, candidate.selection.credential)) continue;
 				const candidateAccountKey = oauthAccountKey(candidate.selection.credential);
 				if (pass.enforceAccounts && (candidateAccountKey === undefined || !accountIds?.has(candidateAccountKey)))
 					continue;
@@ -1143,6 +1192,10 @@ export class CredentialSelector {
 					blockScope,
 					blockScopes,
 					onTransientRefreshFailure: recordTransientRefreshFailure,
+					refusePaidOverage,
+					onPaidOverageRefused: () => {
+						paidOverageRefused = true;
+					},
 					sessionBasis: sessionCredential,
 				});
 				if (!resolved) continue;
@@ -1160,6 +1213,7 @@ export class CredentialSelector {
 		if (transientRefreshFailure !== undefined) {
 			throw new AIError.OAuthRefreshUnavailableError(provider, transientRefreshFailure);
 		}
+		if (paidOverageRefused) throw new AIError.PaidOverageDisabledError(provider);
 		return undefined;
 	}
 
@@ -1219,7 +1273,9 @@ export class CredentialSelector {
 		const selected = stored[selection.index];
 		if (selected?.credential.type !== "oauth") return false;
 
-		const prepare = this.#deps.store.prepareForRequest?.bind(this.#deps.store);
+		// A broker wait only ages the token toward a refresh `valid-only` must not trigger.
+		const prepare =
+			options?.refresh === "valid-only" ? undefined : this.#deps.store.prepareForRequest?.bind(this.#deps.store);
 		if (prepare) {
 			await prepare(selected.id, { signal: options?.signal });
 		}
@@ -1248,6 +1304,16 @@ export class CredentialSelector {
 			blockScopes,
 			allowFallback = true,
 		} = usageOptions;
+		const refusePaidOverage = usageOptions.refusePaidOverage === true && strategy !== undefined;
+		const overageContext: CredentialRankingContext = rankingContext ?? { modelId: options?.modelId };
+		/** Whether `report` proves the allowance spent, so this request would run on paid overage. */
+		const refusesPaidOverage = (report: UsageReport | null): boolean => {
+			if (!refusePaidOverage || remainingUsageFraction(strategy, report, overageContext, Date.now()) !== 0) {
+				return false;
+			}
+			usageOptions.onPaidOverageRefused?.();
+			return true;
+		};
 		if (
 			!allowBlocked &&
 			this.#deps.blocks.isBlocked(provider, providerKey, selection.index, blockScopes ?? blockScope)
@@ -1258,6 +1324,18 @@ export class CredentialSelector {
 		if (!(await this.#prepareOAuthCredentialForRequest(provider, selection, options))) {
 			return undefined;
 		}
+		// `refresh: "valid-only"` never mints: a token the refresher would renew is left alone.
+		const validOnly = options?.refresh === "valid-only";
+		if (
+			validOnly &&
+			Date.now() + oauthRefreshSkewMs(provider) >=
+				normalizeOAuthCredentialExpiry(provider, selection.credential).expires
+		) {
+			usageOptions.onRefreshSkipped?.();
+			return undefined;
+		}
+		// Preparing the row may have adopted a different organization/account.
+		if (!this.#deps.affinity.allows(provider, sessionId, selection.credential)) return undefined;
 		if (
 			allowBlocked &&
 			this.#deps.blocks.isScopeBlocked(provider, providerKey, selection.index, OAUTH_ORG_POLICY_BLOCK_SCOPE)
@@ -1293,7 +1371,7 @@ export class CredentialSelector {
 					Date.now(),
 				) !== undefined);
 
-		if ((checkUsage && !allowBlocked) || hasPlanRequirement) {
+		if ((checkUsage && !allowBlocked) || hasPlanRequirement || refusePaidOverage) {
 			if (usagePrechecked) {
 				usage = prefetchedUsage;
 				usageChecked = true;
@@ -1302,6 +1380,7 @@ export class CredentialSelector {
 				usageChecked = true;
 			}
 			if (rejectsUsage(usage)) return undefined;
+			if (refusesPaidOverage(usage)) return undefined;
 		}
 
 		try {
@@ -1312,10 +1391,12 @@ export class CredentialSelector {
 			// auth failure and soft-disable a still-valid credential. A broker
 			// refresh returns only token/identity fields, so the key is built
 			// from the merged row, which keeps provider routing metadata.
-			const refreshed = mergeRefreshedCredential(
-				selection.credential,
-				await this.#deps.refresher.refresh(provider, selection.credential, credentialId, options?.signal),
-			);
+			const refreshed = validOnly
+				? normalizeOAuthCredentialExpiry(provider, selection.credential)
+				: mergeRefreshedCredential(
+						selection.credential,
+						await this.#deps.refresher.refresh(provider, selection.credential, credentialId, options?.signal),
+					);
 			const customProvider = getOAuthProvider(provider);
 			const result = customProvider
 				? {
@@ -1332,14 +1413,18 @@ export class CredentialSelector {
 				const rowId = this.#deps.pool.entries(provider)[selection.index]?.id;
 				if (rowId !== undefined) this.#deps.pool.replaceById(provider, rowId, updated);
 			}
-			if ((checkUsage && !allowBlocked) || hasPlanRequirement) {
+			if (!this.#deps.affinity.allows(provider, sessionId, updated)) return undefined;
+			if ((checkUsage && !allowBlocked) || hasPlanRequirement || refusePaidOverage) {
 				const sameAccount = selection.credential.accountId === updated.accountId;
 				if (!usageChecked || !sameAccount) {
 					usage = await this.#deps.usage.known(provider, updated, options);
 					usageChecked = true;
 				}
 				if (rejectsUsage(usage)) return undefined;
+				if (refusesPaidOverage(usage)) return undefined;
 			}
+			// Usage awaits can also outlive a replacement of the session's pool.
+			if (!this.#deps.affinity.allows(provider, sessionId, updated)) return undefined;
 			this.#deps.pool.noteBearer(provider, result.apiKey, credentialId);
 			if (options?.recordAffinity !== false) {
 				this.#deps.affinity.recordSelection(

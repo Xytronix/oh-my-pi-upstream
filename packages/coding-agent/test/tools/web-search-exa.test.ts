@@ -135,6 +135,24 @@ describe("Exa REST", () => {
 		});
 	});
 
+	it("posts lite search by default and maps highlights to snippets, excluding URL-less entries", async () => {
+		const liteHit = { title: "Result", url, text: "raw text", highlights: ["first passage", "second passage"] };
+		const f = fixture(() => Response.json({ ...payload, results: [{ highlights: ["orphan"] }, liteHit] }));
+		const result = await searchExa({ query: "q", num_results: 5, fetch: f.fetch });
+		expect(f.request().body).toEqual({
+			query: "q",
+			numResults: 5,
+			type: "lite",
+			contents: { highlights: { maxCharacters: 500 } },
+		});
+		expect(result).toMatchObject({
+			provider: "exa",
+			requestId: "req-123",
+			sources: [{ title: "Result", url, snippet: "first passage second passage" }],
+		});
+		expect(result.answer).toBeUndefined();
+	});
+
 	it.each([
 		[{ ...hit, summary: null }, "raw text"],
 		[{ ...hit, summary: "" }, "raw text"],
@@ -190,6 +208,33 @@ describe("Exa REST", () => {
 			...filters,
 		});
 	});
+
+	it.each(["lite", "full"] as const)(
+		"sends the caller's objective in %s mode, capped at 4096 characters",
+		async mode => {
+			resetSettingsForTest();
+			await Settings.init({ inMemory: true, overrides: { "exa.searchDelayMs": 0, "exa.searchMode": mode } });
+			const f = fixture();
+			await withAuth(authStorage => {
+				const modelRegistry = new ModelRegistry(authStorage);
+				const model = modelRegistry.find("web", "exa");
+				if (!model) throw new Error("Expected bundled web/exa model");
+				return new ExaProvider().search({
+					query: "vector db",
+					objective: `prefer vendor documentation ${"x".repeat(5_000)}`,
+					systemPrompt: "",
+					authStorage,
+					model,
+					modelRegistry,
+					fetch: f.fetch,
+				});
+			});
+			const body = f.request().body;
+			expect(body.type).toBe(mode === "full" ? "auto" : "lite");
+			expect(body.objective).toStartWith("prefer vendor documentation");
+			expect(body.objective).toHaveLength(4_096);
+		},
+	);
 
 	it("paces consecutive requests", async () => {
 		await delay(25);

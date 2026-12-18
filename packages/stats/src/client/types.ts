@@ -15,11 +15,13 @@
 import type {
 	AgentTypeStats,
 	AggregatedStats,
+	CostProvenance,
 	CostTimeSeriesPoint,
 	ModelPerformancePoint,
 	ModelStats,
 	ModelTimeSeriesPoint,
 	SideChannelStats,
+	StatsSource,
 	TimeSeriesPoint,
 } from "../shared-types";
 
@@ -58,6 +60,23 @@ export interface MessageStats {
 	usage: Usage;
 	/** Ingest found no tariff to price this request from; its zero is unknown spend. */
 	costUnpriced?: boolean;
+	/** Canonical origin of the request. */
+	source?: StatsSource;
+	isModelUsage?: boolean;
+	/** Canonical usage was recovered from a paired gateway observation. */
+	tokensFromGateway?: boolean;
+	/** Raw gateway outcome for a paired native journal, separate from the local stop reason. */
+	gatewayStatus?: string | null;
+	/** Ordered gateway hops (`direct`, `bifrost→team-gateway`); always sent by the server. */
+	route?: string;
+	/** Provider as recorded by the source, before canonicalization. */
+	rawProvider?: string;
+	/** Model as recorded by the source, before canonicalization. */
+	rawModel?: string;
+	/** Where the cost came from; `unpriced` means unknown spend. */
+	costProvenance?: CostProvenance;
+	/** Why pricing chose its provenance or refused to price. */
+	pricingReason?: string | null;
 }
 
 export interface RequestDetails extends MessageStats {

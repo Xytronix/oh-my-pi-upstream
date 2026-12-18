@@ -2,14 +2,14 @@ import { hasTransientErrnoCode, isRetryableError, isUnexpectedSocketCloseMessage
 import { getHeadersFromError, getShouldRetryFromHeaders } from "../utils/retry-after";
 import {
 	ALIYUN_MM_GATEWAY_PATTERN,
+	classify,
 	CODEX_HTTP_BODY_READ_ERROR_PATTERN,
 	Flag,
 	is,
-	isPromptPolicyRefusal,
+	isPromptPolicyRefusalError,
 	isRetryableStreamEnvelopeError,
 	isTransientStreamDropError,
 	isTransientStreamParseError,
-	isUsageLimit,
 	MALFORMED_RESPONSE_FINISH_PATTERN,
 	retriable,
 	status,
@@ -54,7 +54,9 @@ function isTransientTransportMessage(message: string): boolean {
  */
 export function isProviderRetryableError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
-	if (isUsageLimit(error) || isPromptPolicyRefusal(error.message)) return false;
+	const id = classify(error);
+	// An explicit prompt-policy refusal fails identically on every replay, whatever 5xx carried it.
+	if (is(id, Flag.UsageLimit) || isPromptPolicyRefusalError(error)) return false;
 	if (
 		"errorId" in error &&
 		typeof error.errorId === "number" &&

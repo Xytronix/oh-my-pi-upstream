@@ -11,7 +11,7 @@ function transportFixture(id: string, onAdmit: () => void) {
 	});
 	const send = mock(async () => new Response("retryable", { status: 429 }));
 	const admit = mock(onAdmit);
-	return { model, send, admit, fetch: transportFetch(model, send, admit) };
+	return { model, send, admit, fetch: transportFetch(model, send, undefined, admit) };
 }
 
 it("refuses a later attempt after closing the cost gate without recording a dispatch", async () => {

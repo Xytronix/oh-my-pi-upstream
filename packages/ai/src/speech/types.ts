@@ -1,7 +1,8 @@
-import type { FetchImpl, SpeechFormat, Usage } from "@oh-my-pi/pi-catalog/types";
+import { type FetchImpl, SPEECH_FORMATS, type SpeechFormat, type Usage } from "@oh-my-pi/pi-catalog/types";
 import type { ApiKey } from "../auth-retry";
+import type { MediaGatewayContext, MediaGatewayResult } from "../images/gateway-request";
 
-export type { SpeechFormat };
+export { SPEECH_FORMATS, type SpeechFormat };
 
 export const SPEECH_FORMAT_MIME_TYPES: Record<SpeechFormat, string> = {
 	mp3: "audio/mpeg",
@@ -23,13 +24,13 @@ export interface SpeechRequest {
 	instructions?: string;
 }
 
-export interface SpeechResult {
+export interface SpeechResult extends MediaGatewayResult {
 	audio: Uint8Array;
 	mimeType: string;
 	usage: Usage;
 }
 
-export interface SpeechOptions {
+export interface SpeechOptions extends MediaGatewayContext {
 	apiKey: ApiKey;
 	fetch?: FetchImpl;
 	signal?: AbortSignal;

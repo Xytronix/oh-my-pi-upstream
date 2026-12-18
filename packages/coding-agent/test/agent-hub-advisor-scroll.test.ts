@@ -15,7 +15,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { encodeGzipContent, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { AgentTranscriptViewer } from "../src/ui/overlays/panels/agent-transcript-viewer";
 import { AgentTranscriptViewerModel } from "../src/ui/overlays/panels/agent-transcript-viewer-model";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
@@ -28,8 +28,9 @@ function entry(id: string, message: Record<string, unknown>): string {
 	return `${JSON.stringify({ type: "message", id, parentId: null, timestamp: TS, message })}\n`;
 }
 
+/** A plain user row: agent-attributed inputs render as a collapsed `Agent input` card that hides the marker. */
 function userLine(id: string, content: string): string {
-	return entry(id, { role: "user", synthetic: true, attribution: "agent", content: `### ${content}`, timestamp: 0 });
+	return entry(id, { role: "user", content: `### ${content}`, timestamp: 0 });
 }
 
 /** "qq" has no catalog pricing, so token usage cannot be costed. */
@@ -159,12 +160,21 @@ describe("AgentTranscriptViewer", () => {
 		// A body far larger than the viewport must not be laid out until ctrl+o.
 		const body = Array.from({ length: 500 }, (_, i) => `- SYNTHBODYMARKER line ${i}`).join("\n");
 		const viewer = openViewer(
-			localFile(`${HEADER}${userLine("u0", `Session update\n\n${body}`)}${assistantLine("a0", "Advice.")}`),
+			localFile(
+				`${HEADER}${entry("u0", {
+					role: "user",
+					synthetic: true,
+					attribution: "agent",
+					content: `### Session update\n\n${body}`,
+					timestamp: 0,
+				})}${assistantLine("a0", "Advice.")}`,
+			),
 		);
 		scrollTop(viewer);
 		const collapsed = lines(viewer);
 		expect(collapsed.join("\n")).not.toContain("SYNTHBODYMARKER");
-		expect(collapsed.some(l => /Session update .* line/.test(l))).toBe(true);
+		// The internal input stays collapsed while the advisor's reply remains visible.
+		expect(collapsed.join("\n")).toContain("Advice.");
 
 		viewer.handleInput("\x0f");
 		scrollTop(viewer);
@@ -178,6 +188,20 @@ describe("AgentTranscriptViewer", () => {
 		const atTop = text(viewer);
 		expect(atTop).toContain("PROMPTMARKER");
 		expect(atBottom).not.toContain("PROMPTMARKER");
+	});
+
+	it("renders a finished transcript gc compressed in place like the plain one", () => {
+		const file = localFile(LONG);
+		const render = () => {
+			const viewer = openViewer(file);
+			scrollTop(viewer);
+			return lines(viewer);
+		};
+		const plain = render();
+		fs.writeFileSync(file, encodeGzipContent(Buffer.from(LONG)));
+		const compressed = render();
+		expect(compressed.some(line => line.includes("PROMPTMARKER"))).toBe(true);
+		expect(compressed).toEqual(plain);
 	});
 
 	it("clears stale content when the transcript file is deleted while open", () => {
@@ -275,6 +299,39 @@ describe("AgentTranscriptViewer", () => {
 			throw error;
 		}) as typeof fs.openSync);
 		expect(() => vi.advanceTimersByTime(250)).not.toThrow();
+	});
+
+	it("replaces rows on explicit generation reset without refetching or losing the new byte base", async () => {
+		const before = `${HEADER}${userLine("old", "OLD_GENERATION")}`;
+		const after = userLine("new", "NEW_GENERATION_WITH_LONGER_CONTENT");
+		const beforeSize = Buffer.byteLength(before);
+		const afterSize = 1_000_000 + Buffer.byteLength(after);
+		const cursors: number[] = [];
+		let emptyReset = false;
+		const viewer = openViewer(
+			remoteOf(async fromByte => {
+				cursors.push(fromByte);
+				if (fromByte === 0) return { text: before, newSize: beforeSize };
+				if (emptyReset) return { text: "", newSize: afterSize, reset: true };
+				if (fromByte < afterSize) return { text: after, newSize: afterSize, reset: true };
+				return { text: "", newSize: afterSize };
+			}),
+		);
+		const occurrences = () => text(viewer).match(/NEW_GENERATION_WITH_LONGER_CONTENT/g)?.length;
+		await settleRemoteRefresh();
+		expect(text(viewer)).toContain("OLD_GENERATION");
+		vi.advanceTimersByTime(250);
+		await settleRemoteRefresh();
+		expect(text(viewer)).not.toContain("OLD_GENERATION");
+		expect(occurrences()).toBe(1);
+		vi.advanceTimersByTime(250);
+		await settleRemoteRefresh();
+		expect(cursors).toEqual([0, beforeSize, afterSize]);
+		expect(occurrences()).toBe(1);
+		emptyReset = true;
+		vi.advanceTimersByTime(250);
+		await settleRemoteRefresh();
+		expect(text(viewer)).not.toContain("NEW_GENERATION_WITH_LONGER_CONTENT");
 	});
 
 	it("clears the remote loading placeholder after a header-only first fetch", async () => {

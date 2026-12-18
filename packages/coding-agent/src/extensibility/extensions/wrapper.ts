@@ -11,6 +11,7 @@ import {
 import type { ComputerSafetyCheck, Static, TSchema, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import type { ApprovalDecision } from "../../session/approval-tracker";
 import { extensionTheme } from "../../ui/extensions/render-output";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
 import {
@@ -27,17 +28,18 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
+import { earlierCalls } from "../../tools/earlier-calls";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
-import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
+import { cfgJudgmentAttemptTimeoutMs } from "../../judgment/settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
 import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
-import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
+import type { ExtensionAgentIdentity, RegisteredTool, SourceInfo, ToolCallEventResult } from "./types";
 
 /**
  * Second `renderCall` argument that satisfies both the omp and the upstream-pi
@@ -88,6 +90,10 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 	renderCall?: (args: any, options: any, theme: any) => any;
 	renderResult?: (result: any, options: any, theme: any, args?: any) => any;
 	readonly loadMode: ToolLoadMode;
+	/** Where the adapted tool came from; `source` is `"builtin"` only for a settings-gated built-in the SDK adapts. */
+	get sourceInfo(): SourceInfo {
+		return this.registeredTool.sourceInfo;
+	}
 
 	constructor(
 		private registeredTool: RegisteredTool,
@@ -561,6 +567,20 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					? this.runner.acpToolApprovals
 					: undefined;
 			const hasUI = this.runner.hasUI() || acpApprovals !== undefined;
+			const sessionId = context?.sessionManager?.getSessionId() ?? "";
+			// Internal observers are notified regardless of extension handlers: the
+			// owning session tracks this pair to know whether a turn stopped on a
+			// pending or refused approval. Optional call — partial runner objects
+			// (embedders, ACP/SDK harnesses) must lose tracking, not the approval.
+			const notifyResolved = (decision: ApprovalDecision): void =>
+				this.runner.notifyToolApproval?.({
+					sessionId,
+					toolCallId,
+					toolName: this.tool.name,
+					phase: "resolved",
+					decision,
+				});
+			this.runner.notifyToolApproval?.({ sessionId, toolCallId, toolName: this.tool.name, phase: "requested" });
 			// The broker reports the approval to handlers and the journal and settles it; this applies the answer.
 			// Named secrets never reach the prompt, an extension or the journal: the prompt renders the observable
 			// arguments and is redacted, `approvalCheck.reason` already is, and so is any resolution reason.
@@ -585,7 +605,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							}),
 						{
 							subject: {
-								sessionId: context?.sessionManager?.getSessionId() ?? "",
+								sessionId,
 								approvalId: crypto.randomUUID(),
 								toolName: this.tool.name,
 								toolCallId,
@@ -622,6 +642,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						)
 					: await askBroker(hasUI ? this.runner.getUIContext() : undefined, signal);
 			} catch (err) {
+				notifyResolved("cancelled");
 				cancelPreflight();
 				throw err;
 			} finally {
@@ -631,6 +652,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// Provider safety checks fail closed without an interactive prompt. Unlike
 			// ordinary tier approval, no setting, yolo mode or extension may bypass this gate.
 			if (!hasUI) {
+				notifyResolved("denied");
 				cancelPreflight();
 				if (safetyChecks) {
 					throw new Error(
@@ -654,6 +676,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 
 			const { answer, by } = outcome;
+			notifyResolved(answer === "deny" ? "denied" : "approved");
 			if (answer === "deny") {
 				cancelPreflight();
 				throw new Error(`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}`);
@@ -671,6 +694,50 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
+		// 3. The tool guard: rule gates judge every call; its harm judge screens only calls the approval
+		// gate let through on its own, since a call the user just approved in a prompt was asked for.
+		// An abort while a gate waits on its judge rejects: the call neither runs nor counts as refused.
+		// A tool command whose carrier `bash` call the user approved counts as prompted while the command
+		// input flows through unchanged, as does a call approved in its ACP permission dialog for the input that runs.
+		// The model's name for the call, which rule scopes match: a custom wire name (`apply_patch`) when it used one.
+		// A call that is not the batch's own (bridged from an eval cell) has none.
+		const batchCall = context?.toolCall?.toolCalls[context.toolCall.index];
+		const calledName =
+			batchCall?.id === toolCallId &&
+			(batchCall.name === this.tool.name || batchCall.name === this.tool.customWireName)
+				? batchCall.name
+				: undefined;
+		const toolCommandCarrierApproved =
+			context?.toolCommandTierResolved !== undefined &&
+			context.promptApproved === true &&
+			effectiveParams === params;
+		let refusal: string | undefined;
+		try {
+			refusal = await this.runner.runToolGuard?.(
+				{
+					toolCallId,
+					tool: this.tool,
+					args: resolvedArgs,
+					tier: resolved.tier,
+					prompted:
+						approvalCheck.required || toolCommandCarrierApproved || (acpBypass && context?.acpPrompted === true),
+					name: calledName,
+					// The calls of one message start together: the guard judges this one only once the earlier
+					// calls that can change what it reads for it have run.
+					earlier: matches => earlierCalls(context, signal, matches),
+				},
+				signal,
+			);
+		} catch (err) {
+			cancelPreflight();
+			throw err;
+		}
+		if (refusal !== undefined) {
+			cancelPreflight();
+			throw new Error(refusal);
+		}
+		const runContext = approvalCheck.required && context ? { ...context, promptApproved: true } : context;
+
 		// Execute the actual tool
 		let result: AgentToolResult<TDetails, TParameters>;
 		let executionError: Error | undefined;
@@ -683,7 +750,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			result = await this.runner.runScoped(() =>
 				withFileMutationSession(this.runner.sessionId, () => {
 					signal?.throwIfAborted();
-					return this.tool.execute(toolCallId, privateParams, signal, onUpdate, context);
+					return this.tool.execute(toolCallId, privateParams, signal, onUpdate, runContext);
 				}),
 			);
 		} catch (err) {

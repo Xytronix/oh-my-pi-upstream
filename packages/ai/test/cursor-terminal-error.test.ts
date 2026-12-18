@@ -48,7 +48,14 @@ const update = (message: InteractionUpdate["message"]) =>
 	agentFrame({ case: "interactionUpdate", value: create(InteractionUpdateSchema, { message }) });
 
 const textDelta = (text: string) => update({ case: "textDelta", value: create(TextDeltaUpdateSchema, { text }) });
-const turnEnded = () => update({ case: "turnEnded", value: create(TurnEndedUpdateSchema, {}) });
+const turnEnded = (usage?: { input: bigint; output: bigint; cacheRead: bigint }) =>
+	update({
+		case: "turnEnded",
+		value: create(
+			TurnEndedUpdateSchema,
+			usage ? { inputTokens: usage.input, outputTokens: usage.output, cacheReadTokens: usage.cacheRead } : {},
+		),
+	});
 const stepCompleted = () =>
 	update({ case: "stepCompleted", value: create(StepCompletedUpdateSchema, { stepId: 0n, stepDurationMs: 1n }) });
 /** A frame whose length prefix promises bytes that never arrive: a stream closed mid-checkpoint. */
@@ -226,6 +233,37 @@ describe("Cursor terminal lifecycle after turnEnded", () => {
 		);
 		expect(eventTypes.at(-1)).toBe("done");
 		expect(result.stopReason).toBe("stop");
+	});
+
+	it("completes a turn whose trailer arrives after a heartbeat tick on the half-closed request", async () => {
+		const { eventTypes, result } = await run(stream => {
+			respondOk(stream, { waitForTrailers: true });
+			stream.once("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+			stream.write(Buffer.concat([textDelta("PRICING_OK"), turnEnded()]));
+			// Delay the response trailer beyond a heartbeat after the client half-closes.
+			stream.once("end", () => {
+				setTimeout(() => stream.end(), 5_250);
+			});
+		});
+		expect(result.stopReason).toBe("stop");
+		expect(eventTypes.at(-1)).toBe("done");
+		expect(result.content).toMatchObject([{ type: "text", text: "PRICING_OK" }]);
+	}, 15_000);
+
+	it("prices tokens the turn reported before a terminal error", async () => {
+		// Cursor's input count includes 1M fresh tokens and 2M cache hits.
+		const turn = Buffer.concat([
+			textDelta("hello"),
+			turnEnded({ input: 3_000_000n, output: 100_000n, cacheRead: 2_000_000n }),
+		]);
+		const model = await startServer(serve([turn, connectEnd("unavailable", "post-turn connect failure")]));
+		const stream = streamFrom({ ...model, cost: { input: 2, output: 6, cacheRead: 0.5, cacheWrite: 0 } });
+		for await (const _ of stream);
+		const result = await stream.result();
+		expect(result.stopReason).toBe("error");
+		expect(result.usage).toMatchObject({ input: 1_000_000, output: 100_000, cacheRead: 2_000_000 });
+		// $2/M in + $6/M out + $0.50/M cache read.
+		expect(result.usage.cost.total).toBeCloseTo(2 + 0.6 + 1, 10);
 	});
 
 	it.each([

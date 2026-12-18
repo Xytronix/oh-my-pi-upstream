@@ -14,11 +14,13 @@ import {
 	hashPath,
 	hasFsCode,
 	isEnoent,
+	peekFileInflated,
 	relativePathWithinNormalizedRoot,
 	resolveEquivalentPath,
 	tryAcquireFileLock,
 } from "@oh-my-pi/pi-utils";
 import { getDbBusyTimeoutMs } from "@oh-my-pi/pi-utils/env";
+import { encodeGzipContent, readFileInflated } from "@oh-my-pi/pi-utils/gzip-content";
 import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
 import { mapWithConcurrencyLimit } from "../task/parallel";
 import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE, LOCAL_ROOT_DIR } from "./artifacts-dir-entries";
@@ -74,11 +76,15 @@ async function requireAbsent(file: string): Promise<void> {
 interface Journal {
 	file: string;
 	prefix: SessionHeaderPrefix;
+	/** Gzip content (`omp gc --compress`): `prefix`'s range is an offset into the inflated content. */
+	gzip: boolean;
 }
 
 async function journalAt(file: string): Promise<Journal | undefined> {
 	const prefix = await readSessionHeaderPrefix(file);
-	return prefix ? { file, prefix } : undefined;
+	if (prefix) return { file, prefix, gzip: false };
+	const inflated = await readSessionHeaderPrefix(file, peekFileInflated);
+	return inflated ? { file, prefix: inflated, gzip: true } : undefined;
 }
 
 interface SessionsToMove {
@@ -337,6 +343,16 @@ async function stageJournal(
 	);
 	const delta = Math.max(0, updated.length - (end - start));
 	const edit = await stage(file, file, scratch, async (staged, mode) => {
+		if (journal.gzip) {
+			// Gzip content: edit the inflated text (same padding rule, so index offsets into the
+			// inflated content shift exactly as for a plain file) and store it gzip-encoded again.
+			const content = Buffer.from(await readFileInflated(file));
+			const header = Buffer.alloc(Math.max(updated.length, end - start), 0x20);
+			updated.copy(header);
+			const next = Buffer.concat([content.subarray(0, start), header, content.subarray(end)]);
+			await fs.promises.writeFile(staged, encodeGzipContent(next), { flag: "wx", mode });
+			return;
+		}
 		if (delta === 0) {
 			// Leave the indexed byte offsets unchanged when the header still fits.
 			await fs.promises.copyFile(file, staged, fs.constants.COPYFILE_FICLONE);

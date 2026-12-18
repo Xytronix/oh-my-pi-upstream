@@ -24,6 +24,11 @@ it("stores SDK task transcripts in the parent backend and revives them without a
 	const model = createMockModel({ handler: () => ({ content: [reply] }) });
 	const modelRegistry = new ModelRegistry(authStorage);
 	vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([model]);
+	// A revive restores the transcript's saved model by exact lookup, so the mock must resolve there too.
+	const find = modelRegistry.find.bind(modelRegistry);
+	vi.spyOn(modelRegistry, "find").mockImplementation((provider, id) =>
+		provider === model.provider && id === model.id ? model : find(provider, id),
+	);
 	mockDiscovery([{ name: "task", description: "Test task", systemPrompt: "Reply directly.", source: "bundled" }]);
 	const settings = quietWorkerSettings({
 		"task.batch": true,

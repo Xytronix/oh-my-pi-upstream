@@ -169,6 +169,34 @@ describe("DateCwdReminderInjector", () => {
 		]);
 	});
 
+	it("does not record a reminder that was only previewed", () => {
+		const injector = new DateCwdReminderInjector();
+		const context: Context = { systemPrompt: ["system"], messages: [user("first", 1)] };
+		const preview = injector.preview(context, D14, "/unsent");
+		expect(injector.preview(context, D14, "/unsent")).toBe(preview);
+		const sent = injector.transform(context, D15, "/actual");
+		expect(sent.messages).toHaveLength(1);
+		expect(sent.messages[0]?.content).toBe(prefixed(D15, "first", "/actual"));
+	});
+
+	it("previews copied history without changing sent reminder objects or retaining unsent controls", () => {
+		const injector = new DateCwdReminderInjector();
+		const context: Context = { systemPrompt: ["system"], messages: [user("first", 1)] };
+		const first = injector.transform(context, D14, "/work");
+		const copied = structuredClone(context);
+		const preview = injector.preview(copied, D15, "/unsent");
+		expect(preview.messages[0]?.content).toBe(first.messages[0]?.content);
+		expect(preview.messages.at(-1)?.content).toBe(renderDateCwdReminder(D15, "/unsent"));
+		expect(isDateCwdReminderControl(preview.messages.at(-1)!)).toBe(true);
+		const replay = injector.transform(context, D14, "/work");
+		expect(replay.messages).toHaveLength(1);
+		expect(replay.messages[0]).toBe(first.messages[0]);
+		const actual = injector.transform(copied, D16, "/actual");
+		expect(actual.messages).toHaveLength(2);
+		expect(actual.messages.at(-1)?.content).toBe(renderDateCwdReminder(D16, "/actual"));
+		expect(JSON.stringify(actual)).not.toContain("/unsent");
+	});
+
 	it.each([false, true])(
 		"keeps a turn's reminder when its content is rewritten in place (later turn: %s)",
 		laterTurn => {

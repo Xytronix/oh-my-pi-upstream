@@ -4,7 +4,8 @@
  * otherwise every subagent ever spawned keeps a native shell for the life of
  * the process, and a revived subagent silently inherits the old shell state.
  */
-import { expect, it, vi } from "bun:test";
+import { expect, it } from "bun:test";
+import { registerCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -45,8 +46,24 @@ it("releases a parked subagent's persistent shell so a revive starts a fresh one
 			return { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] };
 		},
 	});
-	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
-	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+	registerCustomApi("mock", mock.stream, MOCK_API_SOURCE);
+	modelRegistry.registerProvider("mock", {
+		api: "mock",
+		baseUrl: "http://127.0.0.1:1",
+		apiKey: "test-key",
+		models: [
+			{
+				id: mock.id,
+				name: mock.name,
+				reasoning: mock.reasoning,
+				input: mock.input,
+				supportsTools: true,
+				cost: mock.cost,
+				contextWindow: mock.contextWindow,
+				maxTokens: mock.maxTokens,
+			},
+		],
+	});
 
 	try {
 		const result = await runSubprocess({

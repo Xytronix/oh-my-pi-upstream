@@ -62,9 +62,12 @@ describe("InputController confirmClear", () => {
 });
 
 describe("InputController confirmInterrupt", () => {
-	it("off (default): Esc aborts a streaming turn at once", () => {
+	it("off (default): Esc aborts a streaming turn at once", async () => {
 		const t = createInputContext({ ctx: { settings: Settings.instance }, session: { isStreaming: true } });
-		new InputController(t.ctx).handleInterrupt();
+		const controller = new InputController(t.ctx);
+		controller.handleInterrupt();
+		// The interrupt settles durable pending-input cancellation before it aborts.
+		await controller.waitForSubmissionDispatches();
 		expect(t.session.abort).toHaveBeenCalledTimes(1);
 	});
 
@@ -75,10 +78,12 @@ describe("InputController confirmInterrupt", () => {
 			ctx: { settings: Settings.instance, showHookConfirm: confirm },
 			session: { isStreaming: true },
 		});
-		new InputController(t.ctx).handleInterrupt();
+		const controller = new InputController(t.ctx);
+		controller.handleInterrupt();
 		expect(t.session.abort).not.toHaveBeenCalled();
 		expect(confirm).toHaveBeenCalledTimes(1);
 		await confirm.mock.results[0]?.value;
+		await controller.waitForSubmissionDispatches();
 		expect(t.session.abort).toHaveBeenCalledTimes(answer ? 1 : 0);
 	});
 
@@ -136,11 +141,14 @@ describe("InputController confirmInterrupt", () => {
 		const t = createInputContext({ ctx: { settings: Settings.instance, showHookConfirm: confirm, working: "turn" } });
 		const controller = new InputController(t.ctx);
 		controller.handleInterrupt();
+		await controller.waitForSubmissionDispatches();
 		expect(confirm).toHaveBeenCalledTimes(1);
 		await confirm.mock.results[0]?.value;
+		await controller.waitForSubmissionDispatches();
 		expect(t.session.abort).not.toHaveBeenCalled();
 
 		controller.handleInterrupt({ confirmed: true });
+		await controller.waitForSubmissionDispatches();
 		expect(confirm).toHaveBeenCalledTimes(1);
 		expect(t.session.abort).toHaveBeenCalledTimes(1);
 	});

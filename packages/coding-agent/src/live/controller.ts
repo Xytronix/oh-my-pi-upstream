@@ -12,30 +12,27 @@ import {
 	type LiveDelegationDetails,
 	type LiveTurn,
 } from "../session/messages";
-import agentFinalMessageTemplate from "./prompts/agent-final-message.md" with { type: "text" };
-import agentUpdateTemplate from "./prompts/agent-update.md" with { type: "text" };
+import { StreamingAudioPlayer } from "../tts/streaming-player";
+import { rmsLevel } from "../stt/wav";
+import { openMicrophone } from "../utils/microphone";
+import type { LiveBackend, LivePlaybackFactory } from "./backend";
+import { createLiveBackend } from "./create-backend";
+import { DEFAULT_LIVE_MODEL, type LiveModelSelection, parseLiveModel } from "./models";
 import liveInstructionsTemplate from "./prompts/live-instructions.md" with { type: "text" };
-import {
-	buildControlResult,
-	buildDelegationContextAppend,
-	buildLiveInitialItems,
-	buildResponseSpeak,
-	buildSessionContextAppend,
-	buildSessionStateUpdate,
-	chunkLiveContext,
-	LIVE_MODEL,
-	type LiveInitialItem,
-	type LiveClientMessage,
-	type LiveServerEvent,
-} from "./protocol";
-import { OutputActivity } from "./output-activity";
+import liveToolInstructionsTemplate from "./prompts/live-instructions-tool.md" with { type: "text" };
+import { buildLiveInitialItems, LIVE_MODEL, type LiveInitialItem, type LiveServerEvent } from "./protocol";
+import { OUTPUT_ACTIVE_LEVEL, OutputActivity } from "./output-activity";
 import { listHostAudioDevices } from "./devices";
 import { type RemoteAudioEndpoints, remoteAudioEndpoints } from "./remote-audio";
 import { defaultLiveRoute, describeLiveRoute, type HostAudioDevices, type LiveRoute } from "./routes";
 import { liveAudioProcessing, liveHostDeviceChoice } from "./settings";
-import { type LiveEndpoint, LiveTransport, resolveLiveEndpoint } from "./transport";
+import { type LiveEndpoint, resolveLiveEndpoint } from "./transport";
 import { estimateCodexLiveVoiceCost } from "./usage-cost";
 import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
+
+/** Echo gate of a microphone the controller captures itself (WebSocket backends have no echo cancellation). */
+const MIN_BARGE_IN_LEVEL = 0.04;
+const OUTPUT_ECHO_RATIO = 0.65;
 
 /** Voice turns handed to the coding agent with each delegation: the newest ones within both caps. */
 const DELEGATION_CONTEXT_MAX_TURNS = 12;
@@ -83,7 +80,15 @@ export interface LiveSessionControllerOptions {
 	callbacks: LiveSessionCallbacks;
 	/** Extracts visible assistant text using the caller's normal UI rules. */
 	extractAssistantText(message: AssistantMessage): string;
-	/** Realtime voice id or display name; unset uses the voice selected in the user's ChatGPT account. */
+	/**
+	 * `live.model` selector naming the realtime backend (`openai-codex/live`, `xai-grok-build/grok-voice-latest`,
+	 * `bifrost/xai/grok-voice-latest`, ...), defaulting to the Codex WebRTC call.
+	 */
+	model?: string;
+	/**
+	 * Realtime voice for that backend: on Codex an id or display name, unset using the voice selected
+	 * in the user's ChatGPT account; other backends fall back to their own default.
+	 */
 	voice?: string;
 	/**
 	 * Template replacing the bundled live instructions; rendered with
@@ -105,6 +110,30 @@ export interface LiveSessionControllerOptions {
 	remoteAudio?: RemoteAudioEndpoints;
 	/** This machine's audio devices (default: the native audio backend's). */
 	hostDevices?: () => HostAudioDevices;
+	/**
+	 * Microphone and speaker of backends that stream PCM over a WebSocket (default: the native default
+	 * devices); tests and headless drivers substitute their own. A Codex call's native peer owns its media.
+	 */
+	audio?: LiveAudioDevices;
+}
+
+/** Microphone handle returned by a {@link LiveCaptureFactory}. */
+export interface LiveCapture {
+	stop(): void;
+}
+
+/** Opens the microphone at `sampleRate`, delivering mono `f32` chunks; aborting `signal` gives up a pending open. */
+export type LiveCaptureFactory = (
+	sampleRate: number,
+	onAudio: (error: Error | null, samples: Float32Array) => void,
+	signal: AbortSignal,
+) => LiveCapture | Promise<LiveCapture>;
+
+/** Host microphone and speaker factories of WebSocket backends. */
+export interface LiveAudioDevices {
+	capture?: LiveCaptureFactory;
+	/** Speaker for backends that stream PCM; WebRTC backends render audio natively. */
+	playback?: LivePlaybackFactory;
 }
 
 function clampLevel(level: number): number {
@@ -175,11 +204,19 @@ export class LiveSessionController {
 	readonly #session: AgentSession;
 	readonly #callbacks: LiveSessionCallbacks;
 	readonly #extractAssistantText: (message: AssistantMessage) => string;
+	readonly #model: string;
 	readonly #voice: string | undefined;
-	readonly #instructionsTemplate: string;
+	/** Caller's template; unset picks the bundled one for the backend (Codex delegation or the `delegate` tool). */
+	readonly #instructionsTemplate: string | undefined;
 	readonly #sdpOffer: string | undefined;
+	readonly #createCapture: LiveCaptureFactory;
+	readonly #createPlayback: LivePlaybackFactory;
 
-	#transport: LiveTransport | undefined;
+	/** Backend `live.model` names, parsed at start. */
+	#selection: LiveModelSelection | undefined;
+	#backend: LiveBackend | undefined;
+	/** Microphone the controller captures for a backend without its own media peer. */
+	#recorder: LiveCapture | undefined;
 	/** The custom server set by `live.endpoint`, resolved at start; unset uses Codex. */
 	#endpoint: LiveEndpoint | undefined;
 	readonly #transportAbort = new AbortController();
@@ -200,6 +237,8 @@ export class LiveSessionController {
 	#remoteCall: string | undefined;
 	/** A route switch is reconnecting the media. */
 	#switchingRoute = false;
+	/** Model named in logs and the session record: the Codex live model, else the `live.model` selector. */
+	#recordModel: string = LIVE_MODEL;
 	/** Rendered live instructions, shared by every Codex call of this session. */
 	#instructions = "";
 	/** The session's conversation before the call, seeding each of its Codex calls. */
@@ -259,9 +298,19 @@ export class LiveSessionController {
 		this.#session = options.session;
 		this.#callbacks = options.callbacks;
 		this.#extractAssistantText = options.extractAssistantText;
+		this.#model = options.model?.trim() || DEFAULT_LIVE_MODEL;
 		this.#voice = options.voice?.trim() || undefined;
-		this.#instructionsTemplate = options.instructions ?? liveInstructionsTemplate;
+		this.#instructionsTemplate = options.instructions;
 		this.#sdpOffer = options.sdpOffer;
+		this.#createCapture =
+			options.audio?.capture ?? ((sampleRate, onAudio, signal) => openMicrophone(onAudio, signal, sampleRate));
+		this.#createPlayback =
+			options.audio?.playback ??
+			(sampleRate => {
+				const player = new StreamingAudioPlayer();
+				player.start(sampleRate);
+				return player;
+			});
 		this.#requestedRoute = options.route;
 		this.#remoteAudio = options.remoteAudio ?? remoteAudioEndpoints;
 		this.#hostDevices = options.hostDevices ?? listHostAudioDevices;
@@ -287,7 +336,7 @@ export class LiveSessionController {
 	 * signaled, before the control socket connects, so apply it only after `start()` resolves.
 	 */
 	get sdpAnswer(): string | undefined {
-		return this.#transport?.sdpAnswer;
+		return this.#backend?.sdpAnswer;
 	}
 
 	/** Connects the realtime surface and starts microphone streaming (or, with `sdpOffer`, only signaling). */
@@ -306,7 +355,14 @@ export class LiveSessionController {
 		}
 
 		try {
-			this.#endpoint = await resolveLiveEndpoint(this.#session.settings);
+			const selection = parseLiveModel(this.#model);
+			this.#selection = selection;
+			this.#recordModel = selection.kind === "codex" ? LIVE_MODEL : selection.id;
+			// `live.endpoint` replaces Codex for a local WebRTC call; relayed Codex and the WebSocket live models keep
+			// their provider's own endpoint.
+			if (selection.kind === "codex" && !selection.relay) {
+				this.#endpoint = await resolveLiveEndpoint(this.#session.settings);
+			}
 			if (this.#stopped) {
 				throw this.#failure ?? new Error("The live session stopped while starting.");
 			}
@@ -314,30 +370,42 @@ export class LiveSessionController {
 			this.#unsubscribeSession = this.#session.subscribe(event =>
 				this.#guardEvent(() => this.#handleSessionEvent(event)),
 			);
-			this.#instructions = prompt.render(this.#instructionsTemplate, currentUser());
+			const template =
+				this.#instructionsTemplate ??
+				(selection.kind === "codex" ? liveInstructionsTemplate : liveToolInstructionsTemplate);
+			this.#instructions = template ? prompt.render(template, currentUser()) : "";
 			this.#priorHistory = this.#sessionHistory();
+			// A WebSocket backend streams PCM through this machine's default devices.
 			const route =
 				this.#sdpOffer === undefined
-					? (this.#requestedRoute ??
-						defaultLiveRoute(
-							this.#remoteAudio.state(),
-							this.#hostDevices(),
-							liveHostDeviceChoice(this.#session.settings),
-						))
+					? selection.kind === "codex"
+						? (this.#requestedRoute ??
+							defaultLiveRoute(
+								this.#remoteAudio.state(),
+								this.#hostDevices(),
+								liveHostDeviceChoice(this.#session.settings),
+							))
+						: ({ kind: "host" } as const)
 					: undefined;
 			await this.#connectMedia(route, buildLiveInitialItems(this.#priorHistory));
-			this.#voiceInUse = this.#transport?.voice ?? "default";
+			this.#voiceInUse = this.#backend?.voice ?? "default";
 			logger.info("Live call started", {
 				voice: this.#voiceInUse,
-				endpoint: this.#endpoint?.baseUrl ?? "codex",
-				model: LIVE_MODEL,
+				endpoint:
+					this.#endpoint?.baseUrl ??
+					(selection.kind === "codex"
+						? selection.relay
+							? selection.relay.provider
+							: "codex"
+						: selection.provider),
+				model: this.#recordModel,
 			});
 			this.#callRecorded = true;
 			this.#persist(LIVE_CALL_ENTRY_TYPE, {
 				event: "start",
 				callId: this.#callRecordId,
 				voice: this.#voiceInUse,
-				model: LIVE_MODEL,
+				model: this.#recordModel,
 			});
 			if (route) this.#recordRoute(route, "default");
 			this.#refreshAudioPhase();
@@ -368,9 +436,9 @@ export class LiveSessionController {
 			});
 			return;
 		}
-		const transport = this.#transport;
-		if (transport) {
-			void transport.setMuted(this.#muted).catch(cause => this.#reportFailure(toError(cause)));
+		const backend = this.#backend;
+		if (backend) {
+			void backend.setMuted(this.#muted).catch(cause => this.#reportFailure(toError(cause)));
 		}
 	}
 
@@ -387,6 +455,9 @@ export class LiveSessionController {
 		if (this.#stopped) return;
 		if (!this.#started || this.#sdpOffer !== undefined) {
 			throw new Error("This live call's audio cannot move: its peer belongs to the caller");
+		}
+		if (this.#selection?.kind !== "codex") {
+			throw new Error(`This live call's audio cannot move: ${this.#model} streams through this machine's devices`);
 		}
 		// Sends already queued go out on the old call first; ones queued meanwhile wait for the new one.
 		const previous = this.#sendChain;
@@ -465,8 +536,10 @@ export class LiveSessionController {
 			// The call owns the viewer's peer only once it has an offer: stop never waits on a pending one.
 			this.#remoteCall = call;
 		}
-		const transport = new LiveTransport({
-			authStorage: this.#session.modelRegistry.authStorage,
+		const pending: { backend?: LiveBackend } = {};
+		const created = await createLiveBackend({
+			selection: this.#selection ?? parseLiveModel(this.#model),
+			registry: this.#session.modelRegistry,
 			endpoint: this.#endpoint,
 			sessionId: this.#session.sessionId,
 			instructions: this.#instructions,
@@ -482,34 +555,96 @@ export class LiveSessionController {
 							...liveAudioProcessing(this.#session.settings),
 						}
 					: undefined,
+			createPlayback: this.#createPlayback,
 			signal: this.#transportAbort.signal,
 			callbacks: {
 				// A replaced call's late events belong to no media of this session.
 				onEvent: event =>
 					this.#guardEvent(() => {
-						if (this.#transport === transport) this.#handleLiveEvent(event);
+						if (pending.backend && this.#backend === pending.backend) this.#handleLiveEvent(event);
 					}),
 				onLevels: (input, output) =>
 					this.#guardEvent(() => {
-						if (this.#transport === transport) this.#handleLevels(input, output);
+						if (pending.backend && this.#backend === pending.backend) this.#handleLevels(input, output);
 					}),
 			},
 		});
-		this.#transport = transport;
+		pending.backend = created;
+		if (this.#stopped) {
+			// The stop's cleanup ran before this backend existed: release it here.
+			await created.close().catch(() => {});
+			throw this.#failure ?? new Error("The live session stopped while connecting.");
+		}
+		this.#backend = created;
 		this.#mediaIndex += 1;
 		this.#route = route;
-		await transport.connect();
+		await created.connect();
 		if (this.#stopped) throw this.#failure ?? new Error("The live session stopped while connecting.");
 		this.#assertProviderAllowed();
 		if (remoteCall) {
-			const answer = transport.sdpAnswer;
+			const answer = created.sdpAnswer;
 			if (answer === undefined) throw new Error("Codex returned no SDP answer for the remote viewer");
 			await this.#remoteAudio.answer(remoteCall, answer);
 			if (this.#muted) await this.#remoteAudio.mute(remoteCall, true);
 		} else if (this.#muted) {
-			await transport.setMuted(true);
+			await created.setMuted(true);
 		}
 		if (this.#stopped) throw this.#failure ?? new Error("The live session stopped before its audio started.");
+		if (sdpOffer === undefined && created.inputSampleRate !== undefined) {
+			await this.#startCapture(created.inputSampleRate);
+		}
+	}
+
+	/** Captures this machine's microphone for a backend that streams PCM itself. */
+	async #startCapture(sampleRate: number): Promise<void> {
+		const recorder = await Promise.try(() =>
+			this.#createCapture(
+				sampleRate,
+				(error, samples) => {
+					if (error) {
+						this.#reportFailure(error);
+						return;
+					}
+					this.#handleMicrophoneAudio(samples);
+				},
+				this.#connectAbort.signal,
+			),
+		).catch((cause: unknown) => {
+			// Ending the call aborts a pending open: surface the stop, not the AbortError.
+			throw this.#stopped ? (this.#failure ?? new Error("The live session stopped while recording began.")) : cause;
+		});
+		if (this.#stopped) {
+			try {
+				recorder.stop();
+			} catch {
+				// Preserve the failure that stopped startup.
+			}
+			throw this.#failure ?? new Error("The live session stopped while recording began.");
+		}
+		this.#recorder = recorder;
+	}
+
+	/** Microphone PCM for a backend that streams it: gated against the call's own voice, then forwarded. */
+	#handleMicrophoneAudio(samples: Float32Array): void {
+		const backend = this.#backend;
+		if (this.#stopped || !backend) return;
+		try {
+			this.#assertProviderAllowed();
+		} catch (cause) {
+			this.#reportFailure(toError(cause));
+			return;
+		}
+		if (this.#muted) return;
+		this.#inputLevel = rmsLevel(samples);
+		this.#emitLevels();
+		const outputActive = this.#outputLevel > OUTPUT_ACTIVE_LEVEL;
+		const echoThreshold = Math.max(MIN_BARGE_IN_LEVEL, this.#outputLevel * OUTPUT_ECHO_RATIO);
+		if (outputActive && this.#inputLevel < echoThreshold) return;
+		try {
+			backend.pushAudio(samples);
+		} catch (cause) {
+			this.#reportFailure(toError(cause));
+		}
 	}
 
 	/**
@@ -518,21 +653,30 @@ export class LiveSessionController {
 	 */
 	async #closeMedia(graceful: boolean): Promise<Error | undefined> {
 		let failure: Error | undefined;
-		const remoteCall = this.#remoteCall;
-		const transport = this.#transport;
-		const mediaIndex = this.#mediaIndex;
-		this.#remoteCall = undefined;
-		this.#transport = undefined;
-		if (transport) {
+		const recorder = this.#recorder;
+		this.#recorder = undefined;
+		if (recorder) {
 			try {
-				await transport.close(graceful);
+				recorder.stop();
 			} catch (cause) {
 				failure = toError(cause);
 			}
-			const report = transport.usage;
+		}
+		const remoteCall = this.#remoteCall;
+		const backend = this.#backend;
+		const mediaIndex = this.#mediaIndex;
+		this.#remoteCall = undefined;
+		this.#backend = undefined;
+		if (backend) {
+			try {
+				await backend.close(graceful);
+			} catch (cause) {
+				failure ??= toError(cause);
+			}
+			const report = backend.usage;
 			if (report) {
 				try {
-					const provider = this.#endpoint ? "custom" : "codex";
+					const provider = this.#endpoint ? "custom" : this.#selection?.kind === "codex" ? "codex" : this.#model;
 					const estimate = provider === "codex" ? estimateCodexLiveVoiceCost(report.usage.seconds) : undefined;
 					this.#persist(LIVE_CALL_ENTRY_TYPE, {
 						event: "usage",
@@ -563,7 +707,7 @@ export class LiveSessionController {
 			callId: this.#callRecordId,
 			mediaIndex: this.#mediaIndex,
 			voice: this.#voiceInUse,
-			model: LIVE_MODEL,
+			model: this.#recordModel,
 			route: description,
 			reason,
 			...(route.kind === "remote"
@@ -573,9 +717,12 @@ export class LiveSessionController {
 		this.#callbacks.onRoute?.(route);
 	}
 
-	/** Microphone (after processing) and speaker levels from the native peer or the remote viewer. */
-	#handleLevels(input: number, output: number): void {
-		this.#inputLevel = this.#muted ? 0 : clampLevel(input);
+	/**
+	 * Microphone (after processing) and speaker levels from the native peer or the remote viewer; a
+	 * backend streaming PCM reports only the speaker, the microphone level comes from its capture.
+	 */
+	#handleLevels(input: number | undefined, output: number): void {
+		if (input !== undefined) this.#inputLevel = this.#muted ? 0 : clampLevel(input);
 		this.#outputLevel = clampLevel(output);
 		this.#outputActivity.observe(this.#outputLevel);
 		this.#emitLevels();
@@ -611,20 +758,14 @@ export class LiveSessionController {
 		this.#stopped = true;
 		this.#connectAbort.abort();
 		if (this.#session.activeVoiceCall === this.#callId) this.#session.activeVoiceCall = undefined;
-		if (
-			this.#phase === "connecting" ||
-			this.#switchingRoute ||
-			(cfgOffline.get(this.#session.settings) && this.#session.model?.provider !== "openai-codex")
-		) {
+		if (this.#phase === "connecting" || this.#switchingRoute || !this.#providerAllowed()) {
 			this.#transportAbort.abort();
 		}
 		this.#outputActivity.dispose();
 		this.#unsubscribeSession?.();
 		this.#unsubscribeSession = undefined;
 		await this.#sendChain;
-		const sendClose =
-			!this.#transportAbort.signal.aborted &&
-			(!cfgOffline.get(this.#session.settings) || this.#session.model?.provider === "openai-codex");
+		const sendClose = !this.#transportAbort.signal.aborted && this.#providerAllowed();
 		let cleanupError = await this.#closeMedia(sendClose);
 		this.#transportAbort.abort();
 
@@ -636,7 +777,7 @@ export class LiveSessionController {
 					event: "end",
 					callId: this.#callRecordId,
 					voice: this.#voiceInUse,
-					model: LIVE_MODEL,
+					model: this.#recordModel,
 					...(error ? { error: error.message } : {}),
 				});
 			} catch (cause) {
@@ -768,7 +909,7 @@ export class LiveSessionController {
 				output = `Control action failed: ${toError(cause).message}`;
 			}
 			this.#pushLiveState();
-			this.#queueSend(buildControlResult(callId, output));
+			this.#queueSend(backend => backend.sendControlResult(callId, output));
 		})();
 	}
 
@@ -800,11 +941,11 @@ export class LiveSessionController {
 
 	/** Sends the replaceable live-state snapshot when connected to a custom endpoint and state changed. */
 	#pushLiveState(): void {
-		if (!this.#endpoint || !this.#transport || this.#stopped) return;
+		if (!this.#endpoint || !this.#backend || this.#stopped) return;
 		const state = this.#formatLiveState();
 		if (state === this.#lastSentLiveState) return;
 		this.#lastSentLiveState = state;
-		this.#queueSend(buildSessionStateUpdate(state));
+		this.#queueSend(backend => backend.updateSessionState(state));
 	}
 
 	#handleDelegation(event: Extract<LiveServerEvent, { type: "delegation.created" }>): void {
@@ -886,11 +1027,25 @@ export class LiveSessionController {
 		this.#persist(LIVE_TRANSCRIPT_ENTRY_TYPE, delegationId ? { role, text, delegationId } : { role, text });
 	}
 
-	/** Offline mode reaches only the session's provider, unless `live.endpoint` names the voice server. */
+	/** Provider of the `live.model` selector (`openai-codex` for `openai-codex/live`). */
+	#liveProvider(): string {
+		return this.#model.slice(0, Math.max(0, this.#model.indexOf("/")));
+	}
+
+	/**
+	 * Offline mode keeps live audio on the session's provider: the one `live.model` names must be it,
+	 * unless `live.endpoint` names the voice server.
+	 */
+	#providerAllowed(): boolean {
+		if (this.#endpoint || !cfgOffline.get(this.#session.settings)) return true;
+		return this.#session.model?.provider === this.#liveProvider();
+	}
+
 	#assertProviderAllowed(): void {
-		if (this.#endpoint || !cfgOffline.get(this.#session.settings)) return;
-		if (this.#session.model?.provider !== "openai-codex") {
-			throw new Error("Live audio requires the openai-codex session provider or live.endpoint in offline mode.");
+		if (!this.#providerAllowed()) {
+			const provider = this.#liveProvider();
+			const alternative = provider === "openai-codex" ? " or live.endpoint" : "";
+			throw new Error(`Live audio requires the ${provider} session provider${alternative} in offline mode.`);
 		}
 	}
 
@@ -963,9 +1118,7 @@ export class LiveSessionController {
 		}
 		if (message.stopReason === "toolUse") {
 			logger.debug("Live delegation progress", { delegationId: pending.id, chars: text.length });
-			for (const chunk of chunkLiveContext(text)) {
-				this.#queueSend(buildDelegationContextAppend(pending.id, chunk, "commentary"));
-			}
+			this.#queueSend(backend => backend.appendProgress(pending.id, text));
 			return;
 		}
 		if (this.#pendingDelegations.at(-1) !== pending) {
@@ -981,10 +1134,7 @@ export class LiveSessionController {
 	#deliverUpdate(text: string, key: string): void {
 		if (this.#deliveredAnswers.has(key)) return;
 		this.#deliveredAnswers.add(key);
-		const update = prompt.render(agentUpdateTemplate, { message: text });
-		for (const chunk of chunkLiveContext(update)) {
-			this.#queueSend(buildSessionContextAppend(chunk, "speakable"));
-		}
+		this.#queueSend(backend => backend.appendUpdate(text));
 		logger.info("Live update delivered", { chars: text.length });
 	}
 
@@ -1010,22 +1160,15 @@ export class LiveSessionController {
 			}
 			break;
 		}
+		// Nothing to answer with: a backend whose delegation is an open tool call still closes it.
+		this.#queueSend(backend => backend.completeDelegation(newest, undefined));
 		this.#retireThrough(newest);
 	}
 
 	#deliverFinal(delegationId: string, text: string, key: string, timing: "early" | "end"): void {
 		if (!this.#deliveredAnswers.has(key)) {
 			this.#deliveredAnswers.add(key);
-			// Custom endpoints with a direct-TTS fast path speak the agent's already-spoken-prose
-			// reply immediately without a second LLM round-trip; Codex keeps its chunked context append.
-			if (this.#endpoint && text.length <= 600 && !text.includes("```")) {
-				this.#queueSend(buildResponseSpeak(text, delegationId));
-			} else {
-				const finalContext = prompt.render(agentFinalMessageTemplate, { message: text });
-				for (const chunk of chunkLiveContext(finalContext)) {
-					this.#queueSend(buildDelegationContextAppend(delegationId, chunk));
-				}
-			}
+			this.#queueSend(backend => backend.completeDelegation(delegationId, text));
 			logger.info("Live delegation answered", { delegationId, chars: text.length, timing });
 		}
 		this.#retireThrough(delegationId);
@@ -1106,15 +1249,15 @@ export class LiveSessionController {
 		this.#emitTranscript({ role, turn, text: normalized, final });
 	}
 
-	/** Sends `message` on the current call; during a route switch it waits for the new one. */
-	#queueSend(message: LiveClientMessage): void {
-		if (this.#stopped || (!this.#transport && !this.#switchingRoute)) return;
+	/** Runs `operation` on the current call's backend; during a route switch it waits for the new one. */
+	#queueSend(operation: (backend: LiveBackend) => Promise<void>): void {
+		if (this.#stopped || (!this.#backend && !this.#switchingRoute)) return;
 		this.#sendChain = this.#sendChain
 			.then(async () => {
-				const transport = this.#transport;
-				if (!transport || this.#stopped) return;
+				const backend = this.#backend;
+				if (!backend || this.#stopped) return;
 				this.#assertProviderAllowed();
-				await transport.send(message);
+				await operation(backend);
 			})
 			.catch(cause => this.#reportFailure(toError(cause)));
 	}

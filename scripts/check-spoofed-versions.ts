@@ -1,12 +1,14 @@
 #!/usr/bin/env bun
 
 /**
- * Checks spoofed external tool versions against their latest upstream releases.
+ * Checks the pinned fallback versions of the vendor CLIs omp impersonates
+ * against their current upstream releases.
  *
- * We impersonate external tools (Claude Code, Codex) via client-version
- * strings. When these tools release new versions, the upstream service may start
- * rejecting or deprioritizing older versions. This script detects drift so we
- * can bump the pinned fallbacks before users hit 400s/403s/429s.
+ * At runtime these versions are resolved from the vendor (see
+ * `wire/client-version`), so a stale pin is no longer user-visible — but it is
+ * what omp falls back to offline, under `providers.clientVersionChannel:
+ * pinned`, and in any test that blocks the network. Keeping the pins close to
+ * reality keeps those paths honest.
  *
  * Usage:
  *   bun scripts/check-spoofed-versions.ts          # check and report
@@ -26,11 +28,16 @@ interface VersionCheck {
 	file: string;
 	/** Regex whose first group captures the pinned version in `file`. */
 	sourcePattern: RegExp;
+	/**
+	 * Further pins in the same file that must move with the primary one. Codex
+	 * reports a build version in its User-Agent that the identity contract
+	 * requires to start with the query version, so bumping one alone ships a
+	 * self-inconsistent client.
+	 */
+	companionPatterns?: RegExp[];
 	/** Resolves the latest released version, or null when upstream is unreachable. */
 	fetchLatest: () => Promise<string | null>;
 }
-
-/** Fetch the latest non-prerelease tag from a GitHub repo, reduced to semver. */
 
 /** Highest ZCode Desktop release linked from its install docs; ZCode publishes no release feed. */
 async function fetchLatestZCodeDesktopVersion(): Promise<string | null> {
@@ -58,11 +65,27 @@ async function fetchLatestNpmVersion(pkg: string): Promise<string | null> {
 	}
 }
 
+/**
+ * Fetch a vendor document and pull the version out of it. Covers the clients
+ * that publish no package: a channel pointer (Grok), an install script naming
+ * the build it downloads (Cursor), and update manifests (Antigravity, Devin).
+ */
+async function fetchVersionFromText(url: string, pattern: RegExp): Promise<string | null> {
+	try {
+		const res = await fetch(url, { headers: { "User-Agent": USER_AGENT } });
+		if (!res.ok) return null;
+		return pattern.exec(await res.text())?.[1] ?? null;
+	} catch {
+		return null;
+	}
+}
+
 const checks: VersionCheck[] = [
 	{
 		name: "Codex",
 		file: "packages/catalog/src/wire/codex.ts",
 		sourcePattern: /CODEX_CLIENT_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
+		companionPatterns: [/CODEX_CLIENT_BUILD_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/],
 		fetchLatest: () => fetchLatestNpmVersion("@openai/codex"),
 	},
 	{
@@ -71,6 +94,33 @@ const checks: VersionCheck[] = [
 		file: "packages/ai/src/providers/claude-code-fingerprint.ts",
 		sourcePattern: /DEFAULT_CLAUDE_CODE_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
 		fetchLatest: () => fetchLatestNpmVersion("@anthropic-ai/claude-code"),
+	},
+	{
+		name: "Cursor CLI",
+		file: "packages/catalog/src/wire/cursor.ts",
+		sourcePattern: /CURSOR_CLIENT_VERSION\s*=\s*"cli-([\w.-]+)"/,
+		fetchLatest: () =>
+			fetchVersionFromText(
+				"https://cursor.com/install",
+				/downloads\.cursor\.com\/lab\/(\d{4}\.\d{2}\.\d{2}-[0-9a-f]{6,40})\//,
+			),
+	},
+	{
+		name: "Antigravity",
+		file: "packages/catalog/src/wire/gemini-headers.ts",
+		sourcePattern: /DEFAULT_ANTIGRAVITY_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
+		fetchLatest: () =>
+			fetchVersionFromText(
+				"https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-arm64-mac.yml",
+				/^\s*version\s*:\s*(\d+\.\d+\.\d+)\s*$/m,
+			),
+	},
+	{
+		name: "Devin CLI",
+		file: "packages/catalog/src/wire/devin.ts",
+		sourcePattern: /DEVIN_CLI_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
+		fetchLatest: () =>
+			fetchVersionFromText("https://static.devin.ai/cli/current/manifest.json", /"version"\s*:\s*"(\d+\.\d+\.\d+)"/),
 	},
 	{
 		name: "ZCode Desktop",
@@ -110,7 +160,16 @@ async function run() {
 		console.log(`[DRIFT] ${check.name}: ${current} -> ${latest}`);
 		anyDrift = true;
 		if (doUpdate) {
-			await Bun.write(file, source.replace(match[0], match[0].replace(current, latest)));
+			let updated = source.replace(match[0], match[0].replace(current, latest));
+			for (const pattern of check.companionPatterns ?? []) {
+				const companion = pattern.exec(updated);
+				if (!companion?.[1]) {
+					console.error(`[WARN] Could not extract companion pin in ${check.file}`);
+					continue;
+				}
+				updated = updated.replace(companion[0], companion[0].replace(companion[1], latest));
+			}
+			await Bun.write(file, updated);
 			console.log(`       Updated ${check.file}`);
 		}
 	}

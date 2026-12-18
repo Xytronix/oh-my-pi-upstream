@@ -20,7 +20,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgAsyncMaxJobs } from "@oh-my-pi/pi-coding-agent/tools/settings";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { type Client, ClientSideConnection, ndJsonStream, type SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -52,13 +52,24 @@ const TEST_MODEL: Model = buildModel({
 
 let startupDir: TempDir;
 let startupAuthStorage: AuthStorage;
+const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
 
 beforeAll(() => {
 	startupDir = TempDir.createSync("omp-acp-startup-shared-");
 	startupAuthStorage = createInMemoryAuthStorage();
+	// The launch's model registry reads models.yml and the discovery cache from the agent dir:
+	// the host's own providers must not reach the scopes these tests resolve.
+	setAgentDir(startupDir.join("agent"));
 });
 
 afterAll(async () => {
+	if (originalAgentDir) {
+		setAgentDir(originalAgentDir);
+	} else {
+		setAgentDir(fallbackAgentDir);
+		delete process.env.PI_CODING_AGENT_DIR;
+	}
 	startupAuthStorage.close();
 	await startupDir.remove();
 });

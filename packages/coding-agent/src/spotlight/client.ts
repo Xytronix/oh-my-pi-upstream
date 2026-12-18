@@ -9,8 +9,20 @@ import {
 	STENCIL_SESSION_HEADER,
 } from "@oh-my-pi/pi-wire";
 import type { AgentStorageApi } from "../session/agent-storage";
-import { StencilCredential } from "../stencil/credential";
+import { StencilCredential, type StencilCredentialScope } from "../stencil/credential";
 import { DEFAULT_SPOTLIGHT_MODEL, type SpotlightThinking } from "./types";
+
+const SPOTLIGHT_CLOUD_HOST = new URL(DEFAULT_SPOTLIGHT_URL).hostname;
+
+/**
+ * Which credential a Spotlight endpoint may receive. By host, not origin, and without a trailing root dot:
+ * `http://cloud.stencil.so` and `https://cloud.stencil.so.` are still the public service and must never get a
+ * gateway key.
+ */
+export function spotlightCredentialScope(url: string): Extract<StencilCredentialScope, `spotlight-${string}`> {
+	const host = URL.canParse(url) ? new URL(url).hostname.replace(/\.$/, "") : undefined;
+	return host === SPOTLIGHT_CLOUD_HOST ? "spotlight-cloud" : "spotlight-gateway";
+}
 
 /** How long a warm-up request may take. */
 const WARM_TIMEOUT_MS = 120_000;
@@ -225,14 +237,15 @@ export interface SpotlightClientOptions {
 }
 
 /**
- * `POST /v1/spotlight` with the session's Stencil credential (`STENCIL_API_KEY`, else the stencil.so login, the
- * token `omp token stencil` prints). No retries: callers are inside a tool call and fall back to a rule instead.
+ * Ranks against Stencil Cloud or an explicit gateway with a credential for that origin.
+ * No retries: callers are inside a tool call and fall back to a rule instead.
  */
 export class SpotlightClient {
 	readonly url: string;
 	readonly model: string;
 	#timeoutMs: number;
 	#credential: StencilCredential;
+	#cloud: boolean;
 	/** The credential was created here, so close() releases its auth store; an injected one stays the caller's. */
 	#ownsCredential: boolean;
 	#fetch: typeof fetch;
@@ -258,8 +271,11 @@ export class SpotlightClient {
 		this.url = options.url || DEFAULT_SPOTLIGHT_URL;
 		this.model = options.model || DEFAULT_SPOTLIGHT_MODEL;
 		this.#timeoutMs = options.timeoutMs;
-		this.#credential = options.credential ?? new StencilCredential();
-		this.#ownsCredential = options.credential === undefined;
+		const scope = spotlightCredentialScope(this.url);
+		this.#cloud = scope === "spotlight-cloud";
+		this.#credential = (options.credential ?? new StencilCredential(undefined, scope)).forScope(scope);
+		// A credential narrowed here (`forScope` made a new one) is this client's to close, injected or not.
+		this.#ownsCredential = this.#credential !== options.credential;
 		this.#fetch = options.fetch ?? fetch;
 		this.#allowRequest = options.allowRequest ?? (() => true);
 		this.#sessionId = options.sessionId;
@@ -284,7 +300,7 @@ export class SpotlightClient {
 				logger.warn("spotlight: no Stencil credential; shaping falls back to unranked rules until sign-in");
 				this.onCredentialMissing?.();
 			}
-			throw new SpotlightError(StencilCredential.missingMessage, 0, "no_credential");
+			throw new SpotlightError(this.#credential.missingMessage, 0, "no_credential");
 		}
 		this.#credentialMissing = false;
 		const pause = this.#activePause(token);
@@ -366,6 +382,8 @@ export class SpotlightClient {
 			const sessionId = this.#sessionId?.();
 			response = await this.#fetch(this.url, {
 				method: "POST",
+				redirect: "error",
+				...(this.#cloud && { tls: { rejectUnauthorized: true } }),
 				headers: {
 					authorization: `Bearer ${token}`,
 					"content-type": "application/json",

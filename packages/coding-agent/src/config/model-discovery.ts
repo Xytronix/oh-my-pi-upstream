@@ -8,9 +8,12 @@
 import { type ApiKey, withAuth } from "@oh-my-pi/pi-ai/auth-retry";
 import { classifyNetworkCause } from "@oh-my-pi/pi-ai/error";
 import { getAppleFoundationModelsAvailability } from "@oh-my-pi/pi-ai/providers/apple-foundation-models";
+import { isBifrostGateway, withGatewayRequestHeaders } from "@oh-my-pi/pi-ai/providers/inference-headers";
 import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
+import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { isDocumentedJevModel } from "@oh-my-pi/pi-catalog/discovery/typesafe";
 import {
 	getBundledModelReferenceIndex,
 	inheritReferenceThinking,
@@ -18,16 +21,22 @@ import {
 	stripBracketedModelIdAffixes,
 } from "@oh-my-pi/pi-catalog/identity";
 import {
+	discoveryReasoningEffortSupport,
+	enrichDiscoveryCatalogMetadata,
 	fetchLiteLLMRichModels,
 	fetchLmStudioNativeModelMetadata,
 	fetchOpenRouterChatModels,
+	isDirectOpenAIResponsesDiscoveryId,
 	isSelectableLiteLLMModelMode,
+	mergeDiscoveryCatalogMetadata,
+	readDiscoveryCatalogMetadata,
 	OPENAI_COMPAT_DISCOVERY_DEFAULT_CONTEXT_WINDOW,
 	OPENAI_COMPAT_DISCOVERY_DEFAULT_MAX_TOKENS,
+	projectDiscoveredOpenAIProReasoningAliases,
 	OPENROUTER_BASE_URL,
-	perTokenPricingCost,
 	resolveLiteLLMApi,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import {
 	type AdvertisedReasoning,
 	withAdvertisedEfforts,
@@ -37,8 +46,14 @@ import {
 	type ModelKind,
 	type ModelSpec,
 	type OpenAICompat,
+	type ThinkingConfig,
 	runnerApiKind,
 } from "@oh-my-pi/pi-catalog/types";
+import {
+	isRealtimeVoiceRow,
+	wirePricingToModelCost,
+	wireRowToPublishedMetadata,
+} from "@oh-my-pi/pi-catalog/wire/models-list";
 import { Effort, STANDARD_EFFORTS, type StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { parseServiceTierIds } from "@oh-my-pi/pi-catalog/utils";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
@@ -54,6 +69,7 @@ import { resolveProviderEndpointType } from "./provider-endpoint-type";
 // mid-stream when models hit the cap on legitimate large tool calls (see
 // issue #1528: `write` payloads >~5KB on deepseek-v4-pro surfaced as
 // "socket connection was closed unexpectedly").
+
 export const DISCOVERY_DEFAULT_CONTEXT_WINDOW = OPENAI_COMPAT_DISCOVERY_DEFAULT_CONTEXT_WINDOW;
 export const DISCOVERY_DEFAULT_MAX_TOKENS = OPENAI_COMPAT_DISCOVERY_DEFAULT_MAX_TOKENS;
 
@@ -206,6 +222,8 @@ export interface DiscoveryProviderConfig {
 	provider: string;
 	api: Api;
 	baseUrl?: string;
+	providerType?: string;
+	gateway?: "bifrost";
 	headers?: Record<string, string>;
 	compat?: ModelSpec<Api>["compat"];
 	remoteCompaction?: RemoteCompactionConfig<Api>;
@@ -235,6 +253,24 @@ export interface DiscoveryContext {
 	 * never persists header values and drops rows that had them.
 	 */
 	getBearerApiKeyResolver(provider: string): Promise<ApiKey | undefined>;
+}
+
+function gatewayDiscoveryContext(
+	ctx: DiscoveryContext,
+	route: Pick<Model<Api>, "provider" | "providerType" | "gateway"> & { baseUrl?: string },
+): DiscoveryContext {
+	if (!isBifrostGateway(route)) return ctx;
+	const options = {
+		provider: route.provider,
+		providerType: route.providerType,
+		gateway: route.gateway,
+		baseUrl: route.baseUrl,
+		requestPurpose: "discovery",
+	};
+	return {
+		...ctx,
+		fetch: (input, init) => ctx.fetch(input, withGatewayRequestHeaders(input, init, options)),
+	};
 }
 
 /**
@@ -726,12 +762,13 @@ export async function discoverOllamaModels(
 	providerConfig: DiscoveryProviderConfig,
 	ctx: DiscoveryContext,
 ): Promise<Model<Api>[]> {
+	const requestContext = gatewayDiscoveryContext(ctx, providerConfig);
 	const endpoint = normalizeOllamaBaseUrl(providerConfig.baseUrl);
 	const tagsUrl = `${endpoint}/api/tags`;
 	const headers = { ...providerConfig.headers };
 	const customTimeoutMs = providerConfig.discovery.timeoutMs;
 	const payload = await fetchLocalDiscoveryJson(
-		ctx,
+		requestContext,
 		tagsUrl,
 		headers,
 		discoveryProbeTimeoutMs(endpoint, 250, customTimeoutMs),
@@ -748,7 +785,7 @@ export async function discoverOllamaModels(
 				async entry =>
 					[
 						entry.id,
-						await discoverOllamaModelMetadata(ctx, endpoint, entry.id, headers, customTimeoutMs),
+						await discoverOllamaModelMetadata(requestContext, endpoint, entry.id, headers, customTimeoutMs),
 					] as const,
 			),
 		),
@@ -761,6 +798,8 @@ export async function discoverOllamaModels(
 			api: providerConfig.api,
 			provider: providerConfig.provider,
 			baseUrl: `${endpoint}/v1`,
+			...(providerConfig.providerType !== undefined ? { providerType: providerConfig.providerType } : {}),
+			...(isBifrostGateway(providerConfig) ? { gateway: "bifrost" as const } : {}),
 			reasoning: metadata?.reasoning,
 			supportsTools: metadata?.supportsTools,
 			input: metadata?.input ?? ["text"],
@@ -839,6 +878,7 @@ async function discoverLlamaCppModelsAt(
 	configuredBaseUrl: string | undefined,
 	ctx: DiscoveryContext,
 ): Promise<Model<Api>[]> {
+	const requestContext = gatewayDiscoveryContext(ctx, providerConfig);
 	const baseUrl = normalizeLlamaCppBaseUrl(configuredBaseUrl);
 	const modelsUrl = `${baseUrl}/models`;
 
@@ -846,8 +886,8 @@ async function discoverLlamaCppModelsAt(
 	const customTimeoutMs = providerConfig.discovery.timeoutMs;
 	const attempt = async (h: Record<string, string>) => {
 		const [payload, metadata] = await Promise.all([
-			fetchLocalDiscoveryJson(ctx, modelsUrl, h, discoveryProbeTimeoutMs(baseUrl, 250, customTimeoutMs)),
-			discoverLlamaCppServerMetadata(ctx, baseUrl, h, customTimeoutMs),
+			fetchLocalDiscoveryJson(requestContext, modelsUrl, h, discoveryProbeTimeoutMs(baseUrl, 250, customTimeoutMs)),
+			discoverLlamaCppServerMetadata(requestContext, baseUrl, h, customTimeoutMs),
 		]);
 		return [payload, metadata] as const;
 	};
@@ -878,6 +918,7 @@ async function discoverLlamaCppModelsAt(
 				kind: decision ? "judge" : undefined,
 				provider: providerConfig.provider,
 				baseUrl,
+				...(isBifrostGateway(providerConfig) ? { gateway: "bifrost" as const } : {}),
 				reasoning: decision ? false : undefined,
 				supportsTools: decision ? false : undefined,
 				input: item.input ?? serverMetadata?.input ?? ["text"],
@@ -893,10 +934,11 @@ async function discoverLlamaCppModelsAt(
 }
 
 export async function discoverLlamaCppModelRuntimeMetadata(
-	model: Pick<Model<Api>, "provider" | "id" | "baseUrl" | "headers">,
+	model: Pick<Model<Api>, "provider" | "providerType" | "gateway" | "id" | "baseUrl" | "headers">,
 	ctx: DiscoveryContext,
 	customTimeoutMs?: number,
 ): Promise<DiscoveredModelRuntimeMetadata | undefined> {
+	const requestContext = gatewayDiscoveryContext(ctx, model);
 	const baseUrl = normalizeLlamaCppBaseUrl(model.baseUrl);
 	// Probe the native `/models` endpoint (not the OpenAI-compatible `/v1/models`)
 	// so the runtime `meta`, `status.args`, and `architecture.input_modalities`
@@ -908,7 +950,7 @@ export async function discoverLlamaCppModelRuntimeMetadata(
 	const attempt = async (headers: Record<string, string>) => {
 		const [entries, serverMetadata] = await Promise.all([
 			withTimeoutSignal(discoveryProbeTimeoutMs(nativeBaseUrl, 250, customTimeoutMs), async signal => {
-				const response = await ctx.fetch(modelsUrl, {
+				const response = await requestContext.fetch(modelsUrl, {
 					headers,
 					signal,
 				});
@@ -918,7 +960,7 @@ export async function discoverLlamaCppModelRuntimeMetadata(
 				const payload: unknown = await response.json();
 				return isRecord(payload) ? parseLlamaCppModelList(payload.data) : [];
 			}),
-			discoverLlamaCppServerMetadata(ctx, nativeBaseUrl, headers, customTimeoutMs),
+			discoverLlamaCppServerMetadata(requestContext, nativeBaseUrl, headers, customTimeoutMs),
 		]);
 		if (!entries) {
 			return undefined;
@@ -950,6 +992,63 @@ export async function discoverLlamaCppModelRuntimeMetadata(
 }
 
 /**
+ * Capability scores a gateway publishes per model (bifrost's `benchmarks`).
+ * `OMP_AA_METRIC` picks which index feeds the picker's score column —
+ * `coding` or `agentic` rank tool-driven work more faithfully than the
+ * general index, and the gateway exposes all three.
+ */
+function gatewayBenchmarks(benchmarks: unknown): { int?: number; tps?: number } {
+	if (!benchmarks || typeof benchmarks !== "object") return {};
+	const metric = process.env.OMP_AA_METRIC?.trim().toLowerCase();
+	const scoreKey = metric === "coding" || metric === "agentic" ? metric : "intelligence";
+	const int = scoreKey in benchmarks ? toPositiveNumberOrUndefined(Reflect.get(benchmarks, scoreKey)) : undefined;
+	const tps =
+		"output_tokens_per_second" in benchmarks
+			? toPositiveNumberOrUndefined(Reflect.get(benchmarks, "output_tokens_per_second"))
+			: undefined;
+	return { ...(int !== undefined ? { int } : {}), ...(tps !== undefined ? { tps } : {}) };
+}
+
+/** Resolve only declared gateway envelopes and aliases; model IDs stay opaque. */
+function gatewayCatalogIdentities(
+	providerConfig: DiscoveryProviderConfig,
+	row: Record<string, unknown>,
+): { provider: string; id: string }[] {
+	if (typeof row.id !== "string") return [];
+	let provider = typeof row.owned_by === "string" && row.owned_by !== "" ? row.owned_by : providerConfig.provider;
+	let modelId = row.id;
+	if (providerConfig.discovery.bifrost === true) {
+		// The auth gateway exports a provider-qualified selector inside Bifrost's envelope.
+		const envelope = modelId.startsWith("team-gateway/") ? modelId.slice("team-gateway/".length) : modelId;
+		const slash = envelope.indexOf("/");
+		if (slash <= 0 || slash === envelope.length - 1) return [];
+		provider = envelope.slice(0, slash);
+		modelId = envelope.slice(slash + 1);
+	} else if (modelId.startsWith(`${provider}/`)) {
+		modelId = modelId.slice(provider.length + 1);
+	}
+	const identities: { provider: string; id: string }[] = [];
+	for (const [index, candidate] of [modelId, row.canonical_slug, row.alias].entries()) {
+		if (typeof candidate !== "string" || candidate === "" || candidate.startsWith("@")) continue;
+		const id = index > 0 && candidate.startsWith(`${provider}/`) ? candidate.slice(provider.length + 1) : candidate;
+		if (id && !identities.some(identity => identity.id === id)) identities.push({ provider, id });
+	}
+	return identities;
+}
+
+function exactGatewayReference(
+	id: string,
+	identities: readonly { provider: string; id: string }[],
+	references: ReturnType<typeof getBundledModelReferenceIndex>,
+): ModelSpec<Api> | undefined {
+	for (const identity of identities) {
+		const reference = references.exact.get(identity.id.toLowerCase());
+		if (reference?.id === identity.id && reference.provider === identity.provider) return reference;
+	}
+	const reference = references.exact.get(id.toLowerCase());
+	return reference?.id === id ? reference : undefined;
+}
+/**
  * Re-probe LM Studio's native `/api/v0/models` for a single selected model so
  * its context window tracks the runtime lifecycle rather than the snapshot
  * captured at discovery time.
@@ -969,10 +1068,11 @@ export async function discoverLlamaCppModelRuntimeMetadata(
  * of its own.
  */
 export async function discoverLmStudioModelRuntimeMetadata(
-	model: Pick<Model<Api>, "provider" | "id" | "baseUrl" | "headers" | "maxTokens">,
+	model: Pick<Model<Api>, "provider" | "providerType" | "gateway" | "id" | "baseUrl" | "headers" | "maxTokens">,
 	ctx: DiscoveryContext,
 	customTimeoutMs?: number,
 ): Promise<DiscoveredModelRuntimeMetadata | undefined> {
+	const requestContext = gatewayDiscoveryContext(ctx, model);
 	const baseUrl = normalizeOpenAIModelsListBaseUrl(model.baseUrl);
 	// Same loopback budget as the list probe and the llama.cpp sibling: a dead
 	// desktop server must not stall model selection for the remote timeout.
@@ -980,7 +1080,7 @@ export async function discoverLmStudioModelRuntimeMetadata(
 	const baseHeaders: Record<string, string> = { ...model.headers };
 	const attempt = async (headers: Record<string, string>) => {
 		const metadata = await withTimeoutSignal(timeoutMs, signal =>
-			fetchLmStudioNativeModelMetadata(baseUrl, ctx.fetch, { headers, signal }),
+			fetchLmStudioNativeModelMetadata(baseUrl, requestContext.fetch, { headers, signal }),
 		);
 		const entry = metadata?.get(model.id);
 		if (!entry) {
@@ -1016,6 +1116,53 @@ function collectModalities(values: readonly unknown[]): Set<string> {
 }
 
 /**
+ * Lowercased input and output modalities a `/v1/models` row declares: the
+ * `input`/`output`, top-level `*_modalities` and `architecture.*_modalities`
+ * arrays, plus OpenRouter's `architecture.modality` summary (`text+image->text`).
+ * Empty sets mean the row declares nothing.
+ */
+function readOpenAIModelsListModalities(item: {
+	input?: unknown;
+	output?: unknown;
+	input_modalities?: unknown;
+	output_modalities?: unknown;
+	architecture?: unknown;
+}): { input: Set<string>; output: Set<string> } {
+	const architecture = isRecord(item.architecture) ? item.architecture : undefined;
+	const summary = typeof architecture?.modality === "string" ? architecture.modality.split("->") : [];
+	const [summaryInput, summaryOutput] = summary.length === 2 ? summary.map(side => side.split("+")) : [];
+	return {
+		input: collectModalities([item.input, item.input_modalities, architecture?.input_modalities, summaryInput]),
+		output: collectModalities([item.output, item.output_modalities, architecture?.output_modalities, summaryOutput]),
+	};
+}
+
+/**
+ * The runner a row's declared modalities name. Without text output,
+ * `embeddings`, `rerank`, `decisions`, `speech` and `transcription` (the last
+ * three are OpenRouter's) name their runners, and `audio` as the only output of
+ * a row that takes text (or declares no input) is speech. Text-only output for
+ * audio input without text is transcription. Other text-emitting rows, and
+ * rows that declare nothing, stay on the chat API.
+ */
+function openAIModelsListModalityKind(modalities: {
+	input: Set<string>;
+	output: Set<string>;
+}): OpenAIModelsListNonChatKind | undefined {
+	const { input, output } = modalities;
+	if (output.has("text")) {
+		return output.size === 1 && input.has("audio") && !input.has("text") ? "stt" : undefined;
+	}
+	if (output.has("embedding") || output.has("embeddings")) return "embedding";
+	if (output.has("rerank")) return "rerank";
+	if (output.has("decisions")) return "judge";
+	if (output.has("speech")) return "tts";
+	if (output.has("transcription")) return "stt";
+	if (output.size === 1 && output.has("audio") && (input.size === 0 || input.has("text"))) return "tts";
+	return undefined;
+}
+
+/**
  * Read image-input support from an OpenAI-compatible `/v1/models` row. Handles
  * direct `input` arrays, Synthetic-style top-level `input_modalities`, and
  * OpenRouter-style `architecture.input_modalities`; returns undefined when none
@@ -1026,17 +1173,63 @@ function extractOpenAIModelsListInputCapabilities(item: {
 	input_modalities?: unknown;
 	architecture?: unknown;
 	metadata?: unknown;
-}): ("text" | "image")[] | undefined {
-	const architecture = isRecord(item.architecture) ? item.architecture : undefined;
-	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
-	const modalities = collectModalities([
-		item.input,
-		item.input_modalities,
-		architecture?.input_modalities,
-		metadata?.input_modalities,
-	]);
-	if (modalities.size === 0) return undefined;
-	return modalities.has("image") ? ["text", "image"] : ["text"];
+}): ("text" | "image" | "audio")[] | undefined {
+	return (
+		readDiscoveryCatalogMetadata(item).input ??
+		(isRecord(item.metadata)
+			? readDiscoveryCatalogMetadata({ input_modalities: item.metadata.input_modalities }).input
+			: undefined)
+	);
+}
+
+const OPENAI_MODELS_LIST_NON_CHAT_APIS = {
+	image: "openai-images",
+	tts: "openai-speech",
+	stt: "openai-transcriptions",
+	embedding: "openai-embeddings",
+	rerank: "openrouter-rerank",
+	video: "openrouter-video",
+	judge: "openai-decisions",
+	// `/live` opens the root's `/v1/realtime` socket itself; the row only serves the live role.
+	realtime: "openai-realtime",
+} as const;
+
+type OpenAIModelsListNonChatKind = keyof typeof OPENAI_MODELS_LIST_NON_CHAT_APIS;
+
+const OPENAI_MODELS_LIST_MODE_KINDS: Partial<Record<string, OpenAIModelsListNonChatKind>> = {
+	audio_speech: "tts",
+	speech: "tts",
+	tts: "tts",
+	audio_transcription: "stt",
+	transcription: "stt",
+	stt: "stt",
+	embedding: "embedding",
+	embeddings: "embedding",
+	rerank: "rerank",
+	video: "video",
+	video_generation: "video",
+};
+
+function asOpenAIModelsListNonChatKind(value: unknown): OpenAIModelsListNonChatKind | undefined {
+	if (typeof value !== "string") return undefined;
+	switch (value.toLowerCase()) {
+		case "image":
+			return "image";
+		case "tts":
+			return "tts";
+		case "stt":
+			return "stt";
+		case "embedding":
+			return "embedding";
+		case "rerank":
+			return "rerank";
+		case "video":
+			return "video";
+		case "realtime":
+			return "realtime";
+		default:
+			return undefined;
+	}
 }
 
 /**
@@ -1103,24 +1296,41 @@ const ADVERTISED_REASONING_EFFORTS: readonly Effort[] = [
 	Effort.Max,
 ];
 
-function advertisedReasoningEffort(value: unknown): Effort | undefined {
-	if (typeof value !== "string") return undefined;
-	const normalized = value.toLowerCase();
-	return (ADVERTISED_REASONING_EFFORTS as readonly string[]).includes(normalized) ? (normalized as Effort) : undefined;
+/**
+ * Image generators keep `minimal`: Gemini image models accept it (and default
+ * to it); the GPT-6 rejection behind the chat ladder does not apply.
+ */
+const ADVERTISED_IMAGE_REASONING_EFFORTS: readonly Effort[] = [Effort.Minimal, ...ADVERTISED_REASONING_EFFORTS];
+
+/** Advertised-effort vocabulary for a `/v1/models` row: image rows keep `minimal`. */
+function advertisedReasoningLadder(
+	item: Parameters<typeof readOpenAIModelsListModalities>[0] & { kind?: unknown },
+): readonly Effort[] {
+	const { output } = readOpenAIModelsListModalities(item);
+	return asOpenAIModelsListNonChatKind(item.kind) === "image" || (output.size === 1 && output.has("image"))
+		? ADVERTISED_IMAGE_REASONING_EFFORTS
+		: ADVERTISED_REASONING_EFFORTS;
 }
 
-function extractReasoningLevels(value: unknown): Effort[] | undefined {
+function advertisedReasoningEffort(
+	value: unknown,
+	ladder: readonly Effort[] = ADVERTISED_REASONING_EFFORTS,
+): Effort | undefined {
+	if (typeof value !== "string") return undefined;
+	const normalized = value.toLowerCase();
+	return (ladder as readonly string[]).includes(normalized) ? (normalized as Effort) : undefined;
+}
+
+function extractReasoningLevels(value: unknown, ladder: readonly Effort[]): Effort[] | undefined {
 	if (!Array.isArray(value)) return undefined;
 	const efforts: Effort[] = [];
 	for (const entry of value) {
-		const effort = isRecord(entry) ? advertisedReasoningEffort(entry.effort) : advertisedReasoningEffort(entry);
+		const effort = advertisedReasoningEffort(isRecord(entry) ? entry.effort : entry, ladder);
 		if (effort !== undefined && !efforts.includes(effort)) efforts.push(effort);
 	}
 	if (efforts.length === 0) return undefined;
 	// Report the canonical least-to-most order regardless of wire order.
-	efforts.sort(
-		(left, right) => ADVERTISED_REASONING_EFFORTS.indexOf(left) - ADVERTISED_REASONING_EFFORTS.indexOf(right),
-	);
+	efforts.sort((left, right) => ladder.indexOf(left) - ladder.indexOf(right));
 	return efforts;
 }
 
@@ -1140,11 +1350,11 @@ function advertisedReasoningEnabled(providerConfig: DiscoveryProviderConfig): bo
  * (`supported_reasoning_levels: [{ effort }]`, `default_reasoning_level`);
  * other gateways may advertise the same fields top-level, along with
  * `reasoning_effort_map` (where an unserved request lands) and
- * `reasoning_required`. OpenRouter-style rows carry the ladder as an object,
- * `reasoning: { supported_efforts, default_effort, mandatory }`. A row sending
- * both shapes keeps the flat ladder and ignores the object, and each default
- * applies only to the ladder of its own shape. Returns undefined when the row
- * says nothing usable about reasoning.
+ * `reasoning_required`. The shared bifrost/omp wire shape (also OpenRouter's)
+ * carries the ladder as an object, `reasoning: { supported_efforts,
+ * default_effort, mandatory }`. A row sending both shapes keeps the flat ladder
+ * and ignores the object, and each default applies only to the ladder of its
+ * own shape. Returns undefined when the row says nothing usable about reasoning.
  *
  * An explicit non-reasoning declaration is reported as `{ kind: "none" }`
  * rather than `undefined`: the caller must be able to tell "this endpoint says
@@ -1152,15 +1362,17 @@ function advertisedReasoningEnabled(providerConfig: DiscoveryProviderConfig): bo
  * reference) from "the endpoint is silent" (which leaves the reference in
  * charge). A stray ladder beside `reasoning: false` is ignored.
  */
-function extractAdvertisedReasoning(item: {
-	metadata?: unknown;
-	pricing?: unknown;
-	supported_reasoning_levels?: unknown;
-	default_reasoning_level?: unknown;
-	reasoning?: unknown;
-	reasoning_effort_map?: unknown;
-	reasoning_required?: unknown;
-}): AdvertisedReasoning | undefined {
+function extractAdvertisedReasoning(
+	item: {
+		metadata?: unknown;
+		supported_reasoning_levels?: unknown;
+		default_reasoning_level?: unknown;
+		reasoning?: unknown;
+		reasoning_effort_map?: unknown;
+		reasoning_required?: unknown;
+	},
+	ladder: readonly Effort[] = ADVERTISED_REASONING_EFFORTS,
+): AdvertisedReasoning | undefined {
 	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
 	// codex-lb nests every reasoning field under `metadata`; read the denial from
 	// the same place the ladder below comes from, or a nested `reasoning: false`
@@ -1171,22 +1383,23 @@ function extractAdvertisedReasoning(item: {
 	const reasoningObject = flatLevels == null && isRecord(reasoning) ? reasoning : undefined;
 	const raw = reasoningObject ? reasoningObject.supported_efforts : flatLevels;
 	// Like the OpenRouter catalog mapper, read only `mandatory: true`: a defaulted
-	// `false` must not veto an identity lock.
+	// `false` must not veto an identity lock. A flat `reasoning_required`, even
+	// `false`, keeps precedence.
 	const requiresEffort =
 		metadata?.reasoning_required ??
 		item.reasoning_required ??
 		(reasoningObject?.mandatory === true ? true : undefined);
-	const efforts = extractReasoningLevels(raw);
+	const efforts = extractReasoningLevels(raw, ladder);
 	if (efforts === undefined) {
 		if (reasoning === true) return { kind: "native" };
-		return reasoningObject?.mandatory === true && typeof requiresEffort === "boolean"
-			? { kind: "native", requiresEffort }
+		return requiresEffort === true && reasoningObject?.mandatory === true
+			? { kind: "native", requiresEffort: true }
 			: undefined;
 	}
 	const rawDefault = reasoningObject
 		? reasoningObject.default_effort
 		: (metadata?.default_reasoning_level ?? item.default_reasoning_level);
-	const defaultLevel = advertisedReasoningEffort(rawDefault);
+	const defaultLevel = advertisedReasoningEffort(rawDefault, ladder);
 	const effortMap = extractReasoningEffortMap(metadata?.reasoning_effort_map ?? item.reasoning_effort_map);
 	return {
 		kind: "ladder",
@@ -1227,6 +1440,67 @@ function extractReasoningEffortMap(value: unknown): Partial<Record<Effort, Effor
 	return effortMap;
 }
 
+/**
+ * Reasoning surface of an image-generation row: only the ladder the row itself
+ * advertises, which image transports forward per request (Bifrost passes it as
+ * `extra_params.reasoning_effort`). Rows without a ladder stay non-reasoning.
+ */
+function advertisedImageThinking(
+	providerConfig: DiscoveryProviderConfig,
+	item: Parameters<typeof extractAdvertisedReasoning>[0],
+): { reasoning: boolean; thinking?: ThinkingConfig } {
+	const advertised = advertisedReasoningEnabled(providerConfig)
+		? extractAdvertisedReasoning(item, ADVERTISED_IMAGE_REASONING_EFFORTS)
+		: undefined;
+	if (advertised?.kind !== "ladder") return { reasoning: false };
+	return {
+		reasoning: true,
+		thinking: {
+			mode: "effort",
+			efforts: advertised.efforts,
+			defaultLevel: advertised.defaultLevel ?? advertised.efforts[0],
+		},
+	};
+}
+
+interface OpenAIModelsListItem {
+	id?: string;
+	name?: unknown;
+	display_name?: unknown;
+	description?: unknown;
+	max_model_len?: unknown;
+	context_length?: unknown;
+	max_input_tokens?: unknown;
+	max_output_tokens?: unknown;
+	pricing?: unknown;
+	max_completion_tokens?: unknown;
+	max_tokens?: unknown;
+	limits?: unknown;
+	top_provider?: unknown;
+	input?: unknown;
+	input_modalities?: unknown;
+	output?: unknown;
+	output_modalities?: unknown;
+	architecture?: unknown;
+	mode?: unknown;
+	metadata?: unknown;
+	supported_reasoning_levels?: unknown;
+	default_reasoning_level?: unknown;
+	kind?: unknown;
+	expected_response_model?: unknown;
+	supported_parameters?: unknown;
+	reasoning?: unknown;
+	reasoning_effort_map?: unknown;
+	reasoning_required?: unknown;
+	service_tiers?: unknown;
+	supports_tools?: unknown;
+	/** omp auth-gateway exports name the upstream API each re-exported route speaks. */
+	api?: unknown;
+	benchmarks?: unknown;
+	/** Bifrost: a decision model's `{ max_questions, max_state_tokens, sharp_batch }`. */
+	judgment_limits?: unknown;
+}
+
 export async function discoverOpenAIModelsList(
 	providerConfig: DiscoveryProviderConfig,
 	ctx: DiscoveryContext,
@@ -1258,42 +1532,86 @@ export async function discoverOpenAIModelsList(
 	const attempt = async (h: Record<string, string>) => {
 		const nativeMetadataPromise = lmStudio
 			? withTimeoutSignal(timeoutMs, signal =>
-					fetchLmStudioNativeModelMetadata(baseUrl, ctx.fetch, { headers: h, signal }),
+					fetchLmStudioNativeModelMetadata(baseUrl, gatewayDiscoveryContext(ctx, providerConfig).fetch, {
+						headers: h,
+						signal,
+					}),
 				).catch(() => null)
 			: Promise.resolve(null);
 		const [payload, nativeMetadata] = await Promise.all([
 			(async () => {
-				const payload = lmStudio
-					? await fetchLocalDiscoveryJson(ctx, modelsUrl, h, timeoutMs)
-					: await withTimeoutSignal(timeoutMs, signal => fetchDiscoveryJson(ctx, modelsUrl, h, signal));
-				if (lmStudio) requireLocalRoster(payload, "data", modelsUrl);
-				return payload as {
-					data?: Array<{
-						id?: string;
-						max_model_len?: unknown;
-						context_length?: unknown;
-						context_window?: unknown;
-						max_output_tokens?: unknown;
-						max_completion_tokens?: unknown;
-						max_tokens?: unknown;
-						limits?: unknown;
-						top_provider?: unknown;
-						input?: unknown;
-						input_modalities?: unknown;
-						output?: unknown;
-						output_modalities?: unknown;
-						architecture?: unknown;
-						mode?: unknown;
-						metadata?: unknown;
-						pricing?: unknown;
-						supported_reasoning_levels?: unknown;
-						default_reasoning_level?: unknown;
-						reasoning?: unknown;
-						reasoning_effort_map?: unknown;
-						reasoning_required?: unknown;
-						service_tiers?: unknown;
-					}>;
-				};
+				if (lmStudio) {
+					const local = await fetchLocalDiscoveryJson(
+						gatewayDiscoveryContext(ctx, providerConfig),
+						modelsUrl,
+						h,
+						timeoutMs,
+					);
+					const data = requireLocalRoster(local, "data", modelsUrl) as OpenAIModelsListItem[];
+					return { data, keyStatuses: [] as unknown[] };
+				}
+				return withTimeoutSignal(timeoutMs, async signal => {
+					// Paging belongs only to Bifrost discovery, never the inference base URL
+					// or ordinary OpenAI-compatible providers that may reject these params.
+					const paginationUrl = providerConfig.discovery.bifrost === true ? new URL(modelsUrl) : undefined;
+					if (paginationUrl) paginationUrl.searchParams.set("page_size", "1000");
+					let pageUrl = paginationUrl?.toString() ?? modelsUrl;
+					let data: OpenAIModelsListItem[] | undefined;
+					let seenPageTokens: Set<string> | undefined;
+					const keyStatuses: unknown[] = [];
+					// The existing hard deadline bounds the whole listing, including servers
+					// that keep inventing continuation tokens or ignore an aborted fetch.
+					while (true) {
+						signal.throwIfAborted();
+						const res = await ctx.fetch(
+							pageUrl,
+							withGatewayRequestHeaders(
+								pageUrl,
+								{ headers: h, signal },
+								{
+									provider: providerConfig.provider,
+									providerType: providerConfig.providerType,
+									baseUrl,
+									gateway: providerConfig.discovery.bifrost ? "bifrost" : providerConfig.gateway,
+									requestPurpose: "discovery",
+								},
+							),
+						);
+						if (!res.ok) {
+							// Continuation tokens are opaque and must not leak into diagnostics.
+							throw new DiscoveryHttpError(res.status, modelsUrl);
+						}
+						const page = (await res.json()) as {
+							data?: OpenAIModelsListItem[];
+							next_page_token?: unknown;
+							key_statuses?: unknown;
+						};
+						if (!isRecord(page) || !Array.isArray(page.data)) {
+							throw new Error("Malformed model-list response: expected a data array");
+						}
+						if (!paginationUrl) return { data: page.data, keyStatuses };
+						if (Array.isArray(page.key_statuses)) keyStatuses.push(...page.key_statuses);
+						if (data) {
+							for (const item of page.data) data.push(item);
+						} else {
+							data = page.data;
+						}
+						const nextPageToken = page.next_page_token;
+						if (nextPageToken === undefined || nextPageToken === null || nextPageToken === "") {
+							return { data, keyStatuses };
+						}
+						if (typeof nextPageToken !== "string") {
+							throw new Error("Malformed model-list response: expected a string next_page_token");
+						}
+						seenPageTokens ??= new Set<string>();
+						if (seenPageTokens.has(nextPageToken)) {
+							throw new Error("Malformed model-list response: repeated next_page_token");
+						}
+						seenPageTokens.add(nextPageToken);
+						paginationUrl.searchParams.set("page_token", nextPageToken);
+						pageUrl = paginationUrl.toString();
+					}
+				});
 			})(),
 			nativeMetadataPromise,
 		]);
@@ -1304,56 +1622,326 @@ export async function discoverOpenAIModelsList(
 		baseHeaders,
 		attempt,
 	);
-	const models = payload.data ?? [];
+	const models = payload.data.filter(item => typeof item?.id === "string" && item.id.trim() !== "");
 	const references = getBundledModelReferenceIndex();
-	const specs: ModelSpec<Api>[] = [];
-	for (const item of models) {
+	// An unquoted remote price stays unknown; local runtimes have no remote bill.
+	const unpricedCost: Model["cost"] =
+		providerConfig.discovery.type === "lm-studio"
+			? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+			: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true };
+	const endpointMetadata = models.map(item => {
+		// A row sending both reasoning shapes keeps the flat ladder (see
+		// `extractAdvertisedReasoning`), so the object's ladder, default and
+		// mandatory flag must not reach the row's published metadata either: its
+		// default would otherwise pair with the flat ladder as the inherited one.
+		const flatLevels =
+			(isRecord(item.metadata) ? item.metadata.supported_reasoning_levels : undefined) ??
+			item.supported_reasoning_levels;
+		const row = item as Record<string, unknown>;
+		const rowMetadata = readDiscoveryCatalogMetadata(
+			flatLevels != null && isRecord(item.reasoning) ? { ...row, reasoning: undefined } : row,
+		);
+		const nestedMetadata = isRecord(item.metadata)
+			? readDiscoveryCatalogMetadata({
+					display_name:
+						typeof item.metadata.display_name === "string" ? item.metadata.display_name.trim() : undefined,
+					context_window: item.metadata.context_window,
+					input_modalities: item.metadata.input_modalities,
+				})
+			: undefined;
+		const published = nestedMetadata ? mergeDiscoveryCatalogMetadata(rowMetadata, nestedMetadata) : rowMetadata;
+		const advertisedReasoning = advertisedReasoningEnabled(providerConfig)
+			? extractAdvertisedReasoning(item, advertisedReasoningLadder(item))
+			: undefined;
+		if (!advertisedReasoning) return published;
+		if (advertisedReasoning.kind === "none") {
+			return mergeDiscoveryCatalogMetadata({ reasoning: false, efforts: [] }, published);
+		}
+		// The row confirms reasoning without a controllable ladder: capability only, no tiers.
+		if (advertisedReasoning.kind === "native") {
+			return mergeDiscoveryCatalogMetadata(published, { reasoning: true });
+		}
+		// A route's own advertised ladder fills gaps before external catalog
+		// enrichment; explicit false flags and empty lists remain authoritative.
+		return mergeDiscoveryCatalogMetadata(published, {
+			reasoning: true,
+			efforts: advertisedReasoning.efforts,
+			...(advertisedReasoning.defaultLevel !== undefined ? { defaultEffort: advertisedReasoning.defaultLevel } : {}),
+			publishedMetadata: {
+				reasoning: {
+					supportedEfforts: advertisedReasoning.efforts,
+					...(advertisedReasoning.defaultLevel !== undefined
+						? { defaultEffort: advertisedReasoning.defaultLevel }
+						: {}),
+				},
+			},
+		});
+	});
+	const metadata = [...endpointMetadata];
+	const identities = models.map(item => gatewayCatalogIdentities(providerConfig, item as Record<string, unknown>));
+	// Enrich existing selectors only, before placeholders or bundled fallbacks erase presence.
+	// Local runtime discovery never reaches out to a public or configured vendor gateway.
+	if (providerConfig.discovery.type !== "lm-studio") {
+		const requests = identities.flatMap((candidates, index) =>
+			candidates.map(identity => ({
+				index,
+				...identity,
+				metadata: metadata[index],
+				allowCatalogCost: false,
+				skipBifrost: true,
+			})),
+		);
+		const enriched = await enrichDiscoveryCatalogMetadata(requests, ctx.fetch);
+		for (const [index, request] of requests.entries()) {
+			metadata[request.index] = mergeDiscoveryCatalogMetadata(metadata[request.index], enriched[index]);
+		}
+	}
+	const discovered: Model<Api>[] = [];
+	for (const [index, item] of models.entries()) {
 		const id = item.id;
 		if (!id) continue;
 		if (providerConfig.discovery.type === "litellm" && !isSelectableLiteLLMModelMode(item.mode)) continue;
-		const nativeMetadataForModel = nativeMetadata?.get(id);
-		// Thin OpenAI-compatible proxies frequently omit `context_length`/
-		// `max_model_len` on `/v1/models`, leaving discovered models pinned at
-		// the 128K default even when the underlying model is e.g. a proxied
-		// Claude with a 1M window. Resolve the id against the bundled catalog
-		// (same pattern as `discoverProxyModels` and `discoverLiteLLMModels`) so
-		// intrinsic metadata — context/output limits, display name, modality,
-		// reasoning support — flows through when the provider is silent. Local
-		// runtime state and provider-reported values still win; proxy-specific
-		// headers/baseUrl/cost stay local.
-		const reference = resolveModelReference(id, references) as ModelSpec<Api> | undefined;
-		// Whether `reasoning_effort` is sent, and which wire value each tier maps to,
-		// are host contracts, not model facts, so only a same-provider reference
-		// lends them, as with its thinking. Class-wide effort maps still resolve
-		// for this provider through its own compat rules.
-		const sameProviderCompat =
-			reference?.provider === providerConfig.provider ? (reference.compat as OpenAICompat | undefined) : undefined;
-		// codex-lb and similar registries nest the route's identity beside its
-		// reasoning ladder: `display_name`, `context_window`, `input_modalities`.
-		const metadata = isRecord(item.metadata) ? item.metadata : undefined;
-		const advertisedName = typeof metadata?.display_name === "string" ? metadata.display_name.trim() : "";
-		const input = nativeMetadataForModel?.input ??
-			extractOpenAIModelsListInputCapabilities(item) ??
-			reference?.input ?? ["text"];
+		const row = item as Record<string, unknown>;
+		const endpointModelMetadata = endpointMetadata[index]!;
+		const sourceMetadata = metadata[index]!;
+		// The row's own published values are authoritative; `"0"` prices, `false`
+		// flags, and empty lists are quotes, absent fields are unknown.
+		const rowName = sourceMetadata.name;
+		const rowCost = endpointModelMetadata.cost ?? wirePricingToModelCost(item.pricing);
+		const publishedMetadata = sourceMetadata.publishedMetadata ?? wireRowToPublishedMetadata(row);
+		const rowMaxInputTokens =
+			toPositiveNumberOrUndefined(item.max_input_tokens) ?? endpointModelMetadata.maxInputTokens;
+		// Total-window aliases precede an input-only cap; keep catalog values
+		// separate so only endpoint limits are treated as published quotes. A
+		// registry's nested route identity (codex-lb `metadata.context_window`)
+		// outranks a flat `context_window` beside it.
+		const rowWindow =
+			toPositiveNumberOrUndefined(item.context_length) ?? toPositiveNumberOrUndefined(item.max_model_len);
+		const metadataWindow = isRecord(item.metadata)
+			? toPositiveNumberOrUndefined(item.metadata.context_window)
+			: undefined;
+		const publishedWindow =
+			rowWindow ??
+			metadataWindow ??
+			endpointModelMetadata.contextWindow ??
+			toPositiveNumberOrUndefined(item.max_input_tokens);
 		const limits = isRecord(item.limits) ? item.limits : undefined;
+		const maxOutputTokens = toTokenLimitOrUndefined(limits?.max_output_tokens);
+		const topProvider = isRecord(item.top_provider) ? item.top_provider : undefined;
+		// A direct/native cap is published unless a nested serving limit wins.
+		// Nested output caps retain their existing context-window clamping.
+		const nestedOnlyOutputCap =
+			isRecord(item.limits) &&
+			item.limits.max_output_tokens !== undefined &&
+			row.max_output_tokens === undefined &&
+			row.max_completion_tokens === undefined &&
+			row.max_tokens === undefined &&
+			row.maxTokens === undefined &&
+			(!isRecord(row.limit) || row.limit.output === undefined) &&
+			endpointModelMetadata.publishedMetadata?.topProvider?.maxCompletionTokens === undefined;
+		const publishedMaxTokens =
+			maxOutputTokens !== undefined
+				? undefined
+				: (toTokenLimitOrUndefined(item.max_output_tokens) ??
+					toTokenLimitOrUndefined(item.max_completion_tokens) ??
+					toTokenLimitOrUndefined(topProvider?.max_completion_tokens) ??
+					toTokenLimitOrUndefined(item.max_tokens) ??
+					(nestedOnlyOutputCap ? undefined : toTokenLimitOrUndefined(endpointModelMetadata.maxTokens)));
+		// Bifrost publishes each decision model's judgment request limits.
+		const advertisedJudgmentLimits = isRecord(item.judgment_limits) ? item.judgment_limits : undefined;
+		const judgmentLimits = advertisedJudgmentLimits && {
+			questionsMax: toTokenLimitOrUndefined(advertisedJudgmentLimits.max_questions),
+			stateTokens: toTokenLimitOrUndefined(advertisedJudgmentLimits.max_state_tokens),
+			batchSharp: toTokenLimitOrUndefined(advertisedJudgmentLimits.sharp_batch),
+		};
+		const publishedFields = {
+			...(providerConfig.providerType !== undefined ? { providerType: providerConfig.providerType } : {}),
+			...(providerConfig.discovery.bifrost || isBifrostGateway(providerConfig)
+				? { gateway: "bifrost" as const }
+				: {}),
+			...(sourceMetadata.description !== undefined ? { description: sourceMetadata.description } : {}),
+			...(sourceMetadata.maxInputTokens !== undefined
+				? { maxInputTokens: sourceMetadata.maxInputTokens }
+				: rowMaxInputTokens !== undefined
+					? { maxInputTokens: rowMaxInputTokens }
+					: {}),
+			...(publishedMetadata ? { publishedMetadata } : {}),
+			// Bifrost forwards the serving provider's own `usage.cost` report.
+			...(providerConfig.discovery.bifrost === true ? { reportsUsageCost: true } : {}),
+			...(judgmentLimits && Object.values(judgmentLimits).some(limit => limit !== undefined)
+				? { judgmentLimits }
+				: {}),
+		};
+		// Unquoted gateway prices remain unknown; another deployment is not a rate card.
+		const modalities = readOpenAIModelsListModalities(item);
+		if (modalities.output.size === 1 && modalities.output.has("image")) {
+			discovered.push(
+				buildModel({
+					id,
+					name: rowName ?? id,
+					kind: "image",
+					api: "openai-images",
+					provider: providerConfig.provider,
+					baseUrl,
+					headers: baseHeaders,
+					...advertisedImageThinking(providerConfig, item),
+					input: extractOpenAIModelsListInputCapabilities(item) ?? ["text"],
+					supportsTools: false,
+					cost: rowCost ?? unpricedCost,
+					contextWindow: publishedWindow ?? null,
+					maxTokens: publishedMaxTokens ?? null,
+					...publishedFields,
+				}),
+			);
+			continue;
+		}
+		const nativeMetadataForModel = nativeMetadata?.get(id);
+		// Bundled intrinsic fallback requires an exact identity, never a family,
+		// suffix or larger-limit deployment selected by fuzzy reference matching.
+		const reference = exactGatewayReference(id, identities[index]!, references);
+		// Bifrost's TypeSafe provider serves only System One judgments. Its
+		// catalog uses provider-prefixed IDs even when task metadata is absent.
+		// Send that exact selector: Bifrost routes an unqualified id to whichever
+		// provider lists it (e.g. a reseller not configured for spending). The bare
+		// upstream ID is the producer TypeSafe answers under, so it stays the
+		// expected response identity and alias/pin validation still applies.
+		// `/v1/decisions` has a different kind/value wire shape; it is not the
+		// OpenRouter Decisions API despite sharing the endpoint basename.
+		// A row Bifrost forwards with a declared `kind: "judge"` (e.g. omp's own
+		// gateway exporting a TypeSafe judge) is a judge too: it rides the same
+		// native integration under its full Bifrost id instead of posing as chat.
+		const bifrostTypeSafe =
+			providerConfig.discovery.type === "openai-models-list" &&
+			providerConfig.discovery.bifrost === true &&
+			id.startsWith("typesafe/") &&
+			id.length > "typesafe/".length;
+		const bifrostDeclaredJudge =
+			providerConfig.discovery.type === "openai-models-list" &&
+			providerConfig.discovery.bifrost === true &&
+			typeof item.kind === "string" &&
+			item.kind.toLowerCase() === "judge";
+		if (bifrostTypeSafe || bifrostDeclaredJudge) {
+			discovered.push(
+				buildModel({
+					id,
+					requestModelId: id,
+					...(bifrostTypeSafe
+						? { expectedResponseModelId: id.slice("typesafe/".length) }
+						: typeof item.expected_response_model === "string" &&
+							item.expected_response_model.trim().length > 0 && {
+								expectedResponseModelId: item.expected_response_model,
+							}),
+					name: rowName ?? reference?.name ?? id,
+					kind: "judge",
+					api: "typesafe",
+					provider: providerConfig.provider,
+					baseUrl: `${baseUrl.replace(/\/v1$/, "")}/typesafe`,
+					headers: baseHeaders,
+					reasoning: false,
+					// A row's published modalities describe its chat surface, not System One:
+					// ExperientalLabs' clef lists image input yet refuses image assets in
+					// judgments. Only documented TypeSafe JEV models take judgment images,
+					// whether reached directly (`typesafe/<jev>`) or re-exported by a gateway.
+					input: isDocumentedJevModel(/(?:^|\/)typesafe\/([^/]+)$/.exec(id)?.[1] ?? "")
+						? ["text", "image"]
+						: ["text"],
+					supportsTools: false,
+					cost: rowCost ?? unpricedCost,
+					contextWindow: publishedWindow ?? reference?.contextWindow ?? null,
+					maxTokens: publishedMaxTokens ?? null,
+					...(publishedWindow === undefined && reference?.contextWindow != null
+						? { estimatedLimits: ["contextWindow"] }
+						: {}),
+					...publishedFields,
+				}),
+			);
+			continue;
+		}
+		const mode = typeof item.mode === "string" ? item.mode.toLowerCase() : undefined;
+		const declaredKind = asOpenAIModelsListNonChatKind(item.kind);
+		const referenceKind = asOpenAIModelsListNonChatKind(reference?.kind);
+		const referenceNonChatKind =
+			referenceKind && reference?.api === OPENAI_MODELS_LIST_NON_CHAT_APIS[referenceKind]
+				? referenceKind
+				: undefined;
+		const modeKind = mode ? OPENAI_MODELS_LIST_MODE_KINDS[mode] : undefined;
+		const nonChatKind =
+			declaredKind ??
+			modeKind ??
+			(isRealtimeVoiceRow(id, modalities) ? "realtime" : undefined) ??
+			openAIModelsListModalityKind(modalities) ??
+			referenceNonChatKind;
+		if (nonChatKind) {
+			const input =
+				nonChatKind === "video" || nonChatKind === "image"
+					? (extractOpenAIModelsListInputCapabilities(item) ?? ["text"])
+					: ["text"];
+			discovered.push(
+				buildModel({
+					id,
+					name: rowName ?? reference?.name ?? id,
+					kind: nonChatKind,
+					api: OPENAI_MODELS_LIST_NON_CHAT_APIS[nonChatKind],
+					provider: providerConfig.provider,
+					baseUrl,
+					headers: baseHeaders,
+					...(nonChatKind === "image" ? advertisedImageThinking(providerConfig, item) : { reasoning: false }),
+					input,
+					supportsTools: false,
+					cost: rowCost ?? unpricedCost,
+					contextWindow:
+						nonChatKind === "embedding"
+							? (publishedWindow ?? reference?.contextWindow ?? null)
+							: (publishedWindow ?? null),
+					maxTokens: publishedMaxTokens ?? null,
+					...(nonChatKind === "embedding" && publishedWindow === undefined && reference?.contextWindow != null
+						? { estimatedLimits: ["contextWindow"] }
+						: {}),
+					...publishedFields,
+				} as ModelSpec<Api>),
+			);
+			continue;
+		}
+		// Output modalities alone do not identify the request route: some
+		// providers return media from chat completions, while others require a
+		// dedicated endpoint. Keep ambiguous rows on the configured chat API.
+
+		const input = nativeMetadataForModel?.input ?? sourceMetadata.input ?? reference?.input ?? ["text"];
+		// Opt-in: a chat-completions gateway whose direct OpenAI ids actually
+		// speak `/responses` (GPT-5.6 / GPT-6 reject `reasoning_effort: "max"`
+		// and tools-with-reasoning on `/chat/completions`). Reseller ids stay
+		// on the provider api.
+		const responsesOptIn =
+			providerConfig.discovery.type === "openai-models-list" &&
+			providerConfig.discovery.openaiResponses === true &&
+			providerConfig.api === "openai-completions";
+		const routeDirectOpenAIResponses = responsesOptIn && isDirectOpenAIResponsesDiscoveryId(id);
+		// An omp auth-gateway route re-exported through the same gateway names its
+		// upstream API; Responses upstreams stay on `/responses` end to end instead
+		// of being downgraded to chat completions at the first hop.
+		const routeGatewayResponses =
+			responsesOptIn && (item.api === "openai-responses" || item.api === "openai-codex-responses");
+		const api =
+			providerConfig.discovery.type === "litellm"
+				? resolveLiteLLMApi(row, id, providerConfig.api)
+				: routeDirectOpenAIResponses || routeGatewayResponses
+					? "openai-responses"
+					: providerConfig.api;
 		const reportedLimitsContextWindow = nestedLimitsContextWindow(limits);
 		const reportedMaxTokens = advertisedOutputTokenLimit(item, limits);
-		const reportedContextWindow =
-			toPositiveNumberOrUndefined(item.max_model_len) ??
-			toPositiveNumberOrUndefined(item.context_length) ??
-			toPositiveNumberOrUndefined(metadata?.context_window) ??
-			// LM Studio's native metadata reports the window its loaded instance
-			// actually serves, which must beat the architectural `context_window`
-			// its `/v1/models` row advertises (#3754). Only LM Studio supplies
-			// `nativeMetadata`, so other providers are unaffected.
+		// The published window (context_length, then max_model_len, then a
+		// top-level max_input_tokens cap), else nested input+output limits, else
+		// local runtime metadata. LM Studio's native metadata (the only kind) reports
+		// the window its loaded instance actually serves, which must beat the
+		// architectural `context_window` its `/v1/models` row advertises (#3754).
+		const publishedContextWindow =
+			rowWindow ??
+			metadataWindow ??
 			nativeMetadataForModel?.contextWindow ??
-			// OpenRouter-shaped rows use `context_length`; gateways such as
-			// OpenGateway publish the same total as a flat `context_window`,
-			// which would otherwise fall through to the 128K discovery default.
-			toTokenLimitOrUndefined(item.context_window) ??
-			reportedLimitsContextWindow ??
-			reference?.contextWindow ??
-			null;
+			publishedWindow ??
+			reportedLimitsContextWindow;
+		const reportedContextWindow =
+			publishedContextWindow ?? sourceMetadata.contextWindow ?? reference?.contextWindow ?? null;
 		// A row that advertises a dedicated task answers through that task's
 		// runner, not the provider's chat API: leaving it on chat both hides it
 		// from its own role and offers the picker a model the chat endpoint
@@ -1364,93 +1952,215 @@ export async function discoverOpenAIModelsList(
 			? { kind: "judge", api: "openai-decisions" }
 			: extractOpenAIModelsListOutputTask(item);
 		if (task) {
-			specs.push({
-				id,
-				name: advertisedName || reference?.name || id,
-				api: task.api,
-				kind: task.kind,
-				provider: providerConfig.provider,
-				baseUrl,
-				reasoning: false,
-				input,
-				supportsTools: false,
-				cost: perTokenPricingCost(task.kind === "embedding" ? item.pricing : undefined),
-				// Embeddings, judges, speech and transcription cap their input by
-				// context; image jobs carry no token window. None produces output tokens.
-				contextWindow: task.kind === "image" ? null : reportedContextWindow,
-				maxTokens: null,
-				headers: baseHeaders,
-			} as ModelSpec<Api>);
+			discovered.push(
+				buildModel({
+					id,
+					name: rowName ?? reference?.name ?? id,
+					api: task.api,
+					kind: task.kind,
+					provider: providerConfig.provider,
+					baseUrl,
+					reasoning: false,
+					input,
+					supportsTools: false,
+					cost: rowCost ?? unpricedCost,
+					// Embeddings and judges cap their input by context; other task
+					// rows keep only the limits their source published.
+					contextWindow:
+						task.kind === "embedding" || task.kind === "judge"
+							? reportedContextWindow
+							: (publishedContextWindow ?? null),
+					maxTokens: publishedMaxTokens ?? null,
+					headers: baseHeaders,
+					...((task.kind === "embedding" || task.kind === "judge") &&
+					publishedContextWindow === undefined &&
+					reportedContextWindow !== null
+						? { estimatedLimits: ["contextWindow"] }
+						: {}),
+					...publishedFields,
+				} as ModelSpec<Api>),
+			);
 			continue;
 		}
-		const api =
-			providerConfig.discovery.type === "litellm"
-				? resolveLiteLLMApi(item, id, providerConfig.api)
-				: providerConfig.api;
 		const contextWindow = reportedContextWindow ?? DISCOVERY_DEFAULT_CONTEXT_WINDOW;
-		// A row that advertises its own reasoning ladder (codex-lb `metadata`
-		// fields, or the top-level equivalents) is authoritative for its route:
-		// ids absent from the bundled catalog would otherwise stay non-reasoning
-		// and never send `reasoning_effort`.
-		const advertisedReasoning = advertisedReasoningEnabled(providerConfig)
-			? extractAdvertisedReasoning(item)
-			: undefined;
+		// Limits filled from a similar-id reference or a local default keep the
+		// model usable but are not published values, so they are never
+		// re-exported as upstream quotes.
+		const estimatedLimits: ("contextWindow" | "maxTokens")[] = [];
+		if (publishedContextWindow === undefined) estimatedLimits.push("contextWindow");
+		// A nested output cap that had to be clamped to the context window is not
+		// the provider's quote, so it stays estimated along with reference/default.
+		if (publishedMaxTokens === undefined && (reportedMaxTokens === undefined || reportedMaxTokens > contextWindow)) {
+			estimatedLimits.push("maxTokens");
+		}
+		const useAdvertisedReasoning = advertisedReasoningEnabled(providerConfig);
+		const efforts = useAdvertisedReasoning ? sourceMetadata.efforts : undefined;
+		// Opting out of advertised reasoning keeps the reference's verdict: a row
+		// without one stays non-reasoning instead of gaining a provisional ladder.
+		const reasoning = useAdvertisedReasoning
+			? (sourceMetadata.reasoning ?? ((efforts?.length ?? 0) > 0 || reference?.reasoning === true))
+			: reference?.reasoning === true;
+		const supportsReasoningEffort = reasoning && (efforts?.length ?? 0) > 0;
+		const reasoningEffortSupport = useAdvertisedReasoning
+			? discoveryReasoningEffortSupport(
+					sourceMetadata,
+					sourceMetadata.reasoning === undefined && reference?.reasoning === false && !supportsReasoningEffort,
+				)
+			: reference?.reasoningEffortSupport;
+		const thinking = useAdvertisedReasoning
+			? supportsReasoningEffort
+				? {
+						mode: "effort" as const,
+						efforts: [...efforts!],
+						...(sourceMetadata.defaultEffort && efforts!.includes(sourceMetadata.defaultEffort)
+							? { defaultLevel: sourceMetadata.defaultEffort }
+							: {}),
+						...(sourceMetadata.mandatory === true ? { requiresEffort: true } : {}),
+					}
+				: undefined
+			: inheritReferenceThinking(undefined, reference, providerConfig.provider);
+		// Whether `reasoning_effort` is sent, and which wire value each tier maps to, are
+		// host contracts, not model facts, so only a same-provider reference lends them.
+		const referenceCompat =
+			!useAdvertisedReasoning && reference?.provider === providerConfig.provider
+				? (reference.compat as OpenAICompat | undefined)
+				: undefined;
+		const advertisedReasoning = useAdvertisedReasoning ? extractAdvertisedReasoning(item) : undefined;
+		const supportsTools = sourceMetadata.supportsTools ?? reference?.supportsTools;
+		// A gateway that publishes capability scores spares every client its own
+		// benchmark API key: the publishers' rate limit is scoped to the
+		// organisation, so one gateway refresh serves the whole fleet.
+		const scores = gatewayBenchmarks(item.benchmarks);
 		// Relays in front of the Codex backend republish its per-model tier list
 		// (bare ids or codex-rs `{ id }` objects; codex-lb nests it under
 		// `metadata`). It is what lets Ultrafast reach an advertising relay row.
-		const serviceTiers = parseServiceTierIds(metadata?.service_tiers ?? item.service_tiers);
+		const serviceTiers = parseServiceTierIds(
+			(isRecord(item.metadata) ? item.metadata.service_tiers : undefined) ?? item.service_tiers,
+		);
 		const spec = {
 			id,
-			name: advertisedName || reference?.name || id,
+			name: rowName ?? reference?.name ?? id,
 			api,
 			kind: runnerApiKind(api),
 			provider: providerConfig.provider,
 			baseUrl,
-			reasoning: reference?.reasoning,
-			thinking: inheritReferenceThinking(undefined, reference, providerConfig.provider),
+			reasoning,
+			reasoningEffortSupport,
+			thinking,
 			input,
 			...(providerConfig.discovery.type === "lm-studio" ? { imageInputDecoder: "stb" as const } : {}),
-			// Proxy/gateway pricing is provider-specific and rarely matches
-			// upstream bundled catalogs, so never inherit the reference cost;
-			// only the row's own advertised rates count.
-			cost: perTokenPricingCost(item.pricing),
+			// Prices belong to this deployment, not a same-name upstream model.
+			cost: rowCost ?? unpricedCost,
 			contextWindow,
-			// Cap a provider-advertised output limit or the reference's output limit at
-			// the discovered context window so a larger limit can never request more
-			// tokens than the local runtime advertises.
-			maxTokens: Math.min(
-				reportedMaxTokens ?? reference?.maxTokens ?? discoveryDefaultMaxTokens(api),
-				contextWindow,
-			),
+			...(scores.int !== undefined ? { int: scores.int } : {}),
+			...(scores.tps !== undefined ? { tps: scores.tps } : {}),
+			// A nested serving cap wins over flat aliases. Direct/native
+			// published caps remain exact; nested limits, catalog enrichment,
+			// the reference, and the local default fit the discovered window.
+			maxTokens:
+				publishedMaxTokens ??
+				Math.min(
+					reportedMaxTokens ??
+						toTokenLimitOrUndefined(sourceMetadata.maxTokens) ??
+						reference?.maxTokens ??
+						discoveryDefaultMaxTokens(api),
+					contextWindow,
+				),
+			...(estimatedLimits.length > 0 ? { estimatedLimits } : {}),
+			...(supportsTools !== undefined ? { supportsTools } : {}),
+			...publishedFields,
 			headers: baseHeaders,
 			...(serviceTiers !== undefined ? { serviceTiers } : {}),
 			compat: {
 				supportsStore: false,
 				supportsDeveloperRole: false,
-				...(sameProviderCompat?.supportsReasoningEffort !== undefined
-					? { supportsReasoningEffort: sameProviderCompat.supportsReasoningEffort }
-					: {}),
-				...(sameProviderCompat?.reasoningEffortMap
-					? { reasoningEffortMap: sameProviderCompat.reasoningEffortMap }
-					: {}),
-				...(sameProviderCompat?.omitReasoningEffort !== undefined
-					? { omitReasoningEffort: sameProviderCompat.omitReasoningEffort }
-					: {}),
+				...(useAdvertisedReasoning
+					? {
+							// Unknown controls are not an authored wire veto; explicit manual
+							// selection is normalized separately from verified capabilities.
+							...(reasoningEffortSupport !== "unknown"
+								? { supportsReasoningEffort, omitReasoningEffort: !supportsReasoningEffort }
+								: {}),
+							trustExplicitThinkingOnly: true,
+						}
+					: {
+							// A same-provider reference's verdict stands; another host's pin is not lent,
+							// so a gateway serving its model keeps the gateway's default.
+							...(referenceCompat
+								? { supportsReasoningEffort: referenceCompat.supportsReasoningEffort ?? false }
+								: {}),
+							...(referenceCompat?.reasoningEffortMap
+								? { reasoningEffortMap: referenceCompat.reasoningEffortMap }
+								: {}),
+							...(referenceCompat?.omitReasoningEffort !== undefined
+								? { omitReasoningEffort: referenceCompat.omitReasoningEffort }
+								: {}),
+						}),
 			},
 		} as ModelSpec<Api>;
-		const prepared = skipAmbiguousModel(providerConfig.provider, id, () =>
-			withAdvertisedEfforts(spec, advertisedReasoning, api === "anthropic-messages"),
+		// A published `mandatory: false` records an optional route but, like the
+		// OpenRouter catalog mapper, never vetoes an identity lock: gateways default
+		// the flag, while a thinking-variant lineage still rejects thinking off.
+		if (
+			thinking &&
+			useAdvertisedReasoning &&
+			sourceMetadata.mandatory === false &&
+			resolveModelPolicy(spec).thinking?.requiresEffort !== true
+		) {
+			spec.thinking = { ...thinking, requiresEffort: false };
+		}
+		const model = skipAmbiguousModel(providerConfig.provider, id, () =>
+			buildProviderModel(
+				providerConfig,
+				withAdvertisedEfforts(
+					spec,
+					advertisedReasoning?.kind === "ladder" && reasoningEffortSupport === "unsupported"
+						? undefined
+						: advertisedReasoning,
+					api === "anthropic-messages",
+				),
+			),
 		);
-		if (prepared) specs.push(prepared);
+		if (model) discovered.push(model);
 	}
-	const built: Model<Api>[] = [];
-	for (const spec of specs) {
-		const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
-			buildProviderModel(providerConfig, spec),
-		);
-		if (model) built.push(model);
+	// Pro aliases only for the opted-in gateway path: an arbitrary Responses
+	// endpoint is not known to accept `reasoning.mode`.
+	const result =
+		providerConfig.discovery.type === "openai-models-list" && providerConfig.discovery.openaiResponses === true
+			? projectDiscoveredOpenAIProReasoningAliases(discovered)
+			: discovered;
+	const failedSubProviders = failedBifrostSubProviders(payload.keyStatuses);
+	if (failedSubProviders.size > 0) bifrostListingFailures.set(result, failedSubProviders);
+	return result;
+}
+
+const bifrostListingFailures = new WeakMap<readonly object[], ReadonlySet<string>>();
+
+/**
+ * Gateway sub-providers a Bifrost listing reported `list_models_failed` for on
+ * every key, so their rows in that listing are missing or a last-known copy.
+ */
+export function bifrostListingFailedSubProviders(models: readonly object[]): ReadonlySet<string> | undefined {
+	return bifrostListingFailures.get(models);
+}
+
+/** First id segment of a Bifrost row (`team-gateway/anthropic/x` → `team-gateway`), the gateway sub-provider. */
+export function bifrostSubProvider(modelId: string): string | undefined {
+	const slash = modelId.indexOf("/");
+	return slash > 0 ? modelId.slice(0, slash) : undefined;
+}
+
+/** A sub-provider with at least one successful key still listed its own rows. */
+function failedBifrostSubProviders(keyStatuses: readonly unknown[]): Set<string> {
+	const failed = new Set<string>();
+	const succeeded = new Set<string>();
+	for (const status of keyStatuses) {
+		if (!isRecord(status) || typeof status.provider !== "string" || status.provider === "") continue;
+		if (status.status === "list_models_failed") failed.add(status.provider);
+		else if (status.status === "success") succeeded.add(status.provider);
 	}
-	return built;
+	for (const provider of succeeded) failed.delete(provider);
+	return failed;
 }
 
 /**
@@ -1484,7 +2194,16 @@ export async function discoverLiteLLMModels(
 	const attempt = async (h: Record<string, string>) => {
 		let authError: DiscoveryHttpError | undefined;
 		const authAwareFetch: FetchImpl = async (input, init) => {
-			const response = await ctx.fetch(input, init);
+			const response = await ctx.fetch(
+				input,
+				withGatewayRequestHeaders(input, init, {
+					provider: providerConfig.provider,
+					providerType: providerConfig.providerType,
+					gateway: providerConfig.gateway,
+					baseUrl,
+					requestPurpose: "discovery",
+				}),
+			);
 			if (response.status === 401) {
 				authError = new DiscoveryHttpError(response.status, String(input));
 			}
@@ -1520,12 +2239,24 @@ export async function discoverLiteLLMModels(
 		richModels = null;
 	}
 	if (richModels === null) {
-		return discoverOpenAIModelsList({ ...providerConfig, baseUrl }, ctx);
+		const models = await discoverOpenAIModelsList({ ...providerConfig, baseUrl }, ctx);
+		const rebuilt: Model<Api>[] = [];
+		for (const fallback of models) {
+			const model = skipAmbiguousModel(providerConfig.provider, fallback.id, () =>
+				buildDiscoveredModel(toModelSpec(fallback), "litellm"),
+			);
+			if (model) rebuilt.push(model);
+		}
+		return rebuilt;
 	}
 	const built: Model<Api>[] = [];
 	for (const spec of richModels) {
 		const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
-			buildProviderModel(providerConfig, { ...spec, headers: baseHeaders }),
+			buildProviderModel(providerConfig, {
+				...spec,
+				headers: baseHeaders,
+				...(isBifrostGateway(providerConfig) ? { gateway: "bifrost" as const } : {}),
+			}),
 		);
 		if (model) built.push(model);
 	}
@@ -1558,12 +2289,18 @@ export async function discoverProxyModels(
 	const timeoutMs = providerConfig.discovery.timeoutMs ?? 10_000;
 	const attempt = async (h: Record<string, string>) =>
 		withTimeoutSignal(timeoutMs, async signal => {
-			return (await fetchDiscoveryJson(ctx, modelsUrl, h, signal)) as {
+			return (await fetchDiscoveryJson(
+				gatewayDiscoveryContext(ctx, { ...providerConfig, baseUrl }),
+				modelsUrl,
+				h,
+				signal,
+			)) as {
 				data?: Array<{
 					id?: string;
 					name?: string;
 					supported_endpoint_types?: string[];
 					context_length?: number;
+					pricing?: unknown;
 					context_window?: unknown;
 					max_output_tokens?: unknown;
 					max_completion_tokens?: unknown;
@@ -1639,13 +2376,16 @@ export async function discoverProxyModels(
 			api,
 			provider: providerConfig.provider,
 			baseUrl,
+			...(providerConfig.providerType !== undefined ? { providerType: providerConfig.providerType } : {}),
+			...(isBifrostGateway(providerConfig) ? { gateway: "bifrost" as const } : {}),
 			reasoning: reference?.reasoning,
 			thinking: inheritReferenceThinking(undefined, reference, providerConfig.provider),
 			input,
-			// Proxy pricing is provider-specific and usually does not match
-			// upstream bundled catalogs, so keep costs local-unknown even when
-			// we successfully recover the upstream model identity.
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			// Adopt the resolved upstream model's bundled (models.dev) pricing
+			// when the id maps to a known catalog entry; models that don't
+			// resolve stay cost-unknown ($0).
+			cost: wirePricingToModelCost(item.pricing) ??
+				reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true },
 			// Prefer what the API reports for this model; fall back to the
 			// bundled reference, then a sane default. Cap the output limit at the
 			// context window so a row cannot request more tokens than it accepts.

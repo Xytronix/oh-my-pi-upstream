@@ -31,6 +31,18 @@ export function formatDuration(ms: number): string {
 }
 
 /**
+ * Format a duration the way Tern's `elapsed` kind reads it (its `short` format): the one format
+ * pi-tui's `elapsed` painter, work folds and tool lines share. Examples: "0.9s", "12.3s", "4m 05s", "1h 02m"
+ */
+export function formatElapsed(ms: number): string {
+	if (!Number.isFinite(ms) || ms <= 0) return "0.0s";
+	// Tenths rounded down, as Tern's timer never runs ahead of the clock.
+	if (ms < MIN) return `${(Math.floor(ms / 100) / 10).toFixed(1)}s`;
+	if (ms < HOUR) return `${Math.floor(ms / MIN)}m ${String(Math.floor((ms % MIN) / SEC)).padStart(2, "0")}s`;
+	return `${Math.floor(ms / HOUR)}h ${String(Math.floor((ms % HOUR) / MIN)).padStart(2, "0")}m`;
+}
+
+/**
  * Format a number with K/M/B suffix for compact display.
  * Uses 1 decimal for small leading digits when non-zero, rounded otherwise.
  * Values below 1,000 print as-is unless `maxFractionDigits` caps their decimals.
@@ -60,19 +72,29 @@ function trim1(n: number): string {
 const BYTE_UNITS = ["KB", "MB", "GB"] as const;
 
 /**
- * Format a byte count to a human-readable string.
+ * Format a byte count to a human-readable string: one decimal of `KB`, `MB` or `GB`, or the decimals that show a
+ * difference of `resolution` bytes (`4.01MB` beside `4.02MB`) while they fit the fifteen significant digits a double holds.
  * Examples: "512B", "1.5KB", "2.3MB", "1.2GB"
  */
-export function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number, resolution?: number): string {
 	if (bytes < 1024) return `${bytes}B`;
-	let value = bytes / 1024;
 	let unit = 0;
-	// Move up a unit when the one-decimal value would print as 1024.0 (e.g. 1 MiB - 1 byte).
-	while (unit < BYTE_UNITS.length - 1 && Number(value.toFixed(1)) >= 1024) {
-		value /= 1024;
+	let value = bytes / 1024;
+	let digits = byteDigits(value, unit, resolution);
+	// Move up a unit when the value at its decimals would print as 1024 (`1024.0KB` for 1 MiB - 1 byte).
+	while (unit < BYTE_UNITS.length - 1 && Number(value.toFixed(digits)) >= 1024) {
 		unit++;
+		value /= 1024;
+		digits = byteDigits(value, unit, resolution);
 	}
-	return `${value.toFixed(1)}${BYTE_UNITS[unit]}`;
+	return `${value.toFixed(digits)}${BYTE_UNITS[unit]}`;
+}
+
+/** Decimals {@link formatBytes} writes `value` of `BYTE_UNITS[unit]` to: one, or those that show `resolution` bytes. */
+function byteDigits(value: number, unit: number, resolution: number | undefined): number {
+	if (resolution === undefined || resolution <= 0) return 1;
+	const needed = -Math.floor(Math.log10(resolution / 1024 ** (unit + 1)));
+	return needed > 1 && needed + Math.floor(Math.log10(value)) <= 14 ? needed : 1;
 }
 
 /**

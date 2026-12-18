@@ -12,4 +12,10 @@ provider "bifrost" {
 	// No unauthenticated discovery: the default port is shared with llama.cpp's
 	// default server, whose roster must not surface as Bifrost models.
 	discovery label="Bifrost"
+	// Realtime voice sessions (rows `isRealtimeVoiceRow` classifies) run on the
+	// gateway's `/v1/realtime`, which `/live` opens itself; they are catalogued
+	// for the live role, never as chat rows.
+	kind-apis {
+		realtime "openai-realtime"
+	}
 }

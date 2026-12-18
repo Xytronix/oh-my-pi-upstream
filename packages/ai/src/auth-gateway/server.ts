@@ -22,6 +22,8 @@
  *   POST /v1/images[/generations|/edits]   → image generation, OpenAI/OpenRouter wire (routes/images)
  *   POST /v1/audio/speech                  → text-to-speech, raw audio out (routes/speech)
  *   POST /v1/audio/transcriptions          → speech-to-text, multipart or JSON base64 in (routes/transcriptions)
+ *   POST /v1/realtime/calls                → Codex live WebRTC signaling (routes/realtime)
+ *   GET  /v1/realtime                      → realtime WebSocket pipe, or a Codex call's sideband (routes/realtime)
  *
  * Chat routes live in this file; every other modality is a `routes/*` module
  * built on the shared plumbing in `dispatch.ts`. {@link createAuthGatewayRouter}
@@ -33,9 +35,21 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type PiNativeModelsResponse, toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
+import {
+	modelCostToWirePricing,
+	publishedReasoningToWire,
+	publishedMetadataToWireArchitecture,
+	publishedMetadataToWireFields,
+	type WireArchitectureExtras,
+	type WireModelPricing,
+	type WireJudgmentFields,
+	type WirePublishedFields,
+	type WireReasoning,
+} from "@oh-my-pi/pi-catalog/wire/models-list";
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { classifyGatewayError } from "../error/gateway";
+import { isJudgmentApi, judgmentResponseModelId } from "../judgment/native";
 import * as anthropicMessages from "../providers/anthropic-messages-server";
 import * as openaiChat from "../providers/openai-chat-server";
 import * as openaiResponses from "../providers/openai-responses-server";
@@ -70,9 +84,16 @@ import {
 	readBearerToken,
 	resolveClientIdentity,
 	withCors,
+	withGatewayRetryVerdict,
 } from "./http";
 import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
+import {
+	closeRealtimeUpstreams,
+	handleRealtimeCall,
+	handleRealtimeUpgrade,
+	realtimeWebSocketHandlers,
+} from "./routes/realtime";
 import { handleRerank } from "./routes/rerank";
 import { handleSpeech } from "./routes/speech";
 import { handleSpotlight } from "./routes/spotlight";
@@ -218,7 +239,7 @@ function responseFormatUnsupported(model: Model<Api>): string {
 }
 
 function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, signal: AbortSignal): SimpleStreamOptions {
-	const opts: SimpleStreamOptions = { signal, cursorExternalToolExecutor: true };
+	const opts: SimpleStreamOptions = { signal, clientExecutesTools: true };
 	const { options } = parsed;
 	// Backends that reject sampling controls (Codex: `Unsupported parameter: …`, #3117)
 	// get the full set stripped; everything else is harmless to forward —
@@ -410,8 +431,13 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 				if (message.stopReason === "aborted") {
 					return wire.errorResponse(499, "request_aborted", errorMessage);
 				}
+				// An explicit prompt-policy refusal answers 400 with `x-should-retry: false`, so
+				// neither the client nor a relaying proxy replays it as a 502.
 				const classified = classifyGatewayError(message.errorClassificationMessage ?? errorMessage);
-				return wire.errorResponse(classified.status, classified.type, errorMessage);
+				return withGatewayRetryVerdict(
+					wire.errorResponse(classified.status, classified.type, errorMessage),
+					classified,
+				);
 			}
 			return json(
 				200,
@@ -422,7 +448,10 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 			if (controller.signal.aborted) return aborted();
 			const classified = classifyGatewayError(error);
 			logger.warn("auth-gateway non-streaming aborted", { format: wire.label, error: classified.message, peer });
-			return wire.errorResponse(classified.status, classified.type, classified.message);
+			return withGatewayRetryVerdict(
+				wire.errorResponse(classified.status, classified.type, classified.message),
+				classified,
+			);
 		} finally {
 			// Every non-streaming outcome — answered, upstream error, thrown,
 			// client gone — is done with the provider state here.
@@ -448,7 +477,10 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 		} catch (error) {
 			const classified = classifyGatewayError(error);
 			logger.warn("auth-gateway streamSimple threw", { format: wire.label, error: classified.message, peer });
-			return wire.errorResponse(classified.status, classified.type, classified.message);
+			return withGatewayRetryVerdict(
+				wire.errorResponse(classified.status, classified.type, classified.message),
+				classified,
+			);
 		}
 		if (controller.signal.aborted) return aborted();
 		void events
@@ -716,7 +748,7 @@ async function handlePiNative(
 	const streamOpts: SimpleStreamOptions = {
 		...parsed.options,
 		signal: controller.signal,
-		cursorExternalToolExecutor: true,
+		clientExecutesTools: true,
 		providerSessionState: lease.states,
 	};
 	normalizeGatewayThinking(model, streamOpts);
@@ -801,26 +833,54 @@ async function handleCredentialsCheck(opts: AuthGatewayRouteOptions, signal: Abo
 }
 
 /**
- * Row shape for `GET /v1/models`. Beyond the OpenAI-standard `id`/`object`/
- * `owned_by`, rows advertise the catalog metadata OpenAI-compatible clients
- * (omp's own proxy discovery, Zed's openai_compatible provider, ...) read to
- * size and capability-gate discovered models: `context_length`,
- * `max_output_tokens`, `input_modalities`, and `supports_tools` (only emitted
- * when the catalog explicitly reports `false`; absent means usable). `kind` is
- * emitted for non-chat rows (`judge`, `image`, `tts`, `stt`, `embedding`,
- * `rerank`, `video`) so clients can keep them off chat routes; absent means chat.
+ * Row shape for `GET /v1/models`, the shared `/v1/models` metadata contract in
+ * `@oh-my-pi/pi-catalog/wire/models-list`. Beyond the OpenAI-standard `id` /
+ * `object` / `owned_by`, rows advertise what OpenAI-compatible clients (omp's
+ * own proxy discovery, Bifrost, Zed's openai_compatible provider, ...) read to
+ * size, price, and capability-gate models. `kind` is emitted for non-chat rows;
+ * absent means chat. `supports_tools` is only emitted when the catalog reports
+ * `false`. `context_length` (total window) and `max_output_tokens` are omitted
+ * when they are local runtime defaults rather than published limits;
+ * `max_input_tokens` is only a published input cap. Every descriptive field is
+ * present only when a source published it.
  */
-interface ModelListRow {
+interface ModelListRow extends WirePublishedFields, WireJudgmentFields {
 	id: string;
 	object: "model";
 	owned_by: string;
 	api: Api;
 	kind?: ModelKind;
 	display_name: string;
+	description?: string;
 	context_length?: number;
+	max_input_tokens?: number;
 	max_output_tokens?: number;
 	input_modalities: ("text" | "image" | "audio")[];
+	architecture: WireArchitectureExtras & { input_modalities: ("text" | "image" | "audio")[] };
+	supported_parameters?: string[];
 	supports_tools?: boolean;
+	reasoning?: WireReasoning;
+	pricing?: WireModelPricing;
+}
+
+/** Chat rows answer in text; other kinds omit `output_modalities` unless a source published them. */
+const CHAT_OUTPUT_MODALITIES: readonly string[] = ["text"];
+
+/**
+ * OpenRouter-style `supported_parameters`: `tools` for chat rows unless the
+ * catalog reports no tool support, `reasoning` for reasoning models, and
+ * `reasoning_effort` plus one `reasoning_effort:<tier>` token per effort the
+ * model accepts.
+ */
+function modelListSupportedParameters(model: Model<Api>, kind: ModelKind, efforts: readonly Effort[]): string[] {
+	const params: string[] = [];
+	if (kind === "chat" && model.supportsTools !== false) params.push("tools");
+	if (model.reasoning) params.push("reasoning");
+	if (efforts.length > 0) {
+		params.push("reasoning_effort");
+		for (const effort of efforts) params.push(`reasoning_effort:${effort}`);
+	}
+	return params;
 }
 
 /** Every served model once, keyed by `provider/id`; the first listing of a key wins. */
@@ -836,7 +896,12 @@ function* uniqueListedModels(opts: AuthGatewayRouteOptions): Generator<Model<Api
 
 function handleModelsList(opts: AuthGatewayRouteOptions): Response {
 	const data: ModelListRow[] = [];
+	const now = Date.now();
 	for (const model of uniqueListedModels(opts)) {
+		const kind = modelKind(model);
+		const efforts = getSupportedEfforts(model);
+		const published = model.publishedMetadata;
+		const architectureExtras = publishedMetadataToWireArchitecture(published);
 		const row: ModelListRow = {
 			id: `${model.provider}/${model.id}`,
 			object: "model",
@@ -844,11 +909,51 @@ function handleModelsList(opts: AuthGatewayRouteOptions): Response {
 			api: model.api,
 			display_name: model.name,
 			input_modalities: model.input,
+			architecture: {
+				input_modalities: model.input,
+				...(kind === "chat" && { output_modalities: [...CHAT_OUTPUT_MODALITIES] }),
+				...architectureExtras,
+			},
+			// A source-published list is authoritative and re-exported verbatim.
+			supported_parameters: published?.supportedParameters
+				? [...published.supportedParameters]
+				: model.reasoningEffortSupport === "unknown"
+					? undefined
+					: modelListSupportedParameters(model, kind, efforts),
+			...publishedMetadataToWireFields(published),
 		};
-		if (modelKind(model) !== "chat") row.kind = modelKind(model);
-		if (model.contextWindow != null) row.context_length = model.contextWindow;
-		if (model.maxTokens != null) row.max_output_tokens = model.maxTokens;
-		if (model.supportsTools === false) row.supports_tools = false;
+		if (kind !== "chat") row.kind = kind;
+		if (kind === "judge" && isJudgmentApi(model.api)) {
+			row.expected_response_model = judgmentResponseModelId(model);
+		}
+		if (model.description) row.description = model.description;
+		const estimated = model.estimatedLimits ?? [];
+		if (model.contextWindow != null && !estimated.includes("contextWindow")) row.context_length = model.contextWindow;
+		if (model.maxInputTokens != null) row.max_input_tokens = model.maxInputTokens;
+		if (model.maxTokens != null && !estimated.includes("maxTokens")) row.max_output_tokens = model.maxTokens;
+		// Discovery reads a parameter list without "tools" as unsupported, and a
+		// re-exported source list (e.g. one that reports tools via a separate
+		// `supports_tools` flag) may omit it; only an explicit `false` means no tools.
+		if (model.supportsTools === false) {
+			row.supports_tools = false;
+		} else if (
+			model.supportsTools === true ||
+			(kind === "chat" && row.supported_parameters !== undefined && !row.supported_parameters.includes("tools"))
+		) {
+			row.supports_tools = true;
+		}
+		if (published?.reasoning) {
+			row.reasoning = publishedReasoningToWire(published.reasoning);
+		} else if (model.reasoning) {
+			const reasoning: WireReasoning =
+				model.reasoningEffortSupport === "unknown" ? {} : { supported_efforts: [...efforts] };
+			const defaultEffort = model.thinking?.defaultLevel;
+			if (defaultEffort && efforts.includes(defaultEffort)) reasoning.default_effort = defaultEffort;
+			if (model.thinking?.requiresEffort !== undefined) reasoning.mandatory = model.thinking.requiresEffort;
+			row.reasoning = reasoning;
+		}
+		const pricing = modelCostToWirePricing(model.cost, now);
+		if (pricing) row.pricing = pricing;
 		data.push(row);
 	}
 	return json(200, { object: "list", data });
@@ -983,6 +1088,11 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 				return await handleImageEdits(opts, req, peer);
 			}
 
+			// Codex `/live` WebRTC signaling with the gateway's Codex login; its sideband is `GET /v1/realtime?call_id=`.
+			if (req.method === "POST" && pathname === "/v1/realtime/calls") {
+				return await handleRealtimeCall(opts, req, peer);
+			}
+
 			// Text-to-speech, OpenAI/OpenRouter wire; answers raw audio bytes.
 			if (req.method === "POST" && pathname === "/v1/audio/speech") {
 				return await handleSpeech(opts, req, peer);
@@ -1059,7 +1169,7 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 	const server = Bun.serve({
 		hostname: bind.hostname,
 		port: bind.port,
-		fetch: async (req, server): Promise<Response> => {
+		fetch: async (req, server): Promise<Response | undefined> => {
 			const url = new URL(req.url);
 			const pathname = url.pathname;
 			const socketPeer = server.requestIP(req)?.address ?? "unknown";
@@ -1068,6 +1178,18 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 			// request before the bearer is ever attached.
 			if (req.method === "OPTIONS") {
 				return new Response(null, { status: 204, headers: corsHeaders(req) });
+			}
+			if (pathname === "/internal/judgment/tool-rank") {
+				if (req.method !== "POST" || !opts.handleToolDiscoveryRank) return json(404, { error: "not found" });
+				return await opts.handleToolDiscoveryRank(req);
+			}
+			if (pathname === "/internal/judgment/limits") {
+				if (req.method !== "GET" || !opts.handleJudgmentLimits) return json(404, { error: "not found" });
+				return await opts.handleJudgmentLimits(req);
+			}
+			if (pathname === "/internal/judgment/rank") {
+				if (req.method !== "POST" || !opts.handleJudgmentRank) return json(404, { error: "not found" });
+				return await opts.handleJudgmentRank(req);
 			}
 			if (req.method === "GET" && pathname === "/healthz") {
 				return withCors(json(200, { ok: true, version }), req);
@@ -1092,6 +1214,27 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 				return withCors(json(400, { error: "gateway bearer token outside Authorization" }), req);
 			}
 			const peer = resolvePeer(req, socketPeer, opts.trustProxyHeaders);
+			// Realtime voice sessions upgrade in the transport, not the router:
+			// the pipe needs `server.upgrade`, and its frames flow untranslated
+			// in both directions for the life of the session. Everything before
+			// the upgrade (model qualification, credential resolution, upstream
+			// dial) answers as an ordinary HTTP error response.
+			if (req.method === "GET" && pathname === "/v1/realtime") {
+				const upgradeRealtime = async (): Promise<Response | undefined> => {
+					const scopedOpts = client ? scopeRouteOptions(opts, client) : opts;
+					const realtimeResponse = await handleRealtimeUpgrade(scopedOpts, req, server, peer);
+					return realtimeResponse === undefined ? undefined : withCors(realtimeResponse, req);
+				};
+				if (!client) return await upgradeRealtime();
+				// Same retain scope as an HTTP route: the upgrade completes (or
+				// fails) inside this request; the session's frames are not requests.
+				const releaseRealtime = client.retain();
+				try {
+					return await upgradeRealtime();
+				} finally {
+					releaseRealtime();
+				}
+			}
 			if (!client) return withCors(await router.route(req, peer), req);
 			// Taken in the tick `authenticate` ran, so a reload cannot lift the restriction first.
 			const release = client.retain();
@@ -1101,6 +1244,7 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 				release();
 			}
 		},
+		websocket: realtimeWebSocketHandlers,
 		// Max-out Bun's idle timeout. Long thinking-budget calls can sit idle
 		// for minutes before the first token arrives; the default kills them.
 		idleTimeout: 255,
@@ -1117,6 +1261,7 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 			// Drain after the listener is down: the retained provider states own
 			// sockets and timers (Codex WebSockets, GitLab Duo workflows), so the
 			// process can't settle until each one is closed.
+			closeRealtimeUpstreams();
 			router.close();
 			clients.close();
 		},

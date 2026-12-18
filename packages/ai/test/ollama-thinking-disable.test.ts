@@ -73,8 +73,11 @@ describe("Ollama chat thinking controls", () => {
 
 	it("retries EOS-only empty completions before surfacing Ollama output", async () => {
 		let attempts = 0;
-		const fetchMock = async (): Promise<Response> => {
+		let hooks = 0;
+		const requests: string[] = [];
+		const fetchMock = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 			attempts++;
+			requests.push(init?.body as string);
 			if (attempts === 1) {
 				return new Response(
 					'{"message":{"content":""},"done":true,"done_reason":"stop","prompt_eval_count":98563,"eval_count":1}\n',
@@ -92,12 +95,19 @@ describe("Ollama chat thinking controls", () => {
 
 		const result = await streamOllama(createReasoningOllamaModel(), context, {
 			apiKey: "test-key",
+			reasoning: "high",
+			onPayload: () => {
+				hooks++;
+			},
 			fetch: fetchMock,
 			providerRetryWait: async () => {},
 		}).result();
 
 		expect(attempts).toBe(2);
 		expect(result.content).toEqual([{ type: "text", text: "recovered" }]);
+		expect(hooks).toBe(2);
+		expect(requests[1]).toBe(requests[0]);
+		expect(JSON.parse(requests[0]!).think).toBe("high");
 	});
 
 	it("normalizes tool schemas for Ollama's Go parser", async () => {

@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import type { BuildSessionContextOptions } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -41,6 +43,37 @@ async function crossProject(recordedCwd = dir("target")) {
 	return { ...source, sourceDir, targetDir, recordedCwd, targetFile: await writeSession(recordedCwd, targetDir) };
 }
 
+/** Registers `session` as the main agent and records every title boundary its manager announces. */
+function observeTitles(session: AgentSession, sessionManager: SessionManager) {
+	const registry = new AgentRegistry();
+	const ref = registry.register({ id: "Main", displayName: "coordinator", kind: "main", session, status: "idle" });
+	const stopSync = registry.syncSessionTitle(ref.id, session);
+	const boundaries: Array<{
+		title?: string;
+		registryTitle?: string;
+		sessionId: string;
+		transitioning: boolean;
+		messages: unknown[];
+	}> = [];
+	const stopObserving = sessionManager.onSessionNameChanged(() => {
+		boundaries.push({
+			title: sessionManager.getSessionName(),
+			registryTitle: ref.sessionTitle,
+			sessionId: session.sessionId,
+			transitioning: session.isSessionTransitioning,
+			messages: [...session.agent.state.messages],
+		});
+	});
+	return {
+		ref,
+		boundaries,
+		stop: () => {
+			stopObserving();
+			stopSync();
+		},
+	};
+}
+
 describe("AgentSession.switchSession", () => {
 	afterEach(disposeTestSessions);
 
@@ -65,6 +98,59 @@ describe("AgentSession.switchSession", () => {
 		expect(session.sessionFile).toBe(target);
 		const targetBuild = { sessionFile: target, transcript: undefined };
 		expect(calls).toEqual(reload ? [targetBuild, targetBuild] : [targetBuild]);
+	});
+
+	it("announces the target's title to the registry once its conversation is live", async () => {
+		const cwd = dir("project");
+		const { session, sessionManager } = await startSession(cwd);
+		await sessionManager.setSessionName("Previous investigation", "user");
+		const target = SessionManager.create(cwd, cwd);
+		target.appendMessage({ role: "user", content: "target", timestamp: 2 });
+		await target.setSessionName("Target investigation", "user");
+		await target.ensureOnDisk();
+		await target.flush();
+		await target.close();
+		const observed = observeTitles(session, sessionManager);
+		try {
+			expect(await session.switchSession(target.getSessionFile()!)).toBe(true);
+			expect(observed.boundaries).toEqual([
+				{
+					title: "Target investigation",
+					registryTitle: "Target investigation",
+					sessionId: session.sessionId,
+					transitioning: false,
+					messages: [{ role: "user", content: "target", timestamp: 2 }],
+				},
+			]);
+		} finally {
+			observed.stop();
+		}
+	});
+
+	it("clears the registry title only after a new session has reset its live conversation", async () => {
+		const { session, sessionManager } = await startSession(dir("project"));
+		session.agent.replaceMessages([{ role: "user", content: "current", timestamp: 1 }]);
+		await sessionManager.setSessionName("Previous investigation", "user");
+		const previousId = session.sessionId;
+		const observed = observeTitles(session, sessionManager);
+		try {
+			expect(await session.newSession()).toBe(true);
+			expect(observed.ref.sessionTitle).toBeUndefined();
+			expect(session.sessionId).not.toBe(previousId);
+			expect(observed.boundaries).toEqual([
+				{
+					title: undefined,
+					registryTitle: undefined,
+					sessionId: session.sessionId,
+					transitioning: false,
+					messages: [],
+				},
+			]);
+			await session.newSession();
+			expect(observed.boundaries).toHaveLength(1);
+		} finally {
+			observed.stop();
+		}
 	});
 
 	it.each([

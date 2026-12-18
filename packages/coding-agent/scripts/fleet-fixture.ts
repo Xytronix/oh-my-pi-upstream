@@ -502,6 +502,9 @@ function fleetView(model: TrayModel, open: ReadonlySet<string>): FleetView {
 		mentions: (text, taken) => fleetMentions(text, known, taken),
 		openMention: () => {},
 		job: () => undefined,
+		receipted: () => false,
+		opens: id => model.items.peek().some(item => item.item === "agent" && item.ref === id && item.openable),
+		noteReceipt: () => {},
 		thread: (id): AgentThread | undefined => {
 			if (!open.has(id)) return undefined;
 			const item = model.items.peek().find(candidate => candidate.ref === id);

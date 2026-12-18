@@ -9,7 +9,8 @@ auth "devin" {
 			prompt "select_account"
 		}
 		instructions "Sign in to Devin in your browser."
-		callback port=59653 path="/callback" hostname="127.0.0.1"
+		// The CLI binds `127.0.0.1:0` and lets the OS pick the port.
+		callback port=0 path="/callback" hostname="127.0.0.1"
 		token url="https://api.devin.ai/auth/cli/token" body="json" standard=#false {
 			params {
 				code "{code}"

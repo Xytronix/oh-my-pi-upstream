@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type Api, type Context, Effort, type ImageContent, type Model } from "@oh-my-pi/pi-ai";
@@ -8,12 +8,13 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
 	EPHEMERAL_MODEL_CHANGE_ROLE,
+	type ModelChangeRetryFallback,
 	PREWALK_MODEL_CHANGE_ROLE,
 	TEMPORARY_MODEL_CHANGE_ROLE,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -68,6 +69,7 @@ describe("AgentSession model persistence", () => {
 		tempDir = TempDir.createSync("pi-model-persistence-");
 	});
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		await session?.dispose();
 		session = undefined;
 		tempDir.removeSync();
@@ -104,10 +106,15 @@ describe("AgentSession model persistence", () => {
 		return file;
 	}
 
-	const writeRoleModelSession = (defaultValue: string, lastValue: string, lastRole = "smol") =>
+	const writeRoleModelSession = (
+		defaultValue: string,
+		lastValue: string,
+		lastRole = "smol",
+		retryFallback?: ModelChangeRetryFallback,
+	) =>
 		writeSessionFile(
 			{ type: "model_change", model: defaultValue, role: "default" },
-			{ type: "model_change", model: lastValue, role: lastRole },
+			{ type: "model_change", model: lastValue, role: lastRole, ...(retryFallback ? { retryFallback } : {}) },
 		);
 
 	function createSession(
@@ -116,10 +123,11 @@ describe("AgentSession model persistence", () => {
 			modelRoles?: Record<string, string>;
 			persist?: boolean;
 			modelRegistry?: ModelRegistry;
+			settings?: Settings;
 		} = {},
 	) {
 		const modelRegistry = options.modelRegistry ?? sharedModelRegistry;
-		const settings = settingsWith(options.modelRoles);
+		const settings = options.settings ?? settingsWith(options.modelRoles);
 		const created = new AgentSession({
 			agent: new Agent({
 				initialState: {
@@ -140,7 +148,11 @@ describe("AgentSession model persistence", () => {
 		return { session: created, settings, modelRegistry };
 	}
 
-	async function sdkSession(sessionManager: SessionManager, settings = Settings.isolated()): Promise<AgentSession> {
+	async function sdkSession(
+		sessionManager: SessionManager,
+		settings = Settings.isolated(),
+		overrides: Pick<CreateAgentSessionOptions, "model" | "modelRole" | "thinkingLevel"> = {},
+	): Promise<AgentSession> {
 		const result = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
@@ -156,13 +168,17 @@ describe("AgentSession model persistence", () => {
 			enableMCP: false,
 			enableLsp: false,
 			skipPythonPreflight: true,
+			...overrides,
 		});
 		session = result.session;
 		return result.session;
 	}
 
-	const resumeFile = async (file: string, settings?: Settings) =>
-		sdkSession(await SessionManager.open(file, path.join(tempDir.path(), "startup")), settings);
+	const resumeFile = async (
+		file: string,
+		settings?: Settings,
+		overrides?: Pick<CreateAgentSessionOptions, "model" | "modelRole" | "thinkingLevel">,
+	) => sdkSession(await SessionManager.open(file, path.join(tempDir.path(), "startup")), settings, overrides);
 
 	it("switches the active model without persisting unless requested, announcing only real changes", async () => {
 		const created = createSession({ modelRoles: { default: S45 } });
@@ -368,8 +384,6 @@ describe("AgentSession model persistence", () => {
 			[EPHEMERAL_MODEL_CHANGE_ROLE, cerebras, sambanova, cerebras],
 			[TEMPORARY_MODEL_CHANGE_ROLE, GLM, GLM, GLM],
 			["smol", S45, S46, S46],
-			// The last role's model is gone: the session's default wins over the configured default.
-			["smol", S45, "anthropic/not-loaded-anymore", S45],
 		] as const)("restores %s from %s then %s as %s", async (role, defaultSelector, lastSelector, expected) => {
 			const targetSessionFile = await writeRoleModelSession(defaultSelector, lastSelector, role);
 			if (restorePath === "startup resume") {
@@ -381,6 +395,178 @@ describe("AgentSession model persistence", () => {
 
 			expect(routing(session!.model!)).toBe(expected);
 		});
+	});
+
+	describe.each(["startup resume", "switch session"] as const)("%s selection fidelity", restorePath => {
+		/** Restores `file` via startup resume or a switch from a persisted session on `initialModel`. */
+		async function restore(file: string, settings?: Settings, initialModel = sonnet46): Promise<AgentSession> {
+			if (restorePath === "startup resume") return resumeFile(file, settings);
+			const created = createSession({ initialModel, settings, persist: true });
+			await expect(created.session.switchSession(file)).resolves.toBe(true);
+			return created.session;
+		}
+
+		it("rejects an unavailable selected role instead of substituting saved or global defaults", async () => {
+			const targetSessionFile = await writeRoleModelSession(S45, "anthropic/not-loaded-anymore");
+			const settings = settingsWith({ default: S45 });
+			if (restorePath === "startup resume") {
+				await expect(resumeFile(targetSessionFile, settings)).rejects.toThrow(
+					"Could not restore model anthropic/not-loaded-anymore",
+				);
+				return;
+			}
+			const created = createSession({ initialModel: sonnet46, persist: true });
+			const previousFile = created.session.sessionFile;
+			await expect(created.session.switchSession(targetSessionFile)).rejects.toThrow(
+				"Could not restore model anthropic/not-loaded-anymore",
+			);
+			expect(created.session.sessionFile).toBe(previousFile);
+			expect(created.session.model?.id).toBe(sonnet46.id);
+		});
+
+		it("restores the last-served fallback model when the last role is an owned fallback", async () => {
+			// An owned fallback resumes with its recovery state, not a new user selection.
+			const targetSessionFile = await writeRoleModelSession(S45, S46, EPHEMERAL_MODEL_CHANGE_ROLE, {
+				role: "default",
+				originalSelector: S45,
+				pinned: true,
+			});
+			const restored = await restore(targetSessionFile, settingsWith({ default: S45 }), sonnet45);
+			expect(restored.model?.id).toBe(sonnet46.id);
+		});
+
+		it("retains the selected role and effort after an ephemeral primary restore and another model's response", async () => {
+			const target = await writeRoleModelSession(S45, S46, "temporary");
+			const saved = await SessionManager.open(target, path.join(tempDir.path(), "saved"));
+			saved.appendThinkingLevelChange(Effort.High, Effort.High);
+			saved.appendModelChange(S46, EPHEMERAL_MODEL_CHANGE_ROLE, {
+				retryFallback: {
+					role: "slow",
+					originalSelector: `${S46}:high`,
+					originalThinkingLevel: Effort.High,
+					pinned: false,
+				},
+			});
+			saved.appendModelChange(S46, EPHEMERAL_MODEL_CHANGE_ROLE);
+			saved.appendMessage({ ...createAssistantMessage("provider response"), model: sonnet45.id });
+			await saved.close();
+			const restored = await restore(target, settingsWith({ default: `${S45}:low`, slow: `${S45}:low` }), sonnet45);
+
+			expect(restored.model?.id).toBe(sonnet46.id);
+			expect(restored.configuredThinkingLevel()).toBe(Effort.High);
+			expect(restored.sessionManager.getActiveModelRole()).toBe("temporary");
+			const requested: string[] = [];
+			restored.agent.streamFn = model => {
+				requested.push(modelValue(model));
+				const stream = new AssistantMessageEventStream();
+				const message = { ...createAssistantMessage("done"), model: sonnet45.id };
+				stream.push({ type: "done", reason: "stop", message });
+				stream.end(message);
+				return stream;
+			};
+			await restored.agent.prompt("continue");
+			await restored.waitForIdle();
+			expect(requested).toEqual([S46]);
+			expect(restored.model?.id).toBe(sonnet46.id);
+			expect(restored.configuredThinkingLevel()).toBe(Effort.High);
+			expect(restored.sessionManager.getActiveModelRole()).toBe("temporary");
+		});
+
+		it("preserves an explicit named role's concrete model despite a changed global role mapping", async () => {
+			const target = await writeRoleModelSession(S45, `${S46}:high`, "slow");
+			const settings = settingsWith({ default: `${S45}:low`, slow: `${S45}:low` });
+			let restored: AgentSession;
+			if (restorePath === "startup resume") {
+				restored = await resumeFile(target, settings);
+			} else {
+				restored = createSession({ initialModel: sonnet45, settings, persist: true }).session;
+				const updates: Array<{ model?: string; effort?: string; role?: string }> = [];
+				restored.subscribe(event => {
+					if (event.type === "model_changed")
+						updates.push({
+							model: restored.model?.id,
+							effort: restored.configuredThinkingLevel(),
+							role: restored.sessionManager.getActiveModelRole(),
+						});
+				});
+				await restored.switchSession(target);
+				expect(updates).toEqual([{ model: sonnet46.id, effort: Effort.High, role: "slow" }]);
+			}
+
+			expect(restored.model?.id).toBe(sonnet46.id);
+			expect(restored.configuredThinkingLevel()).toBe(Effort.High);
+			expect(restored.sessionManager.getActiveModelRole()).toBe("slow");
+		});
+
+		it("restores a saved :auto selector before global effort", async () => {
+			const target = await writeRoleModelSession(S45, `${S45}:auto`, "temporary");
+			const restored = await restore(target, settingsWith({ default: `${S45}:low` }), sonnet45);
+
+			expect(restored.model?.id).toBe(sonnet45.id);
+			expect(restored.configuredThinkingLevel()).toBe(AUTO_THINKING);
+		});
+	});
+
+	it.each([Effort.Low, AUTO_THINKING] as const)(
+		"corrects observer effort after a late failed same-model session switch from %s",
+		async configured => {
+			const target = await writeRoleModelSession(S45, `${S45}:high`, "default");
+			const created = createSession({ initialModel: sonnet45, persist: true });
+			created.session.setThinkingLevel(configured);
+			const previousFile = created.session.sessionFile;
+			const previousEffort = created.session.thinkingLevel;
+			const updates: Array<{ model?: string; effort?: string; configured?: string; file?: string }> = [];
+			created.session.subscribe(event => {
+				if (event.type === "thinking_level_changed")
+					updates.push({
+						model: created.session.model?.id,
+						effort: created.session.thinkingLevel,
+						configured: created.session.configuredThinkingLevel(),
+						file: created.session.sessionFile,
+					});
+			});
+			const failure = new Error("target startup preflight failed");
+			vi.spyOn(created.session, "prepareModelForStartup").mockRejectedValueOnce(failure);
+
+			await expect(created.session.switchSession(target)).rejects.toThrow(failure);
+			expect(created.session.model?.id).toBe(sonnet45.id);
+			expect(created.session.sessionFile).toBe(previousFile);
+			expect(created.session.configuredThinkingLevel()).toBe(configured);
+			expect(updates).toEqual([
+				{ model: sonnet45.id, effort: Effort.High, configured: Effort.High, file: target },
+				{ model: sonnet45.id, effort: previousEffort, configured, file: previousFile },
+			]);
+		},
+	);
+
+	it("persists an explicit resume model, effort, and role override for the next resume", async () => {
+		const target = await writeRoleModelSession(S45, `${S45}:low`, "slow");
+		const first = await resumeFile(target, Settings.isolated(), {
+			model: sonnet46,
+			modelRole: "review",
+			thinkingLevel: Effort.High,
+		});
+		expect(first.model?.id).toBe(sonnet46.id);
+		expect(first.configuredThinkingLevel()).toBe(Effort.High);
+		await first.dispose();
+		session = undefined;
+
+		const second = await resumeFile(target, Settings.isolated());
+		expect(second.model?.id).toBe(sonnet46.id);
+		expect(second.configuredThinkingLevel()).toBe(Effort.High);
+		expect(second.sessionManager.getActiveModelRole()).toBe("review");
+	});
+
+	it("keeps persisted off ahead of a restored selector's explicit effort", async () => {
+		const selector = `${S45}:high`;
+		const targetSessionFile = await writeRoleModelSession(selector, selector, "default");
+		const saved = await SessionManager.open(targetSessionFile, path.join(tempDir.path(), "saved"));
+		saved.appendThinkingLevelChange("off", "off");
+		await saved.flush();
+
+		const resumed = await resumeFile(targetSessionFile);
+		expect(resumed.model?.id).toBe(sonnet45.id);
+		expect(resumed.configuredThinkingLevel()).toBe("off");
 	});
 
 	it("journals an explicit route-only switch override and restores it on the next switch", async () => {
@@ -650,10 +836,15 @@ describe("AgentSession model persistence", () => {
 	);
 
 	it.each([
-		[TEMPORARY_MODEL_CHANGE_ROLE, [S46, S45]],
-		// Ephemeral fallback restores list only the default model.
-		[EPHEMERAL_MODEL_CHANGE_ROLE, [S45]],
-	] as const)("lists restorable models for a %s last role", (role, expected) => {
-		expect(getRestorableSessionModels({ default: S45, [role]: S46 }, role)).toEqual([...expected]);
+		// The selected identity only; a different saved role is never an alternative.
+		[TEMPORARY_MODEL_CHANGE_ROLE, undefined, [S46]],
+		// A fallback that did not serve the session's own selection restores the active role.
+		[EPHEMERAL_MODEL_CHANGE_ROLE, undefined, [S45]],
+		// An owned fallback that served the active selection resumes with its recovery state.
+		[EPHEMERAL_MODEL_CHANGE_ROLE, { role: "default", originalSelector: `${S45}:high`, pinned: true }, [S46]],
+	] as const)("lists restorable models for a %s last role (fallback %o)", (role, retryFallback, expected) => {
+		expect(getRestorableSessionModels({ default: S45, [role]: S46 }, role, undefined, retryFallback)).toEqual([
+			...expected,
+		]);
 	});
 });

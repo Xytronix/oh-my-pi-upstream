@@ -1,5 +1,6 @@
-import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import type { CustomTool } from "../extensibility/custom-tools/types";
+import { formatModelReportLine } from "../session/model-report";
 import workpoolBatchTemplate from "../prompts/tools/workpool-batch.md" with { type: "text" };
 import workpoolTurnResultTemplate from "../prompts/tools/workpool-turn-result.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
@@ -7,8 +8,11 @@ import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import type { CustomMessage } from "../session/messages";
 import type { ToolSession } from "../tools";
 import { isSessionIrcEnabled } from "../irc/messaging";
+import { snapshotAgentPeer } from "../irc/bus";
+import { formatAgentPeer } from "../irc/irc-types";
 import { ToolError } from "../tools/tool-errors";
 import { isCompletionProbeEnabled } from "./completion-probe";
+import { chainExecutionSlots } from "./execution-slot";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
 import {
 	type EffectiveSubagentPolicy,
@@ -41,6 +45,7 @@ export interface WorkPoolAgent {
 	contextTokens?: number;
 	contextWindow?: number;
 	jobId?: string;
+	resolvedModel?: string;
 }
 
 /** One turn assigned to a pool agent and tracked as an internal job. */
@@ -52,6 +57,9 @@ export interface WorkPoolBatch {
 	startedAt: number;
 	status: "running" | "completed" | "failed" | "cancelled";
 	output?: string;
+	resolvedModel?: string;
+	/** Requested versus served model of the turn, rendered as the `<model .../>` line. */
+	modelReport?: SingleResult["modelReport"];
 }
 
 /** Aggregate pool activity returned by `WorkPool.status()`. */
@@ -69,6 +77,7 @@ export interface WorkPoolStatus {
 		contextTokens?: number;
 		contextWindow?: number;
 		current?: string;
+		resolvedModel?: string;
 	}>;
 	items: Record<WorkPoolItem["status"], number>;
 	batches: number;
@@ -82,6 +91,7 @@ export interface WorkPoolPeekResult {
 		items: string[];
 		status: WorkPoolBatch["status"];
 		output?: string;
+		resolvedModel?: string;
 	}>;
 	pending: number;
 }
@@ -89,8 +99,8 @@ export interface WorkPoolPeekResult {
 /** Resolved policy and optional shared context used to create a pool. */
 export interface WorkPoolCreateOptions {
 	name: string;
-	/** Raw selector applied to each worker at creation, never to follow-up turns. */
-	model?: string;
+	/** Raw selector (or ordered list) applied to each worker at creation, never to follow-up turns. */
+	model?: string | string[];
 	policy: EffectiveSubagentPolicy;
 	context?: string;
 	customTools?: CustomTool[];
@@ -105,6 +115,8 @@ interface TurnOutcome {
 	aborted?: boolean;
 	extractedToolData?: Record<string, unknown[]>;
 	abortReason?: string;
+	resolvedModel?: string;
+	modelReport?: SingleResult["modelReport"];
 }
 
 const DELIVERY_OUTPUT_LIMIT = 6_000;
@@ -115,7 +127,7 @@ export class WorkPool {
 	readonly ownerId: string;
 	readonly session: ToolSession;
 	readonly policy: EffectiveSubagentPolicy;
-	readonly #model?: string;
+	readonly #model?: string | string[];
 	readonly context?: string;
 	readonly customTools: CustomTool[];
 	readonly freshAgents: boolean;
@@ -132,13 +144,17 @@ export class WorkPool {
 	#poolJobStarted = false;
 	readonly #drainWaiters: PromiseWithResolvers<void>[] = [];
 	readonly #freshQueue: WorkPoolItem[] = [];
+	/** Workers waiting out a provider quota reset; they hold no pool slot until resumed. */
+	readonly #paused = new Set<WorkPoolAgent>();
+	/** Paused workers queued to hold a pool slot again, oldest first. */
+	readonly #resumers: (PromiseWithResolvers<void> & { agent: WorkPoolAgent })[] = [];
 
 	constructor(session: ToolSession, options: WorkPoolCreateOptions) {
 		this.name = options.name;
 		this.ownerId = session.getAgentId?.() ?? MAIN_AGENT_ID;
 		this.session = session;
 		this.policy = options.policy;
-		this.#model = options.model;
+		this.#model = Array.isArray(options.model) ? [...options.model] : options.model;
 		this.context = options.context;
 		this.customTools = options.customTools ?? [];
 		this.freshAgents = options.freshAgents ?? cfgEvalWorkpoolFreshAgents.get(session.settings);
@@ -267,7 +283,7 @@ export class WorkPool {
 	async #dispatch(item: WorkPoolItem): Promise<void> {
 		if (this.closed || item.status !== "queued") return;
 		if (this.freshAgents) {
-			if (this.agents.length < this.limit()) {
+			if (this.#hasRoom()) {
 				await this.#spawn(item);
 			} else {
 				this.#freshQueue.push(item);
@@ -283,7 +299,7 @@ export class WorkPool {
 			this.#drain(idle);
 			return;
 		}
-		if (this.agents.length < this.limit()) {
+		if (this.#hasRoom()) {
 			await this.#spawn(item);
 			return;
 		}
@@ -313,12 +329,72 @@ export class WorkPool {
 		for (let offset = 0; offset < this.agents.length; offset++) {
 			const index = (this.rrCursor + offset) % this.agents.length;
 			const agent = this.agents[index];
-			if (agent?.state === "running") {
+			if (agent?.state === "running" && !this.#paused.has(agent)) {
 				this.rrCursor = (index + 1) % this.agents.length;
 				return agent;
 			}
 		}
 		return undefined;
+	}
+
+	/** Whether new work may take a pool slot: paused workers hold none, and waiting resumers come first. */
+	#hasRoom(): boolean {
+		return this.#resumers.length === 0 && this.agents.length - this.#paused.size < this.limit();
+	}
+
+	/** A quota-paused worker gives its pool slot to a waiting resumer, else to work queued behind busy workers. */
+	#pauseWorker(agent: WorkPoolAgent): void {
+		if (this.#paused.has(agent)) return;
+		this.#paused.add(agent);
+		this.#admitResumers();
+		if (!this.#hasRoom()) return;
+		if (this.freshAgents) {
+			const next = this.#freshQueue.shift();
+			if (next) this.#queueDispatch(next);
+			return;
+		}
+		const waiting = this.agents.flatMap(busy => (busy.state === "running" ? busy.queue.splice(0) : []));
+		waiting.sort((a, b) => a.seq - b.seq);
+		for (const item of waiting) {
+			item.agentId = undefined;
+			this.#queueDispatch(item);
+		}
+	}
+
+	/** Hold a pool slot again behind earlier resumers; rejects, holding nothing, when `signal` aborts first. */
+	async #resumeWorker(agent: WorkPoolAgent, signal: AbortSignal): Promise<void> {
+		if (!this.#paused.has(agent)) return;
+		const waiter = { agent, ...Promise.withResolvers<void>() };
+		this.#resumers.push(waiter);
+		this.#admitResumers();
+		try {
+			await untilAborted(signal, waiter.promise);
+		} catch (error) {
+			const index = this.#resumers.indexOf(waiter);
+			if (index !== -1) {
+				this.#resumers.splice(index, 1);
+			} else {
+				// Admitted as the wait aborted: give the slot straight back.
+				this.#paused.add(agent);
+			}
+			this.#admitResumers();
+			throw error;
+		}
+	}
+
+	/** Admit resumers in order while slots are free, retiring idle workers to make room. */
+	#admitResumers(): void {
+		for (let waiter = this.#resumers[0]; waiter; waiter = this.#resumers[0]) {
+			while (this.agents.length - this.#paused.size >= this.limit()) {
+				const idle = this.agents.findIndex(agent => agent.state === "idle");
+				if (idle === -1) return;
+				const [retired] = this.agents.splice(idle, 1);
+				retired.state = "dead";
+			}
+			this.#resumers.shift();
+			this.#paused.delete(waiter.agent);
+			waiter.resolve();
+		}
 	}
 
 	#drain(agent: WorkPoolAgent): void {
@@ -369,8 +445,13 @@ export class WorkPool {
 		const jobId = manager.register(
 			"task",
 			batch.id,
-			async ({ signal, reportProgress, markRunning }) => {
+			async ({ signal, reportProgress, markRunning, suspendRunning, resumeRunning }) => {
 				markRunning();
+				// A quota-paused turn gives back its pool slot, then its background-job slot, until it resumes.
+				const executionSlot = chainExecutionSlots(
+					{ release: () => this.#pauseWorker(agent), reacquire: wait => this.#resumeWorker(agent, wait) },
+					{ release: suspendRunning, reacquire: wait => untilAborted(wait, resumeRunning) },
+				);
 				const onProgress = (progress: AgentProgress): void => {
 					if (progress.contextTokens !== undefined) agent.contextTokens = progress.contextTokens;
 					if (progress.contextWindow !== undefined) agent.contextWindow = progress.contextWindow;
@@ -392,6 +473,7 @@ export class WorkPool {
 							...(this.context ? { context: this.context } : {}),
 							agent: this.policy.agentName,
 							...(this.#model !== undefined ? { perCallModel: this.#model } : {}),
+							fallback: this.policy.fallback,
 							identity: { id: agent.id },
 							customTools: this.customTools,
 							outputSchema,
@@ -401,6 +483,7 @@ export class WorkPool {
 							retainArtifacts: true,
 							enableIrc: isSessionIrcEnabled(this.session),
 							signal,
+							executionSlot,
 							onProgress,
 						});
 						result = execution.result;
@@ -413,7 +496,9 @@ export class WorkPool {
 							outputSchemaMode: "strict",
 							outputSchemaSource: "caller",
 							workPoolYieldItems,
+							modelRole: this.policy.modelRole,
 							signal,
+							executionSlot,
 							onProgress,
 							eventBus: this.session.eventBus,
 							subagentEventBus: this.session.subagentEventBus,
@@ -438,6 +523,7 @@ export class WorkPool {
 
 	async #settleTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, result: TurnOutcome): Promise<string> {
 		await this.#finishTurn(agent, batch, result);
+		this.#admitResumers();
 		const delivery = this.#renderTurnResult(agent, batch, result);
 		if (batch.status !== "completed") throw new Error(delivery);
 		return delivery;
@@ -446,6 +532,11 @@ export class WorkPool {
 	async #finishTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, result: TurnOutcome): Promise<void> {
 		batch.status = result.aborted ? "cancelled" : result.exitCode !== 0 || result.error ? "failed" : "completed";
 		batch.output = result.output;
+		if (result.resolvedModel) {
+			batch.resolvedModel = result.resolvedModel;
+			agent.resolvedModel = result.resolvedModel;
+		}
+		if (result.modelReport) batch.modelReport = result.modelReport;
 		const failedItems = new Set<string>();
 		for (const yielded of result.extractedToolData?.yield ?? []) {
 			if (!isRecord(yielded) || yielded.status !== "success" || typeof yielded.error !== "string") continue;
@@ -456,6 +547,8 @@ export class WorkPool {
 		for (const item of batch.items)
 			item.status = batch.status === "completed" && failedItems.has(item.id) ? "failed" : batch.status;
 		agent.turns++;
+		// A turn that ended while paused (cancelled waiting for a slot) holds none; retire its worker.
+		const retired = this.#paused.delete(agent);
 		agent.jobId = undefined;
 		const ref = AgentRegistry.global().get(agent.id);
 		// Retained idle workers can wake through IRC, so clear the runtime schema and cached inline declaration together.
@@ -503,7 +596,7 @@ export class WorkPool {
 			this.#notifyDrained();
 			return;
 		}
-		if (yieldCleared && ref && (ref.status === "idle" || ref.status === "parked")) {
+		if (!retired && yieldCleared && ref && (ref.status === "idle" || ref.status === "parked")) {
 			this.#drain(agent);
 		} else {
 			agent.state = "dead";
@@ -525,6 +618,8 @@ export class WorkPool {
 		];
 		for (const batch of this.batches) {
 			lines.push("", `## ${batch.id} · agent \`${batch.agentId}\` · ${batch.status}`);
+			if (batch.modelReport) lines.push(formatModelReportLine(batch.modelReport));
+			else if (batch.resolvedModel) lines.push(`Model: ${batch.resolvedModel}`);
 			for (const item of batch.items) {
 				lines.push(`- [${item.id}] ${item.status} — ${oneLineLabel(item.text)}`);
 			}
@@ -551,7 +646,11 @@ export class WorkPool {
 			count: batch.items.length,
 			multiple: batch.items.length !== 1,
 			items: batch.items.map(item => ({ id: item.id, status: item.status, text: oneLineLabel(item.text) })),
-			output: renderedOutput,
+			output: batch.modelReport
+				? `${formatModelReportLine(batch.modelReport)}\n\n${renderedOutput}`
+				: batch.resolvedModel
+					? `Model: ${batch.resolvedModel}\n\n${renderedOutput}`
+					: renderedOutput,
 			remaining,
 		});
 	}
@@ -574,6 +673,7 @@ export class WorkPool {
 				...(agent.contextTokens !== undefined ? { contextTokens: agent.contextTokens } : {}),
 				...(agent.contextWindow !== undefined ? { contextWindow: agent.contextWindow } : {}),
 				...(agent.jobId ? { current: agent.jobId } : {}),
+				...(agent.resolvedModel ? { resolvedModel: agent.resolvedModel } : {}),
 			})),
 			items: counts,
 			batches: this.batches.length,
@@ -589,6 +689,7 @@ export class WorkPool {
 				items: batch.items.map(item => item.id),
 				status: batch.status,
 				...(batch.output !== undefined ? { output: batch.output } : {}),
+				...(batch.resolvedModel ? { resolvedModel: batch.resolvedModel } : {}),
 			})),
 			pending: this.items.filter(item => item.status === "queued" || item.status === "running").length,
 		};
@@ -616,12 +717,13 @@ export class WorkPool {
 	): void {
 		const timestamp = Math.max(Date.now(), this.#lastCardTs + 1);
 		this.#lastCardTs = timestamp;
+		const toPeer = snapshotAgentPeer(AgentRegistry.global().get(agentId));
 		const record: CustomMessage = {
 			role: "custom",
 			customType: "irc:workpool",
-			content: `[pool ${this.name} → ${agentId}]\n\n${body}`,
+			content: `[pool ${this.name} → ${formatAgentPeer(agentId, toPeer)}]\n\n${body}`,
 			display: true,
-			details: { pool: this.name, from: `pool:${this.name}`, to: agentId, body, mode },
+			details: { pool: this.name, from: `pool:${this.name}`, to: agentId, toPeer, body, mode },
 			attribution: "agent",
 			timestamp,
 		};

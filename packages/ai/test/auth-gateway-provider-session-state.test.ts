@@ -18,6 +18,7 @@ import { type AuthCredentialStore, AuthStorage, SqliteAuthCredentialStore } from
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { Context, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { XAI_GROK_BUILD_BASE_URL } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { withEnv, withOfficialAnthropicEndpoint } from "./helpers";
 import {
@@ -105,6 +106,90 @@ it.each(["/v1/pi/stream", "/v1/chat/completions"])(
 				["https://api.factory.ai/api/llm/o/v1/chat/completions", "org-global", "Bearer global-token"],
 				["https://api.eu.factory.ai/api/llm/o/v1/chat/completions", "org-eu", "Bearer eu-selected-token"],
 			]);
+		} finally {
+			bearerSpy.mockRestore();
+		}
+	},
+);
+
+it.each(["/v1/pi/stream", "/v1/chat/completions"])(
+	"keeps the selected OAuth-only bearer after a concurrent token replacement through %s",
+	async route => {
+		const model = buildModel({
+			id: "grok-4.5",
+			name: "Grok 4.5",
+			api: "openai-responses",
+			provider: "xai-grok-build",
+			baseUrl: XAI_GROK_BUILD_BASE_URL,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 500_000,
+			maxTokens: 8_192,
+		});
+		const credential = {
+			type: "oauth" as const,
+			access: "selected-token",
+			refresh: "refresh-token",
+			expires: Date.now() + 3_600_000,
+			accountId: "build-account",
+		};
+		const message = {
+			type: "message",
+			id: "msg_oauth_snapshot",
+			role: "assistant",
+			status: "completed",
+			content: [{ type: "output_text", text: "ok", annotations: [] }],
+		};
+		const responseEvents = [
+			{ type: "response.created", response: { id: "resp_oauth_snapshot" } },
+			{
+				type: "response.output_item.added",
+				output_index: 0,
+				item: { ...message, status: "in_progress", content: [] },
+			},
+			{
+				type: "response.content_part.added",
+				item_id: message.id,
+				output_index: 0,
+				content_index: 0,
+				part: { type: "output_text", text: "", annotations: [] },
+			},
+			{ type: "response.output_text.delta", item_id: message.id, output_index: 0, content_index: 0, delta: "ok" },
+			{ type: "response.output_item.done", output_index: 0, item: message },
+			{
+				type: "response.completed",
+				response: {
+					id: "resp_oauth_snapshot",
+					status: "completed",
+					output: [message],
+					usage: { input_tokens: 9, output_tokens: 4, total_tokens: 13 },
+				},
+			},
+		];
+		const sse = `${responseEvents.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}`).join("\n\n")}\n\n`;
+		await using gw = await startGateway({
+			models: [model],
+			upstream: () => new Response(sse, { headers: { "Content-Type": "text/event-stream" } }),
+		});
+		const { storage } = gw;
+		await storage.credentials.set(model.provider, credential);
+		const getWithCredential = storage.keys.getWithCredential.bind(storage.keys);
+		const bearerSpy = spyOn(storage.keys, "getWithCredential").mockImplementation(async (...args) => {
+			const selected = await getWithCredential(...args);
+			await storage.credentials.set(model.provider, { ...credential, access: "peer-replaced-token" });
+			return selected;
+		});
+		try {
+			const body =
+				route === "/v1/pi/stream"
+					? await piTurn(gw, model.id, { sessionId: "build-race" })
+					: await chatTurn(gw, model.id, [{ role: "user", content: "Hi" }]);
+			expect(body).toMatchObject(
+				route === "/v1/pi/stream" ? { message: { stopReason: "stop" } } : { choices: [{ finish_reason: "stop" }] },
+			);
+			expect(gw.calls.map(call => call.auth)).toEqual(["Bearer selected-token"]);
+			expect(storage.credentials.get(model.provider)).toMatchObject({ access: "peer-replaced-token" });
 		} finally {
 			bearerSpy.mockRestore();
 		}
@@ -320,6 +405,56 @@ describe("auth-gateway provider session state", () => {
 			],
 			speeds: [fast, undefined, undefined, fast, undefined, undefined],
 		},
+		(() => {
+			// The stored reference and row stay unchanged while its bearer switches accounts.
+			let resolvedKey = "sk-ant-api-test";
+			return {
+				name: "re-probes the account-scoped lesson after a stored login reference's key changes",
+				steps: [
+					async (gw: Gateway) => {
+						gw.storage.keys.removeRuntime("anthropic");
+						await gw.storage.credentials.set("anthropic", {
+							type: "api_key",
+							key: "ANTHROPIC_KEY_REFERENCE",
+							source: "login",
+						});
+						gw.storage.keys.setResolver(async () => resolvedKey);
+					},
+					pi("a"),
+					pi("a"),
+					async () => {
+						resolvedKey = "sk-ant-api-sibling";
+					},
+					pi("a"),
+					pi("a"),
+				],
+				speeds: [fast, undefined, undefined, fast, undefined, undefined],
+			};
+		})(),
+		(() => {
+			const credential = {
+				type: "oauth" as const,
+				access: "sk-ant-oat01-initial",
+				refresh: "same-account-refresh",
+				expires: Date.now() + 3_600_000,
+				accountId: "same-account",
+			};
+			return {
+				// A same-account token refresh is not a credential switch.
+				name: "keeps the account-scoped lesson when a stored OAuth bearer refreshes",
+				steps: [
+					async (gw: Gateway) => {
+						gw.storage.keys.removeRuntime("anthropic");
+						await gw.storage.credentials.set("anthropic", credential);
+					},
+					pi("a"),
+					async (gw: Gateway) =>
+						gw.storage.credentials.set("anthropic", { ...credential, access: "sk-ant-oat01-refreshed" }),
+					pi("a"),
+				],
+				speeds: [fast, undefined, undefined],
+			};
+		})(),
 	])("$name", async ({ steps, speeds }) => {
 		const ok = captureFetch([], anthropicChunks("ok"));
 		await using gw = await startGateway({

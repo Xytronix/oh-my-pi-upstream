@@ -1,16 +1,18 @@
 import type { CursorHistoryPayload } from "@oh-my-pi/pi-ai";
 import { isAnthropicServerToolHistoryBlock } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
-import { countNewlines, isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
+import { countNewlines, isRecord, logger, stringifyJson } from "@oh-my-pi/pi-utils";
+import { isShellTrace } from "@oh-my-pi/pi-wire";
 import { PRESERVE_KEY as SNAPCOMPACT_PRESERVE_KEY } from "@oh-my-pi/snapcompact";
 import {
 	type BlobStore,
 	externalizeImageDataSync,
 	externalizeImageDataUrlSync,
+	isBlobPackRef,
 	isAudioDataUrl,
 	isBlobRef,
 	isImageDataUrl,
 } from "./blob-store";
-import type { FileEntry } from "./session-entries";
+import { QUEUED_INPUT_CUSTOM_TYPE, type FileEntry } from "./session-entries";
 import { SHAKE_DELTA_TYPE } from "./compaction/types";
 
 export const MAX_PERSIST_CHARS = 500_000;
@@ -18,6 +20,11 @@ export const TRUNCATION_NOTICE = "\n\n[Session persistence truncated large conte
 /** Minimum base64 length to externalize to blob store (skip tiny inline images) */
 const BLOB_EXTERNALIZE_THRESHOLD = 1024;
 const TEXT_CONTENT_KEY = "content";
+/**
+ * `SUPERVISOR_JOB_ENTRY` of `registry/supervisor-jobs.ts`, a stable journal format constant;
+ * inlined because the registry imports this module.
+ */
+export const SUPERVISOR_JOB_TYPE = "supervisor-job";
 /** Parent key under which snapcompact persists its base64 PNG frame archive
  *  (`preserveData.snapcompact.frames[]`). Frame objects are image payloads, so
  *  their base64 must externalize to the blob store rather than fall through to
@@ -209,6 +216,230 @@ function externalizeCursorHistoryRecords(entry: FileEntry, blobStore: BlobStore)
 export function forgetExternalizedBlobs(blobStore: BlobStore): void {
 	externalizedImageRefs.delete(blobStore);
 	externalizedCursorHistories.delete(blobStore);
+	externalizedShellTraces.delete(blobStore);
+	packedCheckpoints.delete(blobStore);
+}
+
+/** Packed refs of live shell traces, per blob store, so a rewrite does not pack the same trace again. */
+const externalizedShellTraces = new WeakMap<BlobStore, WeakMap<object, string>>();
+
+/** Lazy `details.trace` accessors the loader installed, by the `details` object holding them. */
+const lazyShellTraces = new WeakMap<object, { ref: string; get: () => unknown }>();
+
+function rememberShellTraceRef(blobStore: BlobStore, trace: object, ref: string): void {
+	let memo = externalizedShellTraces.get(blobStore);
+	if (!memo) {
+		memo = new WeakMap();
+		externalizedShellTraces.set(blobStore, memo);
+	}
+	memo.set(trace, ref);
+}
+
+/**
+ * True for `holder[key]` being a trace accessor {@link installLazyShellTraces} installed: walkers
+ * that scan every field skip it, so they do not read the trace back from its pack.
+ */
+export function isUnreadShellTrace(holder: object, key: string): boolean {
+	if (key !== "trace") return false;
+	const lazy = lazyShellTraces.get(holder);
+	return lazy !== undefined && Object.getOwnPropertyDescriptor(holder, key)?.get === lazy.get;
+}
+
+/** The `blobpack:` ref behind `holder.trace` while it is the unread accessor {@link installLazyShellTraces} put there. */
+export function lazyShellTraceRef(holder: object): string | undefined {
+	return isUnreadShellTrace(holder, "trace") ? lazyShellTraces.get(holder)?.ref : undefined;
+}
+
+/**
+ * The `blobpack:` ref a tool result's shell trace persists as; undefined keeps the trace inline.
+ * A trace the loader installed keeps its ref without being read.
+ */
+function shellTraceRef(details: Record<string, unknown>, blobStore: BlobStore): string | undefined {
+	const lazy = lazyShellTraces.get(details);
+	if (lazy && isUnreadShellTrace(details, "trace")) return lazy.ref;
+	const trace = details.trace;
+	if (isBlobPackRef(trace)) return trace;
+	if (!isShellTrace(trace)) return undefined;
+	const cached = externalizedShellTraces.get(blobStore)?.get(trace);
+	if (cached) return cached;
+	const json = JSON.stringify(trace);
+	if (json.length < BLOB_EXTERNALIZE_THRESHOLD) return undefined;
+	const ref = blobStore.putPackedSync(Buffer.from(json, "utf8"));
+	if (ref === undefined) return undefined;
+	rememberShellTraceRef(blobStore, trace, ref);
+	return ref;
+}
+
+/**
+ * Move a tool result's shell visualization trace (`details.trace`, up to about a megabyte per bash
+ * call) into a blob pack, keeping its `blobpack:` ref in the line. {@link installLazyShellTraces}
+ * reads it back when a replay first asks for it.
+ */
+function externalizeShellTrace(entry: FileEntry, blobStore: BlobStore): FileEntry {
+	if (entry.type !== "message" || entry.message.role !== "toolResult") return entry;
+	const details: unknown = entry.message.details;
+	if (!isRecord(details) || !Object.hasOwn(details, "trace")) return entry;
+	const ref = shellTraceRef(details, blobStore);
+	if (ref === undefined) return entry;
+	// Copy key by key: a spread would read the lazy accessor this keeps unread.
+	const persisted: Record<string, unknown> = {};
+	for (const key of Object.keys(details)) persisted[key] = key === "trace" ? ref : details[key];
+	return { ...entry, message: { ...entry.message, details: persisted } };
+}
+
+/** Transcript lines a Supervisor checkpoint keeps in a blob pack (checkpoint format 2). */
+export interface PackedLinesRef {
+	/** `blobpack:` ref of the lines joined, each ending in a newline. */
+	ref: string;
+	count: number;
+	/** UTF-8 byte length of the joined lines. */
+	bytes: number;
+}
+
+/**
+ * The checkpoint as format 2: `lines` move to a blob pack through `put`, written before the line that
+ * references them, and the checkpoint keeps an empty `lines` so a reader that predates the format still
+ * follows its cursor chain, status and progress. A batch too large for one pack frame stays inline.
+ */
+export function packedCheckpoint<T extends { lines: readonly string[] }>(
+	checkpoint: T,
+	put: (data: Buffer) => string | undefined,
+): T | (Omit<T, "lines"> & { format: 2; lines: string[]; linesRef: PackedLinesRef }) {
+	const data = Buffer.from(checkpoint.lines.join(""), "utf8");
+	const ref = put(data);
+	if (ref === undefined) return checkpoint;
+	return {
+		...checkpoint,
+		format: 2,
+		lines: [],
+		linesRef: { ref, count: checkpoint.lines.length, bytes: data.length },
+	};
+}
+
+/** Packed copies of legacy inline checkpoint lines, per blob store, so a later rewrite does not pack them again. */
+const packedCheckpoints = new WeakMap<BlobStore, WeakMap<readonly string[], Record<string, unknown>>>();
+
+/**
+ * The inline lines of a Supervisor journal checkpoint that a rewrite moves to a pack: a format 1
+ * checkpoint whose lines are all complete. A clipped line (old persistence truncation) stays inline,
+ * so the journal keeps rejecting that checkpoint exactly as before.
+ */
+function inlineCheckpointLines(entry: FileEntry): string[] | undefined {
+	if (entry.type !== "custom" || entry.customType !== SUPERVISOR_JOB_TYPE || !isRecord(entry.data)) return undefined;
+	const checkpoint = entry.data.checkpoint;
+	if (!isRecord(checkpoint) || checkpoint.linesRef !== undefined || !Array.isArray(checkpoint.lines)) return undefined;
+	const lines: unknown[] = checkpoint.lines;
+	if (lines.length === 0 || !lines.every(line => typeof line === "string" && line.endsWith("\n"))) return undefined;
+	return lines as string[];
+}
+
+/** A legacy Supervisor checkpoint line with its inline transcript lines moved to a pack. */
+function externalizeCheckpointLines(entry: FileEntry, blobStore: BlobStore): FileEntry {
+	const lines = inlineCheckpointLines(entry);
+	if (!lines || entry.type !== "custom" || !isRecord(entry.data) || !isRecord(entry.data.checkpoint)) return entry;
+	let memo = packedCheckpoints.get(blobStore);
+	let packed = memo?.get(lines);
+	if (!packed) {
+		packed = packedCheckpoint({ ...entry.data.checkpoint, lines }, data => blobStore.putPackedSync(data));
+		if (!memo) {
+			memo = new WeakMap();
+			packedCheckpoints.set(blobStore, memo);
+		}
+		memo.set(lines, packed);
+	}
+	return { ...entry, data: { ...entry.data, checkpoint: packed } };
+}
+
+/**
+ * Whether a loaded session still holds payloads this version keeps in blob packs: inline Supervisor
+ * checkpoint lines or a large inline shell trace. Such a session is rewritten on its first write, so
+ * a legacy transcript shrinks once instead of staying (or, when it was gzip-compressed, growing) huge.
+ */
+export function holdsInlinePackPayloads(entries: readonly FileEntry[]): boolean {
+	for (const entry of entries) {
+		if (inlineCheckpointLines(entry)) return true;
+		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+		const details: unknown = entry.message.details;
+		if (!isRecord(details) || !Object.hasOwn(details, "trace") || isUnreadShellTrace(details, "trace")) continue;
+		const trace = details.trace;
+		if (isShellTrace(trace) && JSON.stringify(trace).length >= BLOB_EXTERNALIZE_THRESHOLD) return true;
+	}
+	return false;
+}
+
+/**
+ * Turn each persisted `details.trace` ref in `entries` into an accessor that reads the trace from
+ * its pack on first use, so loading a session does not read every bash trace it holds. A record
+ * that is gone reads as no trace: the card draws the plain command. A loaded trace is held weakly:
+ * the card drawing it keeps it (and its restored visualization), and once nothing does, a later
+ * access reads it again, so a long session's drawn traces do not pile up in memory.
+ */
+export function installLazyShellTraces(entries: readonly FileEntry[], blobStore: BlobStore): void {
+	for (const entry of entries) {
+		if (entry.type === "message") installLazyShellTrace(entry.message, blobStore);
+	}
+}
+
+/** {@link installLazyShellTraces} for bare messages, as a session mirror receives them. */
+export function installLazyShellTracesInMessages(messages: readonly unknown[], blobStore: BlobStore): void {
+	for (const message of messages) installLazyShellTrace(message, blobStore);
+}
+
+function installLazyShellTrace(message: unknown, blobStore: BlobStore): void {
+	if (!isRecord(message) || message.role !== "toolResult") return;
+	const details: unknown = message.details;
+	if (!isRecord(details) || lazyShellTraces.has(details)) return;
+	const ref = details.trace;
+	if (!isBlobPackRef(ref)) return;
+	let gone = false;
+	let warned = false;
+	let held: WeakRef<object> | undefined;
+	const unavailable = (error?: unknown): undefined => {
+		if (!warned) {
+			warned = true;
+			logger.warn("Stored shell trace is unavailable; rendering without visualization", {
+				ref,
+				...(error === undefined ? {} : { error: String(error) }),
+			});
+		}
+		return undefined;
+	};
+	// A property read must not throw: a failed read (EMFILE, EIO) reads as no trace and is retried
+	// on the next access; only a record that is gone or unreadable is given up on.
+	const get = (): unknown => {
+		if (gone) return undefined;
+		const kept = held?.deref();
+		if (kept) return kept;
+		let data: Buffer | null;
+		try {
+			data = blobStore.getPackedSync(ref);
+		} catch (error) {
+			return unavailable(error);
+		}
+		let trace: unknown;
+		try {
+			trace = data && JSON.parse(data.toString("utf8"));
+		} catch (error) {
+			gone = true;
+			return unavailable(error);
+		}
+		if (!isRecord(trace)) {
+			gone = true;
+			return unavailable();
+		}
+		held = new WeakRef(trace);
+		rememberShellTraceRef(blobStore, trace, ref);
+		return trace;
+	};
+	Object.defineProperty(details, "trace", {
+		configurable: true,
+		enumerable: true,
+		get,
+		set(value: unknown) {
+			Object.defineProperty(details, "trace", { value, writable: true, enumerable: true, configurable: true });
+		},
+	});
+	lazyShellTraces.set(details, { ref, get });
 }
 
 /** True for the snapcompact archive slot, `preserveData[PRESERVE_KEY]`. */
@@ -284,13 +515,13 @@ function persistOpenAiRemoteCompaction(state: Record<string, unknown>, blobStore
 	return persisted;
 }
 
-function persistEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
+function persistEntryForPersistence(entry: FileEntry, blobStore: BlobStore, exactPayload = false): FileEntry {
 	if (
 		entry.type !== "compaction" ||
 		!isRecord(entry.preserveData) ||
 		!isRecord(entry.preserveData.openaiRemoteCompaction)
 	) {
-		return truncateForPersistence(entry, blobStore) as FileEntry;
+		return truncateForPersistence(entry, blobStore, undefined, exactPayload) as FileEntry;
 	}
 	const state = entry.preserveData.openaiRemoteCompaction;
 	const preserveData = { ...entry.preserveData };
@@ -315,7 +546,7 @@ function persistEntryForPersistence(entry: FileEntry, blobStore: BlobStore): Fil
  * synchronous blob-store path (`fs.writeFileSync`), so blob bytes are in the
  * kernel page cache before the JSONL line referencing them is written.
  */
-function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string): unknown {
+function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string, exactPayload = false): unknown {
 	if (obj === null || obj === undefined) return obj;
 	if (
 		typeof obj === "object" &&
@@ -386,7 +617,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 		if ((key === "image_url" && isImageDataUrl(obj)) || (key === "audio_url" && isAudioDataUrl(obj))) {
 			return externalizeImageDataUrlSync(blobStore, obj);
 		}
-		if (obj.length > MAX_PERSIST_CHARS) {
+		if (!exactPayload && obj.length > MAX_PERSIST_CHARS) {
 			// Defensive: signature keys normally sit on blocks the guard above returns
 			// verbatim, but if one is reached here (unknown carrier shape), preserve it —
 			// truncation produces an invalid signature the API rejects, and clearing
@@ -405,7 +636,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 		const result: unknown[] = new Array(obj.length);
 		for (let i = 0; i < obj.length; i++) {
 			const item = obj[i];
-			const newItem = truncateForPersistence(item, blobStore, key);
+			const newItem = truncateForPersistence(item, blobStore, key, exactPayload);
 			if (newItem !== item) changed = true;
 			result[i] = newItem;
 		}
@@ -417,7 +648,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 		// change (jsonlEvents presence, oversized/image/signature strings).
 		// The common persisted entry is already clean and returns here with
 		// zero array/tuple allocation; only a dirty node pays for the rebuild.
-		if (!persistenceNodeNeedsRewrite(obj)) return obj;
+		if (!persistenceNodeNeedsRewrite(obj, key, exactPayload)) return obj;
 		let changed = false;
 		const entries: Array<readonly [string, unknown]> = [];
 		for (const childKey in obj) {
@@ -425,13 +656,14 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 			const value = (obj as Record<string, unknown>)[childKey];
 			// Strip transient/redundant properties that shouldn't be persisted.
 			// - jsonlEvents: raw subprocess streaming events (already saved to artifact files)
-			if (childKey === "jsonlEvents") {
+			if (childKey === "jsonlEvents" && !exactPayload) {
 				changed = true;
 				continue;
 			}
-			const newValue = isSnapcompactArchiveSlot(key, childKey, value)
-				? persistSnapcompactArchive(value, blobStore)
-				: truncateForPersistence(value, blobStore, childKey);
+			const newValue =
+				!exactPayload && isSnapcompactArchiveSlot(key, childKey, value)
+					? persistSnapcompactArchive(value, blobStore)
+					: truncateForPersistence(value, blobStore, childKey, exactPayload);
 			if (newValue !== value) changed = true;
 			entries.push([childKey, newValue]);
 		}
@@ -465,10 +697,11 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
  * pass exactly — a false negative silently keeps oversized content, so when
  * in doubt this must return true.
  */
-function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
+function persistenceNodeNeedsRewrite(obj: unknown, key?: string, exactPayload = false): boolean {
 	if (obj === null || obj === undefined) return false;
 	if (typeof obj === "string") {
 		if (
+			!exactPayload &&
 			obj.length > MAX_PERSIST_CHARS &&
 			key !== "thinkingSignature" &&
 			key !== "thoughtSignature" &&
@@ -482,15 +715,15 @@ function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
 		for (const item of obj) {
 			if (
 				item !== null && typeof item === "object"
-					? persistenceNodeNeedsRewrite(item, key)
-					: persistenceNodeNeedsRewrite(item, key)
+					? persistenceNodeNeedsRewrite(item, key, exactPayload)
+					: persistenceNodeNeedsRewrite(item, key, exactPayload)
 			)
 				return true;
 		}
 		return false;
 	}
 	if (typeof obj === "object") {
-		if ("jsonlEvents" in obj) return true;
+		if ("jsonlEvents" in obj && !exactPayload) return true;
 		// Externalize shapes rewrite (not verbatim): check before the
 		// atomic/verbatim classification below.
 		if (typeof obj === "object" && "type" in obj) {
@@ -510,11 +743,11 @@ function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
 		for (const childKey in obj) {
 			if (!Object.hasOwn(obj, childKey)) continue;
 			const value = (obj as Record<string, unknown>)[childKey];
-			if (isSnapcompactArchiveSlot(key, childKey, value)) {
+			if (!exactPayload && isSnapcompactArchiveSlot(key, childKey, value)) {
 				if (snapcompactArchiveNeedsRewrite(value)) return true;
 				continue;
 			}
-			if (persistenceNodeNeedsRewrite(value, childKey)) return true;
+			if (persistenceNodeNeedsRewrite(value, childKey, exactPayload)) return true;
 		}
 		return false;
 	}
@@ -719,12 +952,26 @@ function stripWaitBashWidgets(entry: FileEntry): FileEntry {
 
 export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
 	if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) return entry;
-	const projected = externalizeCursorHistoryRecords(
-		stripWaitBashWidgets(stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry))),
-		blobStore,
-	);
+	// An unconsumed submission must survive byte-for-byte, not as a truncated transcript.
+	// Still use the ordinary image externalization/load path for its attachments.
+	// Supervisor job records are a durable protocol journal (checkpoint cursors,
+	// terminal state, capture acks). Truncating a checkpoint line silently breaks
+	// the resume chain, so they must persist byte-for-byte like queued input;
+	// only a legacy checkpoint's complete inline lines move to a blob pack.
+	const exactPayload =
+		entry.type === "custom" &&
+		(entry.customType === QUEUED_INPUT_CUSTOM_TYPE || entry.customType === SUPERVISOR_JOB_TYPE);
+	const projected = exactPayload
+		? externalizeCheckpointLines(entry, blobStore)
+		: externalizeShellTrace(
+				externalizeCursorHistoryRecords(
+					stripWaitBashWidgets(stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry))),
+					blobStore,
+				),
+				blobStore,
+			);
 	try {
-		return persistEntryForPersistence(projected, blobStore);
+		return persistEntryForPersistence(projected, blobStore, exactPayload);
 	} catch (error) {
 		// The walk probes fields such as `data` and `type` with `in` and plain
 		// reads, so it also reaches non-enumerable and inherited accessors that
@@ -742,7 +989,7 @@ export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStor
 		}
 		if (json === undefined) throw error;
 		try {
-			return persistEntryForPersistence(JSON.parse(json), blobStore);
+			return persistEntryForPersistence(JSON.parse(json), blobStore, exactPayload);
 		} catch {
 			// A cause the clone does not remove (blob I/O) fails again: keep the
 			// first error so the logged cause stays stable.

@@ -20,6 +20,7 @@ import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { resolveInlineImageByteBudget, resolveRequestBodyByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import { isUnresolvedBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { capFrameDataBytes, frameDataBytesBudget, providerImageBudget } from "@oh-my-pi/snapcompact";
 import { supportsRemoteImageUrls } from "../blob-broker/context-images";
@@ -134,6 +135,8 @@ interface ImageBudgetState {
 	kept?: ReadonlySet<Message>;
 	/** Where set, accrues the text bytes evicted computer screenshots send instead ({@link clampToolResultMessage}). */
 	fallbackTextBytes?: number;
+	/** Where set, exactly these image blocks and metadata-screenshot results are dropped, in place of oldest-first. */
+	drop?: ReadonlySet<ImageContent | Message>;
 }
 
 function needsImageDrop(state: ImageBudgetState): boolean {
@@ -147,7 +150,11 @@ function clampContent(content: readonly UserContentBlock[], state: ImageBudgetSt
 		const part = content[index];
 		if (part.type === "image" && needsImageDrop(state)) {
 			const bytes = state.byteBudget === Number.POSITIVE_INFINITY ? 0 : inlineImageBytes(part, state.model);
-			if (state.remainingDrops > 0 || (state.inlineBytes > state.byteBudget && bytes > 0)) {
+			if (
+				state.drop
+					? state.drop.has(part)
+					: state.remainingDrops > 0 || (state.inlineBytes > state.byteBudget && bytes > 0)
+			) {
 				clamped ??= content.slice(0, index);
 				if (state.remainingDrops > 0) state.remainingDrops--;
 				state.inlineBytes -= bytes;
@@ -200,7 +207,10 @@ function clampToolResultMessage(message: ToolResultMessage, state: ImageBudgetSt
 		return content ? { ...message, content } : message;
 	}
 	const bytes = state.byteBudget === Number.POSITIVE_INFINITY ? 0 : screenshot;
-	if (state.remainingDrops <= 0 && !(state.inlineBytes > state.byteBudget && bytes > 0)) return message;
+	const evict = state.drop
+		? state.drop.has(message)
+		: state.remainingDrops > 0 || (state.inlineBytes > state.byteBudget && bytes > 0);
+	if (!evict) return message;
 	if (state.remainingDrops > 0) state.remainingDrops--;
 	state.inlineBytes -= bytes;
 	const text = message.content.filter(part => part.type === "text");
@@ -274,6 +284,83 @@ export function clampProviderContextImages(
 		byteBudget: Number.POSITIVE_INFINITY,
 		model,
 		metadataWire,
+	});
+}
+
+/** One image the count cap charges: what {@link dropProviderContextImages} removes to free it. */
+export interface ImageBudgetSlot {
+	/** Index into `context.messages`. */
+	messageIndex: number;
+	/** The image block, or the computer result whose metadata screenshot the route sends in place of its content. */
+	target: ImageContent | Message;
+	/** The inline image a judge can look at; `undefined` for references (provider files, blobs, `file_id` screenshots). */
+	image?: ImageContent;
+}
+
+/** The images {@link clampProviderContextImages} chooses among, in context order, and how many it must drop. */
+export interface ImageBudgetOverflow {
+	slots: ImageBudgetSlot[];
+	drops: number;
+}
+
+/**
+ * The images over `model`'s image-count cap, as {@link countImages} charges them, or `undefined` when the request
+ * fits; `drops` counts in the same {@link steppedExcess} steps as {@link clampProviderContextImages}. Callers that
+ * rank which images to keep pass their choice to {@link dropProviderContextImages}.
+ */
+export function providerImageOverflow(
+	context: Context,
+	model: Model,
+	evictionStepPercent = DEFAULT_EVICTION_STEP_PERCENT,
+): ImageBudgetOverflow | undefined {
+	if (!model.input.includes("image")) return undefined;
+	const metadataWire = sendsComputerScreenshotMetadata(model);
+	const totalImages = countImages(context, metadataWire);
+	const budget = providerImageBudget(model);
+	if (totalImages <= budget) return undefined;
+	const drops = Math.min(totalImages, steppedExcess(totalImages - budget, budget, evictionStepPercent));
+	const slots: ImageBudgetSlot[] = [];
+	const push = (messageIndex: number, target: ImageContent | Message, image: ImageContent | undefined) => {
+		// The judge path refuses an unresolved blob or malformed base64 outright: leave those unjudged.
+		const judgeable = image && !isUnresolvedBlobRef(image.data) && isEmbeddedImageContent(image);
+		slots.push({ messageIndex, target, image: judgeable ? image : undefined });
+	};
+	for (let messageIndex = 0; messageIndex < context.messages.length; messageIndex++) {
+		const message = context.messages[messageIndex];
+		if (message.role === "assistant") continue;
+		if (
+			message.role === "toolResult" &&
+			message.providerMetadata?.type === "computer" &&
+			sentScreenshotBytes(message, metadataWire) !== undefined
+		) {
+			push(messageIndex, message, inlineImageFromDataUri(message.providerMetadata.screenshot.image_url));
+			continue;
+		}
+		if (!Array.isArray(message.content)) continue;
+		for (const part of message.content) {
+			if (part.type === "image") push(messageIndex, part, part);
+		}
+	}
+	return { slots, drops };
+}
+
+/**
+ * Drops exactly the `drop` targets of {@link providerImageOverflow}'s slots, with the omission notes
+ * {@link clampProviderContextImages} leaves.
+ */
+export function dropProviderContextImages(
+	context: Context,
+	model: Model,
+	drop: ReadonlySet<ImageContent | Message>,
+): Context {
+	if (drop.size === 0) return context;
+	return clampImages(context, {
+		remainingDrops: drop.size,
+		inlineBytes: 0,
+		byteBudget: Number.POSITIVE_INFINITY,
+		model,
+		metadataWire: sendsComputerScreenshotMetadata(model),
+		drop,
 	});
 }
 
@@ -540,7 +627,12 @@ function sendsInlineImageBytes(image: ImageContent, model: Model): boolean {
 				if (reference.id && model.api === "anthropic-messages") return false;
 				break;
 			case "google":
-				if (reference.uri && (model.api === "google-generative-ai" || model.api === "google-vertex")) {
+				if (
+					reference.uri &&
+					(model.api === "google-generative-ai" ||
+						model.api === "google-gemini-cli" ||
+						model.api === "google-vertex")
+				) {
 					return false;
 				}
 				break;

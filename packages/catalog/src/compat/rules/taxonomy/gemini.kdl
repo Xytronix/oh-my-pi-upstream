@@ -1,4 +1,5 @@
 class "gemini" {
+	logo "google"
 	bounded "gemini"
 
 	family "lite" glob="*flash-lite*" priority=10

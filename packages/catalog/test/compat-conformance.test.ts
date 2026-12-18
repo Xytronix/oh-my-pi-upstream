@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { isExcludedModel } from "../src/compat/behavior";
 import rules from "../src/compat/rules.json";
 import { getBundledModels, getBundledProviders } from "../src/models";
 
@@ -20,6 +21,11 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	// Live (often credential- or deployment-scoped) discovery; nothing frozen into the bundle:
 	// charmHyper/singularityapi/otari/bifrost/modal ModelManagerOptions.
 	"charm-hyper",
+	// Fork-only OAuth surfaces. Grok Build's roster is authoritative from its
+	// live /v1/models (the KDL seed only pre-populates the picker) and Qoder's
+	// list is only served to the CLI's native request signer.
+	"xai-grok-build",
+	"qoder",
 	"singularityapi-dev",
 	"singularityapi-tech",
 	"otari",
@@ -90,15 +96,19 @@ describe("compat rules conformance", () => {
 		expect(offenders).toEqual([]);
 	});
 
-	test('every bundle="always" seed row is bundled in the catalog', () => {
-		// bundledSeedRows() writes every bundle="always" seed row on each
-		// regeneration, so a missing row means the catalog was regenerated from
-		// a stale snapshot (#16610 lost web/deepseek that way in 18.12.2).
+	test('every bundle="always" seed is bundled unless explicitly excluded from inference', () => {
+		// Always-bundled seeds must survive regeneration (#16610), except
+		// historical price references whose retired inference ids are explicitly
+		// excluded. Those references stay in rules.json, never the callable bundle.
 		const offenders: string[] = [];
 		for (const [provider, entry] of Object.entries(rules.providers)) {
 			if (entry.seed?.bundle !== "always") continue;
 			const bundled = new Set(getBundledModels(provider).map(model => model.id));
 			for (const seed of entry.seed.models) {
+				if (isExcludedModel(provider, seed.id)) {
+					expect(bundled.has(seed.id)).toBe(false);
+					continue;
+				}
 				if (!bundled.has(seed.id)) offenders.push(`${provider}/${seed.id}`);
 			}
 		}

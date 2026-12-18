@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { formatCompact, formatCost, formatErrorRate, formatInteger } from "../src/client/data/formatters";
+import { formatAgo, formatCompact, formatCost, formatErrorRate, formatInteger } from "../src/client/data/formatters";
 
 // Simulate a browser whose default locale is tr-TR, where compact "B" means
 // "bin" (thousand) and "," is the decimal separator. Formatters that fall back
@@ -34,5 +34,17 @@ describe("error-rate formatting", () => {
 		expect(formatErrorRate(1 / 10_000_000)).toBe("<0.01%");
 		expect(formatErrorRate(1 / 100)).toBe("1.0%");
 		expect(formatErrorRate(0)).toBe("0.0%");
+	});
+});
+
+describe("compact relative time", () => {
+	it("steps from minutes to hours to days, then shows the date", () => {
+		const now = Date.UTC(2026, 9, 28, 12, 0, 0);
+		expect(formatAgo(now - 20_000, now)).toBe("now");
+		expect(formatAgo(now - 12 * 60_000, now)).toBe("12m ago");
+		expect(formatAgo(now - 4 * 3_600_000, now)).toBe("4h ago");
+		expect(formatAgo(now - 3 * 86_400_000, now)).toBe("3d ago");
+		expect(formatAgo(now + 5_000, now)).toBe("now");
+		expect(formatAgo(Date.UTC(2026, 6, 3, 12), now)).toBe("Jul 3");
 	});
 });

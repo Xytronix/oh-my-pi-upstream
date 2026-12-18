@@ -16,7 +16,15 @@ import {
 	syncContent,
 	WARMUP_TIMEOUT_MS,
 } from "./client";
-import { getConfig, getServersForFile, type LspConfig, type LspSourcePolicy } from "./config";
+import {
+	getConfig,
+	getServersForFile,
+	type LspConfig,
+	type LspSourcePolicy,
+	resolveLspClientRoot,
+	resolveLspRoot,
+	UnsafeLspRootError,
+} from "./config";
 import type { LspClient, ServerConfig } from "./types";
 
 /**
@@ -41,6 +49,7 @@ export interface LspStartupServerInfo {
 	status: "connecting" | "ready" | "error" | "available";
 	fileTypes: string[];
 	error?: string;
+	notice?: string;
 }
 
 /** Result from warming up LSP servers */
@@ -59,6 +68,24 @@ export function discoverStartupLspServers(
 	sourcePolicy: LspSourcePolicy,
 	status: LspStartupServerInfo["status"] = "connecting",
 ): LspStartupServerInfo[] {
+	try {
+		cwd = resolveLspRoot(cwd);
+	} catch (error) {
+		if (error instanceof UnsafeLspRootError) {
+			logger.debug("LSP startup discovery deferred until a project file is targeted", { cwd });
+			return [
+				{
+					name: "LSP",
+					status: "available",
+					fileTypes: [],
+					notice: "Starts when a project file is targeted",
+				},
+			];
+		}
+		const message = error instanceof Error ? error.message : String(error);
+		logger.warn("LSP startup discovery skipped", { cwd, error: message });
+		return [{ name: "workspace", status: "error", fileTypes: [], error: message }];
+	}
 	const config = getConfig(cwd, sourcePolicy);
 	return getLspServers(config).map(([name, serverConfig]) => ({
 		name,
@@ -80,6 +107,17 @@ export async function warmupLspServers(
 	sourcePolicy: LspSourcePolicy,
 	options?: LspWarmupOptions,
 ): Promise<LspWarmupResult> {
+	try {
+		cwd = resolveLspRoot(cwd);
+	} catch (error) {
+		if (error instanceof UnsafeLspRootError) {
+			logger.debug("LSP warmup deferred until a project file is targeted", { cwd });
+			return { servers: [] };
+		}
+		const message = error instanceof Error ? error.message : String(error);
+		logger.warn("LSP warmup skipped", { cwd, error: message });
+		return { servers: [{ name: "workspace", status: "error", fileTypes: [], error: message }] };
+	}
 	const config = getConfig(cwd, sourcePolicy);
 	const servers: LspWarmupResult["servers"] = [];
 	const lspServers = getLspServers(config);
@@ -146,7 +184,7 @@ export async function syncFileContent(
 	signal?: AbortSignal,
 	createMissing = true,
 ): Promise<void> {
-	await forEachServerClient(servers, cwd, signal, createMissing, async client => {
+	await forEachServerClient(servers, absolutePath, cwd, signal, createMissing, async client => {
 		throwIfAborted(signal);
 		await syncContent(client, absolutePath, content, signal);
 	});
@@ -167,7 +205,9 @@ export async function notifyFileSaved(
 	signal?: AbortSignal,
 	createMissing = true,
 ): Promise<void> {
-	await forEachServerClient(servers, cwd, signal, createMissing, client => notifySaved(client, absolutePath, signal));
+	await forEachServerClient(servers, absolutePath, cwd, signal, createMissing, client =>
+		notifySaved(client, absolutePath, signal),
+	);
 }
 
 /**
@@ -176,6 +216,7 @@ export async function notifyFileSaved(
  */
 async function forEachServerClient(
 	servers: Array<[string, ServerConfig]>,
+	absolutePath: string,
 	cwd: string,
 	signal: AbortSignal | undefined,
 	createMissing: boolean,
@@ -188,9 +229,10 @@ async function forEachServerClient(
 			if (serverConfig.createClient) {
 				return;
 			}
+			const root = resolveLspClientRoot(cwd, absolutePath);
 			const client = createMissing
-				? await getOrCreateClient(serverConfig, cwd, undefined, signal)
-				: await getActiveOrPendingClient(serverConfig, cwd, signal);
+				? await getOrCreateClient(serverConfig, root, undefined, signal)
+				: await getActiveOrPendingClient(serverConfig, root, signal);
 			if (!client) return;
 			await action(client);
 		}),

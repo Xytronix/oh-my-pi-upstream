@@ -1,4 +1,5 @@
 import type { Model } from "@oh-my-pi/pi-catalog/types";
+import { createMediaGatewayRequest } from "./gateway-request";
 import { decodeImageResponse, imageBaseUrl, postJson, toDataUrl } from "./shared";
 import type { ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
@@ -7,7 +8,8 @@ export async function generateOpenRouterImage(
 	request: ImageGenerationRequest,
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
-	const fetchImpl = options.fetch ?? fetch;
+	const gateway = createMediaGatewayRequest(model, options, "image");
+	const fetchImpl = gateway.fetch;
 	const inputReferences = (request.inputImages ?? []).map(image => ({
 		type: "image_url",
 		image_url: { url: toDataUrl(image) },
@@ -26,8 +28,8 @@ export async function generateOpenRouterImage(
 		url: `${imageBaseUrl(model)}/images`,
 		body,
 		apiKey: options.apiKey,
-		fetch: fetchImpl,
+		gatewayRequest: gateway,
 		signal: options.signal,
 	});
-	return decodeImageResponse(response, fetchImpl, options.signal);
+	return gateway.result(await decodeImageResponse(model, response, fetchImpl, options.signal));
 }

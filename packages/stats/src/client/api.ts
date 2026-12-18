@@ -1,10 +1,20 @@
+import type { RouteSelection } from "./data/routes";
+import {
+	type ListQuery,
+	type ListScope,
+	listSearchParams,
+	PROJECT_PAGE_SIZE,
+	SESSION_PAGE_SIZE,
+	sessionDetailSearchParams,
+} from "./data/session-query";
+import { formatSourceParam, type SourceSelection } from "./data/sources";
 import type {
 	CostDashboardStats,
-	FolderStats,
 	FrustrationDashboardStats,
 	FrustrationEstimate,
 	FrustrationJobStatus,
 	GainDashboardStats,
+	GatewayStats,
 	LiveStatus,
 	MessageStats,
 	ModelDashboardStats,
@@ -14,14 +24,30 @@ import type {
 	RequestDetails,
 	SessionSummary,
 	SessionTrace,
+	SourcesStats,
 	SpotlightAgentScope,
 	SpotlightDashboardStats,
 	SpotlightSessionContext,
 	TimeRange,
 	ToolDashboardStats,
+	UnifiedProjectsStats,
+	UnifiedSessionDetail,
+	UnifiedSessionsStats,
+	UnpricedModelStats,
 } from "./types";
 
 const API_BASE = "/api";
+
+/** `&source=…` for a filtered selection; nothing when every source is selected. */
+function sourceQuery(sources: SourceSelection): string {
+	const param = formatSourceParam(sources);
+	return param === null ? "" : `&source=${param}`;
+}
+
+/** `&route=…` for one selected route; nothing when every route is selected. */
+function routeQuery(route: RouteSelection): string {
+	return route === null ? "" : `&route=${encodeURIComponent(route)}`;
+}
 
 export class ApiError extends Error {
 	status: number;
@@ -84,40 +110,106 @@ async function fetchJson<T>(endpoint: string, options?: RequestInit, previous?: 
  */
 const ACTION_HEADERS = { "X-Omp-Stats-Action": "1" };
 
-export async function getOverviewStats(range: TimeRange = "24h", signal?: AbortSignal): Promise<OverviewStats> {
-	return fetchJson<OverviewStats>(`${API_BASE}/stats/overview?range=${encodeURIComponent(range)}`, {
-		signal,
-	});
+export async function getOverviewStats(
+	range: TimeRange,
+	sources: SourceSelection,
+	route: RouteSelection,
+	signal?: AbortSignal,
+): Promise<OverviewStats> {
+	return fetchJson<OverviewStats>(
+		`${API_BASE}/stats/overview?range=${encodeURIComponent(range)}${sourceQuery(sources)}${routeQuery(route)}`,
+		{ signal },
+	);
 }
 
+/** Additive per-source totals plus the separate, never-added excluded gateway traffic. */
+export async function getSourceStats(
+	range: TimeRange,
+	sources: SourceSelection,
+	route: RouteSelection,
+	signal?: AbortSignal,
+): Promise<SourcesStats> {
+	return fetchJson<SourcesStats>(
+		`${API_BASE}/stats/sources?range=${encodeURIComponent(range)}${sourceQuery(sources)}${routeQuery(route)}`,
+		{ signal },
+	);
+}
+
+/** Unpriced requests by canonical model, provider, route, and reason; same filters as `getSourceStats`. */
+export async function getUnpricedModels(
+	range: TimeRange,
+	sources: SourceSelection,
+	route: RouteSelection,
+	signal?: AbortSignal,
+): Promise<UnpricedModelStats[]> {
+	return fetchJson<UnpricedModelStats[]>(
+		`${API_BASE}/stats/unpriced-models?range=${encodeURIComponent(range)}${sourceQuery(sources)}${routeQuery(route)}`,
+		{ signal },
+	);
+}
+
+/** Non-additive gateway transport view; `sources` filters by the linked or promoted message's source. */
+export async function getGatewayStats(
+	range: TimeRange,
+	sources: SourceSelection,
+	route: RouteSelection,
+	signal?: AbortSignal,
+): Promise<GatewayStats> {
+	return fetchJson<GatewayStats>(
+		`${API_BASE}/stats/gateway?range=${encodeURIComponent(range)}${sourceQuery(sources)}${routeQuery(route)}`,
+		{ signal },
+	);
+}
+
+/** `route` narrows every aggregate to one gateway route; `null` spans all routes. */
 export async function getModelDashboardStats(
-	range: TimeRange = "24h",
+	range: TimeRange,
+	sources: SourceSelection,
+	route: RouteSelection,
 	signal?: AbortSignal,
 ): Promise<ModelDashboardStats> {
-	return fetchJson<ModelDashboardStats>(`${API_BASE}/stats/model-dashboard?range=${encodeURIComponent(range)}`, {
-		signal,
-	});
+	return fetchJson<ModelDashboardStats>(
+		`${API_BASE}/stats/model-dashboard?range=${encodeURIComponent(range)}${sourceQuery(sources)}${routeQuery(route)}`,
+		{ signal },
+	);
 }
 
 export async function getCostDashboardStats(
-	range: TimeRange = "24h",
+	range: TimeRange,
+	sources: SourceSelection,
+	route: RouteSelection,
 	signal?: AbortSignal,
 ): Promise<CostDashboardStats> {
-	return fetchJson<CostDashboardStats>(`${API_BASE}/stats/costs?range=${encodeURIComponent(range)}`, { signal });
+	return fetchJson<CostDashboardStats>(
+		`${API_BASE}/stats/costs?range=${encodeURIComponent(range)}${sourceQuery(sources)}${routeQuery(route)}`,
+		{ signal },
+	);
 }
 
-export async function getRecentRequests(limit = 50, signal?: AbortSignal): Promise<MessageStats[]> {
-	return fetchJson<MessageStats[]>(`${API_BASE}/stats/recent?limit=${limit}`, { signal });
+/** Newest requests, server-scoped to `route` when one is selected; `null` spans all routes. */
+export async function getRecentRequests(
+	limit: number,
+	sources: SourceSelection,
+	route: RouteSelection,
+	signal?: AbortSignal,
+): Promise<MessageStats[]> {
+	return fetchJson<MessageStats[]>(
+		`${API_BASE}/stats/recent?limit=${limit}${sourceQuery(sources)}${routeQuery(route)}`,
+		{ signal },
+	);
 }
 
 export async function getRecentErrors(
-	range: TimeRange = "24h",
+	range: TimeRange,
+	sources: SourceSelection,
+	route: RouteSelection,
 	limit = 50,
 	signal?: AbortSignal,
 ): Promise<MessageStats[]> {
-	return fetchJson<MessageStats[]>(`${API_BASE}/stats/errors?range=${encodeURIComponent(range)}&limit=${limit}`, {
-		signal,
-	});
+	return fetchJson<MessageStats[]>(
+		`${API_BASE}/stats/errors?range=${encodeURIComponent(range)}&limit=${limit}${sourceQuery(sources)}${routeQuery(route)}`,
+		{ signal },
+	);
 }
 
 export async function getRequestDetails(id: number, signal?: AbortSignal): Promise<RequestDetails> {
@@ -143,12 +235,14 @@ export async function requestSync(): Promise<LiveStatus> {
 }
 
 export async function getFrustrationDashboardStats(
-	range: TimeRange = "24h",
+	range: TimeRange,
+	sources: SourceSelection,
 	signal?: AbortSignal,
 ): Promise<FrustrationDashboardStats> {
-	return fetchJson<FrustrationDashboardStats>(`${API_BASE}/stats/frustration?range=${encodeURIComponent(range)}`, {
-		signal,
-	});
+	return fetchJson<FrustrationDashboardStats>(
+		`${API_BASE}/stats/frustration?range=${encodeURIComponent(range)}${sourceQuery(sources)}`,
+		{ signal },
+	);
 }
 
 /** Pre-run cost quote for judging every unjudged message in `range`. */
@@ -173,18 +267,15 @@ export async function cancelFrustrationRun(): Promise<FrustrationJobStatus> {
 	});
 }
 
-export async function getFolderStats(range: TimeRange = "24h", signal?: AbortSignal): Promise<FolderStats[]> {
-	return fetchJson<FolderStats[]>(`${API_BASE}/stats/folders?range=${encodeURIComponent(range)}`, { signal });
-}
-
 export async function getGainDashboardStats(
-	range: TimeRange = "24h",
+	range: TimeRange,
+	sources: SourceSelection,
 	project?: string | null,
 	signal?: AbortSignal,
 ): Promise<GainDashboardStats> {
 	const params = new URLSearchParams({ range });
 	if (project) params.set("project", project);
-	return fetchJson<GainDashboardStats>(`${API_BASE}/stats/gain?${params}`, { signal });
+	return fetchJson<GainDashboardStats>(`${API_BASE}/stats/gain?${params}${sourceQuery(sources)}`, { signal });
 }
 
 export async function getSpotlightDashboardStats(
@@ -206,36 +297,59 @@ export async function getSpotlightSessionContext(file: string, signal?: AbortSig
 }
 
 export async function getToolDashboardStats(
-	range: TimeRange = "24h",
+	range: TimeRange,
+	sources: SourceSelection,
+	route: RouteSelection,
 	signal?: AbortSignal,
 ): Promise<ToolDashboardStats> {
-	return fetchJson<ToolDashboardStats>(`${API_BASE}/stats/tools?range=${encodeURIComponent(range)}`, { signal });
+	return fetchJson<ToolDashboardStats>(
+		`${API_BASE}/stats/tools?range=${encodeURIComponent(range)}${sourceQuery(sources)}${routeQuery(route)}`,
+		{ signal },
+	);
 }
 
 export async function getProviderDashboardStats(
-	range: TimeRange = "24h",
+	range: TimeRange,
+	sources: SourceSelection,
+	route: RouteSelection,
 	signal?: AbortSignal,
 ): Promise<ProviderDashboardStats> {
-	return fetchJson<ProviderDashboardStats>(`${API_BASE}/stats/providers?range=${encodeURIComponent(range)}`, {
-		signal,
-	});
+	return fetchJson<ProviderDashboardStats>(
+		`${API_BASE}/stats/providers?range=${encodeURIComponent(range)}${sourceQuery(sources)}${routeQuery(route)}`,
+		{ signal },
+	);
 }
 
 /** Subscription-window insights (all providers) plus utilization series for `provider` only. */
 export async function getProviderWindowStats(
 	range: TimeRange,
+	sources: SourceSelection,
+	route: RouteSelection,
 	provider: string | null,
 	signal?: AbortSignal,
 ): Promise<ProviderWindowStats> {
 	const params = new URLSearchParams({ range });
 	if (provider !== null) params.set("provider", provider);
-	return fetchJson<ProviderWindowStats>(`${API_BASE}/stats/provider-windows?${params}`, { signal });
+	return fetchJson<ProviderWindowStats>(
+		`${API_BASE}/stats/provider-windows?${params}${sourceQuery(sources)}${routeQuery(route)}`,
+		{
+			signal,
+		},
+	);
 }
 
-export async function getSessions(limit = 100, q?: string, signal?: AbortSignal): Promise<SessionSummary[]> {
+export async function getSessions(
+	limit: number,
+	sources: SourceSelection,
+	route: RouteSelection,
+	q?: string,
+	signal?: AbortSignal,
+): Promise<SessionSummary[]> {
 	const params = new URLSearchParams({ limit: String(limit) });
 	if (q) params.set("q", q);
-	return fetchJson<SessionSummary[]>(`${API_BASE}/sessions?${params}`, { signal });
+	return fetchJson<SessionSummary[]>(`${API_BASE}/sessions?${params}${sourceQuery(sources)}${routeQuery(route)}`, {
+		signal,
+	});
 }
 
 /**
@@ -265,4 +379,38 @@ export async function getSessionEntryDetail(
 		`${API_BASE}/session/entry?file=${encodeURIComponent(file)}&id=${encodeURIComponent(id)}`,
 		{ signal },
 	);
+}
+
+/** One page of unified sessions across hosts and sources, sorted and filtered on the server. */
+export async function getUnifiedSessions(
+	scope: ListScope,
+	query: ListQuery,
+	signal?: AbortSignal,
+): Promise<UnifiedSessionsStats> {
+	const params = listSearchParams("sessions", scope, query, SESSION_PAGE_SIZE);
+	return fetchJson<UnifiedSessionsStats>(`${API_BASE}/stats/sessions?${params}`, { signal });
+}
+
+/** One page of canonical project rollups; `query` narrows the sessions they sum. */
+export async function getUnifiedProjects(
+	scope: ListScope,
+	query: ListQuery,
+	signal?: AbortSignal,
+	pageSize = PROJECT_PAGE_SIZE,
+): Promise<UnifiedProjectsStats> {
+	const params = listSearchParams("projects", scope, query, pageSize);
+	return fetchJson<UnifiedProjectsStats>(`${API_BASE}/stats/projects?${params}`, { signal });
+}
+
+/** One session with its subagent tree, tool summary and independently paginated requests and gateway rows. */
+export async function getUnifiedSessionDetail(
+	id: string,
+	scope: ListScope,
+	pages: { requestPage: number; gatewayPage: number; pageSize: number },
+	signal?: AbortSignal,
+): Promise<UnifiedSessionDetail> {
+	const params = sessionDetailSearchParams(scope, pages);
+	return fetchJson<UnifiedSessionDetail>(`${API_BASE}/stats/sessions/${encodeURIComponent(id)}?${params}`, {
+		signal,
+	});
 }

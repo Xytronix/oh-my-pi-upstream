@@ -13,6 +13,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
+import { agentInputIsProtocol, agentInputLabel, agentInputPreview } from "../../../session/transcript/internal-message";
 import { usageItems } from "../../../modes/settings";
 import { formatContextUsage } from "../../status/format";
 import "../../styles/panels/agent-transcript-viewer";
@@ -23,6 +24,8 @@ import { IdleCompactionMarker } from "../../transcript/messages/markers";
 import { BranchSummaryBlock, CompactionSummaryBlock, HandoffSummaryBlock } from "../../transcript/messages/summaries";
 import { SyntheticMessage, UserMessage } from "../../transcript/messages/user-message";
 import { ToolBlock } from "../../transcript/tool-block";
+import type { ExternalAgentExecution } from "../../../registry/agent-hub-types";
+import { executionModel } from "../pickers/agent-hub-model";
 import type { AgentTranscriptViewerModel, ViewerAgentStatus, ViewerBlock } from "./agent-transcript-viewer-model";
 import { applyEdit, EscCloseButton, Hints, type KeyHint } from "./common";
 import { actionKbd } from "../../keys/hints";
@@ -38,12 +41,30 @@ export const STATUS_TONE: Readonly<Record<ViewerAgentStatus, TspTone>> = {
 	aborted: "error",
 };
 
-function Block(props: { readonly model: AgentTranscriptViewerModel; readonly block: ViewerBlock }): JSXNode {
+/** One transcript block as the viewer draws it. */
+export function Block(props: { readonly model: AgentTranscriptViewerModel; readonly block: ViewerBlock }): JSXNode {
 	const { model, block } = props;
 	// The session's transcript controls: shown (and run) as on the session's own blocks.
 	const actions = model.deps.actions;
 	switch (block.kind) {
-		case "user":
+		case "user": {
+			if (block.agentInput) {
+				const symbols = currentTheme().symbols;
+				const label = agentInputLabel(block.agentInput, {
+					back: symbols.symbol("nav.back"),
+					dot: symbols.symbol("sep.dot"),
+				});
+				const preview = agentInputPreview(block.agentInput);
+				return (
+					<SyntheticMessage
+						richText={block.richText}
+						label={label}
+						{...(preview ? { preview } : {})}
+						raw={agentInputIsProtocol(block.agentInput)}
+						expanded={model.expanded}
+					/>
+				);
+			}
 			return block.synthetic ? (
 				<SyntheticMessage richText={block.richText} expanded={model.expanded} />
 			) : (
@@ -59,6 +80,7 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 					}}
 				/>
 			);
+		}
 		case "parentIrc":
 			return <ParentIrcMessage parentIrc={block.parentIrc} timestamp={block.timestamp} expanded={model.expanded} />;
 		case "assistant":
@@ -89,39 +111,67 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 	}
 }
 
-/** The stats row: context use as a bar, then tools, time and cost. */
+/**
+ * The stats row: context use as a bar, then tools, cost and the actual run timing
+ * (a live run clocks from its start; a settled run stays frozen at its span).
+ */
 function Stats(props: { readonly model: AgentTranscriptViewerModel }): JSXNode {
 	const progress = props.model.progress();
-	if (!progress) return null;
-	const windowed = !!progress.contextTokens && progress.contextTokens > 0 && !!progress.contextWindow;
+	const runtime = props.model.presentation()?.runtime;
+	if (!progress && !runtime) return null;
+	const windowed = !!progress?.contextTokens && progress.contextTokens > 0 && !!progress.contextWindow;
 	const spans: TspSpan[] = [];
 	const push = (span: TspSpan) => {
 		if (spans.length > 0) spans.push({ s: "dim", t: SEP });
 		spans.push(span);
 	};
-	if (progress.toolCount > 0)
+	if (progress && progress.toolCount > 0)
 		push({
 			s: "dim",
 			t: `${formatNumber(progress.toolCount)} ${currentTheme().symbols.symbol("icon.extensionTool")}`,
 		});
-	if (progress.contextTokens && progress.contextTokens > 0 && !windowed)
+	if (progress?.contextTokens && progress.contextTokens > 0 && !windowed)
 		push({ s: "dim", t: formatNumber(progress.contextTokens) });
-	if (progress.durationMs > 0) push({ s: "dim", t: formatDuration(progress.durationMs) });
-	if (progress.cost > 0) push({ s: "statusLineCost", t: `$${progress.cost.toFixed(2)}` });
-	if (!windowed && spans.length === 0) return null;
-	const fraction = windowed ? progress.contextTokens! / progress.contextWindow! : 0;
+	if (progress && progress.cost > 0) push({ s: "statusLineCost", t: `$${progress.cost.toFixed(2)}` });
+	if (!windowed && spans.length === 0 && !runtime) return null;
+	const fraction = windowed ? progress!.contextTokens! / progress!.contextWindow! : 0;
 	return (
 		<row key="stats" gap="md" align="center">
 			{windowed && (
 				<progress
 					value={Math.min(1, fraction)}
-					label={formatContextUsage(fraction * 100, progress.contextWindow!, progress.contextTokens!)}
+					label={formatContextUsage(fraction * 100, progress!.contextWindow!, progress!.contextTokens!)}
 					max={{ w: "24ch" }}
 				/>
 			)}
 			{spans.length > 0 && <text spans={spans} truncate="end" />}
+			{runtime &&
+				(runtime.live ? (
+					<elapsed age={runtime.ms} format="short" />
+				) : (
+					<elapsed age={runtime.ms} stopped={runtime.ms} format="short" />
+				))}
+			{runtime && <text spans={[{ s: "dim", t: runtime.live ? "elapsed" : "ran" }]} />}
 		</row>
 	);
+}
+
+/** `SUPERVISOR` plus the model and effort a Supervisor job actually ran, its backend status and connection. */
+function executionSpans(execution: ExternalAgentExecution): TspSpan[] {
+	const spans: TspSpan[] = [{ s: "accent", t: "SUPERVISOR" }];
+	const model = executionModel(execution);
+	if (model) {
+		spans.push({ s: "dim", t: SEP });
+		if (model.fallback) spans.push({ s: "warning", t: "fallback → " });
+		spans.push({ s: "muted", t: model.text });
+		if (model.level) spans.push({ s: "dim", t: " " }, { s: model.levelColor ?? "muted", t: model.level });
+	}
+	if (execution.status && execution.status !== "running" && execution.status !== "done") {
+		const failed = execution.status === "error" || execution.status === "timed_out";
+		spans.push({ s: "dim", t: SEP }, { s: failed ? "error" : "muted", t: execution.status.replaceAll("_", " ") });
+	}
+	if (execution.connection === "disconnected") spans.push({ s: "dim", t: SEP }, { s: "warning", t: "disconnected" });
+	return spans;
 }
 
 export function AgentTranscriptViewer(props: { readonly model: AgentTranscriptViewerModel }): JSXNode {
@@ -141,6 +191,7 @@ export function AgentTranscriptViewer(props: { readonly model: AgentTranscriptVi
 			cursor={() => (model.rev(), model.draft.cursor)}
 			maxLines={4}
 			sendable={false}
+			readonly={() => (model.rev(), !model.editable)}
 			onEdit={event => {
 				const next = applyEdit(model.draft, event);
 				if (!next) return;
@@ -150,6 +201,11 @@ export function AgentTranscriptViewer(props: { readonly model: AgentTranscriptVi
 		/>
 	);
 	const field = <col role="omp.field">{editor}</col>;
+	/**
+	 * Once shown, the composer stays mounted (read-only after sending is revoked and the draft is gone):
+	 * it holds keyboard focus, and a detached focus would strand Esc and the transcript keys.
+	 */
+	let composerShown = false;
 	/** A part of the card rebuilt whenever the model changes. */
 	const part = (build: () => JSXNode) => () => {
 		model.rev();
@@ -171,17 +227,31 @@ export function AgentTranscriptViewer(props: { readonly model: AgentTranscriptVi
 		>
 			{part(() => {
 				const ref = model.ref();
+				const view = model.presentation();
+				const execution = ref?.execution;
+				const kindTag = ref ? (ref.parentId ? `${ref.kind} ${SEP} of ${ref.parentId}` : ref.kind) : "";
 				return (
 					<row key="top" gap="md" align="center">
-						{ref ? (
+						{ref && view ? (
 							<row key="meta" gap="sm" align="center" grow={1} min={{ w: 0 }}>
-								<text spans={[{ s: "strong", t: id }]} />
-								<badge text={ref.status} tone={STATUS_TONE[ref.status]} />
 								<text
-									spans={[{ s: "dim", t: ref.parentId ? `${ref.kind} ${SEP} of ${ref.parentId}` : ref.kind }]}
+									spans={[
+										{ s: "strong", t: view.primary },
+										...(view.secondary ? [{ s: "dim", t: view.secondary }] : []),
+									]}
 									truncate="end"
 								/>
-								{model.model && <text spans={[{ s: "muted", t: model.model }]} truncate="end" />}
+								<badge text={view.state.label} tone={STATUS_TONE[view.state.status]} />
+								<text
+									spans={[{ s: "dim", t: view.route ? `${view.route} ${SEP} ${kindTag}` : kindTag }]}
+									truncate="end"
+								/>
+								{view.title && <text spans={[{ s: "muted", t: view.title }]} truncate="end" />}
+								{execution ? (
+									<text spans={executionSpans(execution)} truncate="end" />
+								) : (
+									model.model && <text spans={[{ s: "muted", t: model.model }]} truncate="end" />
+								)}
 							</row>
 						) : (
 							<spacer grow={1} />
@@ -203,19 +273,29 @@ export function AgentTranscriptViewer(props: { readonly model: AgentTranscriptVi
 			}
 			{part(() => {
 				const notice = model.shownNotice();
+				const delivered = model.deliveredNotice();
+				if (delivered) return <text key="notice" text={delivered} tone="success" truncate="end" />;
 				return (
 					notice && (
 						<text key="notice" text={sanitizeErrorLine(notice, NATIVE_LINE_WIDTH)} tone="error" truncate="end" />
 					)
 				);
 			})}
-			{part(() => model.sendable && field)}
+			{part(() => {
+				if (model.editable) composerShown = true;
+				return composerShown && field;
+			})}
 			{part(() => (
 				<Stats model={model} />
 			))}
 			{part(() => {
 				const hints: KeyHint[] = [];
-				if (model.sendable) hints.push({ keys: actionKbd("tui.input.submit", "enter"), label: "send" });
+				if (model.sendable)
+					hints.push({
+						keys: actionKbd("tui.input.submit", "enter"),
+						label: model.external ? "steer owned job" : "send",
+					});
+				else if (model.editable) hints.push({ keys: ["escape"], label: "discard draft" });
 				hints.push({ keys: (model.deps.expandKeys[0] ?? "ctrl+o").split("+"), label: "expand" });
 				return <Hints hints={hints} />;
 			})}

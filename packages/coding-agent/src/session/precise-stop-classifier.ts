@@ -6,6 +6,7 @@
 import type { AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import {
 	type AssistantMessage,
+	type InferenceSessionContext,
 	type JudgmentState,
 	judgeQuestions,
 	type Model,
@@ -97,7 +98,7 @@ export interface ClassifyPreciseStopDeps {
 	sessionId: string;
 	/** Active session model; last resort of the judge role chain. */
 	model?: Model;
-	metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
+	inferenceSession?: InferenceSessionContext | Promise<InferenceSessionContext>;
 	/** Session ledger for the classification's billed attempts. */
 	onUsage?: (usage: JudgmentUsage) => void;
 	telemetry?: AgentTelemetryConfig;
@@ -243,7 +244,7 @@ export async function classifyPreciseStop(
 			registry: deps.registry,
 			sessionModel: deps.model,
 			sessionId: deps.sessionId,
-			metadataResolver: deps.metadataResolver,
+			inferenceSession: deps.inferenceSession,
 			purpose: "precise-stop",
 			onUsage: deps.onUsage,
 			telemetry: deps.telemetry,

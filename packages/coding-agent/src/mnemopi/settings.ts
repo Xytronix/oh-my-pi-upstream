@@ -119,13 +119,13 @@ export const cfgMnemopiRecallRelevance = register({
 			{
 				value: "auto",
 				label: "Auto",
-				description: "Filter only with a native judge backend; otherwise inject every recalled memory",
+				description: "Filter only when the judge role has a native backend; otherwise inject every recalled memory",
 			},
 			{
 				value: "on",
 				label: "On",
 				description:
-					"Filter with whichever model the judge role resolves to; an on-device judge may answer only some memories in time",
+					"Always filter with the judge role's native backend; without one the check fails and nothing is injected",
 			},
 			{ value: "off", label: "Off", description: "Never filter; inject every recalled memory" },
 		],

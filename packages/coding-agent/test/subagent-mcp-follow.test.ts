@@ -7,6 +7,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -23,7 +24,7 @@ function fixtureConfig(): MCPStdioServerConfig {
 function serversOf(session: AgentSession): string[] {
 	const servers = new Set<string>();
 	for (const name of session.getEnabledToolNames()) {
-		const match = /^mcp__([a-z]+)_/.exec(name);
+		const match = /^mcp__([a-z]+)__/.exec(name);
 		if (match?.[1]) servers.add(match[1]);
 	}
 	return [...servers].sort();
@@ -97,7 +98,7 @@ describe("subagent session MCP tools follow the shared manager", () => {
 
 	it("keeps a child's explicitly supplied same-name tool over the MCP proxy, before and after a reload", async () => {
 		await reload("alpha");
-		const collidingName = `mcp__alpha_${manyToolName(0)}`;
+		const collidingName = createMCPToolName("alpha", manyToolName(0));
 		const KERNEL_RESULT = "kernel-defined tool ran";
 		const kernelTool: CustomTool = {
 			name: collidingName,
@@ -119,6 +120,6 @@ describe("subagent session MCP tools follow the shared manager", () => {
 		await reload("alpha");
 		expect(await runColliding()).toBe(KERNEL_RESULT);
 		// The rest of alpha's proxies still follow the reload.
-		expect(child.getEnabledToolNames()).toContain(`mcp__alpha_${manyToolName(1)}`);
+		expect(child.getEnabledToolNames()).toContain(createMCPToolName("alpha", manyToolName(1)));
 	}, 20_000);
 });

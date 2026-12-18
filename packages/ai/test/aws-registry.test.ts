@@ -118,3 +118,22 @@ test("recognizes an explicitly configured EC2 metadata endpoint", async () => {
 		AWS_EC2_METADATA_SERVICE_ENDPOINT: "http://169.254.169.254",
 	});
 });
+
+test("ignores shared-file stat/read failures without losing other credential sources", async () => {
+	using dir = await TempDir.create("@aws-registry-");
+	const { AWS_SHARED_CREDENTIALS_FILE: credentialsPath, AWS_CONFIG_FILE: configPath } = configEnv(dir);
+	await Promise.all([
+		Bun.write(credentialsPath, credentials),
+		Bun.write(configPath, "[default]\ncredential_process = /bin/credential-helper\n"),
+	]);
+	// A file used as a parent directory makes stat/read fail with ENOTDIR, even as root.
+	const invalidPath = dir.join("credentials", "unreadable");
+	const env = { AWS_SHARED_CREDENTIALS_FILE: invalidPath, AWS_CONFIG_FILE: invalidPath, AWS_SDK_LOAD_CONFIG: "1" };
+	await checkMantle(false, env);
+	// Directories can be statted, but cannot be read as shared INI files.
+	await checkMantle(false, { ...env, AWS_SHARED_CREDENTIALS_FILE: dir.path(), AWS_CONFIG_FILE: dir.path() });
+	await checkMantle(true, { ...env, AWS_ACCESS_KEY_ID: "AKIAREADY", AWS_SECRET_ACCESS_KEY: "ready-secret" });
+	await checkMantle(true, { ...env, AWS_CONFIG_FILE: configPath });
+	await checkMantle(false, { ...env, AWS_CONFIG_FILE: configPath, AWS_SDK_LOAD_CONFIG: undefined });
+	await checkMantle(true, { ...env, AWS_SHARED_CREDENTIALS_FILE: credentialsPath, AWS_SDK_LOAD_CONFIG: undefined });
+});

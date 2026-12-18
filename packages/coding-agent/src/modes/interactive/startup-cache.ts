@@ -19,6 +19,7 @@
  */
 import type { Database, Statement } from "bun:sqlite";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { ResizeScrollback } from "@oh-my-pi/pi-tui/driver/index";
 import type { ScreenMode } from "@oh-my-pi/pi-tui/term/backend";
@@ -137,6 +138,15 @@ function parseUi(
 	};
 }
 
+/**
+ * A cached prediction this host wrote. Rows from another host (a shared `~/.omp` on NFS or a synced
+ * home, a copied cache) would paint that machine's default model over this one's.
+ */
+function parseStatus(value: unknown): StatusPrediction | undefined {
+	if (!isRecord(value) || value.hostname !== os.hostname()) return undefined;
+	return parseStatusPrediction(value);
+}
+
 /** {@link StartupCache} `#known` key. */
 function knownKey(kind: string, project: string): string {
 	return `${kind}\0${project}`;
@@ -212,7 +222,7 @@ export class StartupCache {
 		const parsed = <T>(kind: EntryKind, parse: (value: unknown) => T | undefined): T | undefined =>
 			parse(parseJson(own.get(kind))) ?? parse(parseJson(anyProject.get(kind)));
 		const appearance = parsed("terminal", parseAppearance);
-		const status = parsed("status", parseStatusPrediction);
+		const status = parsed("status", parseStatus);
 		return { ...parsed("ui", parseUi), ...(appearance ? { appearance } : {}), ...(status ? { status } : {}) };
 	}
 
@@ -227,11 +237,11 @@ export class StartupCache {
 	}
 
 	/**
-	 * The status bar the next prepaint draws; a failed write only costs that speculation. `local` keeps it out of
-	 * the any-project row, for a prediction that only holds in `cwd`.
+	 * The status bar the next prepaint draws, stamped with this host; a failed write only costs that speculation.
+	 * `local` keeps it out of the any-project row, for a prediction that only holds in `cwd`.
 	 */
 	writeStatus(cwd: string, status: StatusPrediction, options?: { readonly local?: boolean }): void {
-		this.#put("status", cwd, JSON.stringify(status), options);
+		this.#put("status", cwd, JSON.stringify({ ...status, hostname: os.hostname() }), options);
 	}
 
 	#put(kind: EntryKind, cwd: string, json: string, options?: { readonly local?: boolean }): void {

@@ -1,8 +1,8 @@
 /**
  * Host-side handler for the eval `judge()` helper.
  *
- * Cell code awaits `judge(state, questions)`; the prelude forwards
- * `{ state, questions }` through {@link EVAL_JUDGMENT_BRIDGE_NAME} and this
+ * Cell code awaits `judge(state, questions, options?)`; the prelude forwards
+ * `{ state, questions, images?, assets?, headers? }` through {@link EVAL_JUDGMENT_BRIDGE_NAME} and this
  * module answers every question with the session's resolved {@link Judge}
  * role chain (see `../judgment`), returning the typed answers directly. Bulk
  * classification goes through `judge_batch()` (`./judgment-batch-bridge`),
@@ -16,9 +16,9 @@ import type {
 	Answer,
 	BoxQuestion,
 	ChoiceQuestion,
+	JudgmentContent,
 	JudgmentResult,
 	JudgmentState,
-	JsonValue,
 	NoulQuestion,
 	Question,
 	Questions,
@@ -39,6 +39,7 @@ import {
 import { ToolError } from "../tools/tool-errors";
 import { withBridgeTimeoutPause } from "./bridge-timeout";
 import { type EvalCompletionBridgeOptions, evalRequestSlots } from "./completion-bridge";
+import { type EvalJudgmentAssets, isEvalJudgmentAssets, isJudgmentContent, isJudgmentHeaders } from "./judgment-input";
 
 /** Synthetic bridge name reserved for the `judge()` helper across both runtimes. */
 export const EVAL_JUDGMENT_BRIDGE_NAME = "__judge__";
@@ -116,23 +117,21 @@ function invalid(detail: string): ToolError {
 	return new ToolError(`judge() received invalid arguments: ${detail}`);
 }
 
-function isJsonValue(value: unknown): value is JsonValue {
-	switch (typeof value) {
-		case "string":
-		case "number":
-		case "boolean":
-			return true;
-		case "object":
-			if (value === null) return true;
-			if (Array.isArray(value)) return value.every(isJsonValue);
-			if (!isRecord(value)) return false;
-			for (const key in value) {
-				if (!isJsonValue(value[key])) return false;
-			}
-			return true;
-		default:
-			return false;
+export interface EvalJudgmentOptions {
+	assets?: EvalJudgmentAssets;
+	headers?: Record<string, string>;
+}
+
+/** Validate options shared by single and batch eval judgment requests. */
+export function parseJudgmentOptions(args: Record<string, unknown>): EvalJudgmentOptions {
+	const { assets, headers } = args;
+	if (assets !== undefined && !isEvalJudgmentAssets(assets)) {
+		throw invalid("assets must map references to base64 png/jpg/jpeg images; Blob assets cannot cross eval JSON");
 	}
+	if (headers !== undefined && !isJudgmentHeaders(headers)) {
+		throw invalid("headers must map header names to string values");
+	}
+	return { assets, headers };
 }
 
 /** Validate a cell-supplied judgment state (non-empty string or JSON value). */
@@ -141,13 +140,13 @@ export function parseState(value: unknown): JudgmentState {
 		if (value.length === 0) throw invalid("state must not be empty");
 		return value;
 	}
-	if ((Array.isArray(value) || isRecord(value)) && isJsonValue(value)) return value;
+	if (value !== null && isJudgmentContent(value)) return value;
 	throw invalid("state must be a string, a JSON object, or a JSON array");
 }
 
-function parseInstructions(id: string, value: unknown): string {
-	if (typeof value !== "string" || value.length === 0) {
-		throw invalid(`question "${id}" needs non-empty string instructions`);
+function parseInstructions(id: string, value: unknown): JudgmentContent {
+	if (!isJudgmentContent(value)) {
+		throw invalid(`question "${id}" instructions must be a string, JSON object, JSON array, or null`);
 	}
 	return value;
 }
@@ -155,30 +154,35 @@ function parseInstructions(id: string, value: unknown): string {
 function parseChoice(id: string, value: Record<string, unknown>): ChoiceQuestion {
 	const instructions = parseInstructions(id, value.instructions);
 	if (!isRecord(value.criteria)) throw invalid(`choice question "${id}" needs criteria: { label: rubric | null }`);
-	const criteria: Record<string, string | null> = {};
+	const criteria: Record<string, JudgmentContent> = {};
 	let options = 0;
 	for (const label in value.criteria) {
 		const rubric = value.criteria[label];
-		if (rubric !== null && typeof rubric !== "string") {
-			throw invalid(`choice question "${id}" criteria "${label}" must be a string or null`);
+		if (!isJudgmentContent(rubric)) {
+			throw invalid(
+				`choice question "${id}" criteria "${label}" must be a string, JSON object, JSON array, or null`,
+			);
 		}
 		criteria[label] = rubric;
 		options++;
 	}
 	if (options < 2) throw invalid(`choice question "${id}" needs at least two options`);
+	if (options > 255) throw invalid(`choice question "${id}" accepts at most 255 options`);
 	return { type: "choice", instructions, criteria };
 }
 
 function parseBool(id: string, value: Record<string, unknown>): NoulQuestion {
 	const instructions = parseInstructions(id, value.instructions);
 	if (value.criteria === undefined) return { type: "noul", instructions };
-	if (!isRecord(value.criteria))
-		throw invalid(`bool question "${id}" criteria must be { true?: string, false?: string }`);
+	if (!isRecord(value.criteria)) throw invalid(`bool question "${id}" criteria must be a true/false content map`);
 	const criteria: NonNullable<NoulQuestion["criteria"]> = {};
-	for (const side of ["true", "false"] as const) {
+	for (const side of Object.keys(value.criteria)) {
+		if (side !== "true" && side !== "false")
+			throw invalid(`bool question "${id}" criteria supports only true and false`);
 		const description = value.criteria[side];
-		if (description === undefined) continue;
-		if (typeof description !== "string") throw invalid(`bool question "${id}" criteria.${side} must be a string`);
+		if (!isJudgmentContent(description)) {
+			throw invalid(`bool question "${id}" criteria.${side} must be a string, JSON object, JSON array, or null`);
+		}
 		criteria[side] = description;
 	}
 	return { type: "noul", instructions, criteria };
@@ -187,17 +191,20 @@ function parseBool(id: string, value: Record<string, unknown>): NoulQuestion {
 function parseScore(id: string, value: Record<string, unknown>): ScoreQuestion {
 	const instructions = parseInstructions(id, value.instructions);
 	const levels = value.criteria;
-	if (!Array.isArray(levels) || !levels.every(level => typeof level === "string")) {
+	if (!Array.isArray(levels) || !levels.every(isJudgmentContent)) {
 		throw invalid(`score question "${id}" needs criteria: [lowest, ..., highest] level descriptions`);
 	}
 	const [lowest, second, ...rest] = levels;
 	if (lowest === undefined || second === undefined) throw invalid(`score question "${id}" needs at least two levels`);
+	if (levels.length > 10) throw invalid(`score question "${id}" accepts at most ten levels`);
 	return { type: "score", instructions, criteria: [lowest, second, ...rest] };
 }
 
 function parseBox(id: string, value: Record<string, unknown>): BoxQuestion {
+	if (value.criteria !== undefined) throw invalid(`box question "${id}" does not accept criteria`);
 	const instructions = parseInstructions(id, value.instructions);
-	const image = value.image ?? 0;
+	const image = value.image;
+	if (image === undefined) return { type: "box", instructions };
 	if (typeof image !== "number" || !Number.isInteger(image) || image < 0) {
 		throw invalid(`box question "${id}" image must be an index into images`);
 	}
@@ -262,6 +269,8 @@ export function sessionJudge(
 		registry,
 		sessionModel: session.getActiveModel?.(),
 		sessionId: session.getSessionId?.() ?? undefined,
+		inferenceSession:
+			session.getInferenceSessionContext?.() ?? session.sessionManager?.getInferenceSessionContext?.(),
 		purpose,
 		telemetry: session.getTelemetry?.(),
 		cache: sharedJudgmentCache(),
@@ -281,9 +290,10 @@ export async function runEvalJudgment(
 	args: unknown,
 	options: EvalCompletionBridgeOptions,
 ): Promise<EvalJudgmentResult> {
-	if (!isRecord(args)) throw invalid("expected { state, questions }");
+	if (!isRecord(args)) throw invalid("expected { state, questions, images?, assets?, headers? }");
 	const state = parseState(args.state);
 	const questions = parseQuestions(args.questions);
+	const { assets, headers } = parseJudgmentOptions(args);
 	const judge = sessionJudge(options, "judge");
 	const signal = options.signal;
 	return withBridgeTimeoutPause(options.emitStatus, async () => {
@@ -293,7 +303,10 @@ export async function runEvalJudgment(
 			const images = await loadEvalJudgmentImages(args.images, options.session.cwd);
 			signal?.throwIfAborted();
 			return toEvalJudgmentResult(
-				await judge.judge({ state, questions, ...(images === undefined ? {} : { images }) }, { signal }),
+				await judge.judge(
+					{ state, questions, assets, ...(images === undefined ? {} : { images }) },
+					{ signal, headers },
+				),
 			);
 		} finally {
 			evalRequestSlots.release();

@@ -7,6 +7,7 @@ import { absentAs, doc, type WireDefs } from "./dsl";
 
 const JSON_OBJECT = "Record<string, unknown>";
 const MESSAGE_ID = doc("string", "Shared by the start, updates, and end of one message; unique per process.");
+const QUOTA_RESET = doc("number.integer", "Provider quota reset in epoch milliseconds, or zero when not recoverable.");
 
 export const eventDefs = {
 	AutoCompactionReason: "'threshold' | 'overflow' | 'idle' | 'incomplete'",
@@ -114,12 +115,14 @@ export const eventDefs = {
 		delayMs: "number.integer",
 		errorMessage: "string",
 		"errorId?": "number.integer",
+		"quotaResetAtMs?": QUOTA_RESET,
 	},
 	AutoRetryEndEvent: {
 		type: "'auto_retry_end'",
 		success: "boolean",
 		attempt: "number.integer",
 		"finalError?": "string",
+		"quotaResetAtMs?": QUOTA_RESET,
 		retryErrors: absentAs(
 			doc(`${JSON_OBJECT}[]`, "Persisted retry errors whose presentation changed when the retry settled."),
 			[],
@@ -156,7 +159,26 @@ export const eventDefs = {
 		"reason?": "string",
 	},
 	RetryFallbackSucceededEvent: { type: "'retry_fallback_succeeded'", model: "string", role: "string" },
-	ModelChangedEvent: { type: "'model_changed'" },
+	ModelChangedEvent: doc(
+		{
+			type: "'model_changed'",
+			"model?": doc("string", "Active model selector (provider/id with routing) after the change."),
+			"thinkingLevel?": doc("ThinkingLevel", "Effective thinking level applied with it."),
+		},
+		"The active model changed.",
+	),
+	ModelSwitchEvent: doc(
+		{
+			type: "'model_switch'",
+			from: doc("string", "Selector (provider/id) the session left."),
+			to: doc("string", "Selector (provider/id) the session moved to."),
+			"effortFrom?": doc("string", "Effective effort before the hop."),
+			"effortTo?": doc("string", "Effective effort after the hop."),
+			reason: doc("string", "Human-readable cause of the hop."),
+			kind: "ModelSwitchKind",
+		},
+		"One hop away from the running model (fallback, auth, usage or gateway); also persisted as a `model_switch` entry.",
+	),
 	ConfigWarningsChangedEvent: { type: "'config_warnings_changed'" },
 	AdvisorCostChangedEvent: { type: "'advisor_cost_changed'" },
 	AdvisorYieldedEvent: { type: "'advisor_yielded'" },
@@ -172,8 +194,8 @@ export const eventDefs = {
 		"The wait announced by the matching `advisor_catchup_start` ended.",
 	),
 	TtsrTriggeredEvent: doc(
-		{ type: "'ttsr_triggered'", rules: `${JSON_OBJECT}[]` },
-		"Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`.",
+		{ type: "'ttsr_triggered'", rules: `${JSON_OBJECT}[]`, "overridden?": "boolean" },
+		"Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`. With `overridden`, the rules matched while a `/ttsr` command suspended them: nothing was injected.",
 	),
 	TodoReminderEvent: {
 		type: "'todo_reminder'",
@@ -237,6 +259,7 @@ export const eventDefs = {
 			"RetryFallbackAppliedEvent",
 			"RetryFallbackSucceededEvent",
 			"ModelChangedEvent",
+			"ModelSwitchEvent",
 			"ConfigWarningsChangedEvent",
 			"AdvisorCostChangedEvent",
 			"AdvisorYieldedEvent",

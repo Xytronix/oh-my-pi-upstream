@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
-import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { getSelectableEfforts, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	metaModelManagerOptions,
@@ -19,8 +20,9 @@ const features = { reasoning: true, input: ["text", "image"], contextWindow: 1_0
 
 function roster(ids: string[], subscription = false) {
 	const calls: Headers[] = [];
-	const fetch: FetchImpl = async (_input, init) => {
-		calls.push(new Headers(init?.headers));
+	const fetch: FetchImpl = async (input, init) => {
+		// Discovery also gap-fills from models.dev; record only the roster request.
+		if (String(input) === "https://api.meta.ai/v1/models") calls.push(new Headers(init?.headers));
 		return Response.json({ object: "list", data: ids.map(id => ({ id, object: "model" })) });
 	};
 	const options = subscription
@@ -54,18 +56,21 @@ test("fills sparse Meta discovery rows using the seed or unseeded lineage and ex
 		cost: contributorPrice,
 		thinking: { mode: "effort", efforts: max },
 	});
-	expect(buildModel(get("muse-spark-1.4"))).toMatchObject({
-		...features,
-		name: "Muse Spark 1.4",
-		cost: sparkPrice,
-		thinking: { mode: "effort", efforts },
-	});
+	// Unseeded revisions keep the lineage's metadata, but reviewed KDL ladders name exact revisions:
+	// every manual effort stays selectable until native controls are published or reviewed.
+	expect(buildModel(get("muse-spark-1.4"))).toMatchObject({ ...features, name: "Muse Spark 1.4", cost: sparkPrice });
 	expect(buildModel(get("muse-spark-1.4-contributor"))).toMatchObject({
 		name: "Muse Spark 1.4 (C)",
 		cost: contributorPrice,
-		thinking: { mode: "effort", efforts },
 	});
 	expect(buildModel(get("muse-spark-2.0.1"))).toMatchObject({ name: "Muse Spark 2.0.1", reasoning: true });
+	for (const id of ["muse-spark-1.4", "muse-spark-1.4-contributor", "muse-spark-2.0.1"]) {
+		const model = buildModel(get(id));
+		expect(model.reasoningEffortSupport, id).toBe("unknown");
+		expect(model.thinking, id).toBeUndefined();
+		expect(getSupportedEfforts(model), id).toEqual([]);
+		expect(getSelectableEfforts(model), id).toEqual(STANDARD_EFFORTS);
+	}
 	expect(specs?.some(spec => spec.id === "muse-image-1.0")).toBe(false);
 });
 

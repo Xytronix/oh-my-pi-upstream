@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { parseRequest, RerankWireError } from "@oh-my-pi/pi-ai/providers/rerank-server";
-import { rerankOpenRouter } from "@oh-my-pi/pi-ai/rerank";
+import { rerank, rerankOpenRouter } from "@oh-my-pi/pi-ai/rerank";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
-import { type Gateway, startGateway } from "./helpers/tai7";
+import { type Gateway, GW_TOKEN, startGateway } from "./helpers/tai7";
 
 const rerankModel = (
 	provider: string,
@@ -91,13 +91,83 @@ describe("auth-gateway POST /v1/rerank", () => {
 		]);
 	});
 
-	it("sends the model's configured headers upstream, and a configured Authorization replaces the bearer", async () => {
+	it("serves native rerank results through real HTTP without losing proxy identity or private headers", async () => {
+		const calls: Array<{ path: string; headers: Headers; body: unknown }> = [];
+		using upstream = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(req) {
+				const path = new URL(req.url).pathname;
+				calls.push({ path, headers: req.headers, body: await req.json() });
+				if (path !== "/bf/v1/rerank") return new Response("wrong rerank endpoint", { status: 404 });
+				return Response.json({
+					model: "cohere/rerank-v3.5",
+					results: [
+						{ index: 1, relevance_score: 0.98 },
+						{ index: 0, relevance_score: 0.41 },
+					],
+					usage: { total_tokens: 17, cost: 0.004 },
+				});
+			},
+		});
+		let headerResolutions = 0;
+		const nativeModel: Model<Api> = {
+			...rerankModel("bifrost", "catalog-rerank"),
+			requestModelId: "cohere/rerank-v3.5",
+			baseUrl: `http://127.0.0.1:${upstream.port}/bf/v1/`,
+			headers: { "x-stale-private": "do-not-replay" },
+			resolveHeaders: async signal => {
+				expect(signal).toBeInstanceOf(AbortSignal);
+				headerResolutions++;
+				return {
+					"x-provider-private": "rerank-provider-secret",
+					"x-model-private": "rerank-model-secret",
+					authorization: "Bearer $$BEARERTOKEN_EF71CHZVR09O:L$$",
+				};
+			},
+		};
+		gw = await startGateway({ keys: { bifrost: "bf-rerank-key" }, models: [nativeModel] });
+		const observed: object[] = [];
+		vi.spyOn(gw.storage.usage, "observe").mockImplementation(entry => observed.push(entry));
+		const consumer: Model<Api> = {
+			...nativeModel,
+			provider: "caller",
+			id: "rerank-alias",
+			requestModelId: "bifrost/catalog-rerank",
+			baseUrl: `${gw.url}/v1`,
+			headers: { "x-omp-app": "bf-rerank-client", "x-client-private": "caller-only-secret" },
+			resolveHeaders: undefined,
+		};
+		const result = await rerank(consumer, { ...CAPITALS, topN: 2, returnDocuments: true }, { apiKey: GW_TOKEN });
+		expect(result).toMatchObject({
+			model: "bifrost/catalog-rerank",
+			results: [
+				{ index: 1, relevanceScore: 0.98, document: "Berlin is in Germany." },
+				{ index: 0, relevanceScore: 0.41, document: "Paris is in France." },
+			],
+			usage: { input: 17, totalTokens: 17, cost: { total: 0.004 } },
+		});
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.path).toBe("/bf/v1/rerank");
+		expect(calls[0]?.body).toEqual({ model: "cohere/rerank-v3.5", ...CAPITALS, top_n: 2, return_documents: true });
+		expect(calls[0]?.headers.get("authorization")).toBe("Bearer bf-rerank-key");
+		expect(calls[0]?.headers.get("x-provider-private")).toBe("rerank-provider-secret");
+		expect(calls[0]?.headers.get("x-model-private")).toBe("rerank-model-secret");
+		expect(calls[0]?.headers.get("x-stale-private")).toBeNull();
+		expect(calls[0]?.headers.get("x-client-private")).toBeNull();
+		expect(headerResolutions).toBe(1);
+		expect(observed).toMatchObject([
+			{ provider: "bifrost", model: "catalog-rerank", costUsd: 0.004, client: { app: "bf-rerank-client" } },
+		]);
+	});
+
+	it("sends the model's configured headers upstream under the stored key's bearer", async () => {
 		const harness = await boot({ "X-Tenant": "t1", authorization: "Token custom-secret" });
 		expect(
 			(await harness.post("/v1/rerank", { model: "cohere/rerank-v3.5", query: "q", documents: ["d"] })).status,
 		).toBe(200);
 		expect(harness.calls[0]?.headers.get("x-tenant")).toBe("t1");
-		expect(harness.calls[0]?.auth).toBe("Token custom-secret");
+		expect(harness.calls[0]?.auth).toBe("Bearer openrouter-secret");
 	});
 
 	it("omits returned documents when return_documents is false", async () => {
@@ -195,5 +265,49 @@ describe("rerankOpenRouter", () => {
 		);
 		expect(result.model).toBe("rerank-v3.5");
 		expect(result.results).toEqual([{ index: 1, relevanceScore: 0.9 }]);
+	});
+
+	it("parses Voyage's native `data` answer", async () => {
+		const fetchImpl: FetchImpl = async () =>
+			Response.json({
+				object: "list",
+				data: [
+					{ index: 0, relevance_score: 0.7 },
+					{ index: 1, relevance_score: 0.2 },
+				],
+				model: "rerank-2.5",
+				usage: { total_tokens: 12 },
+			});
+		const result = await rerankOpenRouter(
+			rerankModel("Voyage AI", "rerank-2.5"),
+			{ query: "q", documents: ["a", "b"] },
+			{ apiKey: "key", fetch: fetchImpl },
+		);
+		expect(result.results.map(item => item.index)).toEqual([0, 1]);
+		expect(result.usage.totalTokens).toBe(12);
+	});
+
+	it("retries a rejected top_n without it and keeps only the top results", async () => {
+		const bodies: Array<Record<string, unknown>> = [];
+		const fetchImpl: FetchImpl = async (_input, init) => {
+			const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			bodies.push(body);
+			if ("top_n" in body)
+				return Response.json({ error: { message: "provider API error (status 400)" } }, { status: 400 });
+			return Response.json({
+				results: [
+					{ index: 2, relevance_score: 0.1 },
+					{ index: 0, relevance_score: 0.9 },
+					{ index: 1, relevance_score: 0.5 },
+				],
+			});
+		};
+		const result = await rerankOpenRouter(
+			rerankModel("bifrost", "Voyage AI/rerank-2.5"),
+			{ query: "q", documents: ["a", "b", "c"], topN: 2 },
+			{ apiKey: "key", fetch: fetchImpl },
+		);
+		expect(bodies.map(body => "top_n" in body)).toEqual([true, false]);
+		expect(result.results.map(item => item.index)).toEqual([0, 1]);
 	});
 });

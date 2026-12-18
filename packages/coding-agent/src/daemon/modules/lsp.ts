@@ -33,8 +33,9 @@ import {
 	type MuxServerExit,
 	muxServerKey,
 } from "../../lsp/mux/protocol";
+import { assertSafeLspRoot, assertSafeLspWorkspaceMessage } from "../../lsp/config";
 import type { LspJsonRpcId, LspJsonRpcNotification, LspJsonRpcRequest, LspJsonRpcResponse } from "../../lsp/types";
-import { uriToFile } from "../../lsp/uri";
+import { fileToUri, uriToFile } from "../../lsp/uri";
 import { advertisesWatchedFiles, WATCHED_FILES_METHOD, WatchedFilesForwarder } from "../../lsp/watched-files";
 import type {
 	DaemonModule,
@@ -498,6 +499,15 @@ class LspServerUnit implements ModuleUnit {
 			return;
 		}
 		const request = hasRequestId(message);
+		try {
+			if (message.method === "initialize") assertSafeLspRoot(this.#cwd);
+			assertSafeLspWorkspaceMessage(message.method, message.params);
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			if (request) session.send(rpcError(message.id, -32602, detail));
+			else logger.warn("LSP unit rejected unsafe workspace", { server: this.#slot, error: detail });
+			return;
+		}
 		switch (message.method) {
 			case MUX_RESTART_METHOD:
 				if (!request) {
@@ -599,6 +609,13 @@ class LspServerUnit implements ModuleUnit {
 	}
 
 	#initialize(session: Session, message: LspJsonRpcRequest): void {
+		let root: string;
+		try {
+			root = assertSafeLspRoot(this.#cwd);
+		} catch (error) {
+			session.send(rpcError(message.id, -32602, error instanceof Error ? error.message : String(error)));
+			return;
+		}
 		if (this.#initializeCached) {
 			session.send(rpcResult(message.id, this.#initializeResult));
 			return;
@@ -609,10 +626,15 @@ class LspServerUnit implements ModuleUnit {
 		const muxId = this.#muxId();
 		this.#pending.set(muxId, { initialize: true });
 		// Language servers commonly self-terminate with their advertised client pid; the
-		// daemon keeps its pid across re-execs, so it outlives every session.
-		const params = isRecord(message.params)
-			? { ...message.params, processId: process.pid }
-			: { processId: process.pid };
+		// daemon keeps its pid across re-execs, so it outlives every session. The workspace
+		// is bound to the unit's validated root, whatever the client sent.
+		const params = {
+			...(isRecord(message.params) ? message.params : {}),
+			processId: process.pid,
+			rootPath: root,
+			rootUri: fileToUri(root),
+			workspaceFolders: [{ uri: fileToUri(root), name: path.basename(root) }],
+		};
 		// The server hands watching to the client only when asked to, so the unit
 		// (the server's process owner) watches only then.
 		if (advertisesWatchedFiles(params)) this.#watchedFiles ??= this.#createWatchedFiles();
@@ -719,6 +741,25 @@ class LspServerUnit implements ModuleUnit {
 	}
 
 	#handleServerRequest(message: LspJsonRpcRequest): void {
+		// Answered here: the workspace is the unit's root plus what its sessions added, never a client's claim.
+		if (message.method === "workspace/workspaceFolders") {
+			try {
+				const root = assertSafeLspRoot(this.#cwd);
+				const folders = new Map<string, unknown>([
+					[fileToUri(root), { uri: fileToUri(root), name: path.basename(root) }],
+				]);
+				for (const session of this.#sessions) {
+					for (const [uri, folder] of session.workspaceFolders) {
+						assertSafeLspRoot(Bun.fileURLToPath(uri));
+						folders.set(uri, folder);
+					}
+				}
+				this.#writeServer(rpcResult(message.id, [...folders.values()]));
+			} catch (error) {
+				this.#writeServer(rpcError(message.id, -32603, error instanceof Error ? error.message : String(error)));
+			}
+			return;
+		}
 		if (
 			message.method === "client/registerCapability" ||
 			message.method === "client/unregisterCapability" ||
@@ -904,6 +945,8 @@ class LspServerUnit implements ModuleUnit {
 async function acquire(context: ModuleContext, params: unknown, client: ModuleClient): Promise<LspAcquireResult> {
 	const server = ServerParams(params);
 	if (server instanceof type.errors) throw new Error(`invalid lsp acquire params: ${server.summary}`);
+	// Refused before a slot is reserved, so an unsafe root never reaches a spawn.
+	assertSafeLspRoot(server.cwd);
 	const pending = { gone: false };
 	let connectionAcquires = pendingAcquires.get(client.connectionId);
 	if (!connectionAcquires) {
@@ -965,18 +1008,20 @@ export const lspModule: DaemonModule = {
 	open(context, request) {
 		const params = UnitParams(request.params);
 		if (params instanceof type.errors) throw new Error(`invalid lsp unit params: ${params.summary}`);
+		// The daemon owns the server process: it re-checks the root its client validated.
+		const cwd = assertSafeLspRoot(params.cwd);
 		const child = context.spawn({
 			application: params.command,
 			args: params.args,
 			env: params.spawnEnv,
-			cwd: params.cwd,
+			cwd,
 		});
 		const slot = slotKey(request.scope, request.key);
 		const inputs = identityInputs(params);
 		const unit = new LspServerUnit({
 			child,
 			slot,
-			cwd: params.cwd,
+			cwd,
 			label: serverLabel(params.command, request.key),
 			identitySplit: reservations.get(slot)?.identitySplit,
 		});

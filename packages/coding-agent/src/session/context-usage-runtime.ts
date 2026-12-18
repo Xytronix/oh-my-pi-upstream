@@ -28,13 +28,14 @@ export function getSessionCompactionBoundaries(
 	const configured = resolveModelCompactionSettings(settings, model);
 	const compaction: CompactionSettings = configured;
 	if (!compaction.enabled || compaction.strategy === "off") return null;
-	const threshold = resolveThresholdTokens(contextWindow, compaction);
+	const threshold = resolveThresholdTokens(contextWindow, compaction, model?.maxInputTokens);
 	if (!(threshold > 0) || threshold > contextWindow) return null;
 	const speculates = configured.asyncEnabled !== false && resolveSpeculationMethod(model, configured) !== undefined;
 	return computeCompactionBoundaries(
 		compaction,
 		contextWindow,
 		speculates ? resolveSpeculationLeadTokens(threshold) : undefined,
+		model?.maxInputTokens,
 	);
 }
 
@@ -59,6 +60,7 @@ export function estimateSessionSnapcompactSavings(
 		model: session.model,
 		systemPrompt: session.systemPrompt ?? [],
 		messages: session.messages ?? [],
+		relevance: session.snapcompactFrameRelevance,
 	}).catch(err => {
 		// Savings are advisory, and a malformed prompt section must not sink the
 		// whole breakdown (issue #9331).

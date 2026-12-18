@@ -1,3 +1,5 @@
+import type { AgentSnapshot } from "@oh-my-pi/pi-wire";
+
 /** Small pure formatting helpers shared across collab-web components. */
 
 /** HTML-escape text destined for `dangerouslySetInnerHTML`. */
@@ -8,6 +10,18 @@ export function escapeHtml(s: string): string {
 		.replaceAll(">", "&gt;")
 		.replaceAll('"', "&quot;")
 		.replaceAll("'", "&#39;");
+}
+
+/** Confirmed backend identity only; requested values never substitute for unknown facts. */
+export function fmtAgentExecution(execution: NonNullable<AgentSnapshot["execution"]>): string {
+	const fields = [
+		"Supervisor",
+		execution.machine ?? "host unknown",
+		execution.model ?? "model unknown",
+		execution.thinking ?? "effort unknown",
+	];
+	if (execution.connection === "disconnected") fields.push("disconnected");
+	return fields.join(" · ");
 }
 
 /** "950", "12.3k", "1.2M" — tolerant of non-finite input. */

@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	cfgLspDiagnosticsOnEdit,
@@ -9,7 +8,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/lsp/settings";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import type { AgentSession, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { IsolationHandle, WorktreeBaseline } from "@oh-my-pi/pi-coding-agent/task/worktree";
 import * as worktreeModule from "@oh-my-pi/pi-coding-agent/task/worktree";
@@ -25,6 +23,7 @@ import {
 	testAgent,
 	yieldEnd,
 } from "../helpers/Ucodingagen10";
+import { createTaskToolForFixture } from "../helpers/task-role-fixture";
 
 const TEST_TASK: TaskParams = { agent: "task", name: "CheckLsp", task: "Inspect LSP tools." };
 
@@ -54,13 +53,6 @@ function createSession(
 		taskEnableLsp?: boolean;
 	} = {},
 ): ToolSession {
-	const modelRegistry = {
-		authStorage: undefined,
-		refresh: async () => {},
-		getAvailable: () => [],
-		getApiKey: async () => null,
-	} as unknown as ModelRegistry;
-
 	return {
 		cwd: "/tmp",
 		hasUI: false,
@@ -72,7 +64,6 @@ function createSession(
 		}),
 		getSessionFile: () => options.sessionFile ?? null,
 		getSessionSpawns: () => "*",
-		modelRegistry,
 		getPlanModeState: () => options.planMode,
 	} as unknown as ToolSession;
 }
@@ -109,7 +100,7 @@ describe("subagent LSP availability", () => {
 	async function dispatch(session: ToolSession, tools: string[], isolated = false) {
 		mockDiscovery([{ ...testAgent(), tools }]);
 		const opened = mockCreateAgentSession(createYieldingSession());
-		const tool = await TaskTool.create(session);
+		const tool = await createTaskToolForFixture(session);
 		await tool.execute("tool-call", isolated ? { ...TEST_TASK, isolated } : TEST_TASK);
 		const options = opened.mock.calls[0]?.[0];
 		if (!options) throw new Error("Expected a child session");

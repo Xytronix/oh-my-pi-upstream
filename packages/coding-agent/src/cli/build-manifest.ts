@@ -60,6 +60,22 @@ c6riTAkyoC9llu8ohDNiAp5oZsvM+cAk/3QK/ZsLUD97AgMBAAE=
 `,
 ];
 
+/** Fork releases only. ABKit remains signed by Stencil. */
+export const FLEET_RELEASE_KEYS: readonly string[] = [
+	`-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAunVJAari44aIErwZUnBZ
+pfxkLz1LWusKCWWbMAdVZv7y4zQELB7D2XLGKQl5x7WqSB0L2MIgMHYnXu23YRYF
+xChskjDSjH/DzIOMJauP3BgU4iE7FPulnuzoHZ68jpfShImJCCFjPvMbCgQ5v2gk
+pLyS4dqXQ+LqyggA8Lzzs2D/g6LZk/5CgfiraZPdB9cxvRFr5sdIRP/MTS8eTprU
+h2CjGXHAv9lk5qlQwiGKVkfR3zjy/lDSGVEDbMUZ5+nFUigIKoblcFGx6y9eljhY
+lmPqr+ZJzOzVQ5CfhOLeJDGoESoXASFWjBck9jhJu9lmEGnSUmWU7MSYyK/cyoaT
+u7sijISqy/yecLxj0DCHEHVxbI2GllXr29tOd/ThsG2cLOwm09GSPFHSuRqOs42G
+T7JdPi07Ptd5kjoosvgoZ0Y0rA/wpZ59gJPpzSlhU1wMoVz8uTuYilgXSI+QMy+5
+zC/LL89W+Sh0uykzDfrljdGHn8ngNEcYxbadM5RB0L/7AgMBAAE=
+-----END PUBLIC KEY-----
+`,
+];
+
 /** One file of a signed build. */
 export interface BuildManifestFile {
 	name: string;

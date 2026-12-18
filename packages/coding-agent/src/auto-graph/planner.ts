@@ -14,8 +14,7 @@
  * The judge so weighs whole charts rather than a kind and its columns apart:
  * a kind and columns that make no sense together read as nonsense in the
  * description of what they draw, and lose to a chart comparing like with
- * like. An on-device judge answers the second round alone, over the charts of
- * the local reading.
+ * like.
  */
 import {
 	type Answer,
@@ -111,14 +110,13 @@ export async function pickTableChart(request: TableChartRequest, judge: ChainJud
 		table: request.markdown.slice(0, MAX_TABLE_CHARS),
 		columns: request.table.columns.map(column => ({ name: column.header, type: columnType(column) })),
 	};
-	return judge.withCandidate(async (candidate, kind) => {
+	return judge.withSystemOneCandidate(async candidate => {
 		const ask = async (questions: Questions): Promise<Answers> =>
 			(await candidate.judge({ state, questions }, options)).answers;
-		// Keyword answers carry one pick: an on-device judge chooses among the charts of the local reading.
-		const reading = kind === "local" ? {} : await ask(readingQuestions(request));
+		const reading = await ask(readingQuestions(request));
 		const charts = candidateCharts(request, reading);
 		if (charts.length === 0) return null;
-		return chosenChart(charts, await ask(chartQuestions(charts, kind === "local" ? "chart" : "titled")), reading);
+		return chosenChart(charts, await ask(chartQuestions(charts)), reading);
 	}, options);
 }
 
@@ -568,7 +566,9 @@ function comparesLike(
 	const { kind } = spec;
 	const rowShaded = kind === "heatmap" && spec.shading === "row";
 	if (metricRows !== undefined) {
-		const apart = spec.transposed || kind === "change" || kind === "stat" || kind === "bullet" || rowShaded;
+		// A transposed line draws its rows on one axis: they are not apart.
+		const apart =
+			(spec.transposed && kind !== "line") || kind === "change" || kind === "stat" || kind === "bullet" || rowShaded;
 		if (metricRows >= SURE_METRICS && !apart) return false;
 		if (metricRows < 0.5 && kind === "multiples" && spec.transposed) return false;
 	}
@@ -816,8 +816,8 @@ function shapePlan(
 /**
  * The columns naming rows beside the guess's `label`, and the one grouping
  * them: the qualifiers the judge accepts, kept only as far as they tell rows
- * apart, and its likeliest group among the naming columns. An on-device
- * judge is not asked: the guess's naming stands.
+ * apart, and its likeliest group among the naming columns. Without naming
+ * answers the guess's naming stands.
  */
 function judgedNaming(
 	{ table, guess }: TableChartRequest,
@@ -892,7 +892,8 @@ export function candidateCharts(request: TableChartRequest, answers: Answers): C
  */
 function describeChart(spec: ChartSpec): string {
 	const series = spec.series.map(entry => entry.name);
-	return prompt.render(QUESTIONS.chart.criteria[spec.kind] ?? "", {
+	const template = QUESTIONS.chart.criteria[spec.kind];
+	return prompt.render(typeof template === "string" ? template : "", {
 		axis: spec.axis || "row",
 		rows: spec.categories.slice(0, MAX_DESCRIBED),
 		moreRows: Math.max(0, spec.categories.length - MAX_DESCRIBED),
@@ -917,17 +918,16 @@ function describeChart(spec: ChartSpec): string {
 
 /**
  * The second round's questions: `chart`, choosing among `candidates` (keyed
- * `A`, `B`, … in order) or `none`; and, when `titled`, per candidate with
- * takeaways the question `title<key>` picking the one that heads its chart.
- * An on-device judge answers one keyword: `chart` alone.
+ * `A`, `B`, … in order) or `none`; and, per candidate with takeaways, the
+ * question `title<key>` picking the one that heads its chart.
  */
-export function chartQuestions(candidates: readonly ChartCandidate[], scope: "chart" | "titled" = "titled"): Questions {
+export function chartQuestions(candidates: readonly ChartCandidate[]): Questions {
 	const charts: Record<string, string | null> = {};
 	const questions: Questions = {};
 	for (const [at, candidate] of candidates.entries()) {
 		const key = CANDIDATE_KEYS[at]!;
 		charts[key] = candidate.description;
-		if (scope === "chart" || candidate.takeaways.length === 0) continue;
+		if (candidate.takeaways.length === 0) continue;
 		const facts: Record<string, string | null> = {};
 		for (const fact of candidate.takeaways) facts[fact.key] = fact.text;
 		const question = renderQuestion(QUESTIONS.title, { chart: candidate.description });

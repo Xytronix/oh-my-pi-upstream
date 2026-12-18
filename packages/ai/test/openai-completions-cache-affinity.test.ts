@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { type OpenAICompletionsOptions, streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, Context, Model, ModelSpec, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { assistantMessage, deltaStream, recordingFetch, toolResult, userContext } from "./helpers/tai8";
@@ -132,5 +133,39 @@ describe("OpenAI Chat Completions explicit prompt cache policy", () => {
 		expect(fetchImpl.urls).toHaveLength(0);
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("12h prompt caching is only available on the Responses API");
+	});
+});
+
+describe("xAI Chat Completions cache affinity", () => {
+	async function headersFor(requestModel: Model<"openai-completions">): Promise<Headers> {
+		const fetchImpl = recordingFetch(deltaStream([{ content: "ok" }]));
+		await streamOpenAICompletions(requestModel, history, {
+			apiKey: "test-key",
+			sessionId: "grok-affinity-session",
+			fetch: fetchImpl,
+		}).result();
+		const headers = fetchImpl.headers[0];
+		if (!headers) throw new Error("Expected a serialized Chat Completions request");
+		return headers;
+	}
+
+	it("sends x-grok-conv-id derived from the session id", async () => {
+		const xaiModel = buildModel({
+			id: "grok-4",
+			name: "Grok 4",
+			api: "openai-completions",
+			provider: "xai",
+			baseUrl: "https://api.x.ai/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 4096,
+		} as ModelSpec<"openai-completions">);
+		expect((await headersFor(xaiModel)).get("x-grok-conv-id")).toBe("grok-affinity-session");
+	});
+
+	it("omits x-grok-conv-id on non-xAI hosts", async () => {
+		expect((await headersFor(model)).get("x-grok-conv-id")).toBeNull();
 	});
 });

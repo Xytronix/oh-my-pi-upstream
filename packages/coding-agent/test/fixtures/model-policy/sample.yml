@@ -1,0 +1,143 @@
+modelRoles:
+  mechanical: factory-droid/claude-haiku-5-5:xhigh
+  default: factory-droid/claude-haiku-5-5:xhigh
+  smol: factory-droid/claude-haiku-5-5:xhigh
+  slow: anthropic/claude-fable-5-2:high
+  vision: google-antigravity/gemini-3.8-flash:high
+  plan: anthropic/claude-fable-5-2:high
+  commit: factory-droid/claude-haiku-5-5:xhigh
+  tiny: bifrost/gemini/gemini-3.5-flash-lite:high
+  advisor: factory-droid/claude-haiku-5-5:xhigh
+  spatial: anthropic/claude-fable-5-2:high
+  review: anthropic/claude-fable-5-2:high
+  web: web/parallel
+  image: bifrost/studio/gpt-image-2.5-sunburst
+  memory: bifrost/studio/claude-fable-5-2
+  frontend: anthropic/claude-opus-5-5:xhigh
+  backend: anthropic/claude-opus-5-5:medium
+  judge: bifrost/ranking/drex-max-v1.1
+  task: anthropic/claude-opus-5-5:medium
+  designer: anthropic/claude-opus-5-5:xhigh
+  security-reviewer: anthropic/claude-fable-5-2:high
+  widget: bifrost/gemini/gemini-3.5-flash-lite:high
+  analysis: bifrost/vendor/reasoner:max
+  dictation: bifrost/audio/raycast-stt
+  speech: xai-grok-build/grok-tts
+modelPolicy:
+  mode: report
+  routes:
+    worker1: bifrost/team-gateway/
+  select: "on"
+  fallback: within-policy
+  cli: agent-children
+  guide:
+    task: ordinary tasks
+    review: code review
+    smol: small edits
+    analysis: data analysis
+  models:
+    anthropic/claude-fable-5-2: [low, medium, high, xhigh, max]
+    anthropic/claude-haiku-5-5: [low, medium, high, xhigh, max]
+    anthropic/claude-opus-5-5: [low, medium, high, xhigh, max]
+    anthropic/claude-voice-stream: []
+    bifrost/ranking/drex-max-v1.1: []
+    bifrost/vendor/clef: []
+    bifrost/vendor/reasoner: [low, high, max]
+    bifrost/vendor/gpt-6-luna-decisions: []
+    bifrost/vendor/jev-latest: []
+    bifrost/studio/claude-fable-5-2: [low, medium, high, xhigh, max]
+    bifrost/studio/gpt-image-2.5-flare: []
+    bifrost/studio/gpt-image-2.5-sunburst: []
+    bifrost/studio/opera-stt: []
+    bifrost/studio/opera-tts: []
+    bifrost/audio/raycast-stt: []
+    bifrost/anthropic/claude-opus-5-5: [low, medium, high, xhigh, max]
+    bifrost/gemini/gemini-3.5-flash-lite: [minimal, low, medium, high]
+    bifrost/gemini/gemini-3.8-flash-tts: []
+    "bifrost/openrouter/perplexity/pplx-decider-v1.3:free": []
+    bifrost/typesafe/jev-latest: []
+    factory-droid/claude-haiku-5-5: [low, medium, high, xhigh, max]
+    factory-droid/deepseek-v4.1-flash-1017: [low, high, max]
+    factory-droid/gpt-6-luna: [low, medium, high, xhigh, max]
+    factory-droid/gpt-6-luna-fast: [low, medium, high, xhigh, max]
+    google-antigravity/gemini-3-flash-transcribe: []
+    google-antigravity/gemini-3.1-flash-image: []
+    google-antigravity/gemini-3.8-flash: [minimal, low, medium, high]
+    opencode-zen/jev-1.13-free: []
+    web/brave: []
+    web/duckduckgo: []
+    web/ecosia: []
+    web/exa: []
+    web/firecrawl: []
+    web/google: []
+    web/jina: []
+    web/kagi: []
+    web/kimi: []
+    web/mojeek: []
+    web/parallel: []
+    web/perplexity: []
+    web/public: []
+    web/searxng: []
+    web/startpage: []
+    web/synthetic: []
+    web/tavily: []
+    web/tinyfish: []
+    web/zai: []
+    xai-grok-build/grok-4.7: [low, medium, high, xhigh]
+    xai-grok-build/grok-tts: []
+    xai-grok-build/grok-voice-transcribe-2.0: []
+  chainOnly:
+    - bifrost/studio/claude-fable-5-2
+    - bifrost/anthropic/claude-opus-5-5
+    - anthropic/claude-haiku-5-5
+  kinds:
+    anthropic/claude-fable-5-2: chat
+    anthropic/claude-haiku-5-5: chat
+    anthropic/claude-opus-5-5: chat
+    anthropic/claude-voice-stream: stt
+    bifrost/ranking/drex-max-v1.1: judge
+    bifrost/vendor/clef: judge
+    bifrost/vendor/reasoner: chat
+    bifrost/vendor/gpt-6-luna-decisions: judge
+    bifrost/vendor/jev-latest: judge
+    bifrost/studio/claude-fable-5-2: chat
+    bifrost/studio/gpt-image-2.5-flare: image
+    bifrost/studio/gpt-image-2.5-sunburst: image
+    bifrost/studio/opera-stt: stt
+    bifrost/studio/opera-tts: tts
+    bifrost/audio/raycast-stt: stt
+    bifrost/anthropic/claude-opus-5-5: chat
+    bifrost/gemini/gemini-3.5-flash-lite: chat
+    bifrost/gemini/gemini-3.8-flash-tts: tts
+    "bifrost/openrouter/perplexity/pplx-decider-v1.3:free": judge
+    bifrost/typesafe/jev-latest: judge
+    factory-droid/claude-haiku-5-5: chat
+    factory-droid/deepseek-v4.1-flash-1017: chat
+    factory-droid/gpt-6-luna: chat
+    factory-droid/gpt-6-luna-fast: chat
+    google-antigravity/gemini-3-flash-transcribe: stt
+    google-antigravity/gemini-3.1-flash-image: image
+    google-antigravity/gemini-3.8-flash: chat
+    opencode-zen/jev-1.13-free: judge
+    web/brave: search
+    web/duckduckgo: search
+    web/ecosia: search
+    web/exa: search
+    web/firecrawl: search
+    web/google: search
+    web/jina: search
+    web/kagi: search
+    web/kimi: search
+    web/mojeek: search
+    web/parallel: search
+    web/perplexity: search
+    web/public: search
+    web/searxng: search
+    web/startpage: search
+    web/synthetic: search
+    web/tavily: search
+    web/tinyfish: search
+    web/zai: search
+    xai-grok-build/grok-4.7: chat
+    xai-grok-build/grok-tts: tts
+    xai-grok-build/grok-voice-transcribe-2.0: stt

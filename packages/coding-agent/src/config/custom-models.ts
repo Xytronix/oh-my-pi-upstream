@@ -15,6 +15,8 @@ import { parseModelString } from "./model-selector";
 import type { ModelOverride, ProviderAuthMode } from "./models-config-schema";
 export interface CustomModelDefinitionLike extends ModelPatch {
 	id: string;
+	requestModelId?: string;
+	expectedResponseModelId?: string;
 	api?: Api;
 	baseUrl?: string;
 	cost?: Model<Api>["cost"];
@@ -26,6 +28,8 @@ export interface CustomModelBuildOptions {
 
 export interface CustomModelOverlay extends ModelPatch {
 	id: string;
+	requestModelId?: string;
+	expectedResponseModelId?: string;
 	provider: string;
 	api: Api;
 	baseUrl: string;
@@ -68,7 +72,7 @@ function resolveCustomModelIsOAuth(api: Api, providerAuth: ProviderAuthMode | un
 
 export function buildCustomModelOverlay(
 	providerName: string,
-	providerBaseUrl: string,
+	providerBaseUrl: string | undefined,
 	providerApi: Api | undefined,
 	providerHeaders: Record<string, string> | undefined,
 	providerApiKey: string | undefined,
@@ -77,15 +81,20 @@ export function buildCustomModelOverlay(
 	providerAuth: ProviderAuthMode | undefined,
 	providerRemoteCompaction: RemoteCompactionConfig<Api> | undefined,
 	modelDef: CustomModelDefinitionLike,
-	providerType: string | undefined,
+	providerRoute?: Pick<Model<Api>, "providerType" | "gateway">,
 ): CustomModelOverlay | undefined {
 	const api = modelDef.api ?? providerApi;
-	if (!api) return undefined;
+	const baseUrl = modelDef.baseUrl ?? providerBaseUrl;
+	if (!api || !baseUrl) return undefined;
 	return {
 		id: modelDef.id,
+		requestModelId: modelDef.requestModelId,
+		expectedResponseModelId: modelDef.expectedResponseModelId,
 		provider: providerName,
 		api,
-		baseUrl: modelDef.baseUrl ?? providerBaseUrl,
+		baseUrl,
+		providerType: modelDef.providerType ?? providerRoute?.providerType,
+		gateway: modelDef.gateway ?? providerRoute?.gateway,
 		name: modelDef.name,
 		kind: modelDef.kind ?? runnerApiKind(api),
 		reasoning: modelDef.reasoning,
@@ -112,7 +121,6 @@ export function buildCustomModelOverlay(
 		voice: modelDef.voice,
 		speechFormats: modelDef.speechFormats,
 		isOAuth: resolveCustomModelIsOAuth(api, providerAuth),
-		providerType,
 	};
 }
 
@@ -139,20 +147,25 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 	const reference = options.useDefaults
 		? resolveModelReference(resolvedModel.id, getBundledModelReferenceIndex())
 		: undefined;
+	// Explicit `cost` (including an all-zero free card) wins; without one or a
+	// catalog reference the zero card is an unknown placeholder, not a price.
 	const cost =
 		resolvedModel.cost ??
 		costReference(resolvedModel.id, reference)?.cost ??
-		(options.useDefaults ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : undefined);
+		(options.useDefaults ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true as const } : undefined);
 	const input = resolvedModel.input ?? reference?.input ?? (options.useDefaults ? ["text"] : undefined);
 	const supportsTools = resolvedModel.supportsTools ?? reference?.supportsTools;
 	const built = buildModel({
 		id: resolvedModel.id,
+		requestModelId: resolvedModel.requestModelId,
+		expectedResponseModelId: resolvedModel.expectedResponseModelId,
 		name: resolvedModel.name ?? (options.useDefaults ? resolvedModel.id : undefined),
 		api: resolvedModel.api,
 		kindConfig: resolvedModel.kind,
 		provider: resolvedModel.provider,
 		providerType: resolvedModel.providerType,
 		baseUrl: resolvedModel.baseUrl,
+		gateway: resolvedModel.gateway,
 		reasoning: resolvedModel.reasoning ?? reference?.reasoning,
 		thinking: inheritReferenceThinking(
 			resolvedModel.thinking,

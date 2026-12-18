@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "bun:test";
-import { buildSpecializationAdvisory, TaskTool } from "@oh-my-pi/pi-coding-agent/task";
+import { buildSpecializationAdvisory } from "@oh-my-pi/pi-coding-agent/task";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { mockDiscovery, taskResult, taskSession, taskText, testAgent, useJobManagers } from "../helpers/Ucodingagen10";
+import { createTaskToolForFixture } from "../helpers/task-role-fixture";
 
 describe("buildSpecializationAdvisory", () => {
 	it.each([
@@ -28,7 +29,7 @@ describe("task tool spawn advisory", () => {
 	])("gates advice (suppressed=$suppress, scout disabled=$scoutDisabled)", async ({ suppress, scoutDisabled }) => {
 		mockDiscovery([testAgent()]);
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async ({ id }) => taskResult(id));
-		const tool = await TaskTool.create(
+		const tool = await createTaskToolForFixture(
 			taskSession(
 				{
 					"task.isolation.enabled": false,

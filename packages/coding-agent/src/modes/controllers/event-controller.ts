@@ -28,8 +28,13 @@ import {
 	resolveAbortLabel,
 	USER_INTERRUPT_LABEL,
 } from "../../session/messages";
+import { formatRetryFallbackSelectorLabel } from "../../session/retry-fallback-chains";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
-import { assistantMessageLinkTargets, refreshAssistantMessageLinkTargets } from "../../session/transcript/link-targets";
+import {
+	assistantMessageLinkTargets,
+	isDetachedWorkerView,
+	refreshAssistantMessageLinkTargets,
+} from "../../session/transcript/link-targets";
 import {
 	groupedReadUsageCallIds,
 	readArgsCollapseIntoGroup,
@@ -87,6 +92,7 @@ import { feedback, noticeFeedback } from "../view-model/chrome/status-notice";
 import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "../utils/displaceable";
 import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
+import { visibleAgentLoopStreaming } from "../working-loader";
 import { ComposerPredictionController } from "./composer-prediction-controller";
 import { presentKeyedRow, presentUsageRow, recapBlock } from "./event-blocks";
 import { usageMetrics } from "../../ui/overlays/panels/usage-row";
@@ -385,6 +391,8 @@ export class EventController {
 	#readToolCallArgs = new Map<string, Record<string, unknown>>();
 	#readToolCallAssistantComponents = new Map<string, AssistantView>();
 	#toolTimelineComponents = new Map<string, PendingTool>();
+	/** Blocks of cards created by exec events that raced ahead of this turn's assistant `message_start`. */
+	#earlyTurnToolBlocks = new Set<TranscriptBlock>();
 	// Stable identity for a streamed tool call while its assistant message is
 	// live: maps the tool-call block's position in the streaming message to the
 	// id last seen at that position. A streamed id can CHANGE across cumulative
@@ -494,6 +502,8 @@ export class EventController {
 	#mainRunning = false;
 	/** The main session runs an auto-compaction. */
 	#mainCompacting = false;
+	/** Bumped at every `agent_start` and view reset; a deferred run-end teardown stands down once a new run begins. */
+	#runEpoch = 0;
 	/**
 	 * A focused session other than main has an open run, as its view events report
 	 * it; reseeded on every focus change ({@link retargetView}). False while main is viewed.
@@ -549,7 +559,6 @@ export class EventController {
 	#dispatchTail: Promise<void> = Promise.resolve();
 	/** Whether a chained run is currently in flight (awaiting its own awaits). */
 	#dispatchInFlight = false;
-	#dispatchGeneration = 0;
 	/** The reply view a sent request holds until its assistant `message_start` adopts it (see #presentPendingReply). */
 	#pendingReply: AssistantView | undefined;
 	#unwatchRequests: (() => void) | undefined;
@@ -603,7 +612,7 @@ export class EventController {
 			getSmoothStreaming: () =>
 				cfgDisplaySmoothStreaming.get(this.ctx.settings) &&
 				!this.ctx.shell.native() &&
-				!this.ctx.viewSession.extensionRunner?.getAssistantTextRenderers?.().length,
+				!this.#assistantExtensionRunner()?.getAssistantTextRenderers?.().length,
 			getHideThinkingBlock: () => this.ctx.effectiveHideThinkingBlock,
 			getProseOnlyThinking: () => this.ctx.proseOnlyThinking,
 		});
@@ -649,12 +658,15 @@ export class EventController {
 				this.ctx.statusLine.refresh();
 			},
 			retry_fallback_applied: e => this.#handleRetryFallbackApplied(e),
-			retry_fallback_succeeded: async () => {},
+			retry_fallback_succeeded: e => this.#handleRetryFallbackSucceeded(e),
 			ttsr_triggered: e => this.#handleTtsrTriggered(e),
 			todo_reminder: e => this.#handleTodoReminder(e),
 			todo_auto_clear: e => this.#handleTodoAutoClear(e),
 			irc_message: e => this.#handleIrcMessage(e),
 			notice: e => this.#handleNotice(e),
+			// The swap itself arrives as `model_changed` (status line); the hop is
+			// already announced by `retry_fallback_applied` or the startup notice.
+			model_switch: async () => {},
 			model_changed: async () => {
 				vocalizer.enforceProviderPolicy();
 				this.ctx.statusLine.refresh();
@@ -703,6 +715,9 @@ export class EventController {
 	}
 
 	dispose(): void {
+		++this.#transcriptGeneration;
+		++this.#runEpoch;
+		this.#settleWorkingIndicators();
 		this.#unwatchRequests?.();
 		this.#unwatchRequests = undefined;
 		this.#detachToolApprovalPreviewWaiter?.();
@@ -760,6 +775,12 @@ export class EventController {
 		this.ctx.pendingTools.delete(toolCallId);
 		this.#resolvePreview(toolCallId);
 		if (tool?.group) this.#settleClosedReadGroup(tool);
+	}
+
+	/** A mid-turn rebuild closed `group` with reads in flight: settle it once the last one lands. */
+	inheritClosedReadGroup(group: PendingTool): void {
+		this.#closedReadGroups.add(group);
+		this.#settleClosedReadGroup(group);
 	}
 
 	/** A rebuild may replace settled read groups while preserving groups with in-flight reads. */
@@ -1142,6 +1163,30 @@ export class EventController {
 		return later[0];
 	}
 
+	/**
+	 * A provider or SDK stream can execute tools before the consumer delivers its
+	 * queued assistant `message_start`. The new assistant preamble mounts above
+	 * those cards rather than below completed execution: this returns the first
+	 * early card still in the live region, or undefined (append) when none is or a
+	 * block from there on already reached scrollback. Later post-tool text still
+	 * inserts after its card. Turn-end cleanup keeps recovered calls from a
+	 * finished turn out of the next turn's reanchoring.
+	 */
+	#takeEarlyTurnToolAnchor(): TranscriptBlock | undefined {
+		if (this.#earlyTurnToolBlocks.size === 0) return undefined;
+		const transcript = this.ctx.shell.transcript;
+		const blocks = transcript.blocks();
+		const index = blocks.findIndex(block => this.#earlyTurnToolBlocks.has(block));
+		this.#earlyTurnToolBlocks.clear();
+		if (index < 0) return undefined;
+		if (blocks.slice(index).some(block => transcript.retired(block))) return undefined;
+		return blocks[index];
+	}
+
+	#noteEarlyTurnTool(tool: PendingTool): void {
+		if (!this.ctx.streaming) this.#earlyTurnToolBlocks.add(tool.block);
+	}
+
 	#upsertPostToolAssistantSegment(
 		toolCallId: string,
 		segment: AssistantMessage | undefined,
@@ -1207,7 +1252,12 @@ export class EventController {
 		this.#workingIntentCallId = toolCallId;
 		if (intent === this.#workingIntent) return;
 		this.#workingIntent = intent;
-		if (!this.ctx.session.isAborting && this.#waitPhase === undefined) this.ctx.setWorkingMessage(intent);
+		if (!this.#viewAborting() && this.#waitPhase === undefined) this.ctx.setWorkingMessage(intent);
+	}
+
+	/** Supervisor-backed workers never report aborting through the view session. */
+	#viewAborting(): boolean {
+		return this.ctx.focusedWorker?.backend !== "supervisor" && this.ctx.viewSession.isAborting;
 	}
 
 	/**
@@ -1245,6 +1295,10 @@ export class EventController {
 	}
 
 	subscribeToAgent(): void {
+		this.ctx.unsubscribe?.();
+		this.resetTranscriptAnchors();
+		// A turn row whose run ended while no listener was attached (prompt unwind) is stale.
+		if (this.ctx.working === "turn" && !this.#viewBackendActive()) this.#settleWorkingIndicators();
 		// Serialize non-update dispatch behind any in-flight handler run:
 		// AgentSession.#emit fires listeners fire-and-forget (it does not await
 		// listener promises), so without this a rapid stream tail
@@ -1494,8 +1548,9 @@ export class EventController {
 		this.#unwatchRequests?.();
 		this.#unwatchRequests = session.requests.subscribe(trace => {
 			void this.runSerialized(async () => {
-				// Queued work can outlive a focus change: only the viewed session's requests mount.
-				if (this.ctx.viewSession === session) this.#presentPendingReply(trace);
+				// Queued work can outlive a focus change: only the viewed session's requests mount. A detached
+				// worker view is drawn over the main session, whose requests are not the worker's.
+				if (this.ctx.viewSession === session && !isDetachedWorkerView(this.ctx)) this.#presentPendingReply(trace);
 			});
 		});
 	}
@@ -1560,12 +1615,16 @@ export class EventController {
 	 * snapshot first so ordering is preserved.
 	 */
 	async dispatchSessionEvent(event: AgentSessionEvent, subscription?: { readonly live: boolean }): Promise<void> {
+		const generation = this.#transcriptGeneration;
 		if (event.type === "message_update") {
 			this.#enqueueMessageUpdate(event);
 			return;
 		}
-		await this.runSerialized(async () => {
+		await this.#runSerialized(async () => {
+			if (generation !== this.#transcriptGeneration) return;
 			if (subscription && !subscription.live) return;
+			await this.#flushPendingMessageUpdate();
+			if (generation !== this.#transcriptGeneration) return;
 			await this.handleEvent(event);
 		});
 	}
@@ -1648,6 +1707,7 @@ export class EventController {
 		this.#pendingMessageUpdate = event;
 		this.#pendingMessageRestart ||= event.assistantMessageEvent.type === "start";
 		if (this.#messageUpdateTimer) return;
+		const generation = this.#transcriptGeneration;
 		this.#messageUpdateTimer = setTimeout(() => {
 			this.#messageUpdateTimer = undefined;
 			// Mirror AgentSession.#emit: attach a catch so a streaming rebuild
@@ -1657,6 +1717,7 @@ export class EventController {
 			// agent_end landing mid-window cannot overtake this flush (issue
 			// #7443 follow-up).
 			void this.#runSerialized(async () => {
+				if (generation !== this.#transcriptGeneration) return;
 				await this.#flushPendingMessageUpdate();
 			}).catch(err => {
 				logger.warn("Message update flush rejected", {
@@ -1682,9 +1743,9 @@ export class EventController {
 		const restarted = this.#pendingMessageRestart;
 		this.#pendingMessageRestart = false;
 		if (restarted && event.assistantMessageEvent.type !== "start") {
-			const generation = this.#dispatchGeneration;
+			const generation = this.#transcriptGeneration;
 			await this.#restartAssistantStream(event.message);
-			if (generation !== this.#dispatchGeneration) return;
+			if (generation !== this.#transcriptGeneration) return;
 		}
 		await this.handleEvent(event);
 	}
@@ -1694,20 +1755,36 @@ export class EventController {
 		return this.#executionStartedCallIds.has(toolCallId);
 	}
 
+	/** Whether the viewed backend owns a run or maintenance, never an unrelated main run. */
+	#viewBackendActive(): boolean {
+		const worker = this.ctx.focusedWorker;
+		if (worker !== undefined && this.ctx.viewSession === this.ctx.session) return worker.isStreaming;
+		return visibleAgentLoopStreaming(this.ctx) || this.ctx.viewSession.isCompacting;
+	}
+
+	/** Only an attached session owns local transcript extension renderers; a detached worker view has none. */
+	#assistantExtensionRunner(): InteractiveModeContext["viewSession"]["extensionRunner"] | undefined {
+		const detached = this.ctx.focusedWorker !== undefined && this.ctx.viewSession === this.ctx.session;
+		return detached ? undefined : this.ctx.viewSession.extensionRunner;
+	}
+
 	/**
 	 * Clear every transcript-anchored/turn-scoped piece of state. Used by the
 	 * session focus proxy when re-pointing the transcript at another session:
 	 * components, timers, and stream-reveal state all reference the previous
 	 * session's transcript and must not bleed into the new one.
 	 */
+	#transcriptGeneration = 0;
+
 	resetTranscriptAnchors(): void {
+		++this.#transcriptGeneration;
+		++this.#runEpoch;
 		if (this.#messageUpdateTimer) {
 			clearTimeout(this.#messageUpdateTimer);
 			this.#messageUpdateTimer = undefined;
 		}
 		this.#pendingMessageUpdate = undefined;
 		this.#pendingMessageRestart = false;
-		this.#dispatchGeneration++;
 		// The transcript is rebuilt for the new view; the old pending reply goes with it.
 		this.#pendingReply = undefined;
 		this.#resetReadGroup();
@@ -1715,6 +1792,7 @@ export class EventController {
 		this.#renderedCustomMessages.clear();
 		this.#resetToolIntents();
 		this.#clearTurnToolCalls();
+		this.#earlyTurnToolBlocks.clear();
 		this.#backgroundCallIds.clear();
 		this.#settledBeforeReturn.clear();
 		this.#readToolCallArgs.clear();
@@ -1726,7 +1804,7 @@ export class EventController {
 		this.#pinnedErrorComponent = undefined;
 		this.#pinnedError = undefined;
 		this.#restorePinnedErrorInline = true;
-		this.#retryPending = this.ctx.viewSession.isRetrying;
+		this.#retryPending = this.ctx.focusedWorker?.backend === "supervisor" ? false : this.ctx.viewSession.isRetrying;
 		this.composerPrediction.cancel();
 		this.#clearIrcExpiry();
 		this.#resolveDisplaceablePoll();
@@ -1742,6 +1820,7 @@ export class EventController {
 
 	/** Restore display state without replaying completion notifications or persistence. */
 	#seedHeldCompletionsFromPendingResults(): void {
+		if (this.ctx.focusedWorker && this.ctx.viewSession === this.ctx.session) return;
 		const pending = this.ctx.viewSession.agent.getPendingToolResults();
 		for (const result of pending) {
 			this.#uncommittedToolResults.add(result.toolCallId);
@@ -1761,8 +1840,11 @@ export class EventController {
 	/** Settle replay-created cards without waiting for another streaming update. */
 	restorePendingToolResults(): void {
 		this.#seedHeldCompletionsFromPendingResults();
-		for (const result of this.ctx.viewSession.agent.getPendingToolResults()) {
-			this.ctx.presentFileChanges(result.toolCallId, result.toolName, result.details, result.timestamp);
+		// A detached worker view borrows the main session: its buffered results are not the view's.
+		if (!isDetachedWorkerView(this.ctx)) {
+			for (const result of this.ctx.viewSession.agent.getPendingToolResults()) {
+				this.ctx.presentFileChanges(result.toolCallId, result.toolName, result.details, result.timestamp);
+			}
 		}
 		for (const [toolCallId, component] of this.ctx.pendingTools) {
 			this.#toolTimelineComponents.set(toolCallId, component);
@@ -1857,6 +1939,7 @@ export class EventController {
 	}
 
 	async #handleAgentStart(_event: Extract<AgentSessionEvent, { type: "agent_start" }>): Promise<void> {
+		this.#runEpoch += 1;
 		// A loop started before the interrupt landed; that abort ends this loop
 		// as a plain user interrupt. Only main's run waits on outside work.
 		if (this.ctx.viewSession === this.ctx.session) this.#stoppedWaiting = false;
@@ -1877,6 +1960,7 @@ export class EventController {
 		// or the next agent_end seals it.
 		this.#sealAbandonedForegroundTools(true);
 		this.#toolTimelineComponents.clear();
+		this.#earlyTurnToolBlocks.clear();
 		this.#streamedToolCallIdByIndex.clear();
 		this.#pendingStreamPreviews.clear();
 		this.#retractedToolCallIds.clear();
@@ -1920,7 +2004,7 @@ export class EventController {
 	async #handleMessageStart(event: Extract<AgentSessionEvent, { type: "message_start" }>): Promise<void> {
 		this.#ensureWorkingLoaderWhileStreaming();
 		if (event.message.role === "hookMessage" || event.message.role === "custom") {
-			if (event.message.role === "custom" && !this.ctx.initialChatRendered && !this.ctx.viewSession.isStreaming) {
+			if (event.message.role === "custom" && !this.ctx.initialChatRendered && !visibleAgentLoopStreaming(this.ctx)) {
 				// Idle custom append while no transcript render has committed (e.g. a startup
 				// display:true sendMessage before renderInitialMessages): AgentSession persists the
 				// entry before emitting this event, so the replay owns the paint — a render not yet
@@ -1928,7 +2012,8 @@ export class EventController {
 				// change and restarts. Painting live too would duplicate it, since
 				// renderInitialMessages({ preserveExistingChat: true }) re-appends existing chat
 				// children. Mirrors ExtensionUiController.#applyCustomMessageDisplay's gate.
-				// Streaming is excluded so live-turn rendering is unchanged.
+				// An admitted idle append is session-busy without a live agent loop.
+				// Only a live turn is excluded so its streaming rendering is unchanged.
 				return;
 			}
 			const signature = customMessageSignature(event.message);
@@ -1989,10 +2074,18 @@ export class EventController {
 			this.#resetReadGroup();
 			this.#resolveDisplaceablePoll();
 			this.#resolveDisplaceableTodo();
-			const wasOptimistic = this.ctx.optimisticUserMessageSignature === signature;
-			const matchedLocalSubmission = this.ctx.locallySubmittedUserSignatures.delete(signature);
+			// Agent traffic can share text with a human draft, but must never consume or
+			// replace its optimistic bubble (including while focused on a subagent).
+			const humanInput = event.message.attribution !== "agent" && !event.message.synthetic;
+			const wasOptimistic =
+				!this.ctx.focusedWorker && humanInput && this.ctx.optimisticUserMessageSignature === signature;
+			const matchedLocalSubmission = humanInput && this.ctx.locallySubmittedUserSignatures.delete(signature);
 			const replacesOptimistic =
-				this.ctx.optimisticUserMessageSignature !== undefined && !wasOptimistic && !matchedLocalSubmission;
+				!this.ctx.focusedWorker &&
+				humanInput &&
+				this.ctx.optimisticUserMessageSignature !== undefined &&
+				!wasOptimistic &&
+				!matchedLocalSubmission;
 			if (wasOptimistic) {
 				this.ctx.clearOptimisticUserMessage();
 			} else if (replacesOptimistic) {
@@ -2046,11 +2139,14 @@ export class EventController {
 			this.#sealOrphanedToolCards(event.message.content.length === 0);
 			this.#lastVisibleBlockCount = 0;
 			this.#streamedToolCallIdByIndex.clear();
-			const view = this.#pendingReply ?? this.ctx.presentAssistant();
+			// A pending reply mounted when its request was sent, above any early-turn tool cards.
+			const earlyToolAnchor = this.#takeEarlyTurnToolAnchor();
+			const view = this.#pendingReply ?? this.ctx.presentAssistant(undefined, { before: earlyToolAnchor });
 			this.#pendingReply = undefined;
-			// A reply restored mid-stream (focus) finds its request still live.
-			if (!view.request.peek()) {
-				const live = this.ctx.viewSession.requests.live;
+			// A reply restored mid-stream (focus) finds its request still live. A detached worker's
+			// reply has none here: the view session is the main one.
+			if (!view.request.peek() && !isDetachedWorkerView(this.ctx)) {
+				const live = this.ctx.viewSession.requests?.live;
 				if (live && live.endedAt === undefined) view.request.set(live);
 			}
 			this.ctx.streaming = view;
@@ -2396,6 +2492,9 @@ export class EventController {
 	 * sure the live buffer's trailing partial gets flushed.
 	 */
 	#handleTurnEnd(event: Extract<AgentSessionEvent, { type: "turn_end" }>): void {
+		// A recovered tool call may first create its card after message_end.
+		// It belongs to this turn, not the next assistant's early exec window.
+		this.#earlyTurnToolBlocks.clear();
 		this.#captionStep(event);
 		if (!cfgSpeechEnabled.get(settings)) return;
 		if (cfgSpeechMode.get(settings) !== "yield") {
@@ -2466,7 +2565,7 @@ export class EventController {
 	}
 
 	async #handleMessageUpdate(event: Extract<AgentSessionEvent, { type: "message_update" }>): Promise<void> {
-		const generation = this.#dispatchGeneration;
+		const generation = this.#transcriptGeneration;
 		this.#ensureWorkingLoaderWhileStreaming();
 		if (!this.#vocalizedMessageUpdates.delete(event)) {
 			this.#vocalizeDelta(event);
@@ -2476,13 +2575,13 @@ export class EventController {
 		}
 		// A focus switch reset the view while the restart was in flight: this
 		// update belongs to the previous session's stream.
-		if (generation !== this.#dispatchGeneration) return;
+		if (generation !== this.#transcriptGeneration) return;
 		if (event.message.role === "assistant") await this.syncAssistantMessage(event.message);
 	}
 
 	/** Resync a cumulative snapshot without replay cleanup or speech side effects. */
 	async syncAssistantMessage(message: AssistantMessage): Promise<void> {
-		const generation = this.#dispatchGeneration;
+		const generation = this.#transcriptGeneration;
 		const streaming = this.ctx.streaming;
 		if (streaming) {
 			// Rendered replies read the effective visibility reactively; the reveal caches it.
@@ -2519,7 +2618,7 @@ export class EventController {
 				// A focus switch reset the view during link resolution (it waits
 				// behind this run): the streaming state below is gone or the next
 				// session's, so none of this snapshot may be drawn into it.
-				if (generation !== this.#dispatchGeneration || this.ctx.streaming !== streaming) return;
+				if (generation !== this.#transcriptGeneration || this.ctx.streaming !== streaming) return;
 				streaming.linkTargets.set(assistantMessageLinkTargets(timeline.beforeTools, linkTargets));
 				streaming.finalized.set(true);
 			}
@@ -2609,7 +2708,7 @@ export class EventController {
 				if (this.#postToolAssistantComponents.get(toolCallId)?.finalized.peek()) continue;
 				const closed = toolCallId !== timeline.lastToolCallId;
 				const linkTargets = closed ? await refreshAssistantMessageLinkTargets(this.ctx, [segment]) : undefined;
-				if (generation !== this.#dispatchGeneration || !this.ctx.streamingMessage) return;
+				if (generation !== this.#transcriptGeneration || !this.ctx.streamingMessage) return;
 				const component = this.#upsertPostToolAssistantSegment(
 					toolCallId,
 					segment,
@@ -2650,16 +2749,23 @@ export class EventController {
 	}
 
 	async #handleMessageEnd(event: Extract<AgentSessionEvent, { type: "message_end" }>): Promise<void> {
+		const generation = this.#transcriptGeneration;
 		if (event.message.role === "toolResult") this.#uncommittedToolResults.delete(event.message.toolCallId);
 		// The persistence slot exists before message_end notification, unlike
 		// tool_execution_end. Resolve HUD identity only after canonical append.
-		if (event.message.role === "toolResult" && event.message.toolName === "todo" && !event.message.isError) {
+		if (
+			this.ctx.focusedWorker?.backend !== "supervisor" &&
+			event.message.role === "toolResult" &&
+			event.message.toolName === "todo" &&
+			!event.message.isError
+		) {
 			const details = event.message.details as { op?: string; phases?: TodoPhase[] } | undefined;
 			if (details?.op !== "view" && details?.phases) {
 				const owner = this.ctx.viewSession;
 				const sessionId = owner.sessionManager.getSessionId();
 				const sessionFile = owner.sessionManager.getSessionFile();
 				await owner.settleInFlightMessagePersistence();
+				if (generation !== this.#transcriptGeneration) return;
 				if (
 					this.ctx.viewSession === owner &&
 					owner.sessionManager.getSessionId() === sessionId &&
@@ -2692,7 +2798,7 @@ export class EventController {
 		}
 		const streaming = this.ctx.streaming;
 		if (streaming && event.message.role === "assistant") {
-			const generation = this.#dispatchGeneration;
+			const generation = this.#transcriptGeneration;
 			this.ctx.streamingMessage = event.message;
 			this.#streamingReveal.stop();
 			this.#toolArgsReveal.flushAll();
@@ -2708,7 +2814,10 @@ export class EventController {
 				// for expected internal transitions (plan-compact, TTSR rule
 				// interruption) before this controller ran, so reaching this branch
 				// implies the abort was NOT a silent internal transition.
-				errorMessage = resolveAbortLabel(this.ctx.streamingMessage, this.ctx.viewSession.retryAttempt);
+				errorMessage = resolveAbortLabel(
+					this.ctx.streamingMessage,
+					this.ctx.focusedWorker?.backend === "supervisor" ? undefined : this.ctx.viewSession.retryAttempt,
+				);
 				this.ctx.streamingMessage.errorMessage = errorMessage;
 			}
 			const displayMessage: AssistantMessage = silentlyAborted
@@ -2722,7 +2831,7 @@ export class EventController {
 				: this.ctx.streamingMessage;
 			const displayTimeline = splitAssistantMessageToolTimeline(displayMessage);
 			const linkTargets = await refreshAssistantMessageLinkTargets(this.ctx, [displayMessage]);
-			if (generation !== this.#dispatchGeneration || this.ctx.streaming !== streaming) return;
+			if (generation !== this.#transcriptGeneration || this.ctx.streaming !== streaming) return;
 			if (!streaming.finalized.peek()) {
 				streaming.linkTargets.set(assistantMessageLinkTargets(displayTimeline.beforeTools, linkTargets));
 			}
@@ -2757,7 +2866,9 @@ export class EventController {
 				//     failure stays visible; `#handleAutoRetryStart` removes them only
 				//     if a retry actually supersedes them (Codex review on #6881).
 				const supersededByRewind =
-					this.ctx.streamingMessage.stopReason === "aborted" && this.ctx.viewSession.isTtsrAbortPending;
+					this.ctx.focusedWorker?.backend !== "supervisor" &&
+					this.ctx.streamingMessage.stopReason === "aborted" &&
+					this.ctx.viewSession.isTtsrAbortPending;
 				if (supersededByRewind) {
 					streaming.rewound.set(true);
 					for (const [toolCallId, tool] of Array.from(this.ctx.pendingTools.entries())) {
@@ -2799,7 +2910,9 @@ export class EventController {
 			}
 			const lastAssistant = lastPostToolAssistantComponent ?? streaming;
 			this.#lastAssistantComponent = lastAssistant;
-			const turnUsage = this.#turnUsage.add(event.message);
+			// A TTSR rewind re-runs the request: the turn goes on, so its usage carries into the
+			// rerun's tally instead of closing the turn on the rewound fragment.
+			const turnUsage = this.#turnUsage.add(event.message, { ended: !streaming.rewound.peek() });
 			if (turnUsage) lastAssistant.turnUsage.set(turnUsage);
 			const request = assistantUsageIsBilled(event.message.usage)
 				? requestUsage(event.message, this.#turnUsage.startedAt, usageItems(settings))
@@ -2865,7 +2978,7 @@ export class EventController {
 		this.#ensureWorkingLoaderWhileStreaming();
 		const tool = this.ctx.viewSession.getToolByName(event.toolName);
 		const renderToolName = toolRenderName(event.toolName, tool);
-		if (!this.ctx.session.isAborting && !this.#hasToolCompletion(event.toolCallId)) {
+		if (!this.#viewAborting() && !this.#hasToolCompletion(event.toolCallId)) {
 			const intent =
 				workingIntentLabel(event.intent ?? (isRecord(event.args) ? event.args[INTENT_FIELD] : undefined)) ??
 				(this.#workingIntentCallId === event.toolCallId ? this.#workingIntent : undefined);
@@ -2888,7 +3001,9 @@ export class EventController {
 			}
 			if (renderToolName === "read" && readArgsCollapseIntoGroup(event.args)) {
 				this.#trackReadToolCall(event.toolCallId, event.args);
+				const createdGroup = this.#lastReadGroup === undefined;
 				const group = this.#getReadGroup();
+				if (createdGroup) this.#noteEarlyTurnTool(group);
 				group.updateArgs(event.args, event.toolCallId, this.ctx.streamingMessage?.timestamp);
 				this.ctx.pendingTools.set(event.toolCallId, group);
 				this.#toolTimelineComponents.set(event.toolCallId, group);
@@ -2908,6 +3023,7 @@ export class EventController {
 			component.setArgsComplete(event.toolCallId);
 			component.setExecutionStarted(event.toolCallId);
 			this.#executionStartedCallIds.add(event.toolCallId);
+			this.#noteEarlyTurnTool(component);
 			this.#settleHeldCompletionIfPresent(event.toolCallId, component);
 		} else {
 			// The tool is about to run, so its arguments are final and validated.
@@ -3155,7 +3271,11 @@ export class EventController {
 			const details = event.result.details as { op?: string; phases?: TodoPhase[] } | undefined;
 			if (details?.op !== "view" && details?.phases) this.ctx.setTodos(details.phases);
 		}
-		if (event.toolName === "eval" && hasNestedTodo(event.result.details)) {
+		if (
+			this.ctx.focusedWorker?.backend !== "supervisor" &&
+			event.toolName === "eval" &&
+			hasNestedTodo(event.result.details)
+		) {
 			this.ctx.setTodos(this.ctx.viewSession.getTodoPhases());
 		}
 		if (event.toolName === "todo" && event.isError) {
@@ -3184,9 +3304,10 @@ export class EventController {
 		// A submitted plan carries the approval payload as the `propose` details:
 		// on a direct `propose` result, or on its execute record in a `bash` run.
 		// A failed direct `propose` submitted nothing; a `bash` run is judged by
-		// each record's own exit status, not the outer shell status.
+		// each record's own exit status, not the outer shell status. A focused
+		// agent's plan is not the main session's to approve.
 		const details =
-			event.isError && event.toolName === PROPOSE_COMMAND_NAME
+			this.ctx.focusedAgentId || (event.isError && event.toolName === PROPOSE_COMMAND_NAME)
 				? undefined
 				: planApprovalDetails(proposeDispatchDetails(event.toolName, event.result));
 		if (details) {
@@ -3217,7 +3338,13 @@ export class EventController {
 	 */
 	async #handleAgentPause(event: Extract<AgentSessionEvent, { type: "agent_pause" }>): Promise<void> {
 		this.#dropStalePendingReply();
+		// `awaiting`: the model is idle and only outside work can resume the run.
+		// Drop the model's working indicators before any await, so a wake's
+		// `agent_start` re-arms them. Main shows a separately named wait.
+		if (event.awaiting) this.#settleWorkingIndicators();
 		if (event.yielded) this.showAsyncWait();
+		// Focused views never drain main or apply its deferred model switch.
+		if (this.ctx.focusedAgentId) return;
 		// The plan-mode reconciler queues a model switch to apply once the current
 		// stream ends; the continuation must not run on the old model.
 		await this.ctx.flushPendingModelSwitch();
@@ -3228,6 +3355,18 @@ export class EventController {
 
 	async #handleAgentEnd(event: Extract<AgentSessionEvent, { type: "agent_end" }>): Promise<void> {
 		this.#dropStalePendingReply();
+		// A superseded agent_end: the agent loop is already streaming a fresh turn,
+		// so this event belongs to a turn that has already been replaced. The session
+		// dispatches to listeners fire-and-forget across an async extension-emit hop
+		// (#emitSessionEvent), so an interrupted turn's agent_end can land AFTER the
+		// resumed turn's agent_start (e.g. any post-turn agent.continue()). Running
+		// the turn-end teardown now would stop the loader the live turn just created,
+		// leaving "Working…" gone while the agent keeps running. The live turn owns
+		// the loader and finalizes it at its own agent_end (the loop is idle by
+		// then). Key this on the viewed agent loop, not session `isStreaming`:
+		// prompt() unwind can keep that flag true after the loop has stopped,
+		// and the main session may still stream after a focused worker finishes.
+		if (this.ctx.focusedWorker?.backend !== "supervisor" && visibleAgentLoopStreaming(this.ctx)) return;
 		const viewIsMain = this.ctx.viewSession === this.ctx.session;
 		// Only main's run waits on outside work; a focused worker's end must not consume that stop.
 		const stoppedWaiting = viewIsMain && this.#stoppedWaiting;
@@ -3273,7 +3412,7 @@ export class EventController {
 	 */
 	showAsyncWait(): void {
 		const session = this.ctx.session;
-		if (this.ctx.viewSession !== session || !this.isAwaitingAsyncWork()) return;
+		if (this.ctx.focusedAgentId || this.ctx.viewSession !== session || !this.isAwaitingAsyncWork()) return;
 		this.#waitPhase = "async";
 		this.ctx.ensureWorkingRow();
 		this.ctx.setWorkingMessage(() => formatAsyncWaitLabel(session.wakeSources));
@@ -3385,26 +3524,29 @@ export class EventController {
 		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
 		options?: { interrupted?: boolean; focusedWorkerEnd?: boolean },
 	): Promise<void> {
+		const generation = this.#transcriptGeneration;
+		const epoch = this.#runEpoch;
 		this.#waitPhase = undefined;
-		this.#syncTerminalProgress();
-		this.ctx.statusLine.markActivityEnd();
+		this.#settleWorkingIndicators();
 		this.#lastAgentEndAt = Date.now();
 		this.#streamingReveal.stop();
 		this.#toolArgsReveal.flushAll();
-		this.ctx.clearWorking("turn");
-		if (!options?.focusedWorkerEnd) await this.ctx.flushPendingModelSwitch();
+		// Focused views never drain main or apply its deferred model switch.
+		if (!this.ctx.focusedAgentId && !options?.focusedWorkerEnd) await this.ctx.flushPendingModelSwitch();
+		if (generation !== this.#transcriptGeneration || epoch !== this.#runEpoch) return;
 		this.#sealAbandonedForegroundTools();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#priorTurnToolComponents = new Map(this.#toolTimelineComponents);
 		this.#clearTurnToolCalls();
 		this.#resetToolIntents();
+		this.#earlyTurnToolBlocks.clear();
 		this.#resetReadGroup();
 		// The turn is over: nothing else lands this turn, so the waiting poll is
 		// final history — seal it instead of letting its spinner tick while idle.
 		this.#resolveDisplaceablePoll();
 		this.#resolveDisplaceableTodo();
-		if (!options?.focusedWorkerEnd) this.ctx.flushPendingCommandOutput();
+		if (!this.ctx.focusedAgentId && !options?.focusedWorkerEnd) this.ctx.flushPendingCommandOutput();
 		this.#lastAssistantComponent = undefined;
 		// When the interrupted/failed turn died on a tool call, this replaces the
 		// torn-down "Working…" row with the "F5 to Retry" affordance.
@@ -3428,13 +3570,23 @@ export class EventController {
 	}
 
 	/**
+	 * Drop the viewed turn's "working" signals: the activity meter and the Working… loader. OSC 9;4
+	 * progress follows the program's run ({@link #syncTerminalProgress}), so it is only re-synced here.
+	 */
+	#settleWorkingIndicators(): void {
+		this.#syncTerminalProgress();
+		this.ctx.statusLine.markActivityEnd();
+		this.ctx.clearWorking("turn");
+	}
+
+	/**
 	 * Restore the turn's working row when a streaming event lands after a
 	 * transient row (compaction, retry) took the status row down. Focus mode
 	 * dispatches events for `viewSession`, so key it on that session, not the
 	 * main one. A row a maintenance run holds stays.
 	 */
 	#ensureWorkingLoaderWhileStreaming(): void {
-		if (!this.ctx.viewSession.isStreaming) return;
+		if (!visibleAgentLoopStreaming(this.ctx)) return;
 		if (this.ctx.working === "compaction" || this.ctx.working === "retry") return;
 		this.ctx.ensureWorkingRow();
 	}
@@ -3741,10 +3893,25 @@ export class EventController {
 		const reason = event.reason
 			? `\n${previewLine(sanitizeText(event.reason), TRUNCATE_LENGTHS.LINE * PREVIEW_LIMITS.COLLAPSED_LINES)}`
 			: "";
-		this.ctx.showWarning(`Fallback: ${event.from} -> ${event.to}${reason}`);
+		const lookup = this.ctx.session.modelRegistry;
+		const from = formatRetryFallbackSelectorLabel(event.from, lookup);
+		const to = formatRetryFallbackSelectorLabel(event.to, lookup);
+		this.ctx.showWarning(`Fallback: ${from} -> ${to}${reason}`);
+	}
+
+	/** The fork names the model a fallback landed on (with its effort), which the screen does not show alone. */
+	async #handleRetryFallbackSucceeded(
+		event: Extract<AgentSessionEvent, { type: "retry_fallback_succeeded" }>,
+	): Promise<void> {
+		this.ctx.showStatus(
+			`Fallback succeeded on ${formatRetryFallbackSelectorLabel(event.model, this.ctx.session.modelRegistry)}`,
+			feedback.hint,
+		);
 	}
 
 	async #handleTtsrTriggered(event: Extract<AgentSessionEvent, { type: "ttsr_triggered" }>): Promise<void> {
+		// An overridden match rewound and injected nothing: it is an audit event, not a rewind to show.
+		if (event.overridden) return;
 		// Consecutive notifications (e.g. per-tool matches from one assistant
 		// message) merge into the previous block instead of stacking — only while
 		// it is still the transcript tail and none of its rows reached terminal

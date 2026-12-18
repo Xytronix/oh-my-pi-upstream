@@ -167,7 +167,12 @@ function parseClass(node: KdlNodeView): CompiledClass {
 		else if (child.name === "family") cls.families.push(parseFamily(child));
 		else if (child.name === "revision") parseRevisionRule(child, cls);
 		else if (child.name === "override") cls.overrides.push(parseOverride(child));
-		else unexpected(child, "class");
+		else if (child.name === "logo") {
+			validateProps(child, []);
+			const logo = positionalStrings(child);
+			if (logo.length !== 1 || !/^[a-z0-9][a-z0-9-]*$/.test(logo[0]!) || child.children) malformed(child);
+			cls.logo = logo[0];
+		} else unexpected(child, "class");
 	}
 	return cls;
 }

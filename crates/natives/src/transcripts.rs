@@ -14,7 +14,13 @@
 //! keep.
 
 use std::{
-	borrow::Cow, collections::HashMap, fmt, fs, marker::PhantomData, num::NonZero, sync::Arc,
+	borrow::Cow,
+	collections::HashMap,
+	fmt, fs,
+	io::{self, Read},
+	marker::PhantomData,
+	num::NonZero,
+	sync::Arc,
 };
 
 use grep_matcher::{Match, Matcher};
@@ -520,7 +526,7 @@ pub fn transcript_messages(
 				|| wants(TranscriptRecordKind::Call),
 			results:   wants(TranscriptRecordKind::Result),
 		};
-		let buf = fs::read(&path).map_err(|err| Error::from_reason(format!("{path}: {err}")))?;
+		let buf = read_content(&path).map_err(|err| Error::from_reason(format!("{path}: {err}")))?;
 		ct.heartbeat()?;
 		let transcript = read_transcript(&buf, roles);
 		let mut kept: Vec<TranscriptRecord> = transcript
@@ -632,6 +638,18 @@ where
 	Ok((hits, headers))
 }
 
+/// A transcript's content: its bytes, inflated when `omp gc --compress` stored
+/// them as gzip (one or two concatenated members) under the same path.
+fn read_content(path: &str) -> io::Result<Vec<u8>> {
+	let buf = fs::read(path)?;
+	if !buf.starts_with(&[0x1f, 0x8b]) {
+		return Ok(buf);
+	}
+	let mut content = Vec::with_capacity(buf.len() * 4);
+	flate2::read::MultiGzDecoder::new(buf.as_slice()).read_to_end(&mut content)?;
+	Ok(content)
+}
+
 /// The header and `per_file`'s hits of transcript `index`; an unreadable file
 /// has neither.
 fn read_file<H>(
@@ -640,7 +658,7 @@ fn read_file<H>(
 	roles: Roles,
 	per_file: &impl for<'a> Fn(u32, Vec<Record<'a>>) -> Vec<H>,
 ) -> (Option<TranscriptHeader>, Vec<H>) {
-	let Ok(buf) = fs::read(path) else {
+	let Ok(buf) = read_content(path) else {
 		return (None, Vec::new());
 	};
 	let transcript = read_transcript(&buf, roles);
@@ -1389,5 +1407,80 @@ impl<'de: 'a, 'a> Deserialize<'de> for Str<'a> {
 		}
 
 		deserializer.deserialize_any(StrVisitor(PhantomData))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::io::Write;
+
+	use flate2::{Compression, write::GzEncoder};
+
+	use super::*;
+
+	const TRANSCRIPT: &str = concat!(
+		r#"{"type":"session","id":"s1","cwd":"/work"}"#,
+		"\n",
+		r#"{"type":"message","id":"e1","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"hello"}}"#,
+		"\n",
+		r#"{"type":"message","id":"e2","timestamp":"2026-01-01T00:00:01Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"reading"},{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"a.txt"}}]}}"#,
+		"\n",
+		r#"{"type":"message","id":"e3","timestamp":"2026-01-01T00:00:02Z","message":{"role":"toolResult","toolCallId":"c1","toolName":"read","content":[{"type":"text","text":"contents"}],"isError":false}}"#,
+		"\n",
+	);
+
+	fn gzip(content: &[u8]) -> Vec<u8> {
+		let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+		encoder.write_all(content).unwrap();
+		encoder.finish().unwrap()
+	}
+
+	/// Every field of `path`'s header and records, as read by the scans.
+	fn scan(path: &str) -> (Option<(String, String)>, Vec<String>) {
+		let (header, records) = read_file(path, 0, Roles::ALL, &|_, records| {
+			records
+				.iter()
+				.map(|record| {
+					let r = record_output(record);
+					format!(
+						"{:?} {} {} {:?} {:?} {:?} {:?} {:?}",
+						r.entry, r.at, r.kind as u8, r.text, r.tool, r.call_id, r.args, r.is_error
+					)
+				})
+				.collect()
+		});
+		(header.map(|header| (header.id, header.cwd)), records)
+	}
+
+	#[test]
+	fn gzip_content_transcripts_read_like_plain_ones() {
+		let dir = tempfile::tempdir().expect("temp dir");
+		let write = |name: &str, bytes: &[u8]| {
+			let path = dir.path().join(name);
+			fs::write(&path, bytes).unwrap();
+			path.to_str().unwrap().to_owned()
+		};
+		let plain = write("plain.jsonl", TRANSCRIPT.as_bytes());
+		let one = write("one.jsonl", &gzip(TRANSCRIPT.as_bytes()));
+		let split = TRANSCRIPT.len() / 2;
+		let mut two_members = gzip(&TRANSCRIPT.as_bytes()[..split]);
+		two_members.extend(gzip(&TRANSCRIPT.as_bytes()[split..]));
+		let two = write("two.jsonl", &two_members);
+
+		let expected = scan(&plain);
+		assert_eq!(expected.0, Some(("s1".to_owned(), "/work".to_owned())));
+		assert_eq!(expected.1.len(), 5);
+		assert_eq!(scan(&one), expected);
+		assert_eq!(scan(&two), expected);
+	}
+
+	#[test]
+	fn corrupt_gzip_content_reads_as_unreadable() {
+		let dir = tempfile::tempdir().expect("temp dir");
+		let path = dir.path().join("bad.jsonl");
+		let mut bytes = gzip(TRANSCRIPT.as_bytes());
+		bytes.truncate(bytes.len() / 2);
+		fs::write(&path, bytes).unwrap();
+		assert_eq!(scan(path.to_str().unwrap()), (None, Vec::new()));
 	}
 }

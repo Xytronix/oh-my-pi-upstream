@@ -29,6 +29,8 @@ const revoked = () =>
 		new Error("403 OAuth token has been revoked. Please obtain a new token or refresh your existing token."),
 		{ status: 403 },
 	);
+const capacity = () => new Error("Connect error resource_exhausted: Error");
+const transient429 = () => Object.assign(new Error("Too many requests"), { status: 429 });
 const concurrent = () => Object.assign(new Error("concurrent requests limit reached"), { status: 403 });
 const notAttempted = async () => {
 	throw new Error("unexpected provider attempt");
@@ -46,8 +48,8 @@ it("provides the initial context to the one-time credential resolver", async () 
 
 describe("isAuthRetryableError", () => {
 	it.each([
-		[new OAuthError("expired", { kind: "token-refresh", provider: "openai-codex" }), true],
-		[new OAuthError("misconfigured", { kind: "configuration", provider: "openai-codex" }), false],
+		[new OAuthError("expired", { kind: "token-refresh", provider: "google-antigravity" }), true],
+		[new OAuthError("misconfigured", { kind: "configuration", provider: "google-antigravity" }), false],
 		[authError(), true],
 		[usageLimitError(), true],
 		[new ProviderHttpError("failure", 429, { code: "insufficient_quota" }), true],
@@ -60,6 +62,12 @@ describe("isAuthRetryableError", () => {
 		[denied(), true],
 		["Error: 403 forbidden", true],
 		[new Error("Error 403: deepseek/deepseek-v4-flash is only available via Cline product surfaces."), false],
+		// Model-capacity refusals are account-bound (e.g. Cursor plan-gated models): rotate.
+		[capacity(), true],
+		[new Error("resource exhausted"), true],
+		[new Error("Service overloaded 529"), true],
+		// Transient per-minute 429s stay in the provider's own backoff lane.
+		[transient429(), false],
 		[authError(500), false],
 		[new Error("network blip"), false],
 		[undefined, false],
@@ -118,6 +126,8 @@ describe("withAuth", () => {
 		["opaque 429", [opaque()], [false, true]],
 		["OpenRouter daily quota", [openRouterQuota()], [false, true]],
 		["revoked OAuth token", [revoked()], [false, false]],
+		// Capacity refusals skip the refresh-same step like 403/usage-limit.
+		["model-capacity refusal", [capacity()], [false, true]],
 	] as const)("refreshes or rotates through distinct siblings after %s", async (_, errors, expected) => {
 		const { pending, keys, contexts } = keyAttempts((_ctx, index) => `k${index}`, [...errors]);
 		expect(await pending).toBe(`k${errors.length}`);
@@ -148,12 +158,15 @@ describe("withAuth", () => {
 		expect(keys).toEqual(["exhausted", "stale"]);
 	});
 
-	it.each([concurrent(), new Error("network blip")])("leaves non-auth failure %s to the caller", async error => {
-		const { pending, keys, contexts } = keyAttempts((_ctx, index) => `k${index}`, [error]);
-		await expect(pending).rejects.toBe(error);
-		expect(keys).toEqual(["k0"]);
-		expect(contexts.map(ctx => ctx.lastChance)).toEqual([false]);
-	});
+	it.each([concurrent(), transient429(), new Error("network blip")])(
+		"leaves non-auth failure %s to the caller",
+		async error => {
+			const { pending, keys, contexts } = keyAttempts((_ctx, index) => `k${index}`, [error]);
+			await expect(pending).rejects.toBe(error);
+			expect(keys).toEqual(["k0"]);
+			expect(contexts.map(ctx => ctx.lastChance)).toEqual([false]);
+		},
+	);
 
 	it("caps endlessly unique resolver retries", async () => {
 		const errors = Array.from({ length: AUTH_RETRY_MAX_ATTEMPTS }, usageLimitError);
