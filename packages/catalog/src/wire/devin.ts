@@ -14,7 +14,7 @@ export const DEVIN_DEFAULT_BASE_URL = "https://server.codeium.com";
  * `https://static.devin.ai/cli/current/manifest.json`. `PI_AI_DEVIN_VERSION`
  * overrides it.
  */
-export const DEVIN_CLI_VERSION = "3000.14.30821";
+export const DEVIN_CLI_VERSION = "3000.17.20";
 
 const DEVIN_SESSION_TOKEN_PREFIX = "devin-session-token$";
 

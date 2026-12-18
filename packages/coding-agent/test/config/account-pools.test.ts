@@ -208,7 +208,9 @@ describe("pooled OAuth-only provider dispatch", () => {
 			await expect(
 				streamSimple(model, { messages: [] }, { apiKey: scoped.resolver(model) }).result(),
 			).rejects.toThrow(/restricted|OAuth/i);
-			expect(() => scoped.resolver({ ...model, baseUrl: "https://other.invalid/v1" })).toThrow(/canonical/);
+			expect(() => scoped.resolver({ ...model, baseUrl: "https://other.invalid/v1" })).toThrow(
+				/openai-responses API on https:\/\/cli-chat-proxy\.grok\.com\/v1/,
+			);
 			expect(() => scoped.resolver({ ...model, api: "openai-completions" })).toThrow(/openai-responses/);
 			expect(() => scoped.resolver(provider, { baseUrl: "https://other.invalid/v1" })).toThrow(/canonical/);
 			expect(dispatches).toBe(0);

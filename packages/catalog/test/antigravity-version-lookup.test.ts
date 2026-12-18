@@ -110,9 +110,9 @@ describe("ensureAntigravityVersion", () => {
 
 		await ensureAntigravityVersion();
 
-		expect(DEFAULT_ANTIGRAVITY_VERSION).toBe("2.39.0");
-		expect(getAntigravityVersion()).toBe("2.39.0");
-		expect(getAntigravityUserAgent()).toStartWith("antigravity/hub/2.39.0 (aidev_client; ");
+		expect(DEFAULT_ANTIGRAVITY_VERSION).toBe("2.41.3");
+		expect(getAntigravityVersion()).toBe("2.41.3");
+		expect(getAntigravityUserAgent()).toStartWith("antigravity/hub/2.41.3 (aidev_client; ");
 	});
 
 	it("does not refetch a discovered version inside the re-check window", async () => {
@@ -235,9 +235,9 @@ describe("Antigravity subclient identity", () => {
 		process.env.PI_AI_ANTIGRAVITY_OS = "linux";
 		process.env.PI_AI_ANTIGRAVITY_ARCH = "arm64";
 		expect(getAntigravityVersion()).toBe(DEFAULT_ANTIGRAVITY_CLI_VERSION);
-		// The captured agy 1.5.26 consumer-OAuth header, reproduced exactly.
+		// The captured agy consumer-OAuth header shape, with the pinned 1.6.0 changelist.
 		expect(getAntigravityUserAgent()).toBe(
-			"antigravity/cli/1.5.26 (aidev_client; os_type=linux; arch=arm64; cl=1038183979; auth_method=consumer)",
+			"antigravity/cli/1.6.0 (aidev_client; os_type=linux; arch=arm64; cl=1046865824; auth_method=consumer)",
 		);
 
 		process.env.PI_AI_ANTIGRAVITY_SUBCLIENT = "hub";
@@ -245,19 +245,19 @@ describe("Antigravity subclient identity", () => {
 		expect(getAntigravitySubclient()).toBe("hub");
 		expect(getAntigravityVersion()).toBe(DEFAULT_ANTIGRAVITY_VERSION);
 		expect(getAntigravityUserAgent()).toBe(
-			"antigravity/hub/2.39.0 (aidev_client; os_type=linux; arch=amd64; cl=1038497264)",
+			"antigravity/hub/2.41.3 (aidev_client; os_type=linux; arch=amd64; cl=1047239238)",
 		);
 	});
 
 	it("defaults auth_method to consumer for the CLI only, and appends purpose only when set", () => {
 		process.env.PI_AI_ANTIGRAVITY_OS = "linux";
 		process.env.PI_AI_ANTIGRAVITY_ARCH = "arm64";
-		expect(getAntigravityUserAgent()).toEndWith("; cl=1038183979; auth_method=consumer)");
+		expect(getAntigravityUserAgent()).toEndWith("; cl=1046865824; auth_method=consumer)");
 		expect(getAntigravityUserAgent()).not.toContain("purpose=");
 
 		process.env.PI_AI_ANTIGRAVITY_AUTH_METHOD = "gateway";
 		expect(getAntigravityUserAgent()).toBe(
-			"antigravity/cli/1.5.26 (aidev_client; os_type=linux; arch=arm64; cl=1038183979; auth_method=gateway)",
+			"antigravity/cli/1.6.0 (aidev_client; os_type=linux; arch=arm64; cl=1046865824; auth_method=gateway)",
 		);
 
 		process.env.PI_AI_ANTIGRAVITY_PURPOSE = "test-purpose";
@@ -266,7 +266,7 @@ describe("Antigravity subclient identity", () => {
 		process.env.PI_AI_ANTIGRAVITY_SUBCLIENT = "hub";
 		delete process.env.PI_AI_ANTIGRAVITY_AUTH_METHOD;
 		expect(getAntigravityUserAgent()).not.toContain("auth_method=");
-		expect(getAntigravityUserAgent()).toEndWith("; cl=1038497264; purpose=test-purpose)");
+		expect(getAntigravityUserAgent()).toEndWith("; cl=1047239238; purpose=test-purpose)");
 	});
 
 	it("maps the host to the CLI updater's manifest key", () => {

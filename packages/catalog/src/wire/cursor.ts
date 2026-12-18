@@ -21,7 +21,7 @@ export const CURSOR_DEFAULT_BASE_URL = "https://api2.cursor.sh";
  * Offline fallback, read from the install script. The header value carries a
  * `cli-` prefix that the download path does not.
  */
-export const CURSOR_CLIENT_VERSION = "cli-2026.09.18-9a7762b";
+export const CURSOR_CLIENT_VERSION = "cli-2026.12.15-99da7c2";
 
 export const CURSOR_RUN_PATH = "/agent.v1.AgentService/Run";
 export const CURSOR_RUN_SSE_PATH = "/agent.v1.AgentService/RunSSE";
@@ -31,7 +31,7 @@ export const CURSOR_GET_DEFAULT_MODEL_PATH = "/agent.v1.AgentService/GetDefaultM
 export const CURSOR_AVAILABLE_MODELS_PATH = "/aiserver.v1.AiService/AvailableModels";
 
 const CURSOR_INSTALL_URL = "https://cursor.com/install";
-/** `\u2026/lab/2026.09.18-9a7762b/${OS}/${ARCH}/agent-cli-package.tar.gz` */
+/** `\u2026/lab/2026.12.15-99da7c2/${OS}/${ARCH}/agent-cli-package.tar.gz` */
 const CURSOR_LAB_BUILD = /downloads\.cursor\.com\/lab\/(\d{4}\.\d{2}\.\d{2}-[0-9a-f]{6,40})\//;
 
 let discoveredCursorVersion: string | undefined;

@@ -23,7 +23,7 @@ import { createVersionLookup, getClientVersionChannel, type VersionLookup } from
  * `auth_method=consumer` is therefore sent by default for the CLI
  * (PI_AI_ANTIGRAVITY_AUTH_METHOD overrides it).
  *
- * Hub: the 2.39.0 language server embeds `changelist 1038497264`; its header
+ * Hub: the 2.41.3 language server embeds `changelist 1047239238`; its header
  * names (`X-Aicode-Request-Id`, `X-Aicode-Prompt-Id`, `X-Aicode-Trajectory-Id`,
  * `x-cloudaicompanion-trace-id`) come from static analysis and are sent only
  * for the hub subclient (see {@link sendsAntigravityCorrelationHeaders}), which
@@ -53,11 +53,14 @@ import { createVersionLookup, getClientVersionChannel, type VersionLookup } from
  */
 export type AntigravitySubclient = "hub" | "cli";
 
-/** Pinned hub (IDE) release: the 2.39.0 build whose language server embeds changelist 1038497264. */
-export const DEFAULT_ANTIGRAVITY_VERSION = "2.39.0";
+/** Pinned hub (IDE) release: the 2.41.3 build whose language server embeds changelist 1047239238. */
+export const DEFAULT_ANTIGRAVITY_VERSION = "2.41.3";
 
-/** Pinned agy CLI release: the 1.5.26 build whose consumer-OAuth User-Agent was captured. */
-export const DEFAULT_ANTIGRAVITY_CLI_VERSION = "1.5.26";
+/**
+ * Pinned agy CLI release: 1.6.0, whose binary embeds changelist 1046865824 and
+ * keeps the `auth_method=%s` / `cl=%d` format of the captured 1.5.26 header.
+ */
+export const DEFAULT_ANTIGRAVITY_CLI_VERSION = "1.6.0";
 
 const ANTIGRAVITY_HUB_MANIFEST_URL =
 	"https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-arm64-mac.yml";
@@ -197,13 +200,13 @@ const ANTIGRAVITY_SUBCLIENTS: Readonly<Record<AntigravitySubclient, AntigravityS
 	hub: {
 		token: "antigravity/hub",
 		defaultVersion: DEFAULT_ANTIGRAVITY_VERSION,
-		defaultCl: "1038497264",
+		defaultCl: "1047239238",
 		lookup: antigravityHubVersionLookup,
 	},
 	cli: {
 		token: "antigravity/cli",
 		defaultVersion: DEFAULT_ANTIGRAVITY_CLI_VERSION,
-		defaultCl: "1038183979",
+		defaultCl: "1046865824",
 		lookup: antigravityCliVersionLookup,
 	},
 };

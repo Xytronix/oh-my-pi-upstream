@@ -125,18 +125,18 @@ describe("cursor cli client version", () => {
 	// Cursor names the build it is about to download; nothing else states it.
 	const INSTALLER = [
 		"#!/usr/bin/env bash",
-		'DOWNLOAD_URL="https://downloads.cursor.com/lab/2026.09.18-9a7762b/${OS}/${ARCH}/agent-cli-package.tar.gz"',
+		'DOWNLOAD_URL="https://downloads.cursor.com/lab/2026.12.15-99da7c2/${OS}/${ARCH}/agent-cli-package.tar.gz"',
 	].join("\n");
 
 	it("extracts the build from the install script in header form", () => {
-		expect(parseCursorInstallVersion(INSTALLER)).toBe("cli-2026.09.18-9a7762b");
+		expect(parseCursorInstallVersion(INSTALLER)).toBe("cli-2026.12.15-99da7c2");
 		expect(parseCursorInstallVersion("nothing to see")).toBeUndefined();
 	});
 
 	it("adopts the published build", async () => {
 		const fetcher = (async () => new Response(INSTALLER)) as unknown as typeof fetch;
 		await ensureCursorClientVersion("newest", { fetcher });
-		expect(getCursorClientVersion()).toBe("cli-2026.09.18-9a7762b");
+		expect(getCursorClientVersion()).toBe("cli-2026.12.15-99da7c2");
 	});
 
 	it("keeps the compiled-in build when the installer is unreachable", async () => {

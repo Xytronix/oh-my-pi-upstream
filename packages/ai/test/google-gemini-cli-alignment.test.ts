@@ -805,7 +805,7 @@ describe("Google Gemini CLI alignment", () => {
 
 		expect([...requestHeaders!.keys()].sort()).toEqual(["authorization", "content-type", "user-agent"]);
 		expect(requestHeaders!.get("User-Agent")).toMatch(
-			/^antigravity\/cli\/[0-9.]+ \(aidev_client; os_type=\w+; arch=\w+; cl=1038183979; auth_method=consumer\)$/,
+			/^antigravity\/cli\/[0-9.]+ \(aidev_client; os_type=\w+; arch=\w+; cl=1046865824; auth_method=consumer\)$/,
 		);
 		expect(requestHeaders!.get("Content-Type")).toBe("application/json");
 		expect(requestHeaders!.get("Authorization")).toBe("Bearer token");

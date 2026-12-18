@@ -16,10 +16,10 @@ import type { FetchImpl } from "@oh-my-pi/pi-utils";
  * Pinned Claude Code CLI version: the offline fallback for {@link getClaudeCodeVersion}.
  * Bumped to the latest npm release by `bun run check-spoofed-versions --update`.
  */
-export const DEFAULT_CLAUDE_CODE_VERSION = "2.1.336";
+export const DEFAULT_CLAUDE_CODE_VERSION = "2.1.352";
 /** `@anthropic-ai/sdk` version bundled by the current Claude Code release. */
 export const claudeCodeSdkVersion = "0.128.0";
-/** `axios` version bundled by Claude Code 2.1.336; its default User-Agent signs the OAuth token refresh. */
+/** `axios` version bundled by Claude Code 2.1.352; its default User-Agent signs the OAuth token refresh. */
 export const claudeCodeAxiosVersion = "1.15.2";
 
 const VERSION_TRIPLE = /^\d+\.\d+\.\d+$/;
