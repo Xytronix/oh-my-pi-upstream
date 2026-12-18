@@ -1043,13 +1043,26 @@ export function rankModelItems(
 
 // ─── Facts ──────────────────────────────────────────────────────────────────
 
+/** The pricing state the model or its catalog policy declares, rate card or not. */
+function pricingDeclaration(model: Model): unknown {
+	return model.pricingStatus ?? resolveCatalogAxis(model, "pricingStatus");
+}
+
 /** Non-rate pricing state; apply catalog policy to snapshots without a baked declaration. */
 function declaredPricingStatus(model: Model): Exclude<ModelPricingStatus, "fixed"> | undefined {
-	const declared = model.pricingStatus ?? resolveCatalogAxis(model, "pricingStatus");
+	const declared = pricingDeclaration(model);
 	if (declared !== "free" && declared !== "included" && declared !== "variable" && declared !== "unknown") {
 		return undefined;
 	}
 	return model.cost && getModelPricingStatus(model) === "fixed" ? undefined : declared;
+}
+
+/**
+ * `text` struck through when the plan includes the model and its rate card is the list price (the omp
+ * pass): U+0336 overlays each character, so the strike survives every renderer as plain text.
+ */
+function listPrice(model: Model, text: string): string {
+	return pricingDeclaration(model) === "included" ? text.replace(/./gu, "$&\u0336") : text;
 }
 
 /** Zero known token rates and no subscription-credit charge, unless a declared pricing state says otherwise. */
@@ -1113,7 +1126,7 @@ export function formatCostPair(model: Model): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].short;
 	if (hasFreeRates(model)) return "free";
-	return withCreditBadge(model, catalogPrice(model));
+	return withCreditBadge(model, listPrice(model, catalogPrice(model)));
 }
 
 /** Detail price fact: catalog `$in/$out per M`, `free per M`, or the declared pricing state. */
@@ -1121,7 +1134,8 @@ export function formatCostDetail(model: Model): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].detail;
 	if (isFreeModel(model)) return "free per M";
-	return `${withCreditBadge(model, catalogPrice(model))} per M`;
+	const included = pricingDeclaration(model) === "included" ? " (included)" : "";
+	return `${withCreditBadge(model, listPrice(model, catalogPrice(model)))} per M${included}`;
 }
 
 /** Row price: subscription billing stays `(sub)`; otherwise the shared cost pair. */
@@ -1155,7 +1169,10 @@ export function pickerPrice(model: Model): string {
 	if (!cost || cost.unknown) return "—";
 	return withCreditBadge(
 		model,
-		`$${formatCostLeg(cost.input, cost.unknownLegs?.includes("input"))}·${formatCostLeg(cost.output, cost.unknownLegs?.includes("output"))}`,
+		listPrice(
+			model,
+			`$${formatCostLeg(cost.input, cost.unknownLegs?.includes("input"))}·${formatCostLeg(cost.output, cost.unknownLegs?.includes("output"))}`,
+		),
 	);
 }
 
@@ -1167,13 +1184,14 @@ export function previewPrice(model: Model): string {
 	const cost = model.cost ? getEffectiveTokenCost(model.cost) : undefined;
 	if (!cost || cost.unknown) return "—";
 	const parts = [
-		`$${formatCostLeg(cost.input, cost.unknownLegs?.includes("input"))} in`,
-		`$${formatCostLeg(cost.output, cost.unknownLegs?.includes("output"))} out`,
+		`${listPrice(model, `$${formatCostLeg(cost.input, cost.unknownLegs?.includes("input"))}`)} in`,
+		`${listPrice(model, `$${formatCostLeg(cost.output, cost.unknownLegs?.includes("output"))}`)} out`,
 	];
-	if (cost.cacheRead > 0) parts.push(`$${formatCostLeg(cost.cacheRead)} cache`);
+	if (cost.cacheRead > 0) parts.push(`${listPrice(model, `$${formatCostLeg(cost.cacheRead)}`)} cache`);
 	const priced = withCreditBadge(model, parts.join(" · "));
 	const note = nextCreditRateNote(model);
-	return note ? `${priced} (${note}) per M` : `${priced} per M`;
+	const included = pricingDeclaration(model) === "included" ? " (included)" : "";
+	return `${priced}${note ? ` (${note})` : ""} per M${included}`;
 }
 
 /** Where the catalog's benchmark metrics (`int`, catalog `tps`) come from. */

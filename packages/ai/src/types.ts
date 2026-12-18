@@ -245,6 +245,8 @@ export function resolveModelServiceTier(
 	const family = serviceTierFamily(model);
 	if (!family) return undefined;
 	const tier = tiers[family];
+	// The pass is strictly opt-in per model and tier: never degrade Ultrafast to Fast.
+	if (model.provider === "stencil") return shouldSendServiceTier(tier, model) ? tier : undefined;
 	if (tier !== "ultrafast" || shouldSendServiceTier(tier, model)) return tier;
 	return realizesPriorityServiceTier("priority", model) ? "priority" : tier;
 }
@@ -276,6 +278,13 @@ export function shouldSendServiceTier(
 ): boolean {
 	if (!serviceTier || serviceTier === "auto") return false;
 	const provider = typeof target === "string" ? target : target?.provider;
+	if (provider === "stencil") {
+		return (
+			typeof target === "object" &&
+			(serviceTier === "priority" || serviceTier === "ultrafast") &&
+			target.serviceTiers?.includes(serviceTier) === true
+		);
+	}
 	if (
 		typeof target !== "string" &&
 		target?.api === "openai-codex-responses" &&
@@ -351,6 +360,7 @@ export function realizesPriorityServiceTier(
 	model: ServiceTierModel,
 ): boolean {
 	if (serviceTier !== "priority") return false;
+	if (model.provider === "stencil") return shouldSendServiceTier(serviceTier, model);
 	if (model.provider === "anthropic") return true;
 	if (model.api === "devin-agent") return model.priorityLane !== undefined;
 	if (model.provider === "openrouter") {
@@ -388,6 +398,9 @@ export function getPremiumServiceTierRequests(
 	options?: { served?: boolean },
 ): number {
 	const provider = model.provider;
+	if (provider === "stencil") {
+		return options?.served === true && (serviceTier === "priority" || serviceTier === "ultrafast") ? 1 : 0;
+	}
 	if (serviceTier === "ultrafast") {
 		if (provider !== "openai" && provider !== "openai-codex") return 0;
 		return options?.served === true || shouldSendServiceTier("ultrafast", model) ? 1 : 0;
@@ -408,6 +421,8 @@ export function getPremiumServiceTierRequests(
 /** Parse a provider-reported `service_tier` echo into a known tier, or `undefined` for anything else. */
 export function parseServiceTier(value: unknown): ServiceTier | undefined {
 	switch (value) {
+		case "fast":
+			return "priority";
 		case "auto":
 		case "default":
 		case "flex":
@@ -1098,6 +1113,12 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	syntheticApiFormat?: "openai" | "anthropic";
 	/** Standard Responses is opt-in and catalog-gated; either model/request false vetoes true. Codex keeps its independent policy. */
 	preferWebsockets?: boolean;
+	/**
+	 * Send the request through the provider's WebSocket delta tunnel, which uploads only what changed
+	 * since the session's previous request. Applies to providers whose catalog rule sets
+	 * `supports-delta-tunnel`; default off.
+	 */
+	deltaTunnel?: boolean;
 	/**
 	 * OpenRouter routing-variant suffix automatically appended to model IDs when
 	 * the request targets OpenRouter (`model.provider === "openrouter"`). Common

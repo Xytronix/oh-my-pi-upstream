@@ -1,18 +1,16 @@
 import { summarizeHtmlErrorBody } from "@oh-my-pi/pi-ai/error";
 import { decodeJwtPayload, jwtExpiryMs } from "@oh-my-pi/pi-ai/registry/engine/common";
 import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { providerBaseUrl } from "@oh-my-pi/pi-catalog/compat/providers";
+import { STENCIL_PROVIDER, STENCIL_SPOTLIGHT_MODELS, stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { CLIENT_IDENTITY, isRecord, logger, USER_AGENT } from "@oh-my-pi/pi-utils";
-import {
-	DEFAULT_SPOTLIGHT_URL,
-	MAX_SPOTLIGHT_BODY_BYTES,
-	STENCIL_CLIENT_HEADER,
-	STENCIL_SESSION_HEADER,
-} from "@oh-my-pi/pi-wire";
+import { MAX_SPOTLIGHT_BODY_BYTES, STENCIL_CLIENT_HEADER, STENCIL_SESSION_HEADER } from "@oh-my-pi/pi-wire";
 import type { AgentStorageApi } from "../session/agent-storage";
 import { StencilCredential, type StencilCredentialScope } from "../stencil/credential";
-import { DEFAULT_SPOTLIGHT_MODEL, type SpotlightThinking } from "./types";
+import type { SpotlightThinking } from "./types";
 
-const SPOTLIGHT_CLOUD_HOST = new URL(DEFAULT_SPOTLIGHT_URL).hostname;
+/** Host of the fixed public Stencil Cloud (the production origin, never a `STENCIL_CLOUD_URL` override). */
+const SPOTLIGHT_CLOUD_HOST = new URL(providerBaseUrl(STENCIL_PROVIDER) as string).hostname;
 
 /**
  * Which credential a Spotlight endpoint may receive. By host, not origin, and without a trailing root dot:
@@ -268,8 +266,8 @@ export class SpotlightClient {
 	onAccessDenied?: (message: string) => void;
 
 	constructor(options: SpotlightClientOptions) {
-		this.url = options.url || DEFAULT_SPOTLIGHT_URL;
-		this.model = options.model || DEFAULT_SPOTLIGHT_MODEL;
+		this.url = options.url || stencilCloudUrl("/v1/spotlight");
+		this.model = options.model || STENCIL_SPOTLIGHT_MODELS[0];
 		this.#timeoutMs = options.timeoutMs;
 		const scope = spotlightCredentialScope(this.url);
 		this.#cloud = scope === "spotlight-cloud";

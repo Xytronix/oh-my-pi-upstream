@@ -31,6 +31,7 @@ const NATIVE_ROOTS: Record<JudgmentApi, string> = {
 	"google-decisions": "https://native.invalid/v1beta",
 	"liquid-systemone": "https://native.invalid/liquid",
 	"nace-systemone": "https://native.invalid/nace",
+	"stencil-systemone": "https://native.invalid/stencil",
 };
 const runtimeModel: NonNullable<ProviderConfigInput["models"]>[number] = {
 	id: MODEL_ID,

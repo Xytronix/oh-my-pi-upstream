@@ -122,6 +122,7 @@ import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-refere
 import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import { apiServesKind, modelKind, type ModelKind, runnerApiKind } from "@oh-my-pi/pi-catalog/types";
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
+import { STENCIL_PROVIDER, stencilCloudOriginOverride } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { getProviderDefinition, isOAuthOnlyProvider } from "@oh-my-pi/pi-ai/registry";
 import { setVendorCatalogGateway, XAI_GROK_BUILD_BASE_URL } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
@@ -1875,8 +1876,9 @@ export class ModelRegistry {
 			if (
 				disabledProviders.has(providerId) ||
 				configuredDiscoveryProviders.has(providerId) ||
-				(this.#runtimeProviderOverrides.get(providerId)?.transport ??
-					this.#providerOverrides.get(providerId)?.transport) === "pi-native"
+				(providerId !== STENCIL_PROVIDER &&
+					(this.#runtimeProviderOverrides.get(providerId)?.transport ??
+						this.#providerOverrides.get(providerId)?.transport) === "pi-native")
 			) {
 				launch?.hits.delete(providerId);
 				continue;
@@ -2493,6 +2495,12 @@ export class ModelRegistry {
 		this.#keylessProviders = keylessProviders;
 		this.#discoverableProviders = discoverableProviders;
 		this.#customModelOverlays = customModels;
+		// Cold startup can select bundled rows before Stencil discovery runs.
+		const stencilOrigin = stencilCloudOriginOverride();
+		const stencilOverride = overrides.get(STENCIL_PROVIDER);
+		if (stencilOrigin && !stencilOverride?.baseUrl) {
+			overrides.set(STENCIL_PROVIDER, { ...stencilOverride, baseUrl: stencilOrigin, baseUrlApis: undefined });
+		}
 		this.#providerOverrides = this.#internProviderOverrides(overrides);
 		this.#modelOverrides = modelOverrides;
 		const bifrostOverride = overrides.get("bifrost");
@@ -4726,8 +4734,20 @@ export class ModelRegistry {
 			configuredDiscoveryProviders,
 			credentialScoped,
 		);
+		const replaceRuntimeProviders = new Set<string>();
+		// With the last pass credential gone, there is no manager to return a
+		// replacement roster. Drop the old workspace's layer rather than keeping Max.
+		if (
+			(!providerFilter || providerFilter.has(STENCIL_PROVIDER)) &&
+			!configuredDiscoveryProviders.has(STENCIL_PROVIDER) &&
+			this.#providerDiscoveryStates.has(STENCIL_PROVIDER) &&
+			!managerOptions.some(options => options.providerId === STENCIL_PROVIDER)
+		) {
+			this.#providerDiscoveryStates.delete(STENCIL_PROVIDER);
+			replaceRuntimeProviders.add(STENCIL_PROVIDER);
+		}
 		if (managerOptions.length === 0) {
-			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders: new Set() };
+			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders };
 		}
 		const writesBefore = getModelCacheWriteStats();
 		// A provider with multiple managers (e.g. special discovery plus an
@@ -4785,7 +4805,6 @@ export class ModelRegistry {
 			});
 		}
 		const authoritativeProviders = new Set<string>();
-		const replaceRuntimeProviders = new Set<string>();
 		const models: Model<Api>[] = [];
 		for (const discovery of discoveries) {
 			models.push(...discovery.models);
@@ -5037,15 +5056,19 @@ export class ModelRegistry {
 			if (!gateway || disabledProviders.has(providerId) || configuredDiscoveryProviders.has(providerId)) continue;
 			if ((providerFilter && !providerFilter.has(providerId)) || this.#runtimeModelManagers.has(providerId))
 				continue;
-			const cacheProviderId = resolvePiNativeModelCacheProviderId(providerId, gateway);
-			// The same bearer the provider's pi-native streams carry.
-			const apiKey = await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, cacheProviderId, true);
+			const configuredScope =
+				providerId === STENCIL_PROVIDER ? undefined : resolvePiNativeModelCacheProviderId(providerId, gateway);
+			// Stencil's gateway roster includes workspace entitlements. Resolve the
+			// bearer before naming its cache, just like direct pass discovery.
+			const apiKey = await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, configuredScope, true);
 			options.push(
 				piNativeModelManagerOptions({
 					providerId,
 					baseUrl: gateway.baseUrl,
 					apiKey: isAuthenticated(apiKey) ? apiKey : undefined,
-					cacheProviderId,
+					cacheProviderId:
+						configuredScope ??
+						resolvePiNativeModelCacheProviderId(providerId, { baseUrl: gateway.baseUrl, apiKey }),
 					fetch: this.#fetch,
 				}),
 			);
@@ -5296,7 +5319,7 @@ export class ModelRegistry {
 					override.apiKey,
 				)
 			: entry.resolveHeaders;
-		entry.baseUrl = resolveProviderBaseUrl(entry.api, entry.baseUrl, override);
+		entry.baseUrl = resolveProviderBaseUrl(entry, entry.baseUrl, override);
 		if (override.providerType !== undefined) entry.providerType = override.providerType;
 		if (override.gateway !== undefined) entry.gateway = override.gateway;
 		entry.headers = changesHeaders || entry.resolveHeaders ? undefined : entry.headers;

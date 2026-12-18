@@ -122,6 +122,7 @@ const MODEL_COLUMNS: readonly { header: string; right?: boolean }[] = [
 	{ header: "price", right: true },
 	{ header: "thinking" },
 	{ header: "images" },
+	{ header: "audio" },
 ];
 
 /** Box-drawing table of plain-text (ANSI-free) cells; bold header and dim borders are no-ops off a TTY. */
@@ -228,6 +229,7 @@ export function renderProviderModels(
 			// Wire truth, not the declared `input`: the transport drops image parts for
 			// models the catalog marks text-only (`compat.stripImageInput`, #9697).
 			sendsImageInputOnWire(model) ? "yes" : "no",
+			model.input.includes("audio") ? "yes" : "no",
 		]);
 		for (const line of boxTable(rows)) writeLine(line);
 	}

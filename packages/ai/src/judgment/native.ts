@@ -53,6 +53,7 @@ import {
 	naceWire,
 	openrouterDecisionsWire,
 	referencedImageAssets,
+	stencilSystemOneWire,
 	typesafeWire,
 	workersAiWire,
 } from "./systemone";
@@ -158,6 +159,7 @@ const JUDGMENT_WIRES = {
 	"google-decisions": googleDecisionsWire,
 	"liquid-systemone": liquidWire,
 	"nace-systemone": naceWire,
+	"stencil-systemone": stencilSystemOneWire,
 } as const satisfies Partial<Record<Api, JudgmentWire>>;
 
 /** APIs {@link NativeJudge} can serve. */
@@ -527,9 +529,9 @@ export interface NativeJudgeCallOptions extends JudgeOptions {
 	/** Assets keyed by their existing references; wires without asset transport reject them. */
 	imageAssets?: JudgmentImageAssets;
 	/**
-	 * Called before a split judgment rejects, with the summed usage of the chunks that had already
-	 * succeeded: billed upstream, but their answers are discarded with the failure. Not called when
-	 * no chunk succeeded or the request was not split.
+	 * Called before a judgment rejects with usage the provider billed for it: a rejected response's own
+	 * usage, or for a split judgment the summed usage of every chunk that answered or was rejected, as
+	 * their answers are discarded with the failure. Not called when no response reported usage.
 	 */
 	onPartialUsage?: (usage: Usage) => void;
 	/** Per-attempt gateway identity, including attempts that fail before returning a result. */
@@ -602,9 +604,7 @@ function backoffMs(attempt: number, headers: Headers | undefined): number {
 /** Check native scalar probabilities and Box geometry without coercion. */
 function isAnswerOf(value: unknown, type: Answer["type"]): value is Answer {
 	if (!isRecord(value) || value.type !== type) return false;
-	if (type === "noul") {
-		return typeof value.noul === "number" && Number.isFinite(value.noul) && value.noul >= 0 && value.noul <= 1;
-	}
+	// `noul` range is checked by the caller, which names an out-of-range answer as such.
 	if (type !== "box") return true;
 	if (!isRecord(value.box) || typeof value.confidence !== "number") return false;
 	const { top, bottom, left, right } = value.box;
@@ -859,7 +859,7 @@ export class NativeJudge implements Judge {
 	 * Answer `request` in requests of at most `cap` questions each, {@link CHUNK_PARALLEL} at a time;
 	 * answers merge and usage sums. The first failing chunk aborts its in-flight siblings and stops
 	 * dispatch, so a doomed judgment stops spending; once every chunk settles, the usage of those that
-	 * succeeded goes to `onPartialUsage` before the judgment rejects.
+	 * answered or were rejected goes to `onPartialUsage` before the judgment rejects.
 	 */
 	async #judgeChunked<Q extends Questions>(
 		request: JudgmentRequest<Q>,
@@ -878,6 +878,7 @@ export class NativeJudge implements Judge {
 		const imageAssets = options?.imageAssets;
 		const assetReferences = new Set([...Object.keys(request.assets ?? {}), ...Object.keys(imageAssets ?? {})]);
 		const results: JudgmentResult[] = [];
+		const rejected: Usage[] = [];
 		let next = 0;
 		const drain = async (): Promise<void> => {
 			while (next < chunks.length && !signal.aborted) {
@@ -899,7 +900,13 @@ export class NativeJudge implements Judge {
 						? undefined
 						: Object.fromEntries(Object.entries(imageAssets).filter(([reference]) => references.has(reference)));
 				try {
-					results[index] = await this.#judgeOnce(chunk, { ...options, signal, imageAssets: chunkAssets });
+					results[index] = await this.#judgeOnce(chunk, {
+						...options,
+						signal,
+						imageAssets: chunkAssets,
+						// A rejected chunk's billed usage joins the partial sum instead of reaching the caller alone.
+						onPartialUsage: usage => rejected.push(usage),
+					});
 				} catch (error) {
 					failed.abort(error);
 					throw error;
@@ -921,9 +928,14 @@ export class NativeJudge implements Judge {
 			output += result.usage.output;
 			cost += result.usage.cost.total;
 		}
+		for (const usage of rejected) {
+			input += usage.input;
+			output += usage.output;
+			cost += usage.cost.total;
+		}
 		// Every chunk failure aborts `failed`, so `signal` carries the first failure or the caller's abort.
 		if (signal.aborted) {
-			if (settled > 0) options?.onPartialUsage?.(tokenUsage(input, output, cost));
+			if (settled > 0 || rejected.length > 0) options?.onPartialUsage?.(tokenUsage(input, output, cost));
 			throw signal.reason;
 		}
 		const billedCostUsd = results.every(result => result?.billedCostUsd !== undefined)
@@ -984,33 +996,49 @@ export class NativeJudge implements Judge {
 				? this.model
 				: (decoded.model ?? (this.#wire.omitsResponseModel ? this.model : undefined));
 		const gatewayRoute = gatewayHeaders && bifrostGatewayRoute(gatewayHeaders, this.model);
+		const usage = decoded.usage;
+		// A rejected response was still billed: report its usage before throwing.
+		const reportRejectedUsage = () => {
+			if (usage.totalTokens === 0 && usage.cost.total === 0) return;
+			if (decoded.billedCostUsd === undefined) options?.priceUsage?.(usage, gatewayRoute);
+			options?.onPartialUsage?.(usage);
+		};
+		const reject = (message: string, kind: "content-blocked" | "envelope") => {
+			reportRejectedUsage();
+			return new AIError.ProviderResponseError(message, { provider: this.provider, kind });
+		};
 		if (
 			(this.#requireResponseModel || this.api === "typesafe" || this.api === "openrouter-decisions") &&
 			!judgmentModelMatches(this.expectedModel, { model: responseModel, gatewayRoute })
 		) {
+			reportRejectedUsage();
 			throw new NativeJudgeResponseError("model-mismatch", this.provider);
 		}
 		const answers: Record<string, Answer> = idMap();
 		for (const id in request.questions) {
 			const type = request.questions[id].type;
 			if (decoded.refused.includes(id)) {
-				throw new AIError.ProviderResponseError(`${this.label} refused to answer question "${id}"`, {
-					provider: this.provider,
-					kind: "content-blocked",
-				});
+				throw reject(`${this.label} refused to answer question "${id}"`, "content-blocked");
 			}
 			const answer = decoded.answers[id];
 			if (!isAnswerOf(answer, type)) {
-				throw new AIError.ProviderResponseError(
+				throw reject(
 					type === "box"
 						? `${this.label} response has a missing or invalid "box" answer for question "${id}"`
 						: `${this.label} response is missing a "${type}" answer for question "${id}"`,
-					{ provider: this.provider, kind: "envelope" },
+					"envelope",
+				);
+			}
+			// Wires forward `noul` verbatim; a value outside [0, 1] (NaN included) must not be cached as an answer.
+			if (answer.type === "noul" && !(typeof answer.noul === "number" && answer.noul >= 0 && answer.noul <= 1)) {
+				throw reject(
+					`${this.label} response has an out-of-range "noul" answer for question "${id}": ${answer.noul}`,
+					"envelope",
 				);
 			}
 			answers[id] = answer;
 		}
-		if (decoded.billedCostUsd === undefined) options?.priceUsage?.(decoded.usage, gatewayRoute);
+		if (decoded.billedCostUsd === undefined) options?.priceUsage?.(usage, gatewayRoute);
 		return {
 			api: this.api,
 			provider: this.provider,
@@ -1021,7 +1049,7 @@ export class NativeJudge implements Judge {
 				: (decoded.confidenceKind ?? "distribution"),
 			// Each id was checked against its question's type above.
 			answers: answers as JudgmentResult<Q>["answers"],
-			usage: decoded.usage,
+			usage,
 			...(gatewayRequestId === undefined ? {} : { gatewayRequestId, gatewayRequestIds }),
 			...(gatewayRoute === undefined ? {} : { gatewayRoute }),
 			...(decoded.billedCostUsd === undefined ? {} : { billedCostUsd: decoded.billedCostUsd }),

@@ -267,7 +267,7 @@ function hedgeLoopback({
 	hedgeAfterMs: number;
 	configuredFallback?: boolean;
 }) {
-	const backupId = configuredFallback ? "loopback-backup" : "typesafe/jev-1.14";
+	const backupId = configuredFallback ? "loopback-backup" : "typesafe/jev-1.16";
 	const attempted: string[] = [];
 	const credentialed: string[] = [];
 	const usages: { model: string; stopReason: string }[] = [];
@@ -2453,6 +2453,59 @@ describe("ChainJudge", () => {
 		},
 	);
 
+	it("falls back past an out-of-range noul answer without caching it, journaling its billed usage", async () => {
+		using tempDir = TempDir.createSync("@omp-judgment-noul-range-");
+		const cache = JudgmentCache.open(path.join(tempDir.path(), "judgment-cache.db"));
+		// $1000/M input tokens: the rejected 8-token reply bills $0.008.
+		const priced = {
+			...JEV_PREVIEW,
+			requestModelId: "jev-1.13.0",
+			expectedResponseModelId: "jev-1.13.0",
+			cost: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 },
+		} as Model<Api>;
+		const settings = Settings.isolated({
+			modelRoles: { judge: `typesafe/${priced.id}` },
+			"retry.fallbackChains": { judge: [`${OPENROUTER_JEV.provider}/${OPENROUTER_JEV.id}`] },
+		});
+		const registry = makeRegistry([priced, OPENROUTER_JEV], { typesafe: "ts-key", openrouter: "or-key" });
+		const urls: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async url => {
+				urls.push(String(url));
+				const primary = String(url) === "https://judge.example.test/v1/systemone";
+				return Response.json({
+					// The fork verifies the OpenRouter route's producer, which it names under `typesafe/`.
+					model: primary ? "jev-1.13.0" : "typesafe/jev-1.13.0",
+					answers: { visible: { type: "noul", noul: primary ? 1.2 : 0.75 } },
+					usage: { input_tokens: 8, output_tokens: 2 },
+				});
+			}),
+		);
+		const onUsage = vi.fn();
+		const judge = new ChainJudge({ settings, registry, purpose: "test", onUsage, cache });
+		const request = {
+			state: "look at this",
+			questions: { visible: { type: "noul" as const, instructions: "Is an object visible?" } },
+		};
+
+		expect((await judge.judge(request)).answers.visible.noul).toBe(0.75);
+		expect((await judge.judge(request)).answers.visible.noul).toBe(0.75);
+		cache.close();
+
+		// The rejected answer was never cached: the second judgment asks the primary again. The fork never
+		// serves a rolling-alias (`~typesafe/jev-latest`) answer from the cache, so the fallback is asked again too.
+		expect(urls).toEqual([
+			"https://judge.example.test/v1/systemone",
+			OPENROUTER_DECISIONS_URL,
+			"https://judge.example.test/v1/systemone",
+			OPENROUTER_DECISIONS_URL,
+		]);
+		const rejected = onUsage.mock.calls[0][0];
+		expect(rejected).toMatchObject({ model: priced.id, stopReason: "error" });
+		expect(rejected.usage).toMatchObject({ input: 8, output: 2 });
+		expect(rejected.usage.cost.total).toBeCloseTo(0.008);
+	});
+
 	it("answers repeated questions from the cache and sends only the unanswered ones", async () => {
 		using tempDir = TempDir.createSync("@omp-judgment-cache-");
 		const dbPath = path.join(tempDir.path(), "judgment-cache.db");
@@ -3226,8 +3279,8 @@ describe("ChainJudge hedging", () => {
 		const failed = fixture.judge.judge(HEDGE_REQUEST);
 		await fixture.primaryStarted();
 		fixture.answerPrimary(false);
-		expect((await failed).model).toBe("typesafe/jev-1.14");
-		expect(fixture.attempted).toEqual(["loopback-primary", "loopback-primary", "typesafe/jev-1.14"]);
+		expect((await failed).model).toBe("typesafe/jev-1.16");
+		expect(fixture.attempted).toEqual(["loopback-primary", "loopback-primary", "typesafe/jev-1.16"]);
 	});
 
 	it("warns once when the hedge delay is not below the attempt timeout", () => {
