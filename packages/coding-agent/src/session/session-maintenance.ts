@@ -86,7 +86,10 @@ import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { createSpotlightClient } from "../spotlight/access";
 import type { SpotlightClient } from "../spotlight/client";
-import { cfgSpotlightThinking } from "../spotlight/settings";
+import type { CostGateApi } from "./cost-gate";
+import { FallbackRanker, JudgeRanker } from "../spotlight/judge-ranker";
+import { sessionJudge } from "../spotlight/judge-scorer";
+import { cfgSpotlightRanker, cfgSpotlightThinking } from "../spotlight/settings";
 import { StencilCredential } from "../stencil/credential";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import * as fs from "node:fs/promises";
@@ -125,6 +128,7 @@ import {
 	type HandoffGenerationOptions,
 	type IdleCompactionGateDecision,
 	isCompactionMethodUsable,
+	COMPACTION_JUDGE_QUESTIONS,
 	type PendingColdCompaction,
 	rankShakeRegionsWithSpotlight,
 	resolveCompactionMethodOrder,
@@ -465,6 +469,9 @@ const SPOTLIGHT_PROBE_WAIT_MS = 2_000;
 /** How long after a Spotlight access probe the next may be sent; a settled verdict needs none. */
 const SPOTLIGHT_PROBE_RETRY_MS = 60_000;
 
+/** Budget of one contextual-compaction ranking, Spotlight's or the judge's (each its own under `auto`). */
+const COMPACTION_RANK_TIMEOUT_MS = 30_000;
+
 /** Share of the room under the compaction trigger a snapcompact archive may fill; the rest is left for new turns. */
 const SNAPCOMPACT_ARCHIVE_SHARE = 0.5;
 
@@ -711,10 +718,18 @@ export interface SessionMaintenanceHost {
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined;
 	/** Prompt-cache status for the active model (used by the shared cold-resumption idle gate). */
 	getPromptCacheStatus(nowMs?: number): PromptCacheStatus | undefined;
-	/** Whether Spotlight compaction has policy permission, Stencil auth, and no active denial. */
+	/**
+	 * Whether Spotlight compaction can rank under `spotlight.ranker`: Stencil policy, auth and no active denial for
+	 * `spotlight`; judgment policy for `judge`; either for `auto`.
+	 */
 	isSpotlightCompactionAvailable(): boolean;
-	/** Whether Spotlight is known to serve the session's Stencil account; probes it in the background while unknown. */
+	/**
+	 * Whether the ranker `spotlight.ranker` picks is known to serve the session; for Stencil, probes the account in the
+	 * background while unknown.
+	 */
 	offersSpotlightCompaction(): boolean;
+	/** The session tree's cost gate, which judge-ranked compaction bills. */
+	costGate(): CostGateApi;
 	shake(mode: ShakeMode, options?: SessionShakeOptions): Promise<ShakeResult>;
 	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
 	generateHandoffDocument(
@@ -1477,18 +1492,17 @@ export class SessionMaintenance {
 						);
 			let candidates = collectAllShakeRegions(branchEntries, this.#tokenizer, config);
 			if (opts.toolResultsOnly) candidates = candidates.filter(region => region.kind === "toolResult");
-			let ownedClient: SpotlightClient | undefined;
-			const client = opts.spotlightClient ?? (ownedClient = this.#spotlightClient());
+			const owned = opts.spotlightClient ? undefined : this.#compactionRanker();
 			try {
 				ranking = await rankShakeRegionsWithSpotlight(branchEntries, candidates, {
-					client,
+					client: opts.spotlightClient ?? owned!.ranker,
 					query: opts.query,
 					boundaryIndex,
 					thinking: cfgSpotlightThinking.get(this.#host.settings),
 					signal: opts.signal,
 				});
 			} finally {
-				await ownedClient?.close();
+				owned?.close();
 			}
 			assertCurrent();
 			if (opts.requireSpotlight && !ranking.usedSpotlight) {
@@ -1587,15 +1601,48 @@ export class SessionMaintenance {
 
 	/**
 	 * A Spotlight client on the session's Stencil credential and model provider; the caller closes it. Ranks contextual
-	 * compaction and backs {@link probeSpotlightAccess}.
+	 * compaction under `spotlight.ranker` `spotlight` and `auto`, and backs {@link probeSpotlightAccess}.
 	 */
 	#spotlightClient(): SpotlightClient {
 		return createSpotlightClient(this.#host.settings, {
 			sessionProvider: () => this.#model?.provider,
 			sessionId: () => this.#host.sessionManager.getSessionId(),
 			credential: new StencilCredential(this.#host.modelRegistry.authStorage),
-			timeoutMs: 30_000,
+			timeoutMs: COMPACTION_RANK_TIMEOUT_MS,
 		});
+	}
+
+	/**
+	 * What ranks contextual compaction under `spotlight.ranker`: Stencil Spotlight (`spotlight`), the session's `judge`
+	 * role with no Stencil client at all (`judge`), or Spotlight with the judge taking over a failed request (`auto`).
+	 * The caller calls `close` once ranking ends.
+	 */
+	#compactionRanker(): { ranker: SpotlightRanker; close(): void } {
+		const settings = this.#host.settings;
+		const mode = cfgSpotlightRanker.get(settings);
+		const judge =
+			mode === "spotlight"
+				? undefined
+				: new JudgeRanker(
+						sessionJudge(
+							{
+								settings,
+								modelRegistry: this.#host.modelRegistry,
+								getSessionId: () => this.#host.sessionId(),
+								getActiveModel: () => this.#model,
+								getInferenceSessionContext: () => this.#host.getInferenceSessionContext(),
+								getTelemetry: () => this.#host.agent.telemetry,
+								costGate: this.#host.costGate(),
+								sessionManager: this.#host.sessionManager,
+							},
+							"spotlight-compaction",
+						),
+						COMPACTION_RANK_TIMEOUT_MS,
+						COMPACTION_JUDGE_QUESTIONS,
+					);
+		if (mode === "judge" && judge) return { ranker: judge, close: () => {} };
+		const client = this.#spotlightClient();
+		return { ranker: judge ? new FallbackRanker(client, judge) : client, close: () => client.close() };
 	}
 
 	/**
@@ -1605,6 +1652,8 @@ export class SessionMaintenance {
 	 * {@link SPOTLIGHT_PROBE_RETRY_MS}.
 	 */
 	probeSpotlightAccess(): void {
+		// The judge ranker never asks Stencil, not even whether it would answer.
+		if (cfgSpotlightRanker.get(this.#host.settings) === "judge") return;
 		if (this.#spotlightProbe || Date.now() < this.#spotlightProbeRetryAt) return;
 		const client = this.#spotlightClient();
 		this.#spotlightProbe = client.probeAccess().finally(() => {
@@ -1655,7 +1704,7 @@ export class SessionMaintenance {
 		return Math.max(0, before - after);
 	}
 
-	/** Whether Spotlight compaction has policy permission, Stencil auth, and no active denial. */
+	/** Whether Spotlight compaction can rank under `spotlight.ranker` ({@link SessionMaintenanceHost.isSpotlightCompactionAvailable}). */
 	#isSpotlightAvailable(): boolean {
 		return this.#host.isSpotlightCompactionAvailable();
 	}
@@ -1974,9 +2023,11 @@ export class SessionMaintenance {
 						);
 					}
 					const cause = result.spotlightFallbackCause ?? "unavailable";
-					throw new Error(
-						`spotlight compaction requires Stencil auth and Spotlight access (${cause}). Run /compact shake instead.`,
-					);
+					const needs =
+						cfgSpotlightRanker.get(this.#host.settings) === "judge"
+							? "a judge role that can rank (spotlight.ranker: judge)"
+							: "Stencil auth and Spotlight access";
+					throw new Error(`spotlight compaction requires ${needs} (${cause}). Run /compact shake instead.`);
 				}
 				if (countShakenItems(result) === 0 || result.tokensFreed === 0) {
 					throw new ManualCompactionNoOpError(

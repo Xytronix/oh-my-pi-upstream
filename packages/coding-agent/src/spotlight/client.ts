@@ -219,16 +219,23 @@ export interface SpotlightReply {
 	costUsd: number;
 	ms: number;
 	requestId: string | null;
+	/** Requests the ranking took: unset for Spotlight's one, the judge's chunks for a judge-backed ranker. */
+	calls?: number;
 }
 
-/** A failed ranking: no credential, transport failure, timeout, or a non-200 answer. */
+/** What a failed ranking spent before it failed. */
+export type SpotlightSpend = Pick<SpotlightReply, "inputTokens" | "costUsd" | "ms"> & { calls: number };
+
+/** A failed ranking: no credential, transport failure, timeout, or a non-200 answer; or a judge ranker's failure. */
 export class SpotlightError extends Error {
 	constructor(
 		message: string,
 		/** HTTP status (including a locally enforced 413), or 0 for non-HTTP errors. */
 		readonly status: number,
-		/** The error code the service sent, if any. */
+		/** The error code the service sent, if any; a judge ranker's failure cause (`no_judge`, `timeout`, …). */
 		readonly code: string | null,
+		/** What the ranking spent before it failed, when it sent anything (a judge ranker's answered chunks). */
+		readonly spent?: SpotlightSpend,
 	) {
 		super(message);
 		this.name = "SpotlightError";

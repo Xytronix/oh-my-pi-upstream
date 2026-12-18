@@ -26,11 +26,17 @@ import {
 	shakeRegionKey,
 	type Tokenizer,
 } from "@oh-my-pi/pi-agent-core";
+import { judgeQuestions } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
+import compactQuestionFile from "../../prompts/judge/compact.json" with { type: "json" };
 import compactFollowupProbe from "../../prompts/spotlight/compact-followup-probe.md" with { type: "text" };
 import compactStateProbe from "../../prompts/spotlight/compact-state-probe.md" with { type: "text" };
 import { SpotlightError, type SpotlightReply, type SpotlightRequest } from "../../spotlight/client";
+import type { JudgeRankQuestion } from "../../spotlight/judge-ranker";
 import type { SpotlightThinking } from "../../spotlight/types";
+
+/** The judge questions a {@link JudgeRanker} asks for compaction; see {@link COMPACTION_JUDGE_QUESTIONS}. */
+const COMPACT_QUESTIONS = judgeQuestions(compactQuestionFile);
 
 /** Default target token budget for Spotlight contextual compaction. */
 export const DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS = 64_000;
@@ -64,10 +70,35 @@ const STATE_PROBE = compactStateProbe.trimEnd();
 const HIGH_SIGNAL_LINE =
 	/(?:^|\s)(?:error|fail(?:ed|ure)?|panic|exception|traceback|warn(?:ing)?)\b|^(?:@@\s|---\s|\+\+\+\s|#{1,3}\s|(?:export\s+)?(?:function|class|interface|type)\s|(?:pub\s+)?(?:fn|struct|impl|enum)\s|def\s)/i;
 
-/** Minimal Spotlight ranking interface (satisfied by {@link SpotlightClient} and test doubles). */
+/**
+ * What ranks compaction candidates: a {@link SpotlightClient} (`spotlight.ranker: spotlight`), a judge-backed
+ * {@link JudgeRanker} (`judge`), a {@link FallbackRanker} over both (`auto`), or a test double. A failure is a
+ * {@link SpotlightError}, whichever ranker raised it.
+ */
 export interface SpotlightRanker {
 	rank(request: SpotlightRequest, signal?: AbortSignal): Promise<SpotlightReply>;
 }
+
+/**
+ * The judge questions behind {@link FOLLOWUP_PROBE} and {@link STATE_PROBE}, for a {@link JudgeRanker} ranking
+ * compaction: the same two questions as `noul`s, with their rubrics once in the state's `criteria`.
+ */
+export const COMPACTION_JUDGE_QUESTIONS: Readonly<Record<string, JudgeRankQuestion>> = {
+	followup: {
+		question: COMPACT_QUESTIONS.followup,
+		criteria: {
+			no: "Background the followup does not depend on: superseded attempts, routine output, finished side work.",
+			yes: "The followup needs it: the files, symbols, errors, decisions or results the followup is about or builds on.",
+		},
+	},
+	state: {
+		question: COMPACT_QUESTIONS.state,
+		criteria: {
+			no: "Done or superseded: resolved failures, earlier versions of changed files, exploration that led nowhere.",
+			yes: "Still live: modified files, unresolved failures, decisions and constraints in force, metrics, open lists.",
+		},
+	},
+};
 
 /** Outcome of ranking candidate shake regions with Spotlight (or algorithmic fallback). */
 export interface SpotlightCompactionRankResult {
@@ -409,6 +440,7 @@ export async function rankShakeRegionsWithSpotlight(
 			},
 			options.signal,
 		);
+		calls = reply.calls ?? 1;
 		ms = reply.ms;
 		inputTokens = reply.inputTokens;
 		costUsd = reply.costUsd;
@@ -416,6 +448,7 @@ export async function rankShakeRegionsWithSpotlight(
 	} catch (error) {
 		if (!(error instanceof SpotlightError)) throw error;
 		const cause = error.code ?? `http_${error.status}`;
+		if (error.spent) ({ calls, ms, inputTokens, costUsd } = error.spent);
 		logger.debug("spotlight compaction ranking failed; falling back to algorithmic rank", {
 			status: error.status,
 			code: error.code,

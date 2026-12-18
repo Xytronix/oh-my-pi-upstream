@@ -1,17 +1,21 @@
 /**
- * `omp spot`: Stencil Spotlight's attention over the lines of one file (or of
- * text piped on stdin), printed with each line heat-tinted by its score.
+ * `omp spot`: the attention of the ranker `spotlight.ranker` picks (Stencil
+ * Spotlight, the `judge` role, or Spotlight then the judge under `auto`) over
+ * the lines of one file (or of text piped on stdin), printed with each line
+ * heat-tinted by its score.
  */
 import { formatBytes, formatDuration, formatNumber, mixHex } from "@oh-my-pi/pi-utils";
 import chalk, { type ChalkInstance } from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
 import { closeDaemonClient } from "../daemon/client";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
+import { openStandaloneJudge, type StandaloneJudge } from "../judgment/standalone";
 import { createSpotlightClient, spotlightAllowed } from "../spotlight/access";
 import { SpotlightError } from "../spotlight/client";
 import { shapeProbeFor } from "../spotlight/shape";
 import { scorableLines } from "../spotlight/shape/run";
-import { cfgSpotlightThinking } from "../spotlight/settings";
+import { JudgeScorer } from "../spotlight/judge-scorer";
+import { cfgSpotlightRanker, cfgSpotlightThinking } from "../spotlight/settings";
 import { encodeHeat, heatRanks } from "../tools/details/spotlight";
 import { decodeText, lines as splitLines, readText, ReadTextError, type ReadText } from "../tools/jfind/text";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
@@ -19,7 +23,7 @@ import { replaceTabs, truncateToWidth } from "../utils/text-width";
 export interface SpotCommandArgs {
 	/** File to score; unset or `-` reads stdin. */
 	path?: string;
-	/** Name Spotlight reads the text under (`read <name>`); defaults to the path, or `stdin`. */
+	/** Name the ranker reads the text under (`read <name>`); defaults to the path, or `stdin`. */
 	name?: string;
 	/** Goal the lines should matter for; unset spots overall importance. */
 	query?: string;
@@ -156,7 +160,7 @@ function readFailure(label: string, error: ReadTextError): string {
 	return error.message;
 }
 
-/** Run `omp spot`: read the file or stdin, rank its lines with Spotlight, and print them heat-tinted (or emit JSON). */
+/** Run `omp spot`: read the file or stdin, rank its lines with `spotlight.ranker`, and print them heat-tinted (or emit JSON). */
 export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 	// Unset reads stdin.
 	const path = cmd.path === "-" ? undefined : cmd.path;
@@ -171,7 +175,10 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 	const label = cmd.name?.trim() || (path ?? "stdin");
 	const cwd = process.cwd();
 	const settings = await Settings.init({ cwd });
-	if (!spotlightAllowed(settings)) {
+	const ranker = cfgSpotlightRanker.get(settings);
+	// `auto` skips a Stencil request policy forbids and goes to the judge; `judge` never builds a Stencil client.
+	const useStencil = ranker === "spotlight" || (ranker === "auto" && spotlightAllowed(settings));
+	if (ranker === "spotlight" && !useStencil) {
 		console.error(chalk.red("Error: Spotlight calls are disabled by settings (models.noSpotlight / models.offline)"));
 		process.exit(1);
 	}
@@ -189,31 +196,78 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 	const source = splitLines(read.text);
 	const query = cmd.query?.trim() ?? "";
 	const thinking = cfgSpotlightThinking.get(settings);
-	const client = createSpotlightClient(settings, { timeoutMs: RANK_TIMEOUT_MS });
+	const client = useStencil ? createSpotlightClient(settings, { timeoutMs: RANK_TIMEOUT_MS }) : undefined;
+	let standalone: StandaloneJudge | undefined;
 	try {
 		const { items, align } = scorableLines(source);
 		const started = performance.now();
-		const reply = await client.rank({
-			state: query ? { task: query, intent: query } : {},
-			source: `read ${label}`,
-			items,
-			questions: { line: shapeProbeFor(query) },
-			thinking,
-		});
+		let ranked: { scores: number[]; model: string; calls: number; inputTokens: number; costUsd: number } | undefined;
+		let failure: string | undefined;
+		if (client) {
+			try {
+				const reply = await client.rank({
+					state: query ? { task: query, intent: query } : {},
+					source: `read ${label}`,
+					items,
+					questions: { line: shapeProbeFor(query) },
+					thinking,
+				});
+				ranked = {
+					scores: reply.scores.line!,
+					model: client.model,
+					calls: 1,
+					inputTokens: reply.inputTokens,
+					costUsd: reply.costUsd,
+				};
+			} catch (error) {
+				if (!(error instanceof SpotlightError)) throw error;
+				failure = error.message;
+			}
+		}
+		if (!ranked && ranker !== "spotlight") {
+			standalone = await openStandaloneJudge(cwd, "spotlight");
+			const scorer = new JudgeScorer(standalone.judge, RANK_TIMEOUT_MS);
+			const scores = await scorer.score(items, {
+				task: query,
+				said: "",
+				intent: query,
+				commands: [],
+				source: `read ${label}`,
+			});
+			const { usage } = scorer;
+			if (scores) {
+				ranked = {
+					scores,
+					model: "judge",
+					// A refused Spotlight request under `auto` counts too.
+					calls: usage.calls + (client ? 1 : 0),
+					inputTokens: usage.tokens,
+					costUsd: usage.costUsd,
+				};
+			} else {
+				const cause = Object.keys(usage.failureCauses ?? {})[0] ?? "error";
+				failure = `${failure ? `${failure}; ` : ""}judge ranking failed (${cause})`;
+			}
+		}
+		if (!ranked) {
+			console.error(chalk.red(`Error: ${failure ?? "no ranking"}`));
+			process.exitCode = 1;
+			return;
+		}
 		const ms = Math.round(performance.now() - started);
-		const scores = align(reply.scores.line);
+		const scores = align(ranked.scores);
 		if (cmd.json) {
 			const payload = {
 				path: path ?? "-",
 				name: label,
-				model: client.model,
+				model: ranked.model,
 				thinking,
 				lines: source.length,
 				totalLines: source.length,
 				truncated: read.truncated,
 				scores,
 				heat: encodeHeat(scores),
-				usage: { calls: 1, ms, inputTokens: reply.inputTokens, costUsd: reply.costUsd },
+				usage: { calls: ranked.calls, ms, inputTokens: ranked.inputTokens, costUsd: ranked.costUsd },
 			};
 			process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
 			return;
@@ -221,21 +275,19 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 		if (read.truncated) {
 			process.stderr.write(chalk.dim(`note: scored only the first ${formatBytes(read.bytes)} of ${label}\n`));
 		}
+		const requests = ranked.calls === 1 ? "1 request" : `${ranked.calls} requests`;
 		process.stderr.write(
 			chalk.dim(
-				`spot ${label} · ${source.length} lines · ${client.model}/${thinking} · 1 request · ${formatDuration(ms)} · ${formatNumber(reply.inputTokens)} tokens · $${reply.costUsd.toFixed(4)}\n`,
+				`spot ${label} · ${source.length} lines · ${ranked.model === "judge" ? "judge" : `${ranked.model}/${thinking}`} · ${requests} · ${formatDuration(ms)} · ${formatNumber(ranked.inputTokens)} tokens · $${ranked.costUsd.toFixed(4)}\n`,
 			),
 		);
 		const ranks = heatRanks(scores);
 		const paintOf = heatPainter();
 		if (process.stderr.isTTY) process.stderr.write(`${minimap(ranks, process.stderr.columns, paintOf)}\n`);
 		printHeat(source, ranks, paintOf);
-	} catch (error) {
-		if (!(error instanceof SpotlightError)) throw error;
-		console.error(chalk.red(`Error: ${error.message}`));
-		process.exitCode = 1;
 	} finally {
-		client.close();
+		client?.close();
+		standalone?.close();
 		await closeDaemonClient();
 	}
 }
