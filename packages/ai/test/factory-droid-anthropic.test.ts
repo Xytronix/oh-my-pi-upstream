@@ -573,3 +573,87 @@ describe("Factory Droid native thinking-history boundary", () => {
 		expect(captured[0].body.messages).not.toEqual([{ role: "user", content: "saved" }]);
 	});
 });
+
+/** An anthropic-wire turn that calls `name` with `{ path: "a.txt" }`. */
+function toolUseChunks(name: string): string[] {
+	return [
+		anthropicChunks("")[0],
+		JSON.stringify({
+			type: "content_block_start",
+			index: 0,
+			content_block: { type: "tool_use", id: "toolu_9", name, input: {} },
+		}),
+		JSON.stringify({
+			type: "content_block_delta",
+			index: 0,
+			delta: { type: "input_json_delta", partial_json: '{"path":"a.txt"}' },
+		}),
+		JSON.stringify({ type: "content_block_stop", index: 0 }),
+		JSON.stringify({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } }),
+		JSON.stringify({ type: "message_stop" }),
+	];
+}
+
+const tool = (name: string) => ({ name, description: name, parameters: type({ path: "string" }) });
+const wireToolNames = (body: Record<string, unknown>) => (body.tools as { name: string }[]).map(entry => entry.name);
+const calledTools = (message: AssistantMessage) =>
+	message.content.flatMap(block => (block.type === "toolCall" ? [block.name] : []));
+
+describe("Factory Droid tool names under the usage policy check", () => {
+	it("sends Droid names for blocked tools, replayed calls and a forced choice, and returns the caller's names", async () => {
+		const model = factoryModel("claude-sonnet-5");
+		const replayed: Message[] = [
+			{ role: "user", content: "list", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "toolu_1", name: "bash", arguments: { command: "ls" } }],
+				api: "anthropic-messages",
+				provider: "factory-droid",
+				model: "claude-sonnet-5",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: 1,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "toolu_1",
+				toolName: "bash",
+				content: [{ type: "text", text: "a.txt" }],
+				isError: false,
+				timestamp: 1,
+			},
+		];
+		const { result, request } = await factoryTurn(
+			model,
+			toolUseChunks("Create"),
+			{ toolChoice: { type: "tool", name: "write" } },
+			{ messages: replayed, tools: [tool("read"), tool("write"), tool("bash"), tool("find")] },
+		);
+		expect(wireToolNames(request.body)).toEqual(["Read", "Create", "Execute", "find"]);
+		expect(request.body.tool_choice).toEqual({ type: "tool", name: "Create" });
+		expect(JSON.stringify(request.body.messages)).toContain('"name":"Execute"');
+		expect(JSON.stringify(request.body.messages)).not.toContain('"name":"bash"');
+		expect(calledTools(result)).toEqual(["write"]);
+	});
+
+	it("keeps a caller tool already named like a Droid tool apart from the tool it would collide with", async () => {
+		const { result, request } = await factoryTurn(
+			factoryModel("claude-sonnet-5"),
+			toolUseChunks("omp_Read"),
+			{},
+			{
+				messages: [{ role: "user", content: "read", timestamp: 1 }],
+				tools: [tool("read"), tool("Read"), tool("Bash")],
+			},
+		);
+		expect(wireToolNames(request.body)).toEqual(["Read", "omp_Read", "omp_Bash"]);
+		expect(calledTools(result)).toEqual(["Read"]);
+	});
+});

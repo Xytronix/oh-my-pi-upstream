@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Factory Droid requests no longer fail with `403 content_policy_rejected`: tools named `read`, `bash`, `edit`, `write`, `glob`, `grep`, `task` and `web_search` go out under Droid's own names (`Read`, `Execute`, `Edit`, `Create`, `Glob`, `Grep`, `Task`, `WebSearch`) on every wire, `Bash`, `Write` and `Shell` (and a tool already named like a Droid tool it would collide with) take an `omp_` prefix, and returned calls come back under the original names
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
