@@ -132,6 +132,7 @@ export function streamOpenAIAnthropicShim(
 				const reasoningEffort = standardEffort(options?.reasoning);
 				const innerStream = streamOpenAICompletions(openaiModel, context, {
 					apiKey,
+					textToolCalls: options?.textToolCalls,
 					temperature: options?.temperature,
 					topP: options?.topP,
 					topK: options?.topK,

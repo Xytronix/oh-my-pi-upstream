@@ -6,7 +6,7 @@ import { CodexLiveBackend } from "./codex-backend";
 import { type LiveModelSelection, OPERA_LIVE_PROVIDER, XAI_LIVE_PROVIDERS } from "./models";
 import { RealtimeWsBackend } from "./realtime-ws";
 import type { LiveInitialItem } from "./protocol";
-import type { LiveCodexRelay, LiveEndpoint, LiveHostAudio } from "./transport";
+import type { LiveCodexRelay, LiveEndpoint, LiveHostAudio, LiveProvider } from "./transport";
 
 const XAI_REALTIME_BASE_URL = "https://api.x.ai/v1";
 const OPENAI_REALTIME_BASE_URL = "https://api.openai.com/v1";
@@ -23,6 +23,8 @@ export interface CreateLiveBackendOptions {
 	callbacks: LiveBackendCallbacks;
 	/** Custom `live.endpoint` server replacing Codex for the WebRTC call; unused by WebSocket backends. */
 	endpoint?: LiveEndpoint;
+	/** Service (`live.provider`) of a direct WebRTC call without {@link endpoint}; unused by relays and WebSockets. */
+	provider?: LiveProvider;
 	createPlayback: LivePlaybackFactory;
 	/** Caller-owned or remote viewer WebRTC offer; only the Codex backend accepts one. */
 	sdpOffer?: string;
@@ -81,6 +83,7 @@ export async function createLiveBackend(options: CreateLiveBackendOptions): Prom
 		return new CodexLiveBackend({
 			authStorage: registry.authStorage,
 			endpoint: options.endpoint,
+			provider: options.provider,
 			relay:
 				selection.relay && (await resolveCodexRelay(selection.id, selection.relay, registry, options.sessionId)),
 			sessionId: options.sessionId,

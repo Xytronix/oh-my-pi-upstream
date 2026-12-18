@@ -1747,14 +1747,17 @@ process exits.
 
 ### Custom live endpoint
 
-Live sessions on `live.model: openai-codex/live` (the default) signal Codex with
-the session's ChatGPT (Codex) sign-in. Set `live.endpoint` to a server's base URL
-(for example `http://127.0.0.1:8080/v1`) to run those live sessions (`/live`,
-`live_start`, `live_connect`, extension `startLive`) on that server instead; no
-Codex sign-in is needed, and offline mode (`models.offline`) allows it. Empty uses
-Codex. The WebSocket live models (Grok Voice, OpenAI Realtime, gateways) keep
-their own provider endpoint and ignore `live.endpoint`. The server speaks the
-public OpenAI Realtime WebRTC API relative to the base:
+Live sessions on `live.model: openai-codex/live` (the default) run GPT-Live on the
+service `live.provider` picks: Codex with the session's ChatGPT (Codex) sign-in,
+or Stencil Cloud with the Stencil account, billed to the omp pass (`auto`, the
+default, uses Codex when signed in to OpenAI Codex, else Stencil Cloud). Set
+`live.endpoint` to a server's base URL (for example `http://127.0.0.1:8080/v1`)
+to run those live sessions (`/live`, `live_start`, `live_connect`, extension
+`startLive`) on that server instead; no Codex or Stencil sign-in is needed, and
+offline mode (`models.offline`) allows it. Empty uses `live.provider`. The
+WebSocket live models (Grok Voice, OpenAI Realtime, gateways) keep their own
+provider endpoint and ignore `live.endpoint` and `live.provider`. The server
+speaks the public OpenAI Realtime WebRTC API relative to the base:
 
 1. `POST {base}/realtime/calls` with the SDP offer as the body
    (`Content-Type: application/sdp`); the response body is the SDP answer and

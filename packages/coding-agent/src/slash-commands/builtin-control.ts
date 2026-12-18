@@ -145,7 +145,8 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "live",
 		icon: "voice",
-		description: "Start realtime voice mode (live.model: Codex, Grok Voice, OpenAI Realtime, or a gateway)",
+		description:
+			"Start realtime voice mode (live.model: Codex or Stencil Cloud, Grok Voice, OpenAI Realtime, or a gateway)",
 		handleTui: async (_command, runtime) => {
 			clearSubmittedText(runtime);
 			await runtime.ctx.handleLiveCommand();

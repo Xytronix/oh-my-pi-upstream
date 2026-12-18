@@ -1120,7 +1120,6 @@ export interface OpenAICompatPolicy {
 		supportsMultipleSystemMessages: boolean;
 	};
 	stream: {
-		stripSpecialTokens: "deepseek" | false;
 		markupHealingPattern?: OpenAIStreamMarkupHealingPattern;
 		reasoningDeltasMayBeCumulative: boolean;
 		emptyLengthFinishIsContextError: boolean;
@@ -1311,7 +1310,6 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 			supportsMultipleSystemMessages: compat.supportsMultipleSystemMessages ?? true,
 		},
 		stream: {
-			stripSpecialTokens: compat.stripDeepseekSpecialTokens ? "deepseek" : false,
 			markupHealingPattern: compat.streamMarkupHealingPattern,
 			reasoningDeltasMayBeCumulative: compat.reasoningDeltasMayBeCumulative,
 			emptyLengthFinishIsContextError: compat.emptyLengthFinishIsContextError,

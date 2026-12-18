@@ -13,13 +13,24 @@ import {
 	type LiveInitialItem,
 	type LiveUsage,
 } from "./protocol";
-import { type LiveCodexRelay, type LiveEndpoint, type LiveHostAudio, LiveTransport } from "./transport";
+import {
+	type LiveCodexRelay,
+	type LiveEndpoint,
+	type LiveHostAudio,
+	type LiveProvider,
+	LiveTransport,
+} from "./transport";
 
-/** Configuration for a Frameless Bidi live call on Codex, a custom `live.endpoint`, or a gateway relay. */
+/**
+ * Configuration for a GPT-Live WebRTC call on Codex or Stencil Cloud, a custom `live.endpoint`, or a gateway
+ * relay.
+ */
 export interface CodexLiveBackendOptions {
 	authStorage: AuthStorage;
 	/** Custom realtime server; see `LiveTransportOptions.endpoint`. */
 	endpoint?: LiveEndpoint;
+	/** Codex or Stencil Cloud without an endpoint or relay; see `LiveTransportOptions.provider`. */
+	provider?: LiveProvider;
 	/** Gateway relaying the Codex call; see `LiveTransportOptions.relay`. */
 	relay?: LiveCodexRelay;
 	sessionId: string;
