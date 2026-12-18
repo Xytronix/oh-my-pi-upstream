@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { ValidationError } from "@oh-my-pi/pi-ai/error";
-import { TranscriptionApiError, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
+import { isTranscriptionApi, TranscriptionApiError, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-catalog/types";
 import { testModel } from "./helpers/uai7";
 
@@ -11,7 +11,7 @@ function xaiSttModel(): Model<Api> {
 		id: "grok-voice-transcribe-2.0",
 		name: "Grok Voice Transcribe 2.0",
 		api: "xai-stt",
-		provider: "xai-oauth",
+		provider: "xai-grok-build",
 		baseUrl: "https://api.x.ai/v1/",
 		contextWindow: null,
 		maxTokens: null,
@@ -58,6 +58,12 @@ function upstream(response: () => Response): { fetch: FetchImpl; calls: Captured
 }
 
 describe("xai-stt transcription runner", () => {
+	it("is a dispatchable transcription API", () => {
+		expect(isTranscriptionApi("xai-stt")).toBe(true);
+		expect(isTranscriptionApi("openai-transcriptions")).toBe(true);
+		expect(isTranscriptionApi("xai-tts")).toBe(false);
+	});
+
 	it("posts model and language before the file and maps xAI words", async () => {
 		const { fetch, calls } = upstream(() =>
 			Response.json({
@@ -75,14 +81,14 @@ describe("xai-stt transcription runner", () => {
 		const result = await transcribeAudio(
 			xaiSttModel(),
 			{ audio: AUDIO, mimeType: "audio/mpeg", fileName: "clip.mp3", language: "en", responseFormat: "json" },
-			{ apiKey: "xai-token", fetch },
+			{ apiKey: "build-token", fetch },
 		);
 
 		expect(calls).toHaveLength(1);
 		const [call] = calls;
 		expect(call.url).toBe("https://api.x.ai/v1/stt");
 		expect(call.method).toBe("POST");
-		expect(call.authorization).toBe("Bearer xai-token");
+		expect(call.authorization).toBe("Bearer build-token");
 		expect(call.contentType).toBeNull();
 		expect(call.fields).toEqual([
 			["model", "grok-voice-transcribe-2.0"],
@@ -113,7 +119,7 @@ describe("xai-stt transcription runner", () => {
 		const result = await transcribeAudio(
 			xaiSttModel(),
 			{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json" },
-			{ apiKey: "xai-token", fetch },
+			{ apiKey: "build-token", fetch },
 		);
 		expect(calls[0].fields).toEqual([
 			["model", "grok-voice-transcribe-2.0"],
@@ -133,7 +139,7 @@ describe("xai-stt transcription runner", () => {
 			{ timestampGranularities: ["segment" as const] },
 		]) {
 			await expect(
-				transcribeAudio(xaiSttModel(), { ...base, ...extra }, { apiKey: "xai-token", fetch }),
+				transcribeAudio(xaiSttModel(), { ...base, ...extra }, { apiKey: "build-token", fetch }),
 			).rejects.toBeInstanceOf(ValidationError);
 		}
 		expect(calls).toHaveLength(0);
@@ -144,11 +150,11 @@ describe("xai-stt transcription runner", () => {
 		const error = await transcribeAudio(
 			xaiSttModel(),
 			{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json" },
-			{ apiKey: "xai-token", fetch: failing.fetch },
+			{ apiKey: "build-token", fetch: failing.fetch },
 		).catch(err => err);
 		expect(error).toBeInstanceOf(TranscriptionApiError);
 		expect(error.status).toBe(403);
-		expect(error.message).toBe("xai-oauth/grok-voice-transcribe-2.0 transcription API error (403): no access");
+		expect(error.message).toBe("xai-grok-build/grok-voice-transcribe-2.0 transcription API error (403): no access");
 		expect(error.code).toBe("forbidden");
 
 		const malformed = upstream(() => Response.json({ text: "x", words: [{ text: "x", start: "0" }] }));
@@ -156,7 +162,7 @@ describe("xai-stt transcription runner", () => {
 			transcribeAudio(
 				xaiSttModel(),
 				{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json" },
-				{ apiKey: "xai-token", fetch: malformed.fetch },
+				{ apiKey: "build-token", fetch: malformed.fetch },
 			),
 		).rejects.toThrow(/transcription response is malformed: word 0/);
 	});

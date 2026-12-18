@@ -22,3 +22,28 @@
 	border-bottom: 0;
 	font-weight: 500;
 }
+
+/* Unpriced panel: per-reason totals above the model table. */
+.costs-reasons {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	padding: 0 16px 12px;
+}
+
+.costs-reason {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	height: 24px;
+	padding: 0 10px;
+	border-radius: var(--r-pill);
+	background: var(--warn-soft);
+	color: var(--ink-1);
+	font-size: 12px;
+}
+
+.costs-provenance-legend {
+	flex-wrap: wrap;
+	justify-content: flex-end;
+}

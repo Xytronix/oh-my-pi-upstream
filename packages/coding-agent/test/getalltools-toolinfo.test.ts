@@ -5,6 +5,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -37,7 +38,7 @@ describe("AgentSession.getAllToolInfos", () => {
 			},
 		});
 		const mcp = (name: string, mcpReadOnlyHint?: boolean) =>
-			Object.assign(createTool(`mcp__mail_${name}`), {
+			Object.assign(createTool(createMCPToolName("mail", name)), {
 				mcpServerName: "mail",
 				mcpToolName: name,
 				mcpReadOnlyHint,
@@ -78,14 +79,14 @@ describe("AgentSession.getAllToolInfos", () => {
 			expect(byName.get("read")).not.toHaveProperty("mcpReadOnlyHint");
 			expect(byName.get("custom")?.sourceInfo).toMatchObject({ source: "extension", path: "<extension:custom>" });
 			expect(byName.get("git")?.sourceInfo).toMatchObject({ source: "extension", path: sourcePath });
-			expect(byName.get("mcp__mail_search")).toMatchObject({
+			expect(byName.get(createMCPToolName("mail", "search"))).toMatchObject({
 				mcpServerName: "mail",
 				mcpToolName: "search",
 				mcpReadOnlyHint: true,
 			});
-			expect(byName.get("mcp__mail_send")?.mcpReadOnlyHint).toBe(false);
-			expect(byName.get("mcp__mail_archive")?.mcpToolName).toBe("archive");
-			expect(byName.get("mcp__mail_archive")).not.toHaveProperty("mcpReadOnlyHint");
+			expect(byName.get(createMCPToolName("mail", "send"))?.mcpReadOnlyHint).toBe(false);
+			expect(byName.get(createMCPToolName("mail", "archive"))?.mcpToolName).toBe("archive");
+			expect(byName.get(createMCPToolName("mail", "archive"))).not.toHaveProperty("mcpReadOnlyHint");
 		} finally {
 			await session.dispose();
 			authStorage.close();

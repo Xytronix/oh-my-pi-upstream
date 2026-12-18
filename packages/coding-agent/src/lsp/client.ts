@@ -1,5 +1,4 @@
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { glob } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -7,17 +6,19 @@ import {
 	isEnoent,
 	isRecord,
 	logger,
+	pathIsWithin,
 	pathIsWithinLexical,
 	postmortem,
 	ptree,
+	resolveEquivalentPath,
 	stableStringifyJson,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
 import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-framing";
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
-import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
-import { getIdleTimeoutMs } from "./config";
+import { resolveSyscallTarget } from "../tools/path-utils";
+import { assertSafeLspRoot, assertSafeLspWorkspaceMessage, getIdleTimeoutMs, resolveLspRoot } from "./config";
 import { applyWorkspaceEdit, type ExecutedWorkspaceChange } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { daemonClient } from "../daemon/client";
@@ -639,13 +640,17 @@ function queueWriteMessage(
 ): Promise<void> {
 	const write = client.writeQueue
 		.catch(() => {})
-		.then(() =>
-			writeMessage(
+		.then(() => {
+			if ("method" in message) {
+				if (message.method === "initialize") assertSafeLspRoot(client.cwd);
+				assertSafeLspWorkspaceMessage(message.method, message.params);
+			}
+			return writeMessage(
 				client.proc.stdin,
 				message,
 				deliverQueued && signal?.aborted ? AbortSignal.timeout(DELIVER_QUEUED_TIMEOUT_MS) : signal,
-			),
-		);
+			);
+		});
 	const result = write.catch((err: unknown) => {
 		if (err instanceof LspDrainAbortError) {
 			// Only an abort that raced this write's in-flight drain leaves
@@ -860,7 +865,7 @@ export function describeActiveProgress(client: LspClient): string | undefined {
 /** Workspace folders a client gained after `initialize`. */
 interface WorkspaceFolderState {
 	/**
-	 * Checkouts added to the workspace, as symlink-resolved paths, each with its
+	 * Checkouts added to the workspace, retaining their lexical paths, each with its
 	 * `didChangeWorkspaceFolders` delivery. A failed delivery removes its entry.
 	 */
 	added: Map<string, Promise<void>>;
@@ -885,7 +890,9 @@ function workspaceFolder(folder: string): { uri: string; name: string } {
  * `workspace/workspaceFolders` server requests.
  */
 function currentWorkspaceFolders(client: LspClient): Array<{ uri: string; name: string }> {
-	return [client.cwd, ...(workspaceFolderStates.get(client)?.added.keys() ?? [])].map(workspaceFolder);
+	return [client.cwd, ...(workspaceFolderStates.get(client)?.added.keys() ?? [])].map(folder =>
+		workspaceFolder(assertSafeLspRoot(folder)),
+	);
 }
 
 /**
@@ -956,18 +963,17 @@ export async function realPathOf(filePath: string): Promise<string> {
 
 /**
  * The checkout to add to `client`'s workspace before it opens `filePath`: the one holding
- * the file (symlinks resolved), when it is not the checkout holding the client's root.
- * Some servers do not load another checkout on their own (rust-analyzer finds no
- * references there), nested worktrees and checkouts included. Only servers that
+ * the file, when it is not the checkout holding the client's root. A
+ * server rooted at the session cwd never loads another checkout on its own (rust-analyzer
+ * finds no references there), nested worktrees and checkouts included. Only servers that
  * accept `workspace/didChangeWorkspaceFolders` get one.
  */
-async function workspaceFolderToAdd(
-	client: LspClient,
-	filePath: string,
-	canonical = false,
-): Promise<string | undefined> {
+async function workspaceFolderToAdd(client: LspClient, filePath: string): Promise<string | undefined> {
+	assertSafeLspRoot(client.cwd);
 	if (!client.serverCapabilities?.workspace?.workspaceFolders?.changeNotifications) return undefined;
-	return canonical ? foreignCheckoutForRealPath(client.cwd, filePath) : foreignCheckout(client, filePath);
+	const checkout = await foreignCheckout(client, filePath);
+	if (checkout) assertSafeLspRoot(checkout);
+	return checkout;
 }
 
 /**
@@ -983,15 +989,14 @@ export async function unservedCheckout(client: LspClient, filePath: string): Pro
 
 /** The checkout holding `filePath` when it differs from the one holding the client's root. */
 export async function foreignCheckout(client: LspClient, filePath: string): Promise<string | undefined> {
-	return foreignCheckoutForRealPath(client.cwd, await realPathOf(filePath));
+	return foreignCheckoutForPath(client.cwd, path.resolve(filePath));
 }
 
-async function foreignCheckoutForRealPath(cwd: string, realFilePath: string): Promise<string | undefined> {
-	const checkout = await findRepoRoot(path.dirname(realFilePath));
-	if (!checkout || checkout === (await findRepoRoot(await realPathOf(cwd)))) return undefined;
-	// A repository at or above the home directory (a dotfiles checkout) would have the
-	// server index everything under it.
-	if (isPathInsideWorkspace(await realPathOf(os.homedir()), checkout)) return undefined;
+async function foreignCheckoutForPath(cwd: string, filePath: string): Promise<string | undefined> {
+	const checkout = await findRepoRoot(path.dirname(filePath));
+	if (!checkout) return undefined;
+	const currentCheckout = await findRepoRoot(path.resolve(cwd));
+	if (currentCheckout && resolveEquivalentPath(checkout) === resolveEquivalentPath(currentCheckout)) return undefined;
 	return checkout;
 }
 
@@ -1025,8 +1030,11 @@ async function gitObjectStore(dir: string): Promise<string | undefined> {
  * checkout, when it holds the file. Unrelated checkouts get none: no server is started for them.
  */
 async function siblingCheckoutRoot(client: LspClient, filePath: string): Promise<string | undefined> {
-	const checkout = await unservedCheckout(client, filePath);
-	if (!checkout) return undefined;
+	const unserved = await unservedCheckout(client, filePath);
+	if (!unserved) return undefined;
+	// The fork's `foreignCheckout` keeps the file's spelling; a client rooted at another checkout
+	// takes its real path, the one `workspaceDocumentPath` opens the file under.
+	const checkout = await realPathOf(unserved);
 	const cwd = await realPathOf(client.cwd);
 	const [ownStore, otherStore] = await Promise.all([gitObjectStore(cwd), gitObjectStore(checkout)]);
 	if (!ownStore || ownStore !== otherStore) return undefined;
@@ -1055,9 +1063,10 @@ export async function getClientForFile(
 export async function workspaceDocumentPath(cwd: string, filePath: string): Promise<string> {
 	const resolved = await realPathOf(filePath);
 	if (resolved === filePath) return filePath;
-	// An alias outside a client rooted at the file's own checkout ({@link getClientForFile}).
-	if (!isPathInsideWorkspace(filePath, cwd) && isPathInsideWorkspace(resolved, cwd)) return resolved;
-	return (await foreignCheckoutForRealPath(cwd, resolved)) ? resolved : filePath;
+	// An alias outside a client rooted at the file's own checkout ({@link getClientForFile}): the
+	// spelling is lexically outside even though `isPathInsideWorkspace` follows it inside.
+	if (!pathIsWithinLexical(cwd, path.resolve(filePath)) && isPathInsideWorkspace(resolved, cwd)) return resolved;
+	return (await foreignCheckoutForPath(cwd, resolved)) ? resolved : filePath;
 }
 
 /**
@@ -1071,13 +1080,15 @@ export async function ensureWorkspaceFolders(
 	client: LspClient,
 	filePaths: readonly string[],
 	signal?: AbortSignal,
-	options?: { canonical?: boolean },
 ): Promise<void> {
-	const wanted = new Set<string>();
+	const wanted = new Map<string, string>();
 	for (const filePath of filePaths) {
 		throwIfAborted(signal);
-		const folder = await workspaceFolderToAdd(client, filePath, options?.canonical);
-		if (folder) wanted.add(folder);
+		const folder = await workspaceFolderToAdd(client, filePath);
+		if (folder) {
+			const identity = resolveEquivalentPath(folder);
+			if (!wanted.has(identity)) wanted.set(identity, folder);
+		}
 	}
 	if (wanted.size === 0) return;
 	throwIfAborted(signal);
@@ -1087,7 +1098,12 @@ export async function ensureWorkspaceFolders(
 		workspaceFolderStates.set(client, state);
 	}
 	const folders = state.added;
-	const missing = [...wanted].filter(folder => !folders.has(folder));
+	// Equivalent aliases share one delivery while the first lexical spelling stays on the wire.
+	for (const folder of folders.keys()) {
+		const identity = resolveEquivalentPath(folder);
+		if (wanted.has(identity)) wanted.set(identity, folder);
+	}
+	const missing = [...wanted.values()].filter(folder => !folders.has(folder));
 	if (missing.length > 0) {
 		// One delivery at a time, so a failed write rolls back only its own add's load.
 		const current = state;
@@ -1096,7 +1112,7 @@ export async function ensureWorkspaceFolders(
 		current.lastDelivery = delivery;
 		for (const folder of missing) folders.set(folder, delivery);
 	}
-	await untilAborted(signal, Promise.all([...wanted].map(folder => folders.get(folder))));
+	await untilAborted(signal, Promise.all([...wanted.values()].map(folder => folders.get(folder))));
 }
 
 /** {@link ensureWorkspaceFolders} for one file. */
@@ -1227,10 +1243,7 @@ async function reconcileExecutedChanges(
 ): Promise<void> {
 	if (executed.length === 0) return;
 	const { finalUris, deletedRoots, watchedFiles } = workspaceEditChanges(executed);
-	const workspace = path.resolve(cwd);
-	const activeClients = Array.from(clients.values()).filter(
-		client => client.status === "ready" && path.resolve(client.cwd) === workspace,
-	);
+	const activeClients = Array.from(clients.values()).filter(client => client.status === "ready");
 
 	for (const activeClient of activeClients) {
 		for (const uri of Array.from(activeClient.openFiles.keys())) {
@@ -1648,7 +1661,7 @@ function clientKey(config: ServerConfig, cwd: string): string {
 		config.settings ?? null,
 		config.languageId ?? null,
 	]);
-	return `${spawnCommand}:${cwd}:${identity}`;
+	return `${spawnCommand}:${resolveEquivalentPath(cwd)}:${identity}`;
 }
 
 /**
@@ -1665,6 +1678,7 @@ export function shutdownStaleClients(
 	configs: readonly ServerConfig[],
 	signal?: AbortSignal,
 ): Promise<string[]> {
+	cwd = resolveLspRoot(cwd);
 	const fresh = new Set(configs.map(config => clientKey(config, cwd)));
 	const resolvedCwd = path.resolve(cwd);
 	const previousBarrier = clientReloadBarriers.get(resolvedCwd);
@@ -1726,6 +1740,7 @@ export function shutdownStaleClients(
 
 /** Allow an explicit user reload to retry a matching initialization failure immediately. */
 export function clearInitializationFailure(config: ServerConfig, cwd: string): void {
+	cwd = resolveLspRoot(cwd);
 	initFailures.delete(clientKey(config, cwd));
 }
 
@@ -1757,6 +1772,7 @@ export async function getOrCreateClient(
 	initTimeoutMs?: number,
 	signal?: AbortSignal,
 ): Promise<LspClient> {
+	cwd = path.resolve(cwd);
 	const key = clientKey(config, cwd);
 	// Check if client already exists
 	const existingClient = clients.get(key);
@@ -1808,6 +1824,7 @@ export async function getOrCreateClient(
 	}
 
 	// Create new client with lock
+	assertSafeLspRoot(cwd);
 	const lockToken = Symbol();
 	const clientPromise = (async () => {
 		const baseCommand = config.resolvedCommand ?? config.command;
@@ -1985,6 +2002,7 @@ export async function getActiveOrPendingClient(
 	signal?: AbortSignal,
 ): Promise<LspClient | undefined> {
 	throwIfAborted(signal);
+	cwd = resolveLspRoot(cwd);
 	const client = clients.get(clientKey(config, cwd));
 	if (client) {
 		client.lastActivity = Date.now();
@@ -2446,7 +2464,7 @@ export async function notifySaved(client: LspClient, filePath: string, signal?: 
 }
 
 function isPathInsideWorkspace(filePath: string, workspace: string): boolean {
-	return pathIsWithinLexical(workspace, path.resolve(filePath));
+	return pathIsWithin(workspace, filePath);
 }
 
 /** Budget for the one-way watched-files notification: a wedged server that
@@ -2474,10 +2492,7 @@ export async function notifyWorkspaceWatchedFiles(
 	throwIfAborted(signal);
 	if (changes.length === 0) return;
 
-	const workspace = path.resolve(cwd);
-	const activeClients = Array.from(clients.values()).filter(
-		client => client.status === "ready" && path.resolve(client.cwd) === workspace,
-	);
+	const activeClients = Array.from(clients.values()).filter(client => client.status === "ready");
 	if (activeClients.length === 0) return;
 
 	// Name a file in another checkout the way its documents are opened.
@@ -2835,6 +2850,8 @@ export async function sendRequest(
 			clearTimeout(deadlineTimer);
 		}
 		if (deadline !== undefined && Date.now() >= deadline) throw err;
+		assertSafeLspRoot(client.cwd);
+		for (const folder of workspaceFolderStates.get(client)?.added.keys() ?? []) assertSafeLspRoot(folder);
 		return await sendRequestOnce(
 			client,
 			method,
@@ -2852,6 +2869,16 @@ function sendRequestOnce(
 	signal?: AbortSignal,
 	timeoutMs?: number,
 ): Promise<unknown> {
+	if (method === "initialize") {
+		assertSafeLspWorkspaceMessage(method, params);
+		const root = assertSafeLspRoot(client.cwd);
+		params = {
+			...(isRecord(params) ? params : {}),
+			rootPath: root,
+			rootUri: fileToUri(root),
+			workspaceFolders: currentWorkspaceFolders(client),
+		};
+	}
 	if (signal?.aborted) {
 		const reason = signal.reason instanceof Error ? signal.reason : new ToolAbortError();
 		return Promise.reject(reason);

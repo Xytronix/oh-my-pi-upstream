@@ -7,6 +7,7 @@
  * Terminal looks: `src/ui/styles/messages/panel.ts`.
  */
 import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import type { TspChatPart } from "@oh-my-pi/pi-wire";
 
 /** The transcript's block list: blocks in order, set off by blank rows in the terminal. */

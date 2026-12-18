@@ -92,7 +92,12 @@ it("describes a queued user-invoked skill image when it is delivered", async () 
 		expect(session.getQueuedMessages().followUp).toHaveLength(1);
 		expect(visionCalls).toHaveLength(0);
 	});
+	// An idle follow-up waits for an opening prompt; the kickoff turn then delivers it.
+	await session.prompt("kickoff");
 	await session.waitForIdle();
 	expect(visionCalls).toHaveLength(1);
-	expectDescribedSkill(mock.calls[0]?.context.messages);
+	const skillRequest = mock.calls.find(call =>
+		call.context.messages.some(message => JSON.stringify(message.content).includes("Expanded skill.")),
+	);
+	expectDescribedSkill(skillRequest?.context.messages);
 });

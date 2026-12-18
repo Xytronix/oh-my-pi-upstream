@@ -17,6 +17,8 @@ import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { calculateCost, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { isOpenCodeRequest } from "@oh-my-pi/pi-catalog/wire/opencode";
+import { buildZaiZcodePlanHeaders, isZaiZcodePlanUrl, parseZaiApiKey } from "@oh-my-pi/pi-catalog/wire/zai";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	$env,
@@ -159,6 +161,7 @@ import {
 	claudeCodeSystemInstruction,
 	adoptRequiredClaudeCodeVersion,
 	claudeToolPrefix,
+	ensureClaudeCodeVersion,
 	getClaudeCodeVersion,
 } from "./claude-code-fingerprint";
 import { applyCopilotUsageFrame, markMissingCopilotUsageFrame } from "./github-copilot-billing";
@@ -510,7 +513,7 @@ function patchCch(body: Uint8Array): "patched" | "no-billing-header" | "unanchor
 /** Patches the Claude Code billing-header `cch` attestation into request bodies; others pass through. */
 export function wrapFetchForCch(base: FetchImpl): FetchImpl {
 	return (input, init) => {
-		if (init?.body && typeof init.body === "string" && init.body.includes(CCH_PLACEHOLDER_STR)) {
+		if (typeof init?.body === "string" && init.body.includes(CCH_PLACEHOLDER_STR)) {
 			const encoded = cchEncoder.encode(init.body);
 			// E.g. an `onPayload` hook reordered the first system block's keys: send
 			// unattested (cch stays `00000`) but surface the fingerprint regression.
@@ -690,6 +693,7 @@ export type AnthropicClientOptionsArgs = {
 	fetch?: FetchImpl;
 	maxRetryDelayMs?: number;
 	sessionId?: string;
+	inferenceSession?: StreamOptions["inferenceSession"];
 	/** Session routing headers carry (`resolveCacheAffinitySessionId`; see `applyInferenceHeaders`). */
 	affinitySessionId?: string;
 	/** Working-identity cache key for this credential+host; undefined off the Copilot path. */
@@ -1541,8 +1545,10 @@ const streamAnthropicOnce = (
 		try {
 			// Inside the try so a copilot credential/header failure surfaces as an error event.
 			if (transport) options = transport.prepareOptions(options ?? {});
-			const apiKey = options?.apiKey ?? getEnvApiKey(model.provider) ?? "";
-			const baseUrl = resolveAnthropicBaseUrl(model, apiKey) ?? "https://api.anthropic.com";
+			const rawApiKey = options?.apiKey ?? getEnvApiKey(model.provider) ?? "";
+			const apiKey = model.provider === "zai" ? parseZaiApiKey(rawApiKey).token : rawApiKey;
+			// The raw (possibly JSON-wrapped) key routes zai's zcode-plan endpoint.
+			const baseUrl = resolveAnthropicBaseUrl(model, rawApiKey) ?? "https://api.anthropic.com";
 			const isCopilot = model.provider === "github-copilot";
 			const copilotApiKey = isCopilot ? parseGitHubCopilotApiKey(apiKey) : undefined;
 			const copilotCacheKey = isCopilot ? getCopilotIntegrationCacheKey(apiKey, baseUrl) : undefined;
@@ -1774,7 +1780,10 @@ const streamAnthropicOnce = (
 					isClaudeCacheKeepaliveAvailable();
 				clientArgs = {
 					model,
-					apiKey,
+					// Pass the raw (possibly JSON-wrapped) key: buildAnthropicClientOptions
+					// unwraps zai envelopes itself and needs apiEndpoint intact to route
+					// ZCode JWTs to the zcode-plan gateway instead of the catalog host.
+					apiKey: rawApiKey,
 					extraBetas,
 					stream: true,
 					interleavedThinking: options?.interleavedThinking ?? true,
@@ -1794,10 +1803,8 @@ const streamAnthropicOnce = (
 					maxRetryDelayMs: options?.maxRetryDelayMs,
 					copilotCacheKey,
 					copilotCacheSnapshot: copilotCached ?? null,
-					sessionId:
-						options?.sessionId ??
-						extractClaudeMetadataSessionId(options?.metadata?.user_id) ??
-						options?.promptCacheKey,
+					sessionId: options?.sessionId ?? extractClaudeMetadataSessionId(options?.metadata?.user_id),
+					inferenceSession: options?.inferenceSession,
 					affinitySessionId: resolveCacheAffinitySessionId(options),
 					disableStrictTools,
 					dropPromptCacheBetas: dropCacheControl || dropCacheControlOptions,
@@ -1808,6 +1815,15 @@ const streamAnthropicOnce = (
 				clientDefaultHeaders = created.defaultHeaders;
 				return created;
 			};
+			// OAuth requests carry the Claude Code identity (User-Agent, billing
+			// header), whose version gates newer models; resolve the current release
+			// so a new model doesn't cost a `claude_code_version_too_old` round trip.
+			// Only a process's first lookup is awaited; later re-checks run in the
+			// background. The registry is public, so the lookup uses the global fetch
+			// rather than the provider's (possibly proxied or credentialed) fetcher.
+			if (!transport && !options?.client && (options?.isOAuth ?? isAnthropicOAuthToken(apiKey))) {
+				await ensureClaudeCodeVersion(fetch, options?.signal);
+			}
 			let { client, isOAuthToken } = resolveClient();
 			// Message threads: own client and session only; per-call context messages forbid one.
 			const threadSessionId = options?.sessionId;
@@ -2687,6 +2703,10 @@ const streamAnthropicOnce = (
 						throw AIError.status(streamError) !== undefined ? streamError : (localAbortReason ?? streamError);
 					}
 					const streamFailure = localAbortReason ?? streamError;
+					const failureId = AIError.classify(streamFailure);
+					if (AIError.is(failureId, AIError.Flag.Abort) || AIError.is(failureId, AIError.Flag.UserInterrupt)) {
+						throw streamFailure;
+					}
 					const streamFailureMessage =
 						streamFailure instanceof Error ? streamFailure.message : String(streamFailure);
 					// Every rung below replays only a request that streamed no content yet
@@ -3211,6 +3231,7 @@ export interface GitHubCopilotAnthropicHeaderArgs {
 	/** Per-request Copilot headers (`buildCopilotDynamicHeaders`). */
 	dynamicHeaders?: Record<string, string>;
 	sessionId?: string;
+	inferenceSession?: StreamOptions["inferenceSession"];
 	affinitySessionId?: string;
 	dropPromptCacheBetas?: boolean;
 }
@@ -3235,9 +3256,11 @@ export function buildGitHubCopilotAnthropicHeaders(args: GitHubCopilotAnthropicH
 	const headers = args.dropPromptCacheBetas ? stripHeaderBetas(mergedHeaders, promptCacheBetas) : mergedHeaders;
 	applyInferenceHeaders(headers, {
 		provider: model.provider,
+		baseUrl: args.baseUrl,
 		providerType: model.providerType,
 		protocol: "anthropic",
 		sessionId: args.sessionId,
+		inferenceSession: args.inferenceSession,
 		affinitySessionId: args.affinitySessionId,
 		compat: model.compat,
 	});
@@ -3263,6 +3286,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		omitClaudeCodeAppHeaders,
 		maxRetryDelayMs,
 		sessionId,
+		inferenceSession,
 		affinitySessionId,
 		dropPromptCacheBetas = false,
 		rejectedBetas,
@@ -3271,7 +3295,13 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	} = args;
 	const compat = model.compat;
 	const disableStrictTools = args.disableStrictTools ?? compat.disableStrictTools;
+	const resolvedApiKey = model.provider === "zai" ? parseZaiApiKey(apiKey).token : apiKey;
 	const baseUrl = resolveAnthropicBaseUrl(model, apiKey);
+	const openCodeRequest = isOpenCodeRequest(model.provider, baseUrl);
+	// The zcode-plan gateway's risk control captcha-walls any request without a
+	// plausible ZCode client identity. Merged first so caller/model headers win.
+	const zcodePlanHeaders =
+		model.provider === "zai" && isZaiZcodePlanUrl(baseUrl) ? buildZaiZcodePlanHeaders() : undefined;
 	// Only non-official signing routes of adaptive models need the interleaved beta (#6717);
 	// Vertex rawPredict (#5614) and Copilot cannot take it as a header.
 	const needsInterleavedBeta =
@@ -3281,7 +3311,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 				(isAnthropicSigningProxyUrl(baseUrl) || (compat.signingEndpoint && !compat.officialEndpoint)) &&
 				!isVertexRawPredictUrl(baseUrl ?? "") &&
 				!hostMatchesUrl(baseUrl, "githubCopilot")));
-	const oauthToken = isOAuth ?? isAnthropicOAuthToken(apiKey);
+	const oauthToken = !openCodeRequest && (isOAuth ?? isAnthropicOAuthToken(apiKey));
 	// The beta streams every tool eagerly, so it is skipped when a tool needs buffered input.
 	const needsFineGrainedToolStreamingBeta =
 		hasTools &&
@@ -3317,6 +3347,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 			headers,
 			dynamicHeaders,
 			sessionId,
+			inferenceSession,
 			affinitySessionId,
 			dropPromptCacheBetas,
 		});
@@ -3335,7 +3366,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 
 	const betaFeatures = [...extraBetas];
 	if (needsFineGrainedToolStreamingBeta) betaFeatures.push(fineGrainedToolStreamingBeta);
-	if (needsInterleavedBeta) betaFeatures.push(interleavedThinkingBeta);
+	if (openCodeRequest || needsInterleavedBeta) betaFeatures.push(interleavedThinkingBeta);
 
 	const mergedRequestHeaders = mergeHeaders(
 		model.headers,
@@ -3349,16 +3380,64 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	const cacheStrippedHeaders = dropPromptCacheBetas
 		? stripHeaderBetas(mergedRequestHeaders, promptCacheBetas)
 		: mergedRequestHeaders;
+	const requestModelHeaders = experimentalBetasDisabled(model)
+		? stripHeaderBetas(cacheStrippedHeaders, killSwitchBetas)
+		: cacheStrippedHeaders;
+	if (
+		openCodeRequest ||
+		(!oauthToken &&
+			model.provider !== "cloudflare-ai-gateway" &&
+			!getHeaderCaseInsensitive(requestModelHeaders, "X-Factory-Client") &&
+			!isVertexRawPredictUrl(baseUrl ?? "") &&
+			!hostMatchesUrl(baseUrl, "githubCopilot"))
+	) {
+		// Standard v2 Messages calls carry protocol headers, not the Claude
+		// OAuth or Factory SDK fingerprint. Explicit caller headers still win.
+		const defaultHeaders = mergeHeaders(
+			{ "Content-Type": "application/json", "anthropic-version": resolveAnthropicApiVersion(baseUrl) },
+			zcodePlanHeaders,
+			requestModelHeaders,
+			{
+				"anthropic-beta": buildBetaHeader(
+					normalizeExtraBetas(getHeaderCaseInsensitive(requestModelHeaders, "anthropic-beta")),
+					[interleavedThinkingBeta, ...betaFeatures],
+				),
+			},
+		);
+		applyInferenceHeaders(defaultHeaders, {
+			provider: model.provider,
+			baseUrl,
+			providerType: model.providerType,
+			protocol: "anthropic",
+			sessionId,
+			inferenceSession,
+			affinitySessionId,
+			compat,
+		});
+		const apiKeyAuth = openCodeRequest || isOfficialAnthropicApiUrl(baseUrl) || model.provider === "umans";
+		const customAuthorization = getHeaderCaseInsensitive(defaultHeaders, "Authorization");
+		if (!apiKeyAuth && !customAuthorization && resolvedApiKey !== NO_AUTH_SENTINEL) {
+			defaultHeaders.Authorization = `Bearer ${resolvedApiKey}`;
+		}
+		return result(
+			{
+				isOAuthToken: false,
+				apiKey: !apiKeyAuth || resolvedApiKey === NO_AUTH_SENTINEL || customAuthorization ? null : resolvedApiKey,
+				authToken: null,
+			},
+			defaultHeaders,
+			baseFetch,
+		);
+	}
+
 	const defaultHeaders = buildAnthropicHeaders({
-		apiKey,
+		apiKey: resolvedApiKey,
 		baseUrl,
 		isOAuth: oauthToken,
 		omitClaudeCodeAppHeaders,
 		extraBetas: betaFeatures,
 		stream,
-		modelHeaders: experimentalBetasDisabled(model)
-			? stripHeaderBetas(cacheStrippedHeaders, killSwitchBetas)
-			: cacheStrippedHeaders,
+		modelHeaders: mergeHeaders(zcodePlanHeaders, requestModelHeaders),
 		isCloudflareAiGateway: model.provider === "cloudflare-ai-gateway",
 		allowAnthropicHeaderOverrides: compat.allowAnthropicHeaderOverrides,
 		claudeCodeSessionId: sessionId,
@@ -3381,9 +3460,11 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	});
 	applyInferenceHeaders(defaultHeaders, {
 		provider: model.provider,
+		baseUrl,
 		providerType: model.providerType,
 		protocol: "anthropic",
 		sessionId,
+		inferenceSession,
 		affinitySessionId,
 		compat,
 	});
@@ -3394,7 +3475,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	// OpenCode Go/Zen and Umans authenticate API keys through `X-Api-Key` only (#6510).
 	if (model.provider === "opencode-go" || model.provider === "opencode-zen" || model.provider === "umans") {
 		delete defaultHeaders.Authorization;
-		return result({ isOAuthToken: false, apiKey, authToken: null }, defaultHeaders);
+		return result({ isOAuthToken: false, apiKey: resolvedApiKey, authToken: null }, defaultHeaders);
 	}
 	// A non-official endpoint with an `Authorization` header (#3391) or keyless sentinel gets no `X-Api-Key`.
 	const shouldSuppressClientApiKey =
@@ -3404,8 +3485,8 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	return result(
 		{
 			isOAuthToken: oauthToken,
-			apiKey: oauthToken || shouldSuppressClientApiKey ? null : apiKey,
-			authToken: oauthToken ? apiKey : undefined,
+			apiKey: oauthToken || shouldSuppressClientApiKey ? null : resolvedApiKey,
+			authToken: oauthToken ? resolvedApiKey : undefined,
 		},
 		defaultHeaders,
 	);
@@ -4060,7 +4141,9 @@ function planAnthropicThinking(
 			? usesAdaptiveThinkingTagOnly(model)
 				? "adaptive"
 				: options.effort
-			: options?.reasoning
+			: // Only Anthropic effort-mode models map a reasoning level onto `output_config.effort`.
+				options?.reasoning &&
+				  (model.thinking?.mode === "anthropic-adaptive" || model.thinking?.mode === "anthropic-budget-effort")
 				? mapEffortToAnthropicAdaptiveEffort(model, options.reasoning)
 				: undefined;
 		const effort = requested && requested !== "adaptive" ? requested : undefined;

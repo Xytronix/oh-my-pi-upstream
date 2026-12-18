@@ -1,19 +1,16 @@
-import { calculateCost } from "@oh-my-pi/pi-catalog/models";
-import { generateImage } from "../../images";
+import { generateImage, isImageGenerationApi } from "../../images";
 import { validateImageInput } from "../../images/shared";
 import * as imagesServer from "../../providers/images-server";
 import { type AuthGatewayRouteOptions, buildGatewayApiKeyResolver, recordGatewayUsage } from "../dispatch";
-import { codedErrorResponse, gatewayResponseHeaders, json, mirrorRequestAbort, resolveClientIdentity } from "../http";
+import {
+	codedErrorResponse,
+	gatewayResponseHeaders,
+	json,
+	mirrorRequestAbort,
+	resolveClientIdentity,
+	resolveGatewayInferenceContext,
+} from "../http";
 import { abortedResponse, gatewayFailureResponse, logGatewayRequest, resolveRouteCredential } from "./gateway-request";
-
-function isGatewayImageApi(api: string): boolean {
-	return (
-		api === "openai-images" ||
-		api === "openrouter-images" ||
-		api === "google-generative-ai" ||
-		api === "factory-droid-agent"
-	);
-}
 
 async function handleImages(
 	bootOpts: AuthGatewayRouteOptions,
@@ -58,7 +55,7 @@ async function handleImages(
 			`Model ${parsed.modelId} requires a hosted image carrier, which the auth gateway cannot resolve`,
 		);
 	}
-	if (!isGatewayImageApi(model.api)) {
+	if (!isImageGenerationApi(model.api)) {
 		return codedErrorResponse(
 			400,
 			"invalid_request_error",
@@ -85,8 +82,8 @@ async function handleImages(
 			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "images", peer),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
+			...resolveGatewayInferenceContext(req.headers),
 		});
-		if (result.usage.cost.total === 0) calculateCost(model, result.usage);
 		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
 		return json(
 			200,

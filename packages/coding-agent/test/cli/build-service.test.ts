@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import {
 	type BuildHost,
+	DEFAULT_BUILD_URL,
 	downloadBuildFile,
 	fetchBuild,
 	isMuslLinuxForTest,
@@ -109,9 +110,9 @@ describe("build service targets", () => {
 
 describe("fetchBuild", () => {
 	const previousUrl = process.env.PI_BUILD_URL;
-	/** omp, trusting the test release key instead of Stencil's. */
+	/** omp, trusting the test release key instead of the fleet's. */
 	const product = { ...OMP_BUILD, trustedKeys: [TEST_RELEASE_KEY] };
-	const origin = "https://build.stencil.so";
+	const origin = DEFAULT_BUILD_URL;
 	const signedSha = sha("signed");
 
 	afterEach(() => {
@@ -188,7 +189,7 @@ describe("fetchBuild", () => {
 			{ product, host, fetchImpl: service(answer(), manifest(), {}, requests) },
 		);
 
-		expect(requests[0]).toBe("https://build.stencil.so/api/products/omp/versions/18.8.9/macos-arm64");
+		expect(requests[0]).toBe(`${origin}/api/products/omp/versions/18.8.9/macos-arm64`);
 	});
 
 	it("names the target when nothing is published for it", async () => {
@@ -253,7 +254,7 @@ describe("fetchBuild", () => {
 		expect(build.patch).toBeUndefined();
 	});
 
-	it("refuses an omp build Stencil's release key did not sign", async () => {
+	it("refuses an omp build the fleet release key did not sign", async () => {
 		delete process.env.PI_BUILD_URL;
 		const forged = { ...answer(), build: { id: "x", version: "99.99.99", channel: "stable" } };
 

@@ -145,8 +145,10 @@ describe("InteractiveMode todo HUD", () => {
 		setDelay(0);
 		const phases = todos("Implementation", { "Fix review comments": "pending" });
 		const planEntryId = commit(phases);
-		await mode.init();
+		// Fake timers must be live before init: init's setMainSession schedules the
+		// observer UI coalesce timer, and the lifecycle emit below coalesces into it.
 		vi.useFakeTimers();
+		await mode.init();
 		harness.eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
 			id: "ReviewFixer",
 			index: 0,

@@ -21,6 +21,12 @@ import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import {
+	buildAsyncResultBatchMessage,
+	type AsyncResultDetails,
+} from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
 	attachIrcWakeTurnMonitor,
 	type IrcWakeTurnMonitorOptions,
 	runSubagentFollowUpTurn,
@@ -29,7 +35,9 @@ import {
 import {
 	SessionObserverRegistry,
 	type SubagentLifecyclePayload,
+	type SubagentProgressPayload,
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
@@ -399,6 +407,67 @@ describe("runSubprocess result acceptance", () => {
 		}
 	});
 
+	it.each(["customrole", "review"])(
+		"retains the active %s scope on a reused worker without a model override",
+		async role => {
+			const harness = createHarness();
+			const sessionManager = SessionManager.inMemory("/tmp");
+			sessionManager.appendModelChange("openai/mock", role);
+			Object.assign(harness.session, { sessionManager });
+			registerRunning(harness.session);
+			const observedRoles: Array<string | undefined> = [];
+
+			try {
+				const result = await runSubagentFollowUpTurn({
+					id: AGENT_ID,
+					agent: taskAgent,
+					message: "continue",
+					onProgress: progress => observedRoles.push(progress.modelRole),
+				});
+
+				expect(result.exitCode).toBe(0);
+				expect(result.modelRole).toBe(role);
+				expect(observedRoles).toContain(role);
+				expect(observedRoles.every(value => value === role)).toBe(true);
+			} finally {
+				await sessionManager.close();
+			}
+		},
+	);
+
+	it("uses the restored scope instead of a stale spawn scope on autonomous wake progress", async () => {
+		const harness = createHarness();
+		const sessionManager = SessionManager.inMemory("/tmp");
+		sessionManager.appendModelChange("openai/mock", "review");
+		Object.assign(harness.session, { sessionManager });
+		registerRunning(harness.session);
+		const eventBus = new EventBus();
+		const observedRoles: Array<string | undefined> = [];
+		const unsubscribe = eventBus.on(TASK_SUBAGENT_PROGRESS_CHANNEL, data => {
+			observedRoles.push((data as SubagentProgressPayload).progress.modelRole);
+		});
+		attachIrcWakeTurnMonitor(harness.session, {
+			id: AGENT_ID,
+			agent: taskAgent,
+			modelRole: "stale-role",
+			eventBus,
+		});
+		const observer = harness.wakeObserver();
+		if (!observer) throw new Error("wake-turn observer was not registered");
+
+		try {
+			const finish = observer([{ role: "user", content: "wake", timestamp: Date.now() }]);
+			harness.emitTerminalYield({ report: "answered while woken" });
+			await finish?.();
+
+			expect(observedRoles).toContain("review");
+			expect(observedRoles.every(value => value === "review")).toBe(true);
+		} finally {
+			unsubscribe();
+			await sessionManager.close();
+		}
+	});
+
 	it("terminalizes the ref when an autonomous wake turn's yield is accepted", async () => {
 		const harness = createHarness();
 		registerRunning(harness.session);
@@ -444,6 +513,105 @@ describe("runSubprocess result acceptance", () => {
 		expect(delivered[0]).toContain("followup-done");
 		expect(delivered[1]).toContain("broadcast-ok");
 	});
+
+	it.each([true, false])(
+		"persists each wake's observed elapsed time without treating job registration as its start (parent wake: %s)",
+		async parentWoken => {
+			let now = 1_800_000_000_000;
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			const manager = new AsyncJobManager({});
+			const storage = new MemorySessionStorage();
+			const parent = SessionManager.create("/tmp", "/sessions", storage);
+			let replay: SessionManager | undefined;
+			manager.registerDeliverySink("Parent", async (jobId, text, job) => {
+				const message = buildAsyncResultBatchMessage([
+					{
+						jobId,
+						result: text,
+						job,
+						durationMs: job?.endTime === undefined ? undefined : job.endTime - job.startTime,
+						epoch: 0,
+					},
+				]);
+				if (!message) throw new Error("Missing wake result");
+				parent.appendCustomMessageEntry(
+					message.customType,
+					message.content,
+					message.display,
+					message.details,
+					"agent",
+				);
+				await parent.ensureOnDisk();
+				await parent.flush();
+			});
+			const harness = createHarness({ asyncJobManager: manager });
+			AgentRegistry.global().register({
+				id: AGENT_ID,
+				displayName: "auditor",
+				kind: "sub",
+				parentId: "Parent",
+				session: harness.session,
+				status: "idle",
+			});
+			attachIrcWakeTurnMonitor(harness.session, {
+				id: AGENT_ID,
+				agent: taskAgent,
+				modelOverride: "requested/unobserved-model",
+				// A schema-bound run returns through `yield`; a parent-woken one reports its final message.
+				...(parentWoken ? {} : { outputSchema: {} }),
+			});
+			const observer = harness.wakeObserver();
+			if (!observer) throw new Error("Missing wake observer");
+			try {
+				for (const duration of [98_000, 12_000]) {
+					const startedAt = now;
+					const records: AgentMessage[] = parentWoken
+						? [
+								{
+									role: "custom",
+									customType: "irc:incoming",
+									content: "report",
+									display: false,
+									details: { from: "Parent", message: "report" },
+									attribution: "agent",
+									timestamp: now,
+								},
+							]
+						: [{ role: "user", content: "report", timestamp: now }];
+					const finish = observer(records);
+					now += duration;
+					harness.emitAssistantText("current wake report");
+					if (!parentWoken) harness.emitTerminalYield({ report: "current wake report" });
+					expect(manager.getRunningJobs({ ownerId: "Parent" })[0]?.startTime).toBe(parentWoken ? startedAt : now);
+					await finish?.();
+					await manager.waitForAll();
+					await manager.drainDeliveries({ timeoutMs: 1000 });
+					now += 60_000;
+				}
+				const parentFile = parent.getSessionFile()!;
+				await parent.close();
+				replay = await SessionManager.open(parentFile, "/sessions", storage, { initialCwd: "/tmp" });
+				const jobs = replay
+					.buildSessionContext()
+					.messages.flatMap(message =>
+						message.role === "custom" && message.customType === "async-result"
+							? (message.details as AsyncResultDetails).jobs
+							: [],
+					);
+				expect(jobs.map(job => job.durationMs)).toEqual([98_000, 12_000]);
+				expect(jobs.map(job => job.progress?.requests)).toEqual([1, 1]);
+				for (const job of jobs) {
+					expect(job.progress).toMatchObject({ id: AGENT_ID, status: "completed" });
+					expect(job.progress?.resolvedModel).toBeUndefined();
+					expect(job.progress?.resolvedModelIdentity).toBeUndefined();
+				}
+			} finally {
+				await manager.dispose({ timeoutMs: 1000 });
+				await parent.close();
+				await replay?.close();
+			}
+		},
+	);
 
 	it("reads the latest message-result completion after an IRC wake instead of the first result", async () => {
 		const harness = createHarness();
@@ -569,15 +737,16 @@ describe("runSubprocess result acceptance", () => {
 		});
 		await writeAccepted(artifactsDir);
 
-		const result = await runSubagentFollowUpTurn({
-			id: AGENT_ID,
-			agent: taskAgent,
-			message: "continue",
-			artifactsDir,
-			signal: AbortSignal.abort("cancelled"),
-		});
+		await expect(
+			runSubagentFollowUpTurn({
+				id: AGENT_ID,
+				agent: taskAgent,
+				message: "continue",
+				artifactsDir,
+				signal: AbortSignal.abort("cancelled"),
+			}),
+		).rejects.toMatchObject({ name: "AbortError" });
 
-		expect(result.aborted).toBe(true);
 		await expectAcceptedKept(artifactsDir);
 	});
 

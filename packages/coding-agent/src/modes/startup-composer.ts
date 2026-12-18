@@ -4,6 +4,7 @@
  * (welcome card, composer) shows at once and typing lands in the composer.
  * Submitting waits for the interactive mode, which adopts the started frame.
  */
+import type { Model } from "@oh-my-pi/pi-ai";
 import { untrack } from "@oh-my-pi/pi-tui";
 import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
@@ -11,12 +12,13 @@ import { getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import { exitProcess } from "@oh-my-pi/pi-utils/postmortem";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { configOverlayPaths, readConfigOverlay } from "../config/config-overlays";
+import type { StatusFacts } from "../ui/status/facts";
 import { initTheme } from "../ui/theme/service";
 import { composerBorderColor } from "./interactive/border-color";
 import { AppFrame } from "./interactive/frame";
 import { type StartupCache, type StartupPreferences, sharedStartupCache } from "./interactive/startup-cache";
 import { predictedStatusLine, type StatusPrediction } from "./interactive/status-prediction";
-import { ownStartupFrame } from "./startup-frame";
+import { ownStartupFrame, pendingStartupFrame } from "./startup-frame";
 import type { ComposerThemePreferences } from "./view-model/prompt/composer-cache";
 
 /** The preferences a frame starts with when nothing is cached. */
@@ -167,7 +169,7 @@ function startFrame(options: PrepaintComposerOptions) {
 	});
 	// Remember the background the terminal reports (OSC 11), so the next launch paints for it.
 	if (cache) void started.then(() => rememberAppearance(frame, cache, cwd));
-	return { frame, started, cwd, cache, releaseKeys };
+	return { frame, started, cwd, cache, releaseKeys, status };
 }
 
 /** Cache each appearance the terminal reports for the frame's lifetime (its driver's). */
@@ -180,4 +182,68 @@ function rememberAppearance(frame: AppFrame, cache: StartupCache, cwd: string): 
 	};
 	record(driver.capabilities);
 	driver.onCapabilities(record);
+}
+
+/** Settings-resolved status inputs of a fresh session on the configured default role. */
+export interface StartupStatusUpdate {
+	readonly model: Model;
+	readonly thinkingLevel?: string;
+	readonly autoThinking: boolean;
+	readonly usingSubscription: boolean;
+	readonly fastTier?: StatusFacts["fastTier"];
+}
+
+/**
+ * Refresh the pending frame's predicted status bar once real settings/models resolve, shrinking
+ * the window in which a stale cached model paints. `resolve` runs only while a prepaint frame is
+ * pending with a prediction; `undefined` keeps the speculation. Fast mode, compaction thresholds
+ * and the context window belong to the cached model, so they are not carried over a model change.
+ */
+export function updateStartupComposerStatus(resolve: () => StartupStatusUpdate | undefined): void {
+	const current = pendingStartupFrame();
+	const previous = current?.status;
+	if (!current || !previous) return;
+	const update = resolve();
+	if (!update) return;
+	const { model } = update;
+	const previousModel = previous.facts.model;
+	const modelChanged =
+		model.id !== previousModel?.id ||
+		(previousModel.provider !== undefined && model.provider !== previousModel.provider);
+	const { compaction, thinkingLevel: _thinkingLevel, fastTier: previousFastTier, ...kept } = previous.facts;
+	const fastTier = update.fastTier ?? (modelChanged ? undefined : previousFastTier);
+	const window = model.contextWindow ?? 0;
+	const tokens = previous.facts.context?.tokens ?? 0;
+	const next: StatusPrediction = {
+		settings: previous.settings,
+		facts: {
+			...kept,
+			model: {
+				id: model.id,
+				...(model.name ? { name: model.name } : {}),
+				...(model.provider ? { provider: model.provider } : {}),
+				thinking: model.thinking !== undefined,
+				...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+			},
+			...(update.thinkingLevel !== undefined ? { thinkingLevel: update.thinkingLevel } : {}),
+			autoThinking: update.autoThinking,
+			usingSubscription: update.usingSubscription,
+			...(fastTier ? { fastTier } : {}),
+			...(!modelChanged && compaction ? { compaction } : {}),
+			...(modelChanged && previous.facts.context
+				? { context: { tokens, window, percent: window === 0 ? null : (tokens / window) * 100 } }
+				: {}),
+		},
+	};
+	current.status = next;
+	const { frame } = current;
+	frame.setStatusLine(predictedStatusLine(next, current.cwd), null);
+	frame.composer.setBorderColor(
+		composerBorderColor({
+			inputMode: undefined,
+			vimMode: untrack(() => frame.composer.vimMode()),
+			sessionName: undefined,
+			thinkingLevel: next.facts.thinkingLevel ?? "off",
+		}),
+	);
 }

@@ -66,13 +66,20 @@ describe("ErrorsRoute range", () => {
 		root = createRoot(container as unknown as Element);
 
 		await act(async () => {
-			root?.render(<ErrorsRoute active range="24h" onRequestClick={() => {}} />);
+			root?.render(<ErrorsRoute active range="24h" sources={null} route={null} onRequestClick={() => {}} />);
 		});
 		expect(requestedUrls).toEqual(["/api/stats/errors?range=24h&limit=50"]);
 
 		await act(async () => {
-			root?.render(<ErrorsRoute active range="7d" onRequestClick={() => {}} />);
+			root?.render(<ErrorsRoute active range="7d" sources={null} route={null} onRequestClick={() => {}} />);
 		});
 		expect(requestedUrls).toEqual(["/api/stats/errors?range=24h&limit=50", "/api/stats/errors?range=7d&limit=50"]);
+
+		await act(async () => {
+			root?.render(
+				<ErrorsRoute active range="7d" sources={["omp", "gateway"]} route={null} onRequestClick={() => {}} />,
+			);
+		});
+		expect(requestedUrls.at(-1)).toBe("/api/stats/errors?range=7d&limit=50&source=omp,gateway");
 	});
 });

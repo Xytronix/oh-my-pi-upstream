@@ -1,5 +1,6 @@
-import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
+import type { AgentEvent, AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { AgentPeerMetadata, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import type { AiuTotals } from "../session/aiu-billing";
 
 /** Identity of the ambient main session in the agent roster. */
@@ -20,11 +21,128 @@ export interface AgentMetricsSummary {
 	contextWindow?: number;
 }
 
+/** Confirmed execution metadata for an externally owned child. */
+export interface ExternalAgentExecution {
+	/** `supervisor` for a Supervisor job; an extension's external agent names its own backend. */
+	backend: string;
+	jobId: string;
+	machine?: string;
+	sessionId?: string;
+	/** Observed worker session title, distinct from the launch name. */
+	sessionTitle?: string;
+	/** Authoritative backend execution boundaries, as epoch milliseconds. */
+	startedAt?: number;
+	endedAt?: number;
+	model?: string;
+	thinking?: string;
+	/** The vendor agent backend running a Supervisor job (e.g. `claude-code`); absent on an omp host. */
+	agentBackend?: string;
+	/** Some turn ran on a model other than the one requested (a retry fallback or a different resolution). */
+	fallback?: boolean;
+	/** Selector, with its effort, that a retry fallback replaced. */
+	fallbackFrom?: string;
+	connection?: "connected" | "disconnected";
+	status?: "running" | "done" | "error" | "canceled" | "timed_out";
+	/**
+	 * Execution time. While the job is running this may be live active time
+	 * (backend elapsed, or time since start when elapsed is not reported).
+	 * A finished job keeps only a confirmed elapsed span.
+	 */
+	durationMs?: number;
+	/** Readable agent name. The `jobId` remains the address. */
+	name?: string;
+}
+
+export type WorkerCapability = { available: true } | { available: false; reason: string };
+
+/** Actions supported by the selected execution, not by its presentation. */
+export interface WorkerViewCapabilities {
+	steer: WorkerCapability;
+	followUp: WorkerCapability;
+	/** Stop the current turn without terminating the worker. */
+	interrupt: WorkerCapability;
+	/** Terminate/release the worker execution. */
+	cancel: WorkerCapability;
+	resume: WorkerCapability;
+	images: WorkerCapability;
+}
+
+/** One composer/navigation target, backed by a real native or Supervisor execution. */
+export interface WorkerView {
+	readonly id: string;
+	readonly backend: "native" | "supervisor";
+	readonly capabilities: WorkerViewCapabilities;
+	readonly isStreaming: boolean;
+	readonly messages: readonly AgentMessage[];
+	prompt(
+		text: string,
+		options: {
+			streamingBehavior: "steer" | "followUp";
+			images?: ImageContent[];
+			richText?: readonly RichTextPart[];
+			/** The text is a configured continue shortcut: a native worker resumes its unanswered turn instead. */
+			continueTurn?: boolean;
+		},
+	): Promise<void>;
+	interrupt(): Promise<void>;
+	cancel(): Promise<void>;
+	resume(text?: string): Promise<string>;
+}
+
+/** A stopped model loop whose run goes on, as a session reports it (`agent_pause`). */
+export interface ExternalAgentPauseEvent {
+	type: "agent_pause";
+	messages: AgentMessage[];
+	yielded: boolean;
+	awaiting: boolean;
+}
+
+export type ExternalAgentViewEvent =
+	| { type: "reset"; messages: readonly AgentMessage[]; events: readonly AgentEvent[] }
+	| { type: "event"; event: AgentEvent | ExternalAgentPauseEvent };
+
+/** One page of an external agent's transcript, read from a byte cursor. */
+export interface ExternalTranscriptPage {
+	/** Session JSONL entries from the requested byte, or from byte 0 when {@link reset} is set. */
+	text: string;
+	/** Cursor for the next read. */
+	newSize: number;
+	/** The transcript was rebuilt: `text` replaces everything read before. */
+	reset?: boolean;
+	/** Permanent read failure; readers show it and stop polling. */
+	error?: string;
+}
+
+/** Parent-scoped backend capabilities; never serialized or replaced with a local session. */
+export interface ExternalAgentControls {
+	readonly capabilities: WorkerViewCapabilities;
+	readonly messages: readonly AgentMessage[];
+	/** Synchronously emits the current reset snapshot before delivering live updates. */
+	subscribe(listener: (update: ExternalAgentViewEvent) => void): () => void;
+	/** `signal` aborts a pending read (a reader that gave up). */
+	readTranscript(fromByte: number, signal?: AbortSignal): Promise<ExternalTranscriptPage | null>;
+	steer(text: string): Promise<void>;
+	followUp(text: string): Promise<void>;
+	/** Explicit continuation; returns the owned execution id to focus. */
+	resume(text?: string): Promise<string>;
+	cancel(): Promise<void>;
+}
+
+/** Durable session-owned external controls: Supervisor jobs. */
+export interface OwnedSupervisorJobs {
+	capabilities(id: string): WorkerViewCapabilities;
+	prompt(id: string, text: string, mode?: "steer" | "followUp"): Promise<void>;
+	cancel(id: string): Promise<void>;
+	resume(id: string, text?: string): Promise<string>;
+}
+
 /** Live session data and actions used by the agent hub. */
 export interface AgentHubSession {
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	readonly model: Model | undefined;
 	readonly servingModel?: { selector: string; isFallback: boolean; picked?: { selector: string } };
+	/** A turn is in flight; corroborates a native `running` status. */
+	readonly isStreaming?: boolean;
 	readonly agent?: { state: { messages: AgentMessage[] } };
 	/** Existing session ledger includes off-transcript model usage and nested-task attribution. */
 	readonly sessionManager?: {
@@ -44,7 +162,10 @@ export interface AgentHubSession {
 export interface AgentRecordLike {
 	id: string;
 	displayName: string;
-	kind: "main" | "sub" | "advisor";
+	sessionTitle?: string;
+	/** Presentation snapshot only; never an address or routing selector. */
+	peer?: AgentPeerMetadata;
+	kind: "main" | "sub" | "advisor" | "external";
 	parentId?: string;
 	status: AgentStatus;
 	session: AgentHubSession | null;
@@ -54,6 +175,8 @@ export interface AgentRecordLike {
 	createdAt: number;
 	lastActivity: number;
 	activity?: string;
+	execution?: ExternalAgentExecution;
+	external?: ExternalAgentControls;
 	history?: {
 		agent?: string;
 		modelRole?: string;
@@ -72,7 +195,7 @@ export interface AgentRecordLike {
 		branchName?: string;
 		nestedPatchPaths?: string[];
 	};
-	lifecycle?: { responseAt?: number; acceptedAt?: number; terminalAt?: number };
+	lifecycle?: { startedAt?: number; responseAt?: number; acceptedAt?: number; terminalAt?: number };
 }
 
 /** Registry operations needed to display a live roster. */

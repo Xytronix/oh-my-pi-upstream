@@ -10,6 +10,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { createRoot } from "@oh-my-pi/pi-tui";
 import * as SessionSelectorScreen from "../../../src/ui/overlays/pickers/session-selector";
 import { initTheme } from "../../../src/ui/theme/service";
+import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 
 beforeAll(() => initTheme());
 afterEach(() => vi.restoreAllMocks());
@@ -48,7 +49,7 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 		if (opts.flushFails) throw new Error("disk full");
 	});
 	const ctx = {
-		session: { switchSession },
+		session: { switchSession, getPendingInputRecovery: () => [] },
 		sessionManager: {
 			getCwd: () => state.cwd,
 			getRecordedCwd: () => state.cwd,
@@ -70,6 +71,7 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 		reloadTodos: vi.fn(async () => {}),
 		showStatus: vi.fn(),
 		showError: vi.fn(),
+		showWarning: vi.fn(),
 		statusLine: { refresh: vi.fn(), resetActiveTime: vi.fn() },
 		shell: {
 			native: () => false,
@@ -82,6 +84,7 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 			},
 		},
 	} as unknown as InteractiveModeContext;
+	ctx.showPendingInputRecoveryNotice = () => new UiHelpers(ctx).showPendingInputRecoveryNotice();
 	/** Has `switchSession` move to `targetCwd` and apply it, rolling back to the source when that fails. */
 	const switchesTo = (targetCwd: string) =>
 		switchSession.mockImplementation(async (_sessionPath, options) => {
@@ -175,6 +178,36 @@ describe("SelectorController.handleResumeSession preflight flush", () => {
 			});
 		},
 	);
+
+	it("surfaces recovered pending human inputs on resume without running them", async () => {
+		await withDirs(async (sourceCwd, targetCwd) => {
+			const { ctx, switchesTo, resume } = createResumeContext({ sourceCwd });
+			ctx.session.getPendingInputRecovery = () => [
+				{
+					id: "resumed-pending-id",
+					order: 1,
+					mode: "followUp",
+					state: "pending",
+					source: "queue",
+					text: "never execute on resume",
+					rawText: "never execute on resume",
+					submittedAt: 42,
+					requiresDispatch: false,
+				},
+			];
+			ctx.session.prompt = vi.fn(async () => true);
+			ctx.session.followUp = vi.fn(async () => {});
+			ctx.session.confirmPendingInputs = vi.fn(async () => ({ confirmed: [] }));
+			switchesTo(targetCwd);
+			expect(await resume("/tmp/some-session.jsonl")).toBe(true);
+			expect(ctx.showWarning).toHaveBeenCalledWith(
+				"1 pending human input recovered; use /pending-inputs to review. Nothing will run until you confirm.",
+			);
+			expect(ctx.session.prompt).not.toHaveBeenCalled();
+			expect(ctx.session.followUp).not.toHaveBeenCalled();
+			expect(ctx.session.confirmPendingInputs).not.toHaveBeenCalled();
+		});
+	});
 
 	it("restores an in-memory source when cwd application fails", async () => {
 		await withDirs(async (sourceCwd, targetCwd) => {

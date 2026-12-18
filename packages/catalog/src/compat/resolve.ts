@@ -889,7 +889,7 @@ function resolveOpenAIResponsesPolicy(
 		compat.omitReasoningEffort = true;
 	}
 	if (
-		provider === "xai-oauth" &&
+		(provider === "xai-oauth" || provider === "xai-grok-build") &&
 		axes.wire.supportsReasoningEffort === true &&
 		spec.compat?.supportsReasoningEffort !== false
 	) {
@@ -1055,14 +1055,19 @@ function resolveDevinPolicy(spec: ModelSpec<"devin-agent">, axes: ResolvedAxes):
 }
 
 function resolveGooglePolicy(
-	spec: ModelSpec<"google-generative-ai" | "google-vertex">,
+	spec: ModelSpec<"google-generative-ai" | "google-vertex" | "google-gemini-cli">,
 	axes: ResolvedAxes,
 ): ResolvedGoogleCompat {
 	const compat: ResolvedGoogleCompat = {
 		supportsFunctionPartId: false,
 		requiresSkipThoughtSignature: false,
 		requiresSkipThoughtSignatureOnFirstFunctionCall: false,
+		dropUnsignedThinking: false,
+		ccaLegacyParametersSchema: false,
 		multimodalFunctionResponse: false,
+		flashStreamLeakWorkaround: false,
+		claudeThinkingBetaHeader: false,
+		antigravityClaudeToolMode: false,
 		stripImageInput: false,
 		// Unset means "no image contract": images go out as sent. Keys exist so
 		// a KDL rule or a user `compat` block can declare one.
@@ -1111,6 +1116,7 @@ const FIREWORKS_THINKING_EFFORT_MAP: Readonly<Partial<Record<Effort, string>>> =
 function defaultThinkingMode<TApi extends Api>(spec: ModelSpec<TApi>, facts: IdentityFacts): ThinkingConfig["mode"] {
 	switch (spec.api) {
 		case "google-generative-ai":
+		case "google-gemini-cli":
 		case "google-vertex":
 			// Gemini 3+ `google-level` is a `thinking-mode` rule in classes/gemini.kdl.
 			return "budget";
@@ -1220,6 +1226,7 @@ function readRuleThinking(axes: ResolvedAxes): RuleThinking {
  */
 function compatReasoning<TApi extends Api>(spec: ModelSpec<TApi>, axes: ResolvedAxes): boolean {
 	if (spec.reasoning === true) return true;
+	if (spec.cursorRequestedModels !== undefined) return false;
 	return axes.reasoning && readRuleThinking(axes).upgradeNeutral === true;
 }
 
@@ -1239,12 +1246,30 @@ function isQwenTemplateReasoningEffortCompat(compat: CompatOf<Api>): boolean {
 	);
 }
 
+/**
+ * A Cursor tier slug (`grok-4.7-xhigh`) is the wire id. The class ladder
+ * would advertise other efforts that still resolve to this same slug.
+ * Absent when the id encodes no tier, so reviewed ladders still apply.
+ */
+function cursorEncodedTierEffort<TApi extends Api>(
+	spec: ModelSpec<TApi>,
+	facts: IdentityFacts,
+): readonly Effort[] | undefined {
+	if (spec.provider !== "cursor") return undefined;
+	const effort = facts.identity.effort;
+	if (effort === undefined || effort === "off") return undefined;
+	return [effort];
+}
+
 function resolveThinkingPolicy<TApi extends Api>(
 	spec: ModelSpec<TApi>,
 	facts: IdentityFacts,
 	axes: ResolvedAxes,
 	compat: CompatOf<TApi>,
+	reasoningEffortSupport: ModelSpec<TApi>["reasoningEffortSupport"] = spec.reasoningEffortSupport,
 ): ThinkingConfig | undefined {
+	if (reasoningEffortSupport === "unknown" || reasoningEffortSupport === "unsupported") return undefined;
+	if (spec.cursorRequestedModels !== undefined) return spec.reasoning ? spec.thinking : undefined;
 	const rule = readRuleThinking(axes);
 	const explicitThinking =
 		spec.thinking !== undefined && Array.isArray(spec.thinking.efforts) && spec.thinking.efforts.length > 0
@@ -1269,7 +1294,8 @@ function resolveThinkingPolicy<TApi extends Api>(
 			spec.api === "azure-openai-responses" ||
 			spec.api === "anthropic-messages" ||
 			spec.api === "google-generative-ai" ||
-			spec.api === "google-vertex";
+			spec.api === "google-vertex" ||
+			spec.api === "google-gemini-cli";
 		if ((spec.kind ?? "chat") !== "chat" || (!supportedApi && rule.unverified !== true)) return undefined;
 		return markThinkingDialect(spec, axes, {
 			mode: rule.mode ?? defaultThinkingMode(spec, facts),
@@ -1282,13 +1308,18 @@ function resolveThinkingPolicy<TApi extends Api>(
 		const filled = fillExplicitThinking(spec, facts, compat, explicitThinking, rule);
 		return resolvePersistentThinking(spec, rule, markThinkingDialect(spec, axes, filled));
 	}
-	if (compat !== undefined && "trustExplicitThinkingOnly" in compat && compat.trustExplicitThinkingOnly === true) {
+	if (
+		(compat !== undefined && "trustExplicitThinkingOnly" in compat && compat.trustExplicitThinkingOnly === true) ||
+		(spec.compat !== undefined &&
+			"trustExplicitThinkingOnly" in spec.compat &&
+			spec.compat.trustExplicitThinkingOnly === true)
+	) {
 		return undefined;
 	}
 	if (rule.efforts?.length === 0) return undefined;
 	const config: ThinkingConfig = {
 		mode: rule.mode ?? defaultThinkingMode(spec, facts),
-		efforts: rule.efforts ?? fallbackEfforts(spec, compat),
+		efforts: cursorEncodedTierEffort(spec, facts) ?? rule.efforts ?? fallbackEfforts(spec, compat),
 	};
 	if (config.efforts.length === 0) {
 		throw new Error(`Model ${spec.provider}/${spec.id} resolved to an empty thinking range`);
@@ -1553,6 +1584,13 @@ export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute):
 	const target = buildResolveTarget(spec, identity);
 	target.upstream = route?.upstream;
 	const axes = resolveCascade(target);
+	const catalogReasoningEffortSupport = axes.catalog.reasoningEffortSupport;
+	const reasoningEffortSupport =
+		catalogReasoningEffortSupport === "unknown" ||
+		catalogReasoningEffortSupport === "supported" ||
+		catalogReasoningEffortSupport === "unsupported"
+			? catalogReasoningEffortSupport
+			: spec.reasoningEffortSupport;
 	let compat: CompatOf<Api>;
 	if (specUsesApi(spec, "openrouter")) {
 		const chat = resolveOpenAICompletionsPolicy(spec, facts, axes);
@@ -1584,17 +1622,29 @@ export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute):
 		compat = resolveOllamaPolicy(spec, axes);
 	} else if (specUsesApi(spec, "devin-agent")) {
 		compat = resolveDevinPolicy(spec, axes);
-	} else if (specUsesApi(spec, "google-generative-ai") || specUsesApi(spec, "google-vertex")) {
+	} else if (
+		specUsesApi(spec, "google-generative-ai") ||
+		specUsesApi(spec, "google-vertex") ||
+		specUsesApi(spec, "google-gemini-cli")
+	) {
 		compat = resolveGooglePolicy(spec, axes);
 	} else if (specUsesApi(spec, "google-interactions")) {
 		compat = resolveGoogleInteractionsPolicy(spec, axes);
 	} else {
 		compat = undefined;
 	}
+	// Missing or explicitly unsupported effort metadata cannot synthesize controls for automatic requests.
+	if (
+		(reasoningEffortSupport === "unknown" || reasoningEffortSupport === "unsupported") &&
+		compat !== undefined &&
+		"supportsReasoningEffort" in compat
+	) {
+		compat = { ...compat, supportsReasoningEffort: false, omitReasoningEffort: true };
+	}
 	return {
 		identity,
 		compat,
-		thinking: resolveThinkingPolicy(spec, facts, axes, compat),
+		thinking: resolveThinkingPolicy(spec, facts, axes, compat, reasoningEffortSupport),
 		catalog: axes.catalog,
 		request: resolveRequestPolicy(axes),
 	};

@@ -44,7 +44,7 @@ async function resolveOverStaleCache(
 }
 
 describe("google-vertex model catalog", () => {
-	it("maps the stencil.so Vertex catalog onto per-publisher endpoints", () => {
+	it("maps the models.dev Vertex catalog onto per-publisher endpoints", () => {
 		const tool = (npm: string, extra = {}) => ({ tool_call: true, provider: { npm }, ...extra });
 		const payload = {
 			"google-vertex": {

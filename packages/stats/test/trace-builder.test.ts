@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
+import { calculateUsageCost, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	buildSessionTrace,
 	buildSessionTraceFromSnapshots,
@@ -224,6 +225,44 @@ const asyncResult = (id: string, parentId: string, at: number, jobId: string) =>
 });
 
 describe("buildSessionTrace", () => {
+	it("does not mark provider placeholders or intentional interrupt wakes as tool errors", async () => {
+		const outcomes = [
+			{ tool: "wait", details: { __synthetic: true, source: "interrupt_skipped", executed: false } },
+			{ tool: "wait", details: { __interrupted: true, source: "interrupt_skipped", execution: "started" } },
+			{ tool: "bash", details: { exitCode: 1 } },
+		];
+		const file = await writeSession("1700000000000_outcomes.jsonl", [
+			header("outcomes"),
+			assistant(
+				"calls",
+				null,
+				[T, T + 1000],
+				"m-1",
+				[100, 0.01],
+				outcomes.map((outcome, i) => toolCall(`call-${i}`, outcome.tool, {})),
+			),
+			...outcomes.map((outcome, i) =>
+				msg(`result-${i}`, i === 0 ? "calls" : `result-${i - 1}`, T + 2000 + i, {
+					role: "toolResult",
+					toolCallId: `call-${i}`,
+					toolName: outcome.tool,
+					timestamp: T + 2000 + i,
+					content: [{ type: "text", text: "Tool outcome" }],
+					isError: true,
+					details: outcome.details,
+				}),
+			),
+		]);
+		const trace = await buildSessionTrace(file);
+		expect(trace.tracks[0].spans.filter(span => span.kind === "tool").map(span => span.isError === true)).toEqual([
+			false,
+			false,
+			true,
+		]);
+		expect(trace.summary.toolStats.find(row => row.tool === "wait")).toMatchObject({ calls: 2, errors: 0 });
+		expect(trace.summary.toolStats.find(row => row.tool === "bash")).toMatchObject({ calls: 1, errors: 1 });
+	});
+
 	it("assembles model, tool, turn, subagent, and background spans with correct timing joins", async () => {
 		const trace = await buildSessionTrace(await writeFixture());
 		expect([trace.title, trace.cwd, trace.tracks[0].id]).toEqual(["Fixture Session", "/tmp/proj", "main"]);
@@ -366,7 +405,7 @@ describe("buildSessionTrace", () => {
 	});
 
 	it("marks dateless usage without a cost as unpriced, deriving a missing total from buckets", async () => {
-		// A malformed bucket counts as absent and stays free at zero tokens.
+		// Malformed counters cannot prove a scheduled request was free either.
 		const dateless = (id: string, parentId: string | null, buckets: Record<string, unknown>) => ({
 			type: "message",
 			id,
@@ -389,7 +428,44 @@ describe("buildSessionTrace", () => {
 			dateless("a3", "a2", { input: "10" }),
 		]);
 		const { summary } = await buildSessionTrace(file);
-		expect(summary).toMatchObject({ requests: 3, totalTokens: 200, costTotal: 0, unpricedRequests: 2 });
+		expect(summary).toMatchObject({ requests: 3, totalTokens: 200, costTotal: 0, unpricedRequests: 3 });
+	});
+
+	it("uses canonical selectors and the shared public pricing path for subscription zeros", async () => {
+		const recordedUsage = {
+			input: 1000,
+			output: 500,
+			cacheRead: 200,
+			cacheWrite: 0,
+			totalTokens: 1700,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const file = await writeSession("1700000000003_priced.jsonl", [
+			header("priced"),
+			msg("a1", null, T + 1000, {
+				role: "assistant",
+				model: "team-gateway/openai-codex/gpt-5",
+				provider: "bifrost",
+				api: "openai-completions",
+				timestamp: T,
+				completedAt: T + 1000,
+				usage: recordedUsage,
+				content: [],
+				stopReason: "stop",
+			}),
+		]);
+		const trace = await buildSessionTrace(file);
+		const expected = calculateUsageCost(
+			getBundledModel("openai", "gpt-5").cost,
+			{ ...recordedUsage, cost: { ...recordedUsage.cost } },
+			T,
+		);
+		expect(trace.summary.costTotal).toBeCloseTo(expected.total, 10);
+		expect(trace.summary.unpricedRequests).toBe(0);
+		expect(trace.tracks[0]?.spans.find(span => span.kind === "model")).toMatchObject({
+			model: "gpt-5",
+			cost: expected.total,
+		});
 	});
 
 	it("rejects paths outside the sessions root", async () => {

@@ -38,6 +38,15 @@ type SkillMessage = {
 };
 
 const SKILL_INPUT = "/skill:test-skill arg1 arg2";
+/** The admission options an Enter skill submission hands the compaction queue. */
+const COMPACTION_ADMISSION = {
+	queuedInputId: undefined,
+	rawText: SKILL_INPUT,
+	imageLinks: undefined,
+	rawImages: [],
+	rawImageLinks: [],
+	richText: [SKILL_INPUT],
+};
 let tempDir: TempDir;
 let skillCommands: Map<string, Skill>;
 
@@ -100,7 +109,12 @@ describe("InputController skill queue chip metadata", () => {
 			const t = createStub({ isStreaming });
 			await t[via](SKILL_INPUT);
 			expect(t.promptCustomMessage).toHaveBeenCalledTimes(1);
-			expect(t.promptCustomMessage.mock.calls[0]?.[1]).toEqual({ streamingBehavior, queueChipText: SKILL_INPUT });
+			// Only a streaming follow-up stages a durable pending-input receipt.
+			expect(t.promptCustomMessage.mock.calls[0]?.[1]).toEqual({
+				streamingBehavior,
+				queueChipText: SKILL_INPUT,
+				...(via === "followUp" ? { queuedInputId: "queued-input-id" } : {}),
+			});
 			expect(t.promptCustomMessage.mock.calls[0]?.[0].details.__queueChipText).toBeUndefined();
 			if (isStreaming && via === "submit") expect(t.ctx.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 		},
@@ -109,9 +123,7 @@ describe("InputController skill queue chip metadata", () => {
 	it("queues known skill steers during compaction instead of dispatching immediately", async () => {
 		const t = createStub({ isCompacting: true });
 		await t.submit(SKILL_INPUT);
-		expect(t.ctx.queueCompactionMessage).toHaveBeenCalledWith(SKILL_INPUT, "steer", undefined, {
-			richText: [SKILL_INPUT],
-		});
+		expect(t.ctx.queueCompactionMessage).toHaveBeenCalledWith(SKILL_INPUT, "steer", undefined, COMPACTION_ADMISSION);
 		expect(t.promptCustomMessage).not.toHaveBeenCalled();
 	});
 
@@ -123,9 +135,12 @@ describe("InputController skill queue chip metadata", () => {
 
 		const compacting = createStub({ loopModeEnabled: true, isCompacting: true });
 		await compacting.submit(SKILL_INPUT);
-		expect(compacting.ctx.queueCompactionMessage).toHaveBeenCalledWith(SKILL_INPUT, "steer", undefined, {
-			richText: [SKILL_INPUT],
-		});
+		expect(compacting.ctx.queueCompactionMessage).toHaveBeenCalledWith(
+			SKILL_INPUT,
+			"steer",
+			undefined,
+			COMPACTION_ADMISSION,
+		);
 		for (const t of [idle, compacting]) expect(t.ctx.setLoopPrompt).toHaveBeenCalledWith(SKILL_INPUT);
 	});
 
@@ -206,7 +221,11 @@ describe("InputController optimistic skill row (#8895)", () => {
 });
 
 describe("compaction skill re-invocation", () => {
-	function drain(queued: CompactionQueuedMessage[], loopModeEnabled = false) {
+	/** Entries without a `queuedInputId` get `raw-skill-<index>`. */
+	function drain(
+		queued: (Omit<CompactionQueuedMessage, "queuedInputId"> & { queuedInputId?: string })[],
+		loopModeEnabled = false,
+	) {
 		const called = Promise.withResolvers<void>();
 		const promptCustomMessage = vi.fn(async (_message: SkillMessage, _options?: unknown) => called.resolve());
 		const session = {
@@ -215,11 +234,17 @@ describe("compaction skill re-invocation", () => {
 			prompt: vi.fn(),
 			steer: vi.fn(),
 			followUp: vi.fn(),
+			markPendingInputInFlight: vi.fn(async (_id: string) => {}),
+			completePendingInput: vi.fn(async (_id: string) => {}),
+			releasePendingInput: vi.fn((_id: string) => {}),
 			dropQueuedMessages: vi.fn(),
 		};
 		const ctx = {
 			skillCommands,
-			compactionQueuedMessages: queued,
+			compactionQueuedMessages: queued.map((entry, index) => ({
+				...entry,
+				queuedInputId: entry.queuedInputId ?? `raw-skill-${index}`,
+			})),
 			loopModeEnabled,
 			armLoopAutoSubmit: vi.fn(),
 			updatePendingMessagesDisplay: vi.fn(),
@@ -261,9 +286,37 @@ describe("compaction skill re-invocation", () => {
 		expect(options).toEqual({
 			streamingBehavior: "followUp",
 			queueChipText: SKILL_INPUT,
+			queuedInputId: "raw-skill-0",
 			onPromptQueued: expect.any(Function),
 			onPromptAdmitted: expect.any(Function),
 		});
+		for (const other of [session.prompt, session.steer, session.followUp]) expect(other).not.toHaveBeenCalled();
+	});
+
+	it("explicit raw recovery invokes the real skill dispatcher with original ID and attachments", async () => {
+		const image = pngImage("cmVjb3ZlcmVk");
+		const { ctx, session, promptCustomMessage } = drain([]);
+		await new UiHelpers(ctx).dispatchPendingInput({
+			id: "recovered-skill",
+			order: 4,
+			mode: "followUp",
+			state: "in-flight",
+			source: "compaction",
+			requiresDispatch: true,
+			text: "/skill:test-skill recovered args",
+			rawText: "/skill:test-skill recovered args",
+			submittedAt: 42,
+			images: [image],
+		});
+		const [message, options] = promptCustomMessage.mock.calls[0]!;
+		expect(message.customType).toBe(SKILL_PROMPT_MESSAGE_TYPE);
+		expect(message.attribution).toBe("user");
+		expect(message.content).toEqual([
+			expect.objectContaining({ type: "text", text: expect.stringContaining("Do the thing.") }),
+			image,
+		]);
+		expect((options as { queuedInputId?: string } | undefined)?.queuedInputId).toBe("recovered-skill");
+		expect(session.markPendingInputInFlight).toHaveBeenCalledWith("recovered-skill");
 		for (const other of [session.prompt, session.steer, session.followUp]) expect(other).not.toHaveBeenCalled();
 	});
 
@@ -271,7 +324,17 @@ describe("compaction skill re-invocation", () => {
 		const real = await RealSession.create();
 		try {
 			const image = pngImage("cmV0cnk=");
-			const { ctx } = drain([{ text: "/skill:test-skill retry args", mode: "followUp", images: [image] }]);
+			const queuedInputId = await real.session.stagePendingInput(
+				"/skill:test-skill retry args",
+				"followUp",
+				[image],
+				{
+					source: "compaction",
+				},
+			);
+			const { ctx } = drain([
+				{ queuedInputId, text: "/skill:test-skill retry args", mode: "followUp", images: [image] },
+			]);
 			ctx.session = real.session;
 			await new UiHelpers(ctx).flushCompactionQueue({ willRetry: true });
 
@@ -418,6 +481,49 @@ describe("AgentSession derived queued custom display", () => {
 		expect(session.agent.state.messages).toMatchObject([{ role: "custom", content: "peer pinged you" }]);
 	});
 
+	it("keeps agent-attributed user steers and follow-ups out of editor restore and records them on interrupt", async () => {
+		const { session } = real;
+		const parentSteer = {
+			role: "user" as const,
+			attribution: "agent" as const,
+			steering: true,
+			content: '<irc from="parent">Change approach</irc>',
+			timestamp: 1,
+		};
+		session.agent.steer(parentSteer);
+		session.agent.followUp({ ...parentSteer, steering: false, content: "Peer follow-up" });
+		real.user("<irc>literal human markup</irc>");
+
+		expect(session.getQueuedMessages()).toMatchObject({
+			steering: ["<irc>literal human markup</irc>"],
+			followUp: [],
+		});
+		expect(session.popLastQueuedMessage()?.text).toBe("<irc>literal human markup</irc>");
+		expect(session.popLastQueuedMessage()).toBeUndefined();
+		expect(session.clearQueue()).toEqual({ steering: [], followUp: [] });
+		expect(session.agent.peekSteeringQueue()).toEqual([parentSteer]);
+		expect(session.agent.peekFollowUpQueue()).toEqual([
+			{ ...parentSteer, steering: false, content: "Peer follow-up" },
+		]);
+		expect(session.clearQueue({ forInterrupt: true })).toEqual({ steering: [], followUp: [] });
+		// Visible agent input is held for abort's no-turn transcript recording,
+		// never restored as human input or discarded by clearQueue itself.
+		expect(session.agent.hasQueuedMessages()).toBe(true);
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		expect(session.agent.hasQueuedMessages()).toBe(false);
+		expect(session.agent.state.messages).toEqual([
+			parentSteer,
+			{ ...parentSteer, steering: false, content: "Peer follow-up" },
+		]);
+		expect(session.getPendingInputRecovery()).toEqual([]);
+	});
+
+	it("popLastQueuedMessage restores chip text and removes the core queue entry", () => {
+		real.skill("/skill:foo bar");
+		expect(real.session.popLastQueuedMessage()?.text).toBe("/skill:foo bar");
+		expect(real.session.getQueuedMessages().steering).toEqual([]);
+	});
+
 	it("counts a queued advisor card as pending work but keeps it out of chips and restore", () => {
 		const { session } = real;
 		real.advisor("guard the null path");
@@ -470,7 +576,7 @@ describe("AgentSession derived queued custom display", () => {
 		]);
 	});
 
-	it("InputController restores the compact slash form into the editor and clears the queue", () => {
+	it("InputController restores the compact slash form into the editor and clears the queue", async () => {
 		real.skill(SKILL_INPUT);
 		const editor = new Composer();
 		const ctx = {
@@ -481,7 +587,7 @@ describe("AgentSession derived queued custom display", () => {
 			updatePendingMessagesDisplay: vi.fn(),
 			locallySubmittedUserSignatures: new Set<string>(),
 		} as unknown as InteractiveModeContext;
-		expect(new InputController(ctx).restoreQueuedMessagesToEditor()).toBe(1);
+		expect(await new InputController(ctx).restoreQueuedMessagesToEditor()).toBe(1);
 		expect(editor.expandedText()).toBe(SKILL_INPUT);
 		expect(real.session.getQueuedMessages()).toMatchObject({ steering: [], followUp: [], liveSteered: 0 });
 	});

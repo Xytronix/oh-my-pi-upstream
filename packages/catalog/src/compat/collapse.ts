@@ -2,7 +2,9 @@
  * Effort-tier variant collapsing.
  *
  * Some providers expose one logical model as several effort- or
- * thinking-suffixed upstream ids (e.g. `X`/`X-thinking` twins). Collapsing replaces the member specs
+ * thinking-suffixed upstream ids (Antigravity CCA:
+ * `gemini-3.5-flash-extra-low`/`-low`, `claude-*`/`claude-*-thinking` pairs;
+ * aggregators: `X`/`X-thinking` twins). Collapsing replaces the member specs
  * with one logical spec whose `thinking.effortRouting` records the per-effort
  * upstream wire id; request-time code resolves the outbound id via
  * `resolveWireModelId` and everything local (selection, caching, usage
@@ -11,7 +13,7 @@
  * Families come from two sources:
  * - Reviewed `variant-family` nodes in `compat/rules/taxonomy/_collapse.kdl`
  *   (compiled into `rules.json`) for providers whose routing needs curation
- *   (tier triplets, single-member renames, recycled ids). A
+ *   (Antigravity tier triplets, single-member renames, recycled ids). A
  *   family whose ids carry `{rev}` is a template, instantiated for every
  *   revision the input advertises (`gemini-{rev}-flash` → `gemini-3.8-flash`).
  * - `deriveThinkingPairFamilies`: the global automatic rule — any live
@@ -34,7 +36,7 @@
  */
 import { buildModel } from "../build";
 import { Effort, STANDARD_EFFORTS } from "../effort";
-import type { Api, Model, ModelSpec, Provider, ThinkingConfig } from "../types";
+import type { AntigravityModelWireProfile, Api, Model, ModelSpec, Provider, ThinkingConfig } from "../types";
 import { resolveModelPolicy } from "./resolve";
 import { parseRevision, parseRevisionConstraint, type RevisionTerm, revisionSatisfies } from "./revision";
 import { collapseVariantId, collapseVocabulary, stripThinkingVariantSuffix } from "./taxonomy";
@@ -99,7 +101,7 @@ export interface EffortVariantFamily {
 	suppressWhenOff?: boolean;
 	/**
 	 * Preserve non-off effort routes even when discovery omits the backing member.
-	 * Used for `X`/`X-thinking` pairs where upstream accepts
+	 * Used for Cloud Code Assist `X`/`X-thinking` pairs where upstream accepts
 	 * the `-thinking` wire id but the model-list endpoint may advertise only the
 	 * bare id.
 	 */
@@ -382,9 +384,9 @@ function collapsedCursorLogicalMatches<TSpec extends VariantSpecLike>(
 
 /**
  * Derive safe Cursor per-effort families from live wire ids. A family is
- * intentionally left expanded when its base is an independent live SKU, any
- * member already has a thinking ladder, member metadata differs, or a tier
- * token is also part of a product name.
+ * intentionally left expanded when its base is an independent live SKU, a
+ * member has a non-authoritative thinking ladder, metadata differs, or a tier
+ * token is also part of a product name. Explicit parameter ids stay exact.
  */
 function deriveCursorEffortFamilies<TSpec extends VariantSpecLike>(specs: readonly TSpec[]): EffortVariantFamily[] {
 	const byId = new Map<string, TSpec>();
@@ -392,6 +394,7 @@ function deriveCursorEffortFamilies<TSpec extends VariantSpecLike>(specs: readon
 	const candidateBases = new Set<string>();
 
 	for (const spec of specs) {
+		if (spec.id.includes("[")) continue;
 		if (!byId.has(spec.id)) byId.set(spec.id, spec);
 		const match = CURSOR_TIER_ID_PATTERN.exec(spec.id);
 		if (!match) continue;
@@ -431,7 +434,11 @@ function deriveCursorEffortFamilies<TSpec extends VariantSpecLike>(specs: readon
 			byId.has(`${baseId}-thinking`) ||
 			byId.has(`${baseId}-thinking-fast`) ||
 			byId.has(`${baseId}-fast-thinking`) ||
-			group.some(member => member.spec.thinking !== undefined || member.spec.requestModelId !== undefined) ||
+			group.some(
+				member =>
+					member.spec.cursorRequestedModels === undefined &&
+					(member.spec.thinking?.effortRouting !== undefined || member.spec.requestModelId !== undefined),
+			) ||
 			group.some(member => candidateBases.has(`${baseId}-${member.tier}`))
 		) {
 			unsafeBases.add(baseId);
@@ -449,7 +456,8 @@ function deriveCursorEffortFamilies<TSpec extends VariantSpecLike>(specs: readon
 					member.spec.baseUrl !== first.spec.baseUrl ||
 					member.spec.contextWindow !== first.spec.contextWindow ||
 					member.spec.maxTokens !== first.spec.maxTokens ||
-					member.spec.cursorMaxMode !== first.spec.cursorMaxMode ||
+					(member.spec.cursorRequestedModels === undefined &&
+						member.spec.cursorMaxMode !== first.spec.cursorMaxMode) ||
 					!Bun.deepEquals(member.spec.cost, first.spec.cost) ||
 					!Bun.deepEquals(member.spec.compat, first.spec.compat),
 			)
@@ -477,7 +485,7 @@ function deriveCursorEffortFamilies<TSpec extends VariantSpecLike>(specs: readon
 	return families;
 }
 
-/** Provider id → reviewed collapse table. */
+/** Provider id → reviewed collapse table. The CCA providers diverge on thinking transport. */
 const REVIEWED_COLLAPSE_TABLES: Readonly<Record<string, VariantCollapseTable>> = buildCompiledTables();
 
 /**
@@ -525,6 +533,7 @@ export function deriveThinkingPairFamilies<TSpec extends VariantSpecLike>(
 	const claimed = table ? getAliasIndex(table) : undefined;
 	const families: EffortVariantFamily[] = [];
 	for (const spec of specs) {
+		if (spec.cursorRequestedModels !== undefined && spec.id.includes("[")) continue;
 		const collapsed = provider === undefined ? undefined : collapseVariantId(provider, spec.id);
 		const baseId = collapsed?.thinkingVariant ? collapsed.logicalId : stripThinkingVariantSuffix(spec.id);
 		if (baseId === undefined || baseId === spec.id) continue;
@@ -553,8 +562,12 @@ export function deriveThinkingPairFamilies<TSpec extends VariantSpecLike>(
 			continue;
 		}
 		const surface = derivePairThinkingSurface(spec, base);
+		// Cursor has no per-effort parameter on a bare/`-thinking` pair: every
+		// non-off tier would hit the same thinking slug. Advertise the effort
+		// encoded in the base id, or one on-state when the id encodes none.
+		const efforts = provider === "cursor" ? cursorPairOnEfforts(base.id, surface.efforts) : surface.efforts;
 		const routing: Partial<Record<Effort | "off", string>> = { off: base.id };
-		for (const effort of surface.efforts) {
+		for (const effort of efforts) {
 			routing[effort] = spec.id;
 		}
 		families.push({
@@ -562,12 +575,21 @@ export function deriveThinkingPairFamilies<TSpec extends VariantSpecLike>(
 			name: base.name,
 			members: [base.id, spec.id],
 			routing,
-			thinking: surface,
+			thinking: { ...surface, efforts },
 		});
 	}
 	return families;
 }
 
+function cursorPairOnEfforts(baseId: string, surface: readonly Effort[]): readonly Effort[] {
+	const match = CURSOR_TIER_ID_PATTERN.exec(baseId);
+	const tier = match ? CURSOR_TIER_BY_TOKEN[match[2] ?? ""] : undefined;
+	if (tier !== undefined && tier !== "none" && (STANDARD_EFFORTS as readonly string[]).includes(tier)) {
+		return [tier as Effort];
+	}
+	if (surface.includes(Effort.High)) return [Effort.High];
+	return surface.slice(0, 1);
+}
 function derivePairThinkingSurface(
 	thinkingSpec: VariantSpecLike,
 	baseSpec: VariantSpecLike,
@@ -592,11 +614,12 @@ function derivePairThinkingSurface(
 
 /**
  * True when `spec` is the output of collapsing rather than a raw upstream
- * member. `thinking.effortRouting` is written only by collapsing; the
- * `requestModelId` arm is scoped to the provider's reviewed-table family ids so
- * unrelated carriers (GitHub Copilot `-1m` context variants) never match.
+ * member. `thinking.effortRouting` normally comes from collapsing; Cursor's
+ * exact parameter rows also carry it but must remain independent selectors.
+ * The `requestModelId` arm is scoped to the provider's reviewed-table family ids.
  */
 export function isCollapsedVariantSpec(spec: VariantSpecLike): boolean {
+	if (spec.cursorRequestedModels !== undefined && spec.id.includes("[")) return false;
 	if (spec.thinking?.effortRouting !== undefined) {
 		return true;
 	}
@@ -623,6 +646,7 @@ function reconcileRetiredRouting<TSpec extends VariantSpecLike>(
 	family: EffortVariantFamily,
 	retired: ReadonlySet<string>,
 ): TSpec {
+	if (spec.cursorRequestedModels !== undefined) return spec;
 	const currentThinking = spec.thinking;
 	const routing = currentThinking?.effortRouting;
 	const requestRetired = spec.requestModelId !== undefined && retired.has(spec.requestModelId);
@@ -684,8 +708,9 @@ function refreshCollapsedThinking<TSpec extends VariantSpecLike>(
 	family: EffortVariantFamily,
 	retired: ReadonlySet<string> | undefined,
 ): TSpec {
+	if (spec.cursorRequestedModels !== undefined) return spec;
 	// Scope snapshot self-heal to families carrying a curated per-effort budget
-	// contract (e.g. tiered Gemini 3.x). Their routing targets are all verified
+	// contract (Antigravity gemini-3.x). Their routing targets are all verified
 	// live, so rebuilding routing here is safe; families without `effortBudgets`
 	// (derived `X`/`X-thinking` pairs, claude pairs, surface-less renames) keep
 	// their presence-filtered snapshot routing untouched.
@@ -728,6 +753,7 @@ function reconcileDefaultMember<TSpec extends VariantSpecLike>(
 	family: EffortVariantFamily,
 	presentMembers?: ReadonlySet<string>,
 ): TSpec {
+	if (spec.cursorRequestedModels !== undefined) return spec;
 	const defaultMember = family.defaultMember;
 	if (defaultMember === undefined || defaultMember === spec.id) return spec;
 	const target =
@@ -787,6 +813,7 @@ export function isReviewedTierVariantWireId(provider: string, wireModelId: strin
  * transport invariant even when live discovery contributes no raw members.
  */
 function reconcileCursorMaxModeFromRouting<TSpec extends VariantSpecLike>(spec: TSpec): TSpec {
+	if (spec.cursorRequestedModels !== undefined) return spec;
 	if (spec.provider !== "cursor" || spec.cursorMaxMode === true) return spec;
 	const routing = spec.thinking?.effortRouting;
 	if (routing === undefined) return spec;
@@ -832,6 +859,7 @@ function cursorMaxModeRoutesOf<TSpec extends VariantSpecLike>(
  * Returns `spec` by reference when unchanged.
  */
 function reconcileCursorMaxMode<TSpec extends VariantSpecLike>(spec: TSpec, memberSpecs: readonly TSpec[]): TSpec {
+	if (spec.cursorRequestedModels !== undefined) return spec;
 	const routes = cursorMaxModeRoutesOf(spec.provider, memberSpecs);
 	const lifts = spec.cursorMaxMode !== true && memberSpecs.some(member => member.cursorMaxMode === true);
 	if (routes === undefined && !lifts) return spec;
@@ -840,6 +868,37 @@ function reconcileCursorMaxMode<TSpec extends VariantSpecLike>(spec: TSpec, memb
 		...(lifts ? { cursorMaxMode: true } : {}),
 		...(routes === undefined ? {} : { cursorMaxModeRoutes: { ...spec.cursorMaxModeRoutes, ...routes } }),
 	};
+}
+
+/**
+ * Union the members' discovered Antigravity wire profiles, keyed by each
+ * member's own wire id, so the collapsed row keeps the request constants of
+ * every SKU it routes to (`...firstMember` alone keeps only the first tier's).
+ * Returns `undefined` when no member carries a profile.
+ */
+function antigravityWireProfilesOf<TSpec extends VariantSpecLike>(
+	memberSpecs: readonly TSpec[],
+): Record<string, AntigravityModelWireProfile> | undefined {
+	let profiles: Record<string, AntigravityModelWireProfile> | undefined;
+	for (const member of memberSpecs) {
+		if (member.antigravityWireProfiles === undefined) continue;
+		profiles = { ...profiles, ...member.antigravityWireProfiles };
+	}
+	return profiles;
+}
+
+/**
+ * Merge live members' wire profiles over an already-collapsed snapshot, which
+ * froze them (or none) when it was written. Returns `spec` by reference when no
+ * member carries a profile.
+ */
+function reconcileAntigravityWireProfiles<TSpec extends VariantSpecLike>(
+	spec: TSpec,
+	memberSpecs: readonly TSpec[],
+): TSpec {
+	const profiles = antigravityWireProfilesOf(memberSpecs);
+	if (profiles === undefined) return spec;
+	return { ...spec, antigravityWireProfiles: { ...spec.antigravityWireProfiles, ...profiles } };
 }
 
 /**
@@ -853,6 +912,7 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 ): TSpec[] {
 	const byId = new Map<string, TSpec>();
 	for (const spec of specs) {
+		if (spec.cursorRequestedModels !== undefined && spec.id.includes("[")) continue;
 		if (!byId.has(spec.id)) byId.set(spec.id, spec);
 	}
 
@@ -877,6 +937,24 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 				? reconcileRetiredRouting(existing, family, retired)
 				: existing;
 		const rawPresent = family.members.filter(id => byId.has(id) && !(id === family.id && existingCollapsed));
+		let authoritative: TSpec | undefined;
+		for (const id of rawPresent) {
+			const member = byId.get(id);
+			if (member?.cursorRequestedModels !== undefined) {
+				authoritative = member;
+				break;
+			}
+		}
+		authoritative ??= existing?.cursorRequestedModels !== undefined ? existing : undefined;
+		if (authoritative?.cursorRequestedModels !== undefined) {
+			// A reviewed family may predate a newly advertised tier. Its live
+			// lane map, not the frozen member list, defines the complete family.
+			for (const id in authoritative.cursorRequestedModels) {
+				if (byId.has(id) && !(id === family.id && existingCollapsed) && !rawPresent.includes(id)) {
+					rawPresent.push(id);
+				}
+			}
+		}
 		if (rawPresent.length === 0) {
 			// Inert (no members) or already collapsed (pass-through). A stale
 			// family.id-keyed snapshot is refreshed in place from the current
@@ -904,6 +982,41 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 			if (member !== undefined) memberSpecs.push(member);
 		}
 
+		// AvailableModels owns the complete lane surface. Neither a bundled
+		// logical snapshot nor the reviewed table may widen its capabilities or
+		// replace its official default with a historical preferred member.
+		if (authoritative !== undefined) {
+			const cursorRequestedModels = { ...existing?.cursorRequestedModels };
+			for (const member of memberSpecs) {
+				if (member.cursorRequestedModels !== undefined)
+					Object.assign(cursorRequestedModels, member.cursorRequestedModels);
+			}
+			const thinking = authoritative.reasoning ? authoritative.thinking : undefined;
+			const defaultLevel = thinking?.defaultLevel;
+			const defaultWireId =
+				(defaultLevel !== undefined ? thinking?.effortRouting?.[defaultLevel] : undefined) ??
+				authoritative.requestModelId ??
+				thinking?.effortRouting?.off ??
+				authoritative.id;
+			const collapsed: TSpec = {
+				...authoritative,
+				id: family.id,
+				name: authoritative.cursorRequestedModels === undefined ? family.name : authoritative.name,
+				thinking,
+				cursorRequestedModels,
+			};
+			if (defaultWireId === family.id) {
+				delete collapsed.requestModelId;
+			} else {
+				collapsed.requestModelId = defaultWireId;
+			}
+			delete collapsed.maxContextWindow;
+			delete collapsed.cursorMaxMode;
+			delete collapsed.cursorMaxModeRoutes;
+			replacement.set(family.id, collapsed);
+			continue;
+		}
+
 		if (existingCollapsed && reconciled !== undefined) {
 			// Mixed input: the collapsed entry wins; stale raw members are deduped
 			// away. Retired targets are re-pointed first, then the default wire id
@@ -913,7 +1026,10 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 			// lowest tier.
 			replacement.set(
 				family.id,
-				reconcileCursorMaxMode(reconcileDefaultMember(reconciled, family, new Set(rawPresent)), memberSpecs),
+				reconcileAntigravityWireProfiles(
+					reconcileCursorMaxMode(reconcileDefaultMember(reconciled, family, new Set(rawPresent)), memberSpecs),
+					memberSpecs,
+				),
 			);
 			continue;
 		}
@@ -952,6 +1068,12 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 		if (memberSpecs.some(spec => spec.input.includes("text"))) input.push("text");
 		if (memberSpecs.some(spec => spec.input.includes("image"))) input.push("image");
 		if (memberSpecs.some(spec => spec.input.includes("audio"))) input.push("audio");
+		// Video support unions like image input; a family no member reports on stays unreported.
+		const videoInput = memberSpecs.some(spec => spec.videoInput === true)
+			? true
+			: memberSpecs.some(spec => spec.videoInput === false)
+				? false
+				: undefined;
 
 		// `cursorMaxMode` gates the `max_mode` request flag. The collapsed row
 		// otherwise inherits `memberSpecs[0]`, so a family whose max-mode member
@@ -961,16 +1083,19 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 		// which tier needed it, so the members' own markers are kept per wire id.
 		const cursorMaxMode = memberSpecs.some(spec => spec.cursorMaxMode === true) ? true : undefined;
 		const cursorMaxModeRoutes = cursorMaxModeRoutesOf(firstMember.provider, memberSpecs);
+		const antigravityWireProfiles = antigravityWireProfilesOf(memberSpecs);
 		const collapsed: TSpec = {
 			...firstMember,
 			id: family.id,
 			name: family.name,
 			reasoning,
 			input,
+			...(videoInput === undefined ? {} : { videoInput }),
 			contextWindow: maxOrNull(memberSpecs.map(spec => spec.contextWindow)),
 			maxTokens: maxOrNull(memberSpecs.map(spec => spec.maxTokens)),
 			...(cursorMaxMode === undefined ? {} : { cursorMaxMode }),
 			...(cursorMaxModeRoutes === undefined ? {} : { cursorMaxModeRoutes }),
+			...(antigravityWireProfiles === undefined ? {} : { antigravityWireProfiles }),
 		};
 		if (memberSpecs.some(spec => spec.isProviderDefault === true)) {
 			collapsed.isProviderDefault = true;
@@ -1185,6 +1310,12 @@ class VariantAliasIndex {
 	readonly providerScoped = new Map<string, string>();
 	/** replacement model id → retired ids that resolve to it. */
 	readonly #reverse = new Map<string, string[]>();
+	/**
+	 * lowercased alias → the single effort whose routing names that wire id.
+	 * A wire id shared by two efforts is omitted so selection does not invent a tier.
+	 */
+	readonly #effort = new Map<string, Effort | "off">();
+	readonly #ambiguousEffort = new Set<string>();
 	/** Collapsed logical ids declared by the table or observed at runtime. */
 	readonly #familyIds = new Set<string>();
 	readonly #templates: readonly VariantFamilyTemplate[];
@@ -1206,9 +1337,36 @@ class VariantAliasIndex {
 		return true;
 	}
 
+	/** Remember the effort a wire id routes as. A second, different effort clears it. */
+	noteEffort(from: string, effort: Effort | "off"): void {
+		const key = from.toLowerCase();
+		if (this.#ambiguousEffort.has(key)) return;
+		const previous = this.#effort.get(key);
+		if (previous === undefined) {
+			this.#effort.set(key, effort);
+			return;
+		}
+		if (previous !== effort) {
+			this.#effort.delete(key);
+			this.#ambiguousEffort.add(key);
+		}
+	}
+
+	/** Effort encoded by this alias, when exactly one routing key names it. */
+	effortOf(id: string): Effort | "off" | undefined {
+		this.#learn(id);
+		return this.#effort.get(id.toLowerCase());
+	}
+
 	/** Register a family: its logical id plus every member and extra alias. */
 	addFamily(family: EffortVariantFamily): void {
 		this.#familyIds.add(family.id);
+		for (const effort of VARIANT_ROUTING_KEYS) {
+			const source = family.routing[effort];
+			if (!source || source === family.id) continue;
+			this.add(source, family.id);
+			this.noteEffort(source, effort);
+		}
 		for (const member of family.members) this.add(member, family.id);
 		for (const alias of family.extraAliases ?? []) this.add(alias, family.id);
 	}
@@ -1258,20 +1416,30 @@ const kAliasIndex = Symbol("compat-collapse.aliasIndex");
  * Persist aliases embedded in collapsed routing so generated catalog rows and
  * newly discovered families expose the same selector migrations as reviewed tables.
  */
+
 function registerCollapsedVariantAliases(provider: Provider, specs: readonly VariantSpecLike[]): void {
 	const providerId = provider.toLowerCase();
 	let index = dynamicAliasIndexes.get(providerId);
 	for (const spec of specs) {
+		if (spec.cursorRequestedModels !== undefined && spec.id.includes("[")) continue;
 		const routing = spec.thinking?.effortRouting;
-		if (!routing) continue;
 		let registered = false;
+		if (!routing) continue;
 		for (const effort of VARIANT_ROUTING_KEYS) {
 			const source = routing[effort];
-			if (!source || source === spec.id) continue;
+			if (!source || source === spec.id || (spec.cursorRequestedModels !== undefined && source.includes("[")))
+				continue;
 			index ??= new VariantAliasIndex();
 			registered = index.add(source, spec.id) || registered;
+			if (effort !== "off" || spec.cursorRequestedModels === undefined || !spec.thinking?.requiresEffort) {
+				index.noteEffort(source, effort);
+			}
 		}
-		if (spec.requestModelId && spec.requestModelId !== spec.id) {
+		if (
+			spec.requestModelId &&
+			spec.requestModelId !== spec.id &&
+			(spec.cursorRequestedModels === undefined || !spec.requestModelId.includes("["))
+		) {
 			index ??= new VariantAliasIndex();
 			registered = index.add(spec.requestModelId, spec.id) || registered;
 		}
@@ -1284,12 +1452,25 @@ function registerCollapsedVariantAliases(provider: Provider, specs: readonly Var
 }
 
 function resolveRegisteredVariantAlias(provider: Provider, normalizedModelId: string): string | undefined {
+	return resolveRegisteredVariantIntent(provider, normalizedModelId)?.id;
+}
+
+function resolveRegisteredVariantIntent(
+	provider: Provider,
+	normalizedModelId: string,
+): { id: string; effort?: Effort | "off" } | undefined {
 	const providerId = provider.toLowerCase();
+	if (providerId === "cursor" && normalizedModelId.includes("[")) return undefined;
 	const table = reviewedCollapseTable(provider) ?? reviewedCollapseTable(providerId);
-	return (
-		(table ? getAliasIndex(table).resolve(normalizedModelId) : undefined) ??
-		dynamicAliasIndexes.get(providerId)?.resolve(normalizedModelId)
-	);
+	const reviewed = table ? getAliasIndex(table) : undefined;
+	const reviewedId = reviewed?.resolve(normalizedModelId);
+	if (reviewedId !== undefined) {
+		return { id: reviewedId, effort: reviewed?.effortOf(normalizedModelId) };
+	}
+	const dynamic = dynamicAliasIndexes.get(providerId);
+	const dynamicId = dynamic?.resolve(normalizedModelId);
+	if (dynamicId === undefined) return undefined;
+	return { id: dynamicId, effort: dynamic?.effortOf(normalizedModelId) };
 }
 
 function getAliasIndex(table: VariantCollapseTable): VariantAliasIndex {
@@ -1303,6 +1484,22 @@ function getAliasIndex(table: VariantCollapseTable): VariantAliasIndex {
 	}
 	Reflect.set(table, kAliasIndex, index);
 	return index;
+}
+
+export interface VariantSelectorIntent {
+	id: string;
+	/** Set only when this raw id is the sole wire target of one effort. */
+	effort?: Effort | "off";
+}
+
+/**
+ * Resolve a retired effort-tier variant id or registered live alias to its
+ * logical model and, when the wire id belongs to exactly one effort, that effort.
+ * Returns `undefined` when the id is unknown. Callers must try an exact model
+ * lookup first because a live model always wins over an alias.
+ */
+export function resolveVariantSelectorIntent(provider: Provider, modelId: string): VariantSelectorIntent | undefined {
+	return resolveRegisteredVariantIntent(provider, modelId.trim().toLowerCase());
 }
 
 /**
@@ -1324,6 +1521,8 @@ export interface BareVariantAliasHit {
 	id: string;
 	/** Providers declaring the alias — candidates from these win ties. */
 	providers: readonly Provider[];
+	/** Set only when every declaring provider agrees on one effort for this id. */
+	effort?: Effort | "off";
 }
 
 /**
@@ -1338,15 +1537,17 @@ export function resolveBareVariantSelector(modelId: string): BareVariantAliasHit
 	for (const provider in REVIEWED_COLLAPSE_TABLES) providerIds.add(provider);
 	for (const provider of dynamicAliasIndexes.keys()) providerIds.add(provider);
 	for (const provider of providerIds) {
-		const hit = resolveRegisteredVariantAlias(provider, normalized);
+		const hit = resolveRegisteredVariantIntent(provider, normalized);
 		if (hit === undefined) continue;
 		const providers: Provider[] = [];
+		let effort = hit.effort;
 		for (const candidate of providerIds) {
-			if (resolveRegisteredVariantAlias(candidate, normalized) === hit) {
-				providers.push(candidate);
-			}
+			const candidateHit = resolveRegisteredVariantIntent(candidate, normalized);
+			if (candidateHit?.id !== hit.id) continue;
+			providers.push(candidate);
+			if (effort !== undefined && candidateHit.effort !== effort) effort = undefined;
 		}
-		return { id: hit, providers };
+		return effort === undefined ? { id: hit.id, providers } : { id: hit.id, providers, effort };
 	}
 	return undefined;
 }

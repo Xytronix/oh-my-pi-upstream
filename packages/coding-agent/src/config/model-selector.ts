@@ -1,5 +1,6 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
-import { AUTO_THINKING, parseThinkingLevel } from "../thinking/levels";
+import { formatDuration } from "@oh-my-pi/pi-utils";
+import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, parseThinkingLevel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { type ModelSpeed, parseModelSpeed } from "./service-tier";
 
@@ -84,22 +85,28 @@ export function parseModelString(
 	if (slashIdx <= 0) return undefined;
 	const id = modelStr.slice(slashIdx + 1);
 	const provider = modelStr.slice(0, slashIdx);
+	// Recognized effort suffixes may also belong to an authoritative literal model ID.
+	if (options?.isLiteralModelId?.(provider, id) === true) return { provider, id };
 	// Strip strict thinking level suffixes first (e.g. "claude-sonnet-4-6:high" -> id "claude-sonnet-4-6", thinkingLevel "high").
 	const strict = splitThinkingSuffix(id);
 	if (strict.level) return { provider, id: strict.base, thinkingLevel: strict.level };
-	// `max` is a real thinking level, but real model IDs can also end in
-	// `:max`. Context-aware callers pass a literal lookup so those models win.
-	const maxAlias = splitThinkingSuffix(id, -1, options);
-	if (maxAlias.level) {
-		return options?.isLiteralModelId?.(provider, id) === true
-			? { provider, id }
-			: { provider, id: maxAlias.base, thinkingLevel: maxAlias.level };
-	}
+	const suffix = splitThinkingSuffix(id, -1, options);
+	if (suffix.level) return { provider, id: suffix.base, thinkingLevel: suffix.level };
 	return { provider, id };
 }
 
 export function formatModelSelectorValue(selector: string, thinkingLevel: ConfiguredThinkingLevel | undefined): string {
 	return thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit ? `${selector}:${thinkingLevel}` : selector;
+}
+
+/**
+ * {@link formatModelSelectorValue} as people read it: `openai/gpt-5.5 · high`. An unset or `inherit`
+ * effort shows the model alone.
+ */
+export function formatModelSelectorLabel(selector: string, thinkingLevel: ConfiguredThinkingLevel | undefined): string {
+	return thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit
+		? `${selector} · ${getConfiguredThinkingLevelMetadata(thinkingLevel).label}`
+		: selector;
 }
 
 /** Bare slug (`cerebras`) or tiered/regional slug (`google-ai-studio/priority`, `google-vertex/global/flex`). */
@@ -124,4 +131,52 @@ export function splitUpstreamRouting(pattern: string): { base: string; upstream:
 	if (!UPSTREAM_ROUTING_SLUG.test(upstream)) return undefined;
 	const trailing = colon === -1 ? "" : rest.slice(colon);
 	return { base: pattern.slice(0, at) + trailing, upstream };
+}
+
+export type ModelSelectionTier =
+	| "request-explicit"
+	| "request-default-inherit"
+	| "agent-override"
+	| "agent-frontmatter"
+	| "inherit-parent"
+	| "routed"
+	| "role-default";
+
+/** A model whose usage is exhausted (or cooling down) until `resetsAt`, when known. */
+export interface ModelUsageBlock {
+	resetsAt?: number;
+}
+
+/** Note for a usage-blocked model: `usage exhausted, resets in 3d2h`. */
+export function formatUsageBlock(block: ModelUsageBlock, now = Date.now()): string {
+	const remaining = block.resetsAt === undefined ? 0 : block.resetsAt - now;
+	return remaining > 0 ? `usage exhausted, resets in ${formatDuration(remaining)}` : "usage exhausted";
+}
+
+/** A selector's model, explicit effort and `@upstream` routing, as {@link parseRoutedModelString} reads them. */
+export interface RoutedModelString {
+	provider: string;
+	id: string;
+	thinkingLevel?: ConfiguredThinkingLevel;
+	/** The `@<slug>` routing split off the id; undefined for a literal or unrouted id. */
+	upstream: string | undefined;
+}
+
+/**
+ * Parse a model selector with its effort and `@upstream` routing. A proven literal id
+ * (`options.isLiteralModelId`) wins over routing, so `google-vertex/claude-opus-4-8@default` stays one id
+ * when the catalog has it; otherwise a trailing `@<slug>` is split off before the effort, in either
+ * authored order (`…@cerebras:high`, `…:high@cerebras`).
+ */
+export function parseRoutedModelString(
+	modelStr: string,
+	options?: ModelStringParseOptions,
+): RoutedModelString | undefined {
+	const trimmed = modelStr.trim();
+	const literal = parseModelString(trimmed, options);
+	if (literal && options?.isLiteralModelId?.(literal.provider, literal.id)) return { ...literal, upstream: undefined };
+	const routing = splitUpstreamRouting(trimmed);
+	if (!routing) return literal ? { ...literal, upstream: undefined } : undefined;
+	const parsed = parseModelString(routing.base.trim(), options);
+	return parsed ? { ...parsed, upstream: routing.upstream } : undefined;
 }

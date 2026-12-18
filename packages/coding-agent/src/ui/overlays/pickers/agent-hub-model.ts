@@ -7,14 +7,20 @@
 import { thinkingColor } from "@oh-my-pi/pi-tui/theme/schema";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import { type TspSpan, type TspTone, toolIntentLabel } from "@oh-my-pi/pi-wire";
-import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
+import { sanitizeDisplayLabel, sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import type { AgentActivityKind, AgentActivityRow } from "../../../modes/view-model/overlays/agent-activity";
 import type { HubRecentLine } from "../../styles/pickers/agent-hub";
 import type { AgentMetrics } from "../../../modes/view-model/overlays/agent-hub-projection";
 import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
-import { type AgentRecordLike, type AgentStatus, MAIN_AGENT_ID } from "../../../registry/agent-hub-types";
+import {
+	type AgentRecordLike,
+	type AgentStatus,
+	type ExternalAgentExecution,
+	MAIN_AGENT_ID,
+} from "../../../registry/agent-hub-types";
 import type { ObservableSession } from "../../../task/session-observer-registry";
 import { parseThinkingLevel } from "../../../thinking/levels";
+import { displayToolArgs } from "../../../tools/agent-name";
 
 /** The roster's lifecycle order: live first, killed last. */
 export const STATUS_ORDER: Readonly<Record<AgentStatus, number>> = { running: 0, idle: 1, parked: 2, aborted: 3 };
@@ -45,9 +51,12 @@ export const STATUS_SYMBOL: Readonly<Record<AgentStatus, string>> = {
 
 const ASSIGNMENT_PREFIX = /^\s*Complete assignment thoroughly:\s*/i;
 
-/** One-line task summary: the subagent prompt's fixed assignment preamble is not part of the task. */
+/**
+ * One-line task summary: the subagent prompt's fixed assignment preamble is not part of
+ * the task. Generated task labels are untrusted, so they take the shared label sanitizer.
+ */
 export function taskSummary(task: string): string {
-	return sanitizeDisplaySingleLine(task.replace(ASSIGNMENT_PREFIX, ""));
+	return sanitizeDisplayLabel(task.replace(ASSIGNMENT_PREFIX, ""));
 }
 
 /** What a row's agent is working on: the observer's description, its assignment or task, else its own activity line. */
@@ -63,7 +72,8 @@ export function agentCurrent(
 ): string | undefined {
 	const progress = observed?.progress;
 	if (progress?.currentTool) {
-		return `${progress.currentTool}${progress.currentToolArgs ? `${sep}${progress.currentToolArgs}` : ""}`;
+		const args = displayToolArgs(progress.currentToolArgs);
+		return `${progress.currentTool}${args ? `${sep}${args}` : ""}`;
 	}
 	return progress?.lastIntent === undefined ? ref.activity : toolIntentLabel(progress.lastIntent);
 }
@@ -131,6 +141,9 @@ export function hubModel(ref: AgentRecordLike, observed: ObservableSession | und
  * exact model progress or history resolved, then the live session's model.
  */
 function servedHubModel(ref: AgentRecordLike, observed: ObservableSession | undefined): HubModel | undefined {
+	// A Supervisor job reports the model and effort it actually ran; that is authoritative.
+	const execution = ref.execution ?? observed?.execution;
+	if (execution) return executionModel(execution);
 	const progress = observed?.progress;
 	const liveLevel = ref.session?.thinkingLevel;
 	const serving = ref.session?.servingModel;
@@ -151,6 +164,17 @@ function servedHubModel(ref: AgentRecordLike, observed: ObservableSession | unde
 	};
 }
 
+/** The short model and known effort a Supervisor job ran; `fallback` marks a turn on another model. */
+export function executionModel(execution: ExternalAgentExecution): HubModel | undefined {
+	const model = execution.model ? sanitizeDisplaySingleLine(execution.model) : undefined;
+	const level = shownLevel(parseThinkingLevel(execution.thinking));
+	if (!model && !level) return undefined;
+	return {
+		text: model ? model.slice(model.lastIndexOf("/") + 1) : "supervisor",
+		...(level ? { level, levelColor: thinkingColor(level) } : {}),
+		fallback: execution.fallback === true,
+	};
+}
 /** `1m5s active` (the duration's kind); undefined without a duration. */
 export function formatMetricDuration(metrics: AgentMetrics): string | undefined {
 	const ms = Number.isFinite(metrics.durationMs) ? metrics.durationMs : 0;

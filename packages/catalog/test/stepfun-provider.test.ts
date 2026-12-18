@@ -59,10 +59,14 @@ describe("StepFun provider support", () => {
 		]);
 		const models = await discoverById(stepfunModelManagerOptions({ apiKey: "stepfun-key", fetch }));
 
-		expect(calls).toMatchObject([{ url: "https://api.stepfun.ai/v1/models", authorization: "Bearer stepfun-key" }]);
+		// Discovery also gap-fills from the vendor catalog through this fetch; assert only the keyed roster request.
+		expect(calls.filter(call => call.url.startsWith("https://api.stepfun.ai/"))).toMatchObject([
+			{ url: "https://api.stepfun.ai/v1/models", authorization: "Bearer stepfun-key" },
+		]);
 		expect([...models.keys()].sort()).toEqual(["step-5-preview", "step-6-preview", "step-8-chat"]);
 		expect(models.get("step-5-preview")).toMatchObject({
-			...STEP5,
+			// Limits stay discovery-owned; only the card pricing is pinned on the live row.
+			cost: STEP5.cost,
 			reasoning: true,
 			thinking: { efforts: STEPFUN_LADDER },
 		});

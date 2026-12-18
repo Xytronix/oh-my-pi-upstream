@@ -7,6 +7,7 @@ import type {
 	RememberFacadeOptions,
 	RememberInput,
 } from "@oh-my-pi/pi-mnemopi";
+import { withMnemopiInferenceSession } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { logger, prompt, toError, untilAborted, withLoopPhase } from "@oh-my-pi/pi-utils";
 import {
 	composeRecallQuery,
@@ -26,6 +27,8 @@ import {
 	type RecalledMemory,
 } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
+import { selectRetrievedContext } from "../decision/context-consumers";
+import { evidenceDigestId, rerankEvidence, retrievalDecisionEntry, type EvidenceItem } from "../decision/rerank";
 import { redactMemorySecrets, redactRememberWrite } from "../memory-backend/redact";
 import type { Settings } from "../config/settings";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
@@ -211,7 +214,7 @@ export interface MnemopiSessionStateOptions {
 	lastRetainedTurn?: number;
 	hasRecalledForFirstTurn?: boolean;
 	/** Override the judge-role chain that `mnemopi.recallRelevance` consults. */
-	automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
+	automaticRecallJudge?: Pick<ChainJudge, "withSystemOneCandidate">;
 	/** Override how long automatic recall waits for each of its query embedding and relevance check. */
 	automaticRecallTimeoutMs?: number;
 }
@@ -279,7 +282,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	/** Load of the retained-turn cursor from the retain bank; cleared when the conversation changes. */
 	#retentionCursor: Promise<void> | undefined;
 	#recallGeneration = 0;
-	readonly #automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
+	readonly #getInferenceSessionContext = () => this.session.getInferenceSessionContext();
+	readonly #automaticRecallJudge?: Pick<ChainJudge, "withSystemOneCandidate">;
 	readonly #automaticRecallTimeoutMs: number;
 
 	constructor(options: MnemopiSessionStateOptions) {
@@ -337,6 +341,10 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		const resolved = targets.find(entry => entry === target) ?? targets.find(entry => entry.bank === target.bank);
 		if (!resolved) throw new Error(`Mnemopi bank ${target.bank} is not in this session's scope.`);
 		return resolved;
+	}
+
+	#withInferenceSession<T>(fn: () => T): T {
+		return withMnemopiInferenceSession(this.#getInferenceSessionContext, fn);
 	}
 
 	setSessionId(sessionId: string): void {
@@ -443,6 +451,14 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	): Promise<MnemopiMemoryEditResult> {
 		const parent = this.#remoteParent();
 		if (parent) return parent.editScopedMemory(op, id, options);
+		return this.#withInferenceSession(() => this.#editLocalMemory(op, id, options));
+	}
+
+	async #editLocalMemory(
+		op: MnemopiMemoryEditOperation,
+		id: string,
+		options: MnemopiMemoryEditOptions,
+	): Promise<MnemopiMemoryEditResult> {
 		const scoped = this.#local();
 		const targets = dedupeScopedTargets([scoped.retain, ...scoped.recall, ...(scoped.global ? [scoped.global] : [])]);
 		let ineligible: MnemopiMemoryEditResult | undefined;
@@ -527,13 +543,15 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			try {
 				for (const recallQuery of queries) {
 					const queryEmbedding = embedDeadline
-						? await embedQueryUntil(target.memory, recallQuery, embedDeadline)
+						? await this.#withInferenceSession(() => embedQueryUntil(target.memory, recallQuery, embedDeadline))
 						: undefined;
-					const results = await target.memory.recallEnhanced(recallQuery, this.config.recallLimit, {
-						includeFacts: true,
-						channelId: target.bank,
-						queryEmbedding,
-					});
+					const results = await this.#withInferenceSession(() =>
+						target.memory.recallEnhanced(recallQuery, this.config.recallLimit, {
+							includeFacts: true,
+							channelId: target.bank,
+							queryEmbedding,
+						}),
+					);
 					targetSucceeded = true;
 					withLoopPhase("mnemopi.recall", () => {
 						for (const result of results) {
@@ -611,9 +629,13 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	): Promise<string> {
 		const parent = this.#remoteParent();
 		if (parent) return parent.rememberScoped(memory, options, target);
-		const store = this.#resolveTarget(target).memory;
-		const [scrubbed, scrubbedOptions] = withLoopPhase("mnemopi.retain", () => redactRememberWrite(memory, options));
-		return store.remember(scrubbed, scrubbedOptions);
+		return this.#withInferenceSession(() => {
+			const store = this.#resolveTarget(target).memory;
+			const [scrubbed, scrubbedOptions] = withLoopPhase("mnemopi.retain", () =>
+				redactRememberWrite(memory, options),
+			);
+			return store.remember(scrubbed, scrubbedOptions);
+		});
 	}
 
 	async recallForContext(query: string, signal?: AbortSignal): Promise<string | undefined> {
@@ -638,9 +660,33 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			: recalled;
 		if (!results) return undefined;
 		if (results.length === 0) return { text: "", memories: [] };
-		const { text, offsets } = formatRecallBlock(results);
-		const stored = await Promise.all(results.map(result => (result.id ? this.getScopedMemory(result.id) : null)));
-		const memories = results.flatMap((result, index) =>
+		const evidence: EvidenceItem[] = results.map(result => ({
+			id: `mnemopi:${result.id || evidenceDigestId("memory", [result.source, result.timestamp, result.content])}`,
+			sourceKind: "mnemopi",
+			sourceId: result.source ?? result.session_id ?? "mnemopi",
+			timestamp: result.timestamp ?? undefined,
+			text: result.content,
+			score: result.score,
+		}));
+		const decisionEntry = retrievalDecisionEntry(this.session.settings, this.sessionId, {
+			modelRegistry: this.session.modelRegistry,
+		});
+		const ranked = await rerankEvidence(evidence, query, decisionEntry);
+		const selection = await selectRetrievedContext(ranked, query, decisionEntry);
+		const selectedIds = selection ? new Set(selection.appliedIds) : undefined;
+		const selectedRanked = selectedIds ? ranked.filter(item => selectedIds.has(item.id)) : ranked;
+		const byId = new Map(evidence.map((item, index) => [item.id, { result: results[index], text: item.text }]));
+		const reordered = selectedRanked
+			.map(item => {
+				const original = byId.get(item.id);
+				return original && item.text !== original.text
+					? { ...original.result, content: item.text }
+					: original?.result;
+			})
+			.filter((result): result is RecallCandidate => result !== undefined);
+		const { text, offsets } = formatRecallBlock(reordered);
+		const stored = await Promise.all(reordered.map(result => (result.id ? this.getScopedMemory(result.id) : null)));
+		const memories = reordered.flatMap((result, index) =>
 			result.id && stored[index]
 				? [{ id: result.id, text: recalledText(result.content), offset: offsets[index], cut: result.cut }]
 				: [],
@@ -649,9 +695,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	}
 
 	/**
-	 * Narrows `candidates` to the ones the judge answers relevant to `query`. `auto` accepts only a native
-	 * judge; a local judge asked one candidate at a time may answer only some before the deadline, and the
-	 * rest are dropped. Undefined when the check failed or the caller aborted.
+	 * Narrows `candidates` to the ones the judge role's native candidates answer relevant to `query`.
+	 * Undefined when the check failed or the caller aborted.
 	 */
 	async #filterAutomaticRecall<T extends { content: string }>(
 		query: string,
@@ -661,7 +706,6 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		if (signal?.aborted) return undefined;
 		if (candidates.length === 0) return candidates;
 		const { settings, modelRegistry } = this.session;
-		const nativeOnly = cfgMnemopiRecallRelevance.get(settings) === "auto";
 		try {
 			const judge =
 				this.#automaticRecallJudge ??
@@ -670,7 +714,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 					registry: modelRegistry,
 					sessionModel: this.session.model,
 					sessionId: this.sessionId,
-					metadataResolver: provider => this.session.agent.metadataForProvider(provider),
+					inferenceSession: this.#getInferenceSessionContext(),
 					purpose: "memory-relevance",
 					onUsage: journalJudgmentUsage(this.session.sessionManager),
 					telemetry: this.session.agent.telemetry,
@@ -679,7 +723,6 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			return await filterRelevantMemories(query, candidates, judge, {
 				signal,
 				timeoutMs: this.#automaticRecallTimeoutMs,
-				nativeOnly,
 			});
 		} catch (error) {
 			if (!signal?.aborted) {
@@ -1037,7 +1080,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		const scoped = this.#local();
 		for (const memory of scoped.owned) {
 			try {
-				await memory.sleep();
+				await this.#withInferenceSession(() => memory.sleep());
 			} catch (error) {
 				this.#logLifecycleFailure("startup consolidation", [scoped.retain.bank], error);
 			}
@@ -1087,7 +1130,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		for (const memory of this.#local().owned) {
 			await memory.flushExtractions();
 			if (options.sleep === false) continue;
-			await memory.sleep({ allSessions: options.full });
+			await this.#withInferenceSession(() => memory.sleep({ allSessions: options.full }));
 		}
 	}
 

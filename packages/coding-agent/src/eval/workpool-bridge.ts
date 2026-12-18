@@ -1,11 +1,8 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
-import {
-	invalidModelSelectorReason,
-	normalizeModelSelector,
-	resolveEffectiveSubagentPolicy,
-} from "../task/structured-subagent";
+import { invalidModelSelectorReason, isPerCallModelShape, normalizeModelSelector } from "../task/per-call-model";
+import { resolveEffectiveSubagentPolicy } from "../task/structured-subagent";
 import { type WorkPoolPeekResult, type WorkPoolStatus, WorkPoolRegistry } from "../task/workpool";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
@@ -73,6 +70,18 @@ function getPool(options: EvalWorkpoolBridgeOptions, name: string) {
 /** Create or operate a process-local pool of keep-alive subagents. */
 export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridgeOptions): Promise<EvalWorkpoolResult> {
 	const record = requireRecord(args);
+	const allowedFields = new Set([
+		"op",
+		"name",
+		...(record.op === "create"
+			? ["agent", "context", "tools", "model", "fallback"]
+			: record.op === "push"
+				? ["items"]
+				: []),
+	]);
+	const forbidden = Object.keys(record).find(key => !allowedFields.has(key));
+	if (forbidden)
+		throw new ToolError(`workpool() does not accept field ${JSON.stringify(forbidden)} for this operation.`);
 	const op = record.op;
 	if (typeof op !== "string") throw new ToolError("workpool() requires an op");
 
@@ -88,8 +97,10 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 			invocationKind: "eval",
 		});
 		if (modelProblem) throw new ToolError(modelProblem);
-		// `record.model` is untyped here; only a string survives the selector check above.
-		const perCallModel = typeof model === "string" ? model : undefined;
+		const fallback = record.fallback;
+		if (fallback !== undefined && fallback !== "none") throw new ToolError('workpool fallback must be "none"');
+		// `record.model` is untyped here; only a per-call shape survives the selector check above.
+		const perCallModel = isPerCallModelShape(model) ? model : undefined;
 		if (tools?.length && options.session.getPlanModeState?.()?.enabled === true) {
 			throw new ToolError("Eval-defined tools are unavailable in plan mode.");
 		}
@@ -97,8 +108,10 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 			session: options.session,
 			invocationKind: "eval",
 			assignment: `Create workpool ${requestedName ?? agent ?? "worker"}`,
+			signal: options.signal,
 			...(agent ? { agent } : {}),
 			...(perCallModel !== undefined ? { perCallModel } : {}),
+			fallback,
 		});
 		const customTools = tools?.length
 			? createEvalCustomTools(options.session, await describeEvalTools(options.session, tools, options.signal))

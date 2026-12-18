@@ -78,11 +78,12 @@ export function isAnthropicOAuthToken(key: string): boolean {
 const AUTHOR_PREFIX = /^[A-Za-z][A-Za-z0-9 .+&'-]{0,23}: /;
 
 /**
- * Model-extrinsic name decorations: alias markers ("(latest)"), price tiers ("($$$$)"), and promo/lifecycle
+ * Model-extrinsic name decorations: alias markers ("(latest)"), provider
+ * attribution ("(Antigravity)"), price tiers ("($$$$)"), and promo/lifecycle
  * tags ("(20% off)", "(retires Jun 5)"). Variant tags that map to distinct
  * wire ids — "(Thinking)", "(free)", "(Fast)", dates, regions, sizes — stay.
  */
-const NOISE_TAGS = /\s*\((?:latest|\$+|>?\d+% off|retires [^)]*)\)/g;
+const NOISE_TAGS = /\s*\((?:latest|Antigravity|\$+|>?\d+% off|retires [^)]*)\)/g;
 
 let displayTokens: { pattern: RegExp; spelling: Map<string, string> } | undefined;
 
@@ -106,4 +107,28 @@ function respellDisplayTokens(name: string): string {
 export function cleanModelName(name: string): string {
 	const cleaned = name.replace(AUTHOR_PREFIX, "").replace(NOISE_TAGS, "").replace(/ {2,}/g, " ").trim();
 	return cleaned.length > 0 ? respellDisplayTokens(cleaned) : name;
+}
+
+/**
+ * Format a model's per-million-token price for catalog display. Returns
+ * "(sub)" for subscription/OAuth-billed models (Cursor, Copilot, …), "—" for a
+ * missing card or a synthesized placeholder (`cost.unknown`), and otherwise the
+ * "$in/$out" rate — including "$0/$0" for an authoritative free card. An
+ * unknown rate (the whole card, or a leg in `unknownLegs`) is never rendered
+ * as free: an unknown leg reads "?".
+ */
+export function formatModelPrice(
+	cost: { input: number; output: number; unknown?: true; unknownLegs?: readonly string[] } | undefined,
+	isSubscription: boolean,
+): string {
+	if (isSubscription) return "(sub)";
+	if (!cost || cost.unknown) return "—";
+	const { input, output } = cost;
+	const fmt = (n: number, leg: string): string => {
+		if (!Number.isFinite(n) || n < 0 || cost.unknownLegs?.includes(leg)) return "?";
+		if (n === 0) return "0";
+		if (n < 0.0001) return n.toLocaleString("en-US", { useGrouping: false, maximumFractionDigits: 20 });
+		return n < 0.01 ? n.toFixed(4) : n < 1 ? n.toFixed(3) : n.toFixed(2);
+	};
+	return `$${fmt(input, "input")}/$${fmt(output, "output")}`;
 }

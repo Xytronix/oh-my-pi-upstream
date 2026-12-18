@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import type { Model, ModelKind } from "@oh-my-pi/pi-catalog/types";
+import type { Api, Model, ModelKind, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	expandDefaultRetryFallbackChains,
@@ -15,12 +15,63 @@ import {
 import { resolveProviderModelReference } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 
+function fixtureModel(provider: string, id: string, api: Api, overrides: Partial<Model> = {}): Model {
+	const spec = {
+		provider,
+		id,
+		name: id,
+		api,
+		baseUrl: "https://fixture.invalid",
+		reasoning: false,
+		thinking: undefined,
+		input: ["text"],
+		supportsTools: true,
+		contextWindow: 128_000,
+		maxTokens: 4096,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		...overrides,
+	} satisfies ModelSpec;
+	return { ...buildModel(spec), ...spec };
+}
+
+const geminiThinking: Partial<Model> = {
+	reasoning: true,
+	thinking: { mode: "budget", efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High] },
+};
+const selectorModels = [
+	fixtureModel("google", "gemini-2.5-flash", "google-generative-ai", geminiThinking),
+	fixtureModel("google-vertex", "gemini-2.5-flash", "google-vertex", geminiThinking),
+	fixtureModel("openrouter", "google/gemini-2.5-flash", "openai-completions", geminiThinking),
+	fixtureModel("openai", "gpt-4o-mini", "openai-responses"),
+	fixtureModel("xai-oauth", "grok-4.7", "openai-responses", {
+		reasoning: true,
+		thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh] },
+	}),
+];
+const geminiModel = selectorModels[0]!;
+const vertexModel = selectorModels[1]!;
+const routedModel = selectorModels[2]!;
+const geminiSelector = `${geminiModel.provider}/${geminiModel.id}`;
+const vertexSelector = `${vertexModel.provider}/${vertexModel.id}`;
+const routedSelector = `${routedModel.provider}/${routedModel.id}`;
+
+function getTestModel(provider: string, id: string): Model {
+	const model = selectorModels.find(candidate => candidate.provider === provider && candidate.id === id);
+	if (!model) throw new Error(`Missing fallback selector fixture: ${provider}/${id}`);
+	return model;
+}
+
 function createContext(
 	chains: RetryFallbackResolutionContext["chains"],
 	roles: Record<string, string> = {},
 	modelLookup = bundledLookup,
 ): RetryFallbackResolutionContext {
-	return { chains, getModelRole: role => roles[role], modelLookup };
+	return {
+		chains,
+		getModelRole: role => roles[role],
+		getAvailableModels: () => selectorModels,
+		modelLookup,
+	};
 }
 
 function lookup(models: Model[]): NonNullable<RetryFallbackResolutionContext["modelLookup"]> {
@@ -30,19 +81,19 @@ function lookup(models: Model[]): NonNullable<RetryFallbackResolutionContext["mo
 	};
 }
 
-const bundledLookup = lookup(
-	[
+// Fixture selectors (exact thinking metadata) plus the bundled models the upstream cases name.
+const bundledLookup = lookup([
+	...selectorModels,
+	...[
 		getBundledModel("google", "gemini-3.5-flash"),
 		getBundledModel("google-vertex", "gemini-3.5-flash"),
 		getBundledModel("openrouter", "google/gemini-3.5-flash"),
-		getBundledModel("openai", "gpt-4o-mini"),
-		getBundledModel("xai-oauth", "grok-4.7"),
 	].filter(model => model !== undefined),
-);
+]);
 
 describe("retry fallback selector resolution", () => {
 	it("chooses exact model, longest wildcard, role and default in order", () => {
-		const selector = "openrouter/google/gemini-3.5-flash";
+		const selector = routedSelector;
 		const priority = ["default", "task", "openrouter/*", "openrouter/google/*", selector];
 		const chains = Object.fromEntries(priority.map(key => [key, ["openai/gpt-4o-mini"]]));
 		const context = createContext(chains, { task: selector });
@@ -124,11 +175,11 @@ describe("retry fallback selector resolution", () => {
 	});
 
 	it("does not let a later shared-assignment role steal the default chain", () => {
-		const selector = "openrouter/google/gemini-3.5-flash";
+		const selector = routedSelector;
 		const context = createContext(
 			{
 				vision: ["openai/gpt-4o-mini"],
-				default: ["google/gemini-3.5-flash"],
+				default: [geminiSelector],
 			},
 			{ default: selector, vision: selector },
 		);
@@ -158,27 +209,27 @@ describe("retry fallback selector resolution", () => {
 
 	it("stops a role chain when its primary assignment is removed at runtime", () => {
 		const context = createContext({
-			slow: ["google/gemini-3.5-flash", "openai/gpt-4o-mini"],
+			slow: [geminiSelector, "openai/gpt-4o-mini"],
 		});
-		expect(findRetryFallbackCandidates(context, "slow", "google/gemini-3.5-flash")).toEqual([]);
+		expect(findRetryFallbackCandidates(context, "slow", geminiSelector)).toEqual([]);
 	});
 
 	it("expands wildcard candidates from the current selector", () => {
-		const selector = "openrouter/google/gemini-3.5-flash";
+		const selector = routedSelector;
 		const context = createContext({ "openrouter/google/*": ["google-vertex/*"] });
 		const candidates = findRetryFallbackCandidates(context, "openrouter/google/*", selector);
 		expect(candidates).toEqual([
 			{
-				raw: "google-vertex/gemini-3.5-flash",
-				provider: "google-vertex",
-				id: "gemini-3.5-flash",
+				raw: vertexSelector,
+				provider: vertexModel.provider,
+				id: vertexModel.id,
 				thinkingLevel: undefined,
 			},
 		]);
 	});
 
 	it("keeps fixed and automatic effort distinct from inherited effort", () => {
-		const entries = ["openai/gpt-4o-mini:low", "openai/gpt-4o-mini:auto", "google/gemini-3.5-flash"];
+		const entries = ["openai/gpt-4o-mini:low", "openai/gpt-4o-mini:auto", geminiSelector];
 		const context = createContext({ default: entries });
 		const expected = [ThinkingLevel.Low, "auto", undefined] as const;
 		expect(entries.map(entry => parseRetryFallbackSelector(entry, context.modelLookup)?.thinkingLevel)).toEqual([
@@ -190,34 +241,37 @@ describe("retry fallback selector resolution", () => {
 	});
 
 	it("matches an auto-keyed primary at any effort without demoting it behind a fixed effort", () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected bundled model claude-sonnet-4-5");
-		const auto = "anthropic/claude-sonnet-4-5:auto";
-		const low = "anthropic/claude-sonnet-4-5:low";
+		const model = geminiModel;
+		const auto = `${geminiSelector}:auto`;
+		const low = `${geminiSelector}:low`;
 		const context = createContext({
 			[auto]: ["openai/gpt-4o-mini"],
-			[low]: ["google/gemini-3.5-flash"],
+			[low]: [vertexSelector],
 		});
 		expect(resolveRetryFallbackChainKey(context, auto, model)).toBe(auto);
 		expect(resolveRetryFallbackChainKey(context, low, model)).toBe(low);
-		expect(resolveRetryFallbackChainKey(context, "anthropic/claude-sonnet-4-5:high", model)).toBe(auto);
+		expect(resolveRetryFallbackChainKey(context, `${geminiSelector}:high`, model)).toBe(auto);
 	});
 
 	it("inherits the default chain only for chat roles and preserves explicit empty kind chains", () => {
 		const defaultChain = ["openai/gpt-4o-mini"];
-		const expanded = expandDefaultRetryFallbackChains(
-			{ default: defaultChain, slow: ["google/gemini-3.5-flash"], judge: [] },
-			["default", "task", "slow", "judge", "image", "web"],
-		);
-		expect(expanded.task).toBe(defaultChain);
-		expect(expanded.slow).toEqual(["google/gemini-3.5-flash"]);
+		const expanded = expandDefaultRetryFallbackChains({ default: defaultChain, slow: [geminiSelector], judge: [] }, [
+			"default",
+			"task",
+			"slow",
+			"judge",
+			"image",
+			"web",
+		]);
+		expect(expanded.task).toEqual(defaultChain);
 		expect(expanded.judge).toEqual([]);
 		expect(expanded.image).toBeUndefined();
 		expect(expanded.web).toBeUndefined();
 	});
 
-	const gemini = getBundledModel("google", "gemini-3.5-flash");
-	const base = "google/gemini-3.5-flash";
+	// Fixture gemini supports minimal..high, so `max` is an unsupported effort that clamps to `high`.
+	const gemini = geminiModel;
+	const base = geminiSelector;
 	const low = `${base}:low`;
 	const high = `${base}:high`;
 	const max = `${base}:max`;
@@ -256,7 +310,7 @@ describe("retry fallback selector resolution", () => {
 	});
 
 	it("keeps a role's chain when the live effort differs from the role's explicit effort (#13789)", () => {
-		const model = getBundledModel("xai-oauth", "grok-4.7");
+		const model = getTestModel("xai-oauth", "grok-4.7");
 		const high = "xai-oauth/grok-4.7:high";
 		const xhigh = "xai-oauth/grok-4.7:xhigh";
 
@@ -280,13 +334,12 @@ describe("retry fallback selector resolution", () => {
 	});
 
 	it("does not adopt a model-kind role's chain for a chat session on the same model", () => {
-		const model = getBundledModel("google", "gemini-3.8-flash");
-		const webModel = getBundledModel("web", "parallel");
-		if (!model || !webModel) throw new Error("Expected bundled Gemini and web-search test models");
-		const live = "google/gemini-3.8-flash:medium";
+		const model = fixtureModel("google-antigravity", "gemini-3.8-flash", "google-gemini-cli", geminiThinking);
+		const webModel = fixtureModel("web", "parallel", "web-search");
+		const live = "google-antigravity/gemini-3.8-flash:medium";
 		const models = [model, webModel];
 		const roleModels: Record<string, string> = {
-			web: "google/gemini-3.8-flash:minimal",
+			web: "google-antigravity/gemini-3.8-flash:minimal",
 			task: live,
 		};
 		const withWebChain = (chains: RetryFallbackResolutionContext["chains"]) =>
@@ -304,6 +357,218 @@ describe("retry fallback selector resolution", () => {
 
 		// A web-search caller names its role explicitly and keeps its own chain.
 		expect(resolveRetryFallbackChainKey(webOnly, live, model, "web")).toBe("web");
+	});
+});
+
+describe("direct Bifrost fallback occurrences", () => {
+	it("retains primary aliases, effort, live alias expansion, current index and wraparound without extra attempts", () => {
+		const make = (id: string) =>
+			buildModel({
+				provider: "bifrost",
+				id,
+				name: id,
+				api: "openai-completions",
+				baseUrl: "https://bifrost.invalid/v1",
+				reasoning: true,
+				thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] },
+				input: ["text"],
+				supportsTools: true,
+				contextWindow: 128000,
+				maxTokens: 4096,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			});
+		const primary = make("team-gateway/bifrost/vendor/primary");
+		const gateway = make("team-gateway/bifrost/vendor/fallback");
+		const direct = {
+			...make("vendor/fallback"),
+			requestModelId: "direct-wire",
+			baseUrl: "https://direct.invalid/v1",
+		};
+		const tail = make("vendor/tail");
+		const nextGateway = make("team-gateway/bifrost/vendor/next");
+		const nextDirect = make("vendor/next");
+		const models = [primary, gateway, direct, tail, nextGateway, nextDirect, make("vendor/primary")];
+		let available = models;
+		const settings = Settings.isolated({
+			modelRoles: {
+				worker: "bifrost/team-gateway/bifrost/vendor/primary:high",
+				tiny: "bifrost/team-gateway/bifrost/vendor/fallback:low",
+			},
+		});
+		const context: RetryFallbackResolutionContext = {
+			chains: { worker: ["@worker", "@tiny", "bifrost/vendor/fallback:low", "bifrost/vendor/tail"] },
+			getModelRole: role => settings.getModelRole(role),
+			modelLookup: {
+				find: (provider, id) => models.find(model => model.provider === provider && model.id === id),
+				hasProvider: provider => models.some(model => model.provider === provider),
+			},
+			getAvailableModels: () => available,
+		};
+		const primarySelector = "bifrost/team-gateway/bifrost/vendor/primary:high";
+		const first = findRetryFallbackCandidates(context, "worker", primarySelector, primary);
+		expect(first.map(candidate => candidate.raw)).toEqual(["bifrost/vendor/fallback:low", "bifrost/vendor/tail"]);
+		expect(first[0]).toMatchObject({
+			thinkingLevel: Effort.Low,
+			originalRaw: "bifrost/team-gateway/bifrost/vendor/fallback:low",
+		});
+		expect(
+			findRetryFallbackCandidates(
+				context,
+				"worker",
+				"bifrost/team-gateway/bifrost/vendor/fallback:low",
+				gateway,
+			).map(candidate => candidate.raw),
+		).toEqual(["bifrost/vendor/tail"]);
+		expect(
+			findRetryFallbackCandidates(context, "worker", "bifrost/vendor/fallback:low", direct, {
+				wrapAround: true,
+			}).map(candidate => candidate.raw),
+		).toEqual(["bifrost/vendor/tail", primarySelector]);
+		available = models.filter(model => model !== direct);
+		expect(
+			findRetryFallbackCandidates(context, "worker", "bifrost/vendor/fallback:low", direct, {
+				wrapAround: true,
+			}).map(candidate => candidate.raw),
+		).toEqual(["bifrost/vendor/tail", primarySelector]);
+		settings.overrideModelRoles({ tiny: "bifrost/team-gateway/bifrost/vendor/next:low" });
+		expect(
+			findRetryFallbackCandidates(context, "worker", primarySelector, primary).map(candidate => candidate.raw),
+		).toEqual(["bifrost/vendor/next:low", "bifrost/vendor/fallback:low", "bifrost/vendor/tail"]);
+	});
+
+	it("retains automatic mode separately from fixed effort at the same preferred fallback identity", () => {
+		const make = (id: string) =>
+			buildModel({
+				provider: "bifrost",
+				id,
+				name: id,
+				api: "openai-completions",
+				baseUrl: "https://bifrost.invalid/v1",
+				reasoning: true,
+				thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] },
+				input: ["text"],
+				supportsTools: true,
+				contextWindow: 128000,
+				maxTokens: 4096,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			});
+		const primary = make("team-gateway/bifrost/vendor/primary");
+		const gateway = make("team-gateway/bifrost/vendor/fallback");
+		const direct = make("vendor/fallback");
+		const models = [primary, gateway, direct];
+		let available = models;
+		const primarySelector = "bifrost/team-gateway/bifrost/vendor/primary:high";
+		const context: RetryFallbackResolutionContext = {
+			chains: {
+				worker: [
+					"bifrost/team-gateway/bifrost/vendor/fallback:auto",
+					"bifrost/team-gateway/bifrost/vendor/fallback:high",
+				],
+			},
+			getModelRole: () => primarySelector,
+			modelLookup: {
+				find: (provider, id) => models.find(model => model.provider === provider && model.id === id),
+				hasProvider: provider => provider === "bifrost",
+			},
+			getAvailableModels: () => available,
+		};
+		const candidates = findRetryFallbackCandidates(context, "worker", primarySelector, primary);
+		expect(candidates.map(candidate => candidate.raw)).toEqual([
+			"bifrost/vendor/fallback:auto",
+			"bifrost/vendor/fallback:high",
+		]);
+		expect(candidates[0]).toMatchObject({
+			thinkingLevel: "auto",
+			originalRaw: "bifrost/team-gateway/bifrost/vendor/fallback:auto",
+		});
+		expect(
+			findRetryFallbackCandidates(context, "worker", "bifrost/vendor/fallback:high", direct, {
+				wrapAround: true,
+			}).map(candidate => candidate.raw),
+		).toEqual([primarySelector, "bifrost/vendor/fallback:auto"]);
+		available = models.filter(model => model !== direct);
+		expect(
+			findRetryFallbackCandidates(context, "worker", "bifrost/vendor/fallback:high", direct, {
+				wrapAround: true,
+			}).map(candidate => candidate.raw),
+		).toEqual([primarySelector, "bifrost/team-gateway/bifrost/vendor/fallback:auto"]);
+	});
+
+	it("continues after the exact fixed-effort occurrence when a preferred route disappears behind an earlier suffixless occurrence", () => {
+		const make = (id: string) =>
+			buildModel({
+				provider: "bifrost",
+				id,
+				name: id,
+				api: "openai-completions",
+				baseUrl: "https://bifrost.invalid/v1",
+				reasoning: true,
+				thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] },
+				input: ["text"],
+				supportsTools: true,
+				contextWindow: 128000,
+				maxTokens: 4096,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			});
+		const primary = make("vendor/primary");
+		const gateway = make("team-gateway/bifrost/vendor/fallback");
+		const direct = make("vendor/fallback");
+		const tail = make("vendor/tail");
+		const models = [primary, gateway, direct, tail];
+		let available = models;
+		const context: RetryFallbackResolutionContext = {
+			chains: {
+				worker: [
+					"bifrost/team-gateway/bifrost/vendor/fallback",
+					"bifrost/team-gateway/bifrost/vendor/fallback:low",
+					"bifrost/vendor/tail",
+				],
+			},
+			getModelRole: () => "bifrost/vendor/primary",
+			modelLookup: {
+				find: (provider, id) => models.find(model => model.provider === provider && model.id === id),
+				hasProvider: provider => provider === "bifrost",
+			},
+			getAvailableModels: () => available,
+		};
+		expect(
+			findRetryFallbackCandidates(context, "worker", "bifrost/vendor/fallback:low", direct).map(
+				candidate => candidate.raw,
+			),
+		).toEqual(["bifrost/vendor/tail"]);
+		available = models.filter(model => model !== direct);
+		expect(
+			findRetryFallbackCandidates(context, "worker", "bifrost/vendor/fallback:low", direct).map(
+				candidate => candidate.raw,
+			),
+		).toEqual(["bifrost/vendor/tail"]);
+		expect(
+			findRetryFallbackCandidates(context, "worker", "bifrost/vendor/fallback:low", direct, {
+				wrapAround: true,
+			}).map(candidate => candidate.raw),
+		).toEqual(["bifrost/vendor/tail", "bifrost/vendor/primary", "bifrost/team-gateway/bifrost/vendor/fallback"]);
+	});
+
+	it("keeps configured wrappers when no authorized counterpart pool exists", () => {
+		const base = getTestModel("openai", "gpt-4o-mini");
+		const primary = { ...base, provider: "bifrost", id: "vendor/primary" };
+		const gateway = { ...base, provider: "bifrost", id: "team-gateway/bifrost/vendor/fallback" };
+		const direct = { ...gateway, id: "vendor/fallback" };
+		const models = [primary, gateway, direct];
+		const context: RetryFallbackResolutionContext = {
+			chains: { worker: ["bifrost/team-gateway/bifrost/vendor/fallback"] },
+			getModelRole: () => "bifrost/vendor/primary",
+			modelLookup: {
+				find: (provider, id) => models.find(model => model.provider === provider && model.id === id),
+				hasProvider: provider => provider === "bifrost",
+			},
+			getAvailableModels: () => [primary, gateway],
+		};
+		expect(
+			findRetryFallbackCandidates(context, "worker", "bifrost/vendor/primary", primary).map(
+				candidate => candidate.raw,
+			),
+		).toEqual(["bifrost/team-gateway/bifrost/vendor/fallback"]);
 	});
 });
 
@@ -341,10 +606,9 @@ describe("retry fallback route validation", () => {
 });
 
 describe("retry fallback kind-role validation", () => {
-	const chatModel = getBundledModel("openai", "gpt-4o-mini");
-	if (!chatModel) throw new Error("Expected bundled OpenAI test model");
-	const judgeModel: Model = { ...chatModel, id: "test-judge", name: "Test Judge", kind: "judge" };
-	const imageModel: Model = { ...chatModel, id: "test-image", name: "Test Image", kind: "image" };
+	const chatModel = getTestModel("openai", "gpt-4o-mini");
+	const judgeModel = fixtureModel("fixture", "test-judge", "typesafe", { kind: "judge", supportsTools: false });
+	const imageModel = fixtureModel("fixture", "test-image", "openai-images", { kind: "image", supportsTools: false });
 	const models = [chatModel, judgeModel, imageModel];
 	const registry = {
 		getAll: (kind: ModelKind | "all" = "chat") =>

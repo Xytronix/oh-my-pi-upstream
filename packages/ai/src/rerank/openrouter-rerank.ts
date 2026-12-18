@@ -3,11 +3,11 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type ApiKey, NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { createMediaGatewayRequest, type MediaGatewayContext } from "../images/gateway-request";
 import { modelHeaders } from "../images/shared";
-import { mergeHeaders } from "../providers/anthropic-headers";
 import type { RerankRequest, RerankResult } from "./types";
 
-export interface RerankOptions {
+export interface RerankOptions extends MediaGatewayContext {
 	apiKey: ApiKey;
 	fetch?: FetchImpl;
 	signal?: AbortSignal;
@@ -18,14 +18,18 @@ export class RerankApiError extends AIError.ProviderHttpError {
 	override readonly name = "RerankApiError";
 }
 
+const upstreamResultSchema = type({
+	index: "number",
+	relevance_score: "number",
+	"document?": "unknown",
+}).array();
+
 const upstreamResponseSchema = type({
 	// Cohere v2 `/rerank` answers carry no `model` field.
 	"model?": "string",
-	results: type({
-		index: "number",
-		relevance_score: "number",
-		"document?": "unknown",
-	}).array(),
+	// Cohere/OpenRouter answer `results`; Voyage's native endpoint answers `data`.
+	"results?": upstreamResultSchema,
+	"data?": upstreamResultSchema,
 	"usage?": "object",
 });
 
@@ -83,59 +87,83 @@ async function responseError(response: Response, model: Model<Api>): Promise<Rer
 	);
 }
 
-/** Call an OpenRouter-compatible rerank endpoint. */
+/**
+ * Call an OpenRouter-compatible rerank endpoint.
+ *
+ * `top_n` is optional on the wire: Voyage's native endpoint (and gateways
+ * forwarding to it) reject it with a 400, so a 400 answer to a request that
+ * carried it is retried once without it and the ranking is cut locally.
+ */
 export async function rerankOpenRouter(
 	model: Model<Api>,
 	request: RerankRequest,
 	options: RerankOptions,
 ): Promise<RerankResult> {
-	const body = JSON.stringify({
-		model: model.id,
-		query: request.query,
-		documents: request.documents,
-		...(request.topN !== undefined && { top_n: request.topN }),
-		...(request.returnDocuments !== undefined && { return_documents: request.returnDocuments }),
-	});
-	const fetchImpl = options.fetch ?? fetch;
-	const response = await withAuth(
-		options.apiKey,
-		async key => {
-			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/rerank`, {
-				method: "POST",
-				// A configured Authorization (any case) replaces the bearer, and a
-				// keyless provider's sentinel is never sent as one.
-				headers: mergeHeaders(
-					key === NO_AUTH_SENTINEL ? undefined : { Authorization: `Bearer ${key}` },
-					await modelHeaders(model, options.signal),
-					{ Accept: "application/json", "Content-Type": "application/json" },
-				),
-				body,
-				signal: options.signal,
-			});
-			if (!attempt.ok) throw await responseError(attempt, model);
-			return attempt;
-		},
-		{ signal: options.signal },
-	);
+	const gateway = createMediaGatewayRequest(model, options, "rerank");
+	const fetchImpl = gateway.fetch;
+	const post = (topN: number | undefined) => {
+		const body = JSON.stringify({
+			model: model.requestModelId ?? model.id,
+			query: request.query,
+			documents: request.documents,
+			...(topN !== undefined && { top_n: topN }),
+			...(request.returnDocuments !== undefined && { return_documents: request.returnDocuments }),
+		});
+		return withAuth(
+			options.apiKey,
+			async key => {
+				// The stored key's bearer replaces a configured Authorization (any case),
+				// as on the image transports, and a keyless provider's sentinel is never
+				// sent as one.
+				const headers = new Headers(await modelHeaders(model, options.signal));
+				if (key !== NO_AUTH_SENTINEL) headers.set("Authorization", `Bearer ${key}`);
+				headers.set("Accept", "application/json");
+				headers.set("Content-Type", "application/json");
+				const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/rerank`, {
+					method: "POST",
+					headers,
+					body,
+					signal: options.signal,
+				});
+				if (!attempt.ok) throw await responseError(attempt, model);
+				return attempt;
+			},
+			{ signal: options.signal },
+		);
+	};
+	let response: Response;
+	let cutLocally = false;
+	try {
+		response = await post(request.topN);
+	} catch (error) {
+		if (request.topN === undefined || !(error instanceof RerankApiError) || error.status !== 400) throw error;
+		response = await post(undefined);
+		cutLocally = true;
+	}
 
 	const payload: unknown = await response.json();
 	const parsed = upstreamResponseSchema(payload);
-	if (parsed instanceof type.errors) {
+	const rows = parsed instanceof type.errors ? undefined : (parsed.results ?? parsed.data);
+	if (parsed instanceof type.errors || !rows) {
 		throw new AIError.ProviderResponseError(
-			`${model.provider}/${model.id} rerank response is malformed: ${parsed.summary}`,
+			`${model.provider}/${model.id} rerank response is malformed: ${parsed instanceof type.errors ? parsed.summary : "no results"}`,
 			{ provider: model.provider, kind: "envelope" },
 		);
 	}
-	return {
+	let results = rows.map(result => {
+		const document = documentText(result.document);
+		return {
+			index: result.index,
+			relevanceScore: result.relevance_score,
+			...(document !== undefined && { document }),
+		};
+	});
+	if (cutLocally && request.topN !== undefined) {
+		results = results.sort((a, b) => b.relevanceScore - a.relevanceScore).slice(0, request.topN);
+	}
+	return gateway.result({
 		model: parsed.model ?? model.id,
-		results: parsed.results.map(result => {
-			const document = documentText(result.document);
-			return {
-				index: result.index,
-				relevanceScore: result.relevance_score,
-				...(document !== undefined && { document }),
-			};
-		}),
+		results,
 		usage: decodeUsage(model, parsed.usage),
-	};
+	});
 }

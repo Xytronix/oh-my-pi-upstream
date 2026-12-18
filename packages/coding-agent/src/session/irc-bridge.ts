@@ -1,12 +1,13 @@
 import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
-import { type IrcMessage } from "../irc/irc-types";
+import { renderIrcAttachments } from "../irc/attachments";
+import type { IrcMessage } from "../irc/bus";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
-import type { CustomMessage } from "./messages";
+import type { CustomMessage, CustomMessageContent } from "./messages";
 import type { SessionManager } from "./session-manager";
 
 /** Capabilities the IRC bridge borrows from its owning session. */
@@ -272,17 +273,25 @@ export class IrcBridge {
 		// harness envelope it is rendered into or open a forged one, e.g. a parent
 		// steer. `details.message` keeps the raw body for the transcript card and inbox.
 		const envelopeBody = escapeHarnessTags(msg.body);
+		// Attachments already sit in this process's blob store: materialize them
+		// as native content blocks instead of prose about a dead path.
+		const rendered = msg.attachments?.length ? await renderIrcAttachments(msg.attachments) : undefined;
+		const attachmentText = rendered ? escapeHarnessTags(rendered.text) : undefined;
+		const incoming = prompt.render(ircIncomingTemplate, {
+			from: msg.from,
+			message: envelopeBody,
+			replyTo: msg.replyTo ?? "",
+			progress: msg.progress === true,
+			interrupting: streaming && !quiet,
+			relayOnStop,
+		});
+		const content: CustomMessageContent = rendered
+			? [{ type: "text", text: `${incoming}\n\n${attachmentText}` }, ...rendered.images]
+			: incoming;
 		const record: CustomMessage = {
 			role: "custom",
 			customType: "irc:incoming",
-			content: prompt.render(ircIncomingTemplate, {
-				from: msg.from,
-				message: envelopeBody,
-				replyTo: msg.replyTo ?? "",
-				progress: msg.progress === true,
-				interrupting: streaming && !quiet,
-				relayOnStop,
-			}),
+			content,
 			// The parent steer becomes the transcript card when consumed; keep this
 			// observation available to listeners without also painting a live card.
 			display: !(streaming && fromParent && !peerMessage),
@@ -290,6 +299,9 @@ export class IrcBridge {
 				id: msg.id,
 				from: msg.from,
 				...(msg.fromLabel ? { fromLabel: msg.fromLabel } : {}),
+				to: msg.to,
+				fromPeer: msg.fromPeer,
+				toPeer: msg.toPeer,
 				message: msg.body,
 				...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
 				...(msg.wakeRelay ? { wakeRelay: true } : {}),
@@ -304,11 +316,20 @@ export class IrcBridge {
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 		if (streaming) {
 			if (fromParent && !peerMessage) {
+				const steerText = prompt.render(parentIrcSteerTemplate, { from: msg.from, message: envelopeBody });
 				const steer: AgentMessage = {
 					role: "user",
-					content: prompt.render(parentIrcSteerTemplate, { from: msg.from, message: envelopeBody }),
+					content: rendered
+						? [{ type: "text", text: `${steerText}\n\n${attachmentText}` }, ...rendered.images]
+						: steerText,
 					parentIrc: { from: msg.from, body: msg.body },
 					attribution: "agent",
+					agentCommunication: {
+						kind: "irc",
+						from: msg.from,
+						fromPeer: msg.fromPeer,
+						body: msg.body,
+					},
 					timestamp: msg.ts,
 					steering: true,
 				};

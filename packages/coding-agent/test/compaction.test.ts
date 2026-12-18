@@ -232,6 +232,31 @@ describe("token accounting", () => {
 		expect(hasContextTokenUsage({ ...responseOnly, totalTokens: 120_000 })).toBe(true);
 	});
 
+	it("does not treat output-only usage as pre-compaction context", () => {
+		const outputOnly = usage(0, 2_790);
+		expect(hasContextTokenUsage(outputOnly)).toBe(false);
+		const preparation = prepare(
+			[
+				msg(user("context ".repeat(4_000))),
+				msg(assistant("done", outputOnly)),
+				msg(user("keep")),
+				msg(assistant("tail", outputOnly)),
+			],
+			{ keepRecentTokens: 1 },
+		);
+		expect(preparation.tokensBefore).toBe(0);
+	});
+
+	it("keeps trustworthy provider occupancy as pre-compaction context", () => {
+		const occupancy = usage(80_000, 100);
+		const preparation = prepare(
+			[msg(user("hi")), msg(assistant("yo", occupancy)), msg(user("again")), msg(assistant("ok", occupancy))],
+			{ keepRecentTokens: 1 },
+		);
+		expect(preparation.tokensBefore).toBe(calculateContextTokens(occupancy));
+		expect(preparation.tokensBefore).toBe(80_100);
+	});
+
 	it("finds the last non-aborted assistant usage", () => {
 		const aborted: AssistantMessage = { ...assistant("Aborted", usage(300, 150)), stopReason: "aborted" };
 		const entries = [msg(user("Hello")), msg(assistant("Hi", usage(100, 50)))];

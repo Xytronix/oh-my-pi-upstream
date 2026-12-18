@@ -49,7 +49,10 @@ describe("ai& provider support", () => {
 		expect(options.dynamicModelsAuthoritative).toBe(true);
 		const models = await discoverById(options);
 
-		expect(calls).toMatchObject([{ url: "https://api.aiand.com/v1/models", authorization: "Bearer aiand-key" }]);
+		// Fork discovery may also issue a models.dev gap-fill fetch for unpriced rows.
+		expect(calls).toContainEqual(
+			expect.objectContaining({ url: "https://api.aiand.com/v1/models", authorization: "Bearer aiand-key" }),
+		);
 		expect(models.get("openai/gpt-oss-120b")).toMatchObject({
 			name: "GPT OSS 120B",
 			description: "Open GPT reasoning model for self-hosted agents",
@@ -61,7 +64,8 @@ describe("ai& provider support", () => {
 		});
 		expect(models.get("google/gemma-4-31b-it")).toMatchObject({ reasoning: false, input: ["text", "image"] });
 		expect(models.get("google/gemma-4-31b-it")?.thinking).toBeUndefined();
-		expect(models.get("zai-org/glm-5.2")?.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+		// Unconvertible (non-USD) prices leave the model unpriced, never free.
+		expect(models.get("zai-org/glm-5.2")?.cost).toMatchObject({ input: 0, output: 0, unknown: true });
 	});
 
 	test("prefers explicit base URL over AIAND_BASE_URL and appends /v1", async () => {

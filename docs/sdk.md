@@ -273,22 +273,89 @@ Behavior:
 Related APIs:
 
 - `sendUserMessage(content, { deliverAs?, attribution? })`
-- `steer(text, images?, { attribution? })`
-- `followUp(text, images?, { synthetic?, attribution? })`
+- `steer(text, images?, { attribution?, queuedInputId? })`
+- `followUp(text, images?, { synthetic?, attribution?, queuedInputId? })`
 - `sendCustomMessage({ customType, content, ... }, { deliverAs?, triggerTurn? })`
 - `abort()`
 
 `deliverAs: "aside"` (both APIs) delivers at the next agent step boundary without interrupting the current tool batch, instead of steering (which skips remaining tools) or waiting for the run to finish. The one exception is a running interruptible `wait` or `vibe_wait`, which an aside ends so the message is not delayed behind it. When the session is idle both start a turn instead (in plan mode the custom message is folded into context without a turn).
 
+### Durable human input recovery
+
+With a file-backed `SessionManager`, human steering and follow-ups are journaled
+before image normalization and queue admission. Disposal/reopen preserves inputs
+that have not received a delivery receipt, but **never enqueues or executes them
+on startup, resume, listing, or an unrelated prompt**. In-memory sessions have no
+restart durability. Current-runtime queued inputs are not listed a second time.
+
+Selecting a session also holds a goal kickoff linked to unreceipted recovered
+input for explicit confirmation; it does not pause unrelated approved goals.
+
+```ts
+const inputs = session.getPendingInputRecovery(); // synchronous, read-only
+// Show the saved text/images and ask the operator which submission ids to send.
+await session.confirmPendingInputs([inputs[0]!.id]);
+session.discardPendingInputs(inputs.slice(1).map(input => input.id));
+```
+
+Each `PendingInputRecovery` has a unique submission `id`, increasing `order`,
+`mode: "steer" | "followUp"`, `state: "pending" | "in-flight"`,
+`source: "queue" | "compaction"`, `requiresDispatch: boolean`, `text`, original
+`rawText`, `submittedAt`, and optional `images`. Identical text submissions remain separate. `in-flight`
+means delivery may already have reached the provider (notably native live
+steering); warn the operator that confirmation can duplicate it. Do not retry or
+confirm automatically. Discard and queue cancellation are durable.
+
+`confirmPendingInputs(ids, { dispatch?, isCurrent? })` resolves to `{ confirmed: string[] }`;
+`discardPendingInputs(ids)` returns `{ discarded: string[] }`. Confirmation
+reuses already-prepared queued groups without re-expansion and can start an idle
+turn. Inputs with `requiresDispatch: true` require the host's actual raw-input
+dispatcher via `dispatch(input)`. This flag is false for prepared groups and
+saved custom snapshots, even when text resembles a slash command; do not infer
+dispatch from text or source. Never pass an undispatched saved builtin to
+`prompt()` as prose. The dispatcher must reject unsupported commands before changing state,
+await `markPendingInputInFlight(id)` before local effects, complete fully consumed
+commands with `await completePendingInput(id)`, and forward `queuedInputId` through any
+residual prompt or skill/custom-message invocation until its delivery receipt.
+Session-changing commands must complete against their originating journal before
+changing that session. On dispatch failure, `releasePendingInput(id)` exposes the
+retained record again without deleting it.
+
+Model-bound dispatch must use `prompt(..., { queueOnly: true, queuedInputId: input.id,
+streamingBehavior: input.mode })` or `promptCustomMessage(..., { queueOnly: true, ... })`.
+This keeps raw input behind earlier restored groups even while idle; a nested
+queue-only mode wrapper may omit `streamingBehavior` when its durable id already
+owns the saved mode. Await the full returned promise: `onPromptAdmitted` can fire
+before a local extension handler finishes, and a TUI input waiter is only a RAM
+handoff, not durable admission. The batch wakes queued model work after admission.
+A host can provide `isCurrent()` to revoke a confirmation after abort or a context
+switch. Prepared delivery also revalidates its own context after persistence;
+an intentional earlier raw `/new` may establish the next input's context.
+
+If input hooks transform a staged submission, call
+`await session.updatePendingInputDispatch(id, text, images?)` before admitting
+it. This durably saves the accepted payload while preserving the original
+`rawText` and submission identity. Recovery dispatches `input.text` and saved
+images without rerunning input hooks; `rawText` is for display only.
+
+Hosts that clear an editor before admission can first call
+`await stagePendingInput(text, mode, images?, { source?, rawText?, submittedAt? })`,
+then carry the returned id as `queuedInputId` in `prompt()` options or the third
+`steer()`/`followUp()` argument. Use `source: "compaction"` for raw compaction
+input. Public staging sets `requiresDispatch` for raw slash input or compaction
+input; already-resolved queue admissions preserve prose/custom-message semantics instead.
+`await cancelPendingInputs(ids?)` durably cancels submissions before destructive
+dequeue/editor restoration; omitted ids select only active runtime inputs, never
+dormant recovery. Disposal instead preserves them for confirmation.
+
 ## Idle maintenance
 
 A session starts no autonomous idle work until its owner opts in with `session.enableIdleMaintenance({ isBlocked?, scheduledTurn?, onRecap? })`; the interactive TUI does, SDK, RPC and print sessions do not. After a turn whose last message is a generated assistant reply (text, thinking or a tool call, even if the turn was then aborted), once nothing is live, admitted, queued or scheduled, the session generates the idle recap (`recap.*` settings), journals it in the history database and passes the full nonblank reply to `onRecap`; the recap never enters the transcript or model context. Idle compaction (`compaction.idle*` settings) also waits until no background job or delivery can wake the session. `isBlocked` says the owner wants no autonomous work (a draft being composed, a view that left, startup unfinished); `scheduledTurn` says the owner has decided to start a turn it has not yet admitted. Call `session.refreshIdleMaintenance()` when either answer changes: work that is no longer wanted is dropped and what the stretch still owes is re-armed with a fresh delay. Repeated activation keeps the first owner's options; session disposal owns cleanup.
-
 ## `AgentSession` lifecycle and disposal
 
 Call `await session.dispose()` when the embedder is completely done with a session. `dispose()` starts disposal itself and is idempotent: repeated or concurrent calls receive the same teardown promise, so shutdown events and owned resources are not drained twice.
 
-`beginDispose()` is the synchronous admission barrier for wrappers that must await their own teardown before calling `dispose()`. Call it before the wrapper's first `await`; otherwise deferred work can enter the gap. It immediately marks the session disposed, cancels memory startup, title generation, and auto-learn capture, clears queued yield/asides, stops advisor runtime, detaches aside delivery, and rejects new eval executions. Deferred session work checks the disposed state and is dropped or skipped. `beginDispose()` is also idempotent, and the later `dispose()` call remains required to finish asynchronous cleanup.
+`beginDispose()` is the synchronous admission barrier for wrappers that must await their own teardown before calling `dispose()`. Call it before the wrapper's first `await`; otherwise deferred work can enter the gap. It immediately marks the session disposed, cancels memory startup, title generation, and auto-learn capture, clears volatile yield/asides, preserves unreceipted durable human input for explicit recovery, stops advisor runtime, detaches aside delivery, and rejects new eval executions. Deferred session work checks the disposed state and is dropped or skipped. `beginDispose()` is also idempotent, and the later `dispose()` call remains required to finish asynchronous cleanup.
 
 ```ts
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent";

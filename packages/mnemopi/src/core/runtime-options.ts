@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Api, ApiKey, Model } from "@oh-my-pi/pi-ai";
+import type { Api, ApiKey, InferenceSessionContext, Model } from "@oh-my-pi/pi-ai";
 
 export type MnemopiLlmCompletionTask = {
 	kind: "memory-extraction";
@@ -53,6 +53,8 @@ export interface MnemopiEmbeddingRuntimeOptions {
 	allowLocalLoad?: () => boolean;
 	apiUrl?: string;
 	apiKey?: ApiKey;
+	/** Explicit configured gateway route; arbitrary API URLs remain unlabelled. */
+	gateway?: "bifrost";
 	provider?: MnemopiEmbeddingProvider | ((texts: readonly string[]) => EmbeddingOutput | Promise<EmbeddingOutput>);
 	/** Override `MNEMOPI_EMBEDDING_MAX_INPUT_CHARS`. `0` disables the cap. See `config.embeddingMaxInputChars`. */
 	maxInputChars?: number;
@@ -102,6 +104,7 @@ export interface ResolvedMnemopiEmbeddingRuntimeOptions {
 	allowLocalLoad?: () => boolean;
 	apiUrl?: string;
 	apiKey?: ApiKey;
+	gateway?: "bifrost";
 	provider?: MnemopiEmbeddingProvider;
 	maxInputChars?: number;
 	batchSize?: number;
@@ -127,6 +130,7 @@ export interface ResolvedMnemopiRuntimeOptions {
 	embeddings?: ResolvedMnemopiEmbeddingRuntimeOptions;
 	llm?: ResolvedMnemopiLlmRuntimeOptions;
 	debug?: boolean;
+	getInferenceSessionContext?: () => InferenceSessionContext | Promise<InferenceSessionContext>;
 }
 
 const runtimeOptionsStorage = new AsyncLocalStorage<ResolvedMnemopiRuntimeOptions>();
@@ -135,11 +139,23 @@ export function withMnemopiRuntimeOptions<T>(options: ResolvedMnemopiRuntimeOpti
 	if (options === undefined) {
 		return fn();
 	}
+	const requester = runtimeOptionsStorage.getStore()?.getInferenceSessionContext;
+	if (requester && requester !== options.getInferenceSessionContext) {
+		options = { ...options, getInferenceSessionContext: requester };
+	}
 	return runtimeOptionsStorage.run(options, fn);
 }
 
 export function getMnemopiRuntimeOptions(): ResolvedMnemopiRuntimeOptions | undefined {
 	return runtimeOptionsStorage.getStore();
+}
+
+/** Bind the current caller independently of shared memory-bank instances. */
+export function withMnemopiInferenceSession<T>(
+	getInferenceSessionContext: NonNullable<ResolvedMnemopiRuntimeOptions["getInferenceSessionContext"]>,
+	fn: () => T,
+): T {
+	return runtimeOptionsStorage.run({ ...runtimeOptionsStorage.getStore(), getInferenceSessionContext }, fn);
 }
 
 /** Whether the active runtime scope requested verbose diagnostics (`mnemopi.debug`). */

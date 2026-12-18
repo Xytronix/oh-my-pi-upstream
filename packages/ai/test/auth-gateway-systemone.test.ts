@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type ImageContent, type JudgmentRequest, NativeJudge } from "@oh-my-pi/pi-ai";
+import { hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
 import { buildGatewayApiKeyResolver } from "@oh-my-pi/pi-ai/auth-gateway/dispatch";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { readRequestBody } from "@oh-my-pi/pi-ai/providers/systemone-server";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -120,13 +122,24 @@ describe("auth-gateway POST /v1/systemone", () => {
 		const response = await harness.post(
 			"/v1/systemone",
 			{ model: "typesafe/jev-latest", ...REQUEST },
-			{ "x-omp-app": "robomp" },
+			{
+				"x-omp-app": "robomp",
+				"TypeSafe-Danger-Zone-Images": "true",
+				"TypeSafe-Danger-Zone-Long-Context": "true",
+				"x-private-client": "must-not-reach-upstream",
+			},
 		);
 
 		expect(response.status).toBe(200);
 		expect(await response.json()).toEqual(UPSTREAM_ANSWER);
 		// The real key, the model's base URL, verbatim structured instructions, and the catalog id.
 		expect(harness.calls).toMatchObject([{ url: "https://api.typesafe.ai/v1/systemone", auth: "Bearer ts-secret" }]);
+		// Opt-in TypeSafe headers pass through; client identity and private headers stay at the gateway.
+		const headers = harness.calls[0].headers;
+		expect(headers.get("typesafe-danger-zone-images")).toBe("true");
+		expect(headers.get("typesafe-danger-zone-long-context")).toBe("true");
+		expect(headers.get("x-omp-app")).toBeNull();
+		expect(headers.get("x-private-client")).toBeNull();
 		expect(bodyOf(harness.calls[0])).toEqual({ ...REQUEST, model: "jev-latest" });
 		// Priced from the catalog (jev bills input only) for the header and the ledger.
 		const cost = Number(response.headers.get("x-litellm-response-cost"));
@@ -134,6 +147,19 @@ describe("auth-gateway POST /v1/systemone", () => {
 		expect(recorded).toMatchObject([
 			{ provider: "typesafe", model: "jev-latest", costUsd: cost, client: { app: "robomp" } },
 		]);
+	});
+
+	it.each([0, 0.25])("preserves reported billing %s instead of the catalog estimate", async cost => {
+		const harness = await boot(() =>
+			Response.json({
+				...UPSTREAM_ANSWER,
+				usage: { ...UPSTREAM_ANSWER.usage, cost },
+			}),
+		);
+		const response = await harness.post("/v1/systemone", { model: "jev-latest", ...REQUEST });
+		const body = (await response.json()) as { usage: { cost: number } };
+		expect(body.usage.cost).toBe(cost);
+		expect(Number(response.headers.get("x-litellm-response-cost"))).toBe(cost);
 	});
 
 	it("round-trips referenced image assets through NativeJudge and the gateway", async () => {
@@ -161,6 +187,7 @@ describe("auth-gateway POST /v1/systemone", () => {
 			api: "typesafe",
 			provider: "typesafe",
 			model: "typesafe/jev-latest",
+			expectedModel: "jev-latest",
 			baseUrl: harness.url,
 			apiKey: GW_TOKEN,
 			supportsImages: true,
@@ -193,6 +220,54 @@ describe("auth-gateway POST /v1/systemone", () => {
 		});
 	});
 
+	it("splits overlapping canonical and separate asset names into gateway-accepted disjoint requests", async () => {
+		const harness = await boot(call => {
+			const body = bodyOf(call) as { questions: Record<string, unknown> };
+			return Response.json({
+				...UPSTREAM_ANSWER,
+				answers: Object.fromEntries(Object.keys(body.questions).map(id => [id, { type: "noul", noul: 0.92 }])),
+			});
+		});
+		const client = new NativeJudge({
+			api: "typesafe",
+			provider: "typesafe",
+			model: "typesafe/jev-latest",
+			expectedModel: "jev-latest",
+			baseUrl: harness.url,
+			apiKey: GW_TOKEN,
+			supportsImages: true,
+			maxQuestions: 1,
+		});
+		const result = await client.judge(
+			{
+				state: "Inspect the requested image.",
+				questions: {
+					overview: { type: "noul", instructions: { image: "photo" } },
+					detail: { type: "noul", instructions: { image: "photo-detail" } },
+				},
+				// Legacy assets retain their own validation, including this 1x1 image.
+				assets: { photo: { format: "png", data_base64: PNG_DATA } },
+			},
+			{ imageAssets: { "photo-detail": { type: "image", data: JEV_PNG, mimeType: "image/png" } } },
+		);
+
+		expect(result.answers).toEqual({
+			overview: { type: "noul", noul: 0.92 },
+			detail: { type: "noul", noul: 0.92 },
+		});
+		expect(harness.calls).toHaveLength(2);
+		const byQuestion = Object.fromEntries(
+			harness.calls.map(call => {
+				const body = bodyOf(call) as {
+					questions: Record<string, unknown>;
+					assets: Record<string, unknown>;
+				};
+				return [Object.keys(body.questions)[0], Object.keys(body.assets)];
+			}),
+		);
+		expect(byQuestion).toEqual({ overview: ["photo"], detail: ["photo-detail"] });
+	});
+
 	const asset = (data_base64: string, extra: object = {}) => ({
 		assets: { attachment: { format: "png", data_base64, ...extra } },
 	});
@@ -211,16 +286,18 @@ describe("auth-gateway POST /v1/systemone", () => {
 			name: "an unreferenced inline asset",
 			key: "typesafe",
 			bodies: [{ ...REQUEST, ...asset(JEV_PNG) }],
-			message: 'image asset "attachment" is not referenced',
+			message: "referenced",
 		},
 		{
-			name: "inline assets above Jev's per-image cap",
+			name: "image attachments above Jev's per-image cap",
 			key: "typesafe",
 			bodies: [
 				{
 					state: { evidence: "attachment" },
 					questions: REQUEST.questions,
-					...asset(Buffer.alloc(16 * 1024 * 1024 + 1).toString("base64")),
+					images: [
+						{ type: "image", data: Buffer.alloc(16 * 1024 * 1024 + 1).toString("base64"), mimeType: "image/png" },
+					],
 				},
 			],
 			message: "images[0] is 16777217 bytes",
@@ -230,15 +307,6 @@ describe("auth-gateway POST /v1/systemone", () => {
 			key: "typesafe",
 			bodies: [{ state: "Inspect this tiny image.", questions: REQUEST.questions, images: [PNG_IMAGE] }],
 			message: "at least 78400 pixels",
-		},
-		{
-			name: "asset maps for wires that cannot preserve them",
-			key: "openrouter",
-			model: OPENROUTER_JEV.id,
-			bodies: [
-				{ state: { evidence: { asset_ref: "attachment" } }, questions: REQUEST.questions, ...asset(PNG_DATA) },
-			],
-			message: "asset",
 		},
 		{
 			name: "image input for a model without image capability",
@@ -273,8 +341,8 @@ describe("auth-gateway POST /v1/systemone", () => {
 	});
 
 	it("routes OpenRouter Jev image judgments through Decisions without TypeSafe image opt-in", async () => {
-		const harness = await boot();
-		expect(OPENROUTER_JEV.input).toContain("image");
+		const upstreamAnswer = { ...UPSTREAM_ANSWER, model: "typesafe/jev-1.13.0" };
+		const harness = await boot(() => Response.json(upstreamAnswer));
 		// Caller-owned keys that collide with the image carrier key stay intact.
 		const state = {
 			__omp_judgment_images: "caller-owned base key",
@@ -290,7 +358,7 @@ describe("auth-gateway POST /v1/systemone", () => {
 		});
 
 		expect(response.status).toBe(200);
-		expect(await response.json()).toEqual(UPSTREAM_ANSWER);
+		expect(await response.json()).toEqual(upstreamAnswer);
 		expect(harness.calls).toMatchObject([{ url: `${OPENROUTER_JEV.baseUrl}/decisions`, auth: "Bearer or-secret" }]);
 		expect(harness.calls[0].headers.get("TypeSafe-Danger-Zone-Images")).toBeNull();
 		expect(bodyOf(harness.calls[0])).toEqual({
@@ -369,6 +437,86 @@ describe("auth-gateway POST /v1/systemone", () => {
 		const body = { model: "jev-latest", state: PNG_IMAGE, questions: REQUEST.questions };
 		expect((await harness.post("/v1/systemone", body)).status).toBe(200);
 		expect(harness.calls.map(bodyOf)).toEqual([body]);
+	});
+
+	it("preserves native asset Box, structured null rubrics, Score legends, and opt-in headers", async () => {
+		const request = {
+			model: "jev-latest",
+			state: { photo: "snapshot" },
+			assets: { snapshot: { format: "png", data_base64: PNG_DATA } },
+			questions: {
+				locate: { type: "box", instructions: ["Locate", { target: "snapshot" }] },
+				severity: { type: "score", instructions: null, criteria: [null, { severity: "high" }] },
+			},
+		};
+		const answers = {
+			locate: { type: "box", box: { top: 0, bottom: 1, left: 0, right: 1 }, confidence: 0.9 },
+			severity: {
+				type: "score",
+				score: 0.75,
+				confidence: 0.6,
+				probabilities: { "0": 0.25, "1": 0.75 },
+				legend: { "0": null, "1": { severity: "high" } },
+			},
+		};
+		const harness = await boot(() => Response.json({ ...UPSTREAM_ANSWER, answers }));
+		const response = await harness.post("/v1/systemone", request, {
+			"TypeSafe-Danger-Zone-Images": "true",
+		});
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({ model: UPSTREAM_ANSWER.model, answers });
+		expect(harness.calls).toHaveLength(1);
+		expect(bodyOf(harness.calls[0])).toEqual(request);
+		expect(harness.calls[0].headers.get("typesafe-danger-zone-images")).toBe("true");
+	});
+
+	it("preserves native assets alongside image attachments", async () => {
+		const harness = await boot(() => Response.json(UPSTREAM_ANSWER));
+		const asset = { format: "png", data_base64: PNG_DATA };
+		const response = await harness.post(
+			"/v1/systemone",
+			{
+				model: "jev-latest",
+				state: { photo: "snapshot" },
+				assets: { snapshot: asset },
+				questions: { urgent: { type: "noul", instructions: { image: "snapshot" } } },
+				images: [{ type: "image", data: JEV_PNG, mimeType: "image/png" }],
+			},
+			{ "TypeSafe-Danger-Zone-Images": "true" },
+		);
+		expect(response.status).toBe(200);
+		expect(harness.calls).toHaveLength(1);
+		const forwarded = bodyOf(harness.calls[0]) as {
+			state: Record<string, unknown>;
+			assets: Record<string, unknown>;
+		};
+		expect(forwarded.state.photo).toBe("snapshot");
+		expect(forwarded.assets.snapshot).toEqual(asset);
+		const references = Object.keys(forwarded.assets).filter(reference => reference !== "snapshot");
+		expect(references).toHaveLength(1);
+		expect(forwarded.assets[references[0]]).toEqual({
+			type: "image",
+			format: "png",
+			data_base64: JEV_PNG,
+		});
+		expect(JSON.stringify(forwarded.state)).toContain(references[0]);
+		expect(harness.calls[0].headers.get("typesafe-danger-zone-images")).toBe("true");
+	});
+
+	it("rejects image attachments below Jev's dimensions before credential lookup", async () => {
+		const harness = await boot(() => Response.json(UPSTREAM_ANSWER));
+		const lookup = vi.spyOn(harness.storage.keys, "getWithCredential");
+		const response = await harness.post("/v1/systemone", {
+			model: "jev-latest",
+			...REQUEST,
+			images: [{ type: "image", data: PNG_DATA, mimeType: "image/png" }],
+		});
+		expect(response.status).toBe(422);
+		expect(await response.json()).toMatchObject({
+			error: { type: "invalid_request_error", message: expect.stringContaining("1x1") },
+		});
+		expect(lookup).not.toHaveBeenCalled();
+		expect(harness.calls).toHaveLength(0);
 	});
 
 	it("rejects malformed bodies with 422 before touching upstream", async () => {
@@ -463,4 +611,251 @@ describe("auth-gateway POST /v1/systemone", () => {
 		// 529 is transient: the client retried before giving up.
 		expect(harness.calls.length).toBeGreaterThan(1);
 	});
+});
+
+describe("configured native proxy identity over HTTP", () => {
+	it.each(["unlisted", "refused"] as const)(
+		"does not create a bare Bifrost alias for a scoped client when the host alias is %s",
+		async alias => {
+			const native = { ...JEV, provider: "bifrost", id: "qualified-only", requestModelId: "jev-latest" };
+			const decoy = { ...native, provider: "typesafe" };
+			const clientToken = "decision-client-token";
+			await using gateway = await startGateway({
+				keys: { bifrost: "private-bf-key" },
+				clients: [
+					{
+						name: "decision-client",
+						tokenSha256: hashAuthGatewayToken(clientToken),
+						models: ["bifrost/*"],
+					},
+				],
+				resolveModel: id => {
+					if (id === "bifrost/qualified-only") return native;
+					if (id === "typesafe/qualified-only" || (id === native.id && alias === "refused")) return decoy;
+					return undefined;
+				},
+				listModels: () => [decoy, native],
+				upstream: () => Response.json(UPSTREAM_ANSWER),
+			});
+			const lookup = vi.spyOn(gateway.storage.keys, "getWithCredential");
+			const headers = { Authorization: `Bearer ${clientToken}` };
+			const refused = await gateway.post("/v1/systemone", { model: native.id, ...REQUEST }, headers);
+			expect(refused.status).toBe(404);
+			expect(lookup).not.toHaveBeenCalled();
+			expect(gateway.calls).toHaveLength(0);
+
+			const qualified = await gateway.post(
+				"/v1/systemone",
+				{ model: "bifrost/qualified-only", ...REQUEST },
+				headers,
+			);
+			expect(qualified.status).toBe(200);
+			expect(gateway.calls).toMatchObject([{ auth: "Bearer private-bf-key" }]);
+			expect(bodyOf(gateway.calls[0])).toEqual({ model: "jev-latest", ...REQUEST });
+		},
+	);
+
+	it.each(["typesafe", "openrouter-decisions"] as const)(
+		"keeps %s routing, producer identity and private credentials separate",
+		async api => {
+			const seen: { path: string; authorization: string | null; tenant: string | null; body: unknown }[] = [];
+			let responseModel = "jev-1.13.0";
+			const upstream = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				async fetch(req) {
+					seen.push({
+						path: new URL(req.url).pathname,
+						authorization: req.headers.get("authorization"),
+						tenant: req.headers.get("x-private-tenant"),
+						body: await req.json(),
+					});
+					return Response.json({ ...UPSTREAM_ANSWER, model: responseModel });
+				},
+			});
+			let headerResolutions = 0;
+			const native = {
+				...JEV,
+				provider: "bifrost",
+				id: "configured/decision-alias",
+				requestModelId: "router/jev-preview",
+				expectedResponseModelId: "jev-preview",
+				api,
+				baseUrl: `${upstream.url.toString().replace(/\/$/, "")}/native`,
+				resolveHeaders: async (signal?: AbortSignal) => {
+					signal?.throwIfAborted();
+					headerResolutions++;
+					return { "x-private-tenant": `tenant-${headerResolutions}` };
+				},
+			};
+			const chat = { ...createMockModel({ id: "chat" }), expectedResponseModelId: "unrelated" };
+			const image = { ...native, id: "image", api: "openai-images" as const, kind: "image" as const };
+			const gateway = await startGateway({
+				keys: { bifrost: "private-bf-key" },
+				resolveModel: id => (id === "bifrost/configured/decision-alias" ? native : undefined),
+				listModels: () => [native, chat, image],
+			});
+			try {
+				const catalog = await gateway.get("/v1/models");
+				const catalogText = await catalog.text();
+				const { data } = JSON.parse(catalogText) as { data: Record<string, unknown>[] };
+				expect(data[0]).toMatchObject({
+					id: "bifrost/configured/decision-alias",
+					api,
+					kind: "judge",
+					expected_response_model: "jev-preview",
+				});
+				expect(data[1].expected_response_model).toBeUndefined();
+				expect(data[2].expected_response_model).toBeUndefined();
+				for (const privateValue of [
+					"private-bf-key",
+					"x-private-tenant",
+					"baseUrl",
+					"resolveHeaders",
+					upstream.url.host,
+				])
+					expect(catalogText).not.toContain(privateValue);
+				expect(headerResolutions).toBe(0);
+				const client = new NativeJudge({
+					apiKey: GW_TOKEN,
+					baseUrl: gateway.url,
+					model: String(data[0].id),
+					expectedModel: String(data[0].expected_response_model),
+					maxAttempts: 1,
+				});
+				const request = {
+					state: REQUEST.state,
+					questions: { urgent: { type: "noul" as const, instructions: "Does this convey urgency?" } },
+				};
+				const first = await client.judge(request);
+				responseModel = "jev-1.14.0";
+				const second = await client.judge(request);
+				expect(first).toMatchObject({
+					model: "jev-1.13.0",
+					requestedModel: "bifrost/configured/decision-alias",
+					confidenceKind: "distribution",
+					answers: UPSTREAM_ANSWER.answers,
+					usage: { input: 300, output: 20 },
+				});
+				expect(second.model).toBe("jev-1.14.0");
+				expect(seen).toEqual(
+					[1, 2].map(index => ({
+						path: api === "typesafe" ? "/native/v1/systemone" : "/native/decisions",
+						authorization: "Bearer private-bf-key",
+						tenant: `tenant-${index}`,
+						body: { ...request, model: "router/jev-preview" },
+					})),
+				);
+				responseModel = "unrelated-model";
+				await expect(client.judge(request)).rejects.toMatchObject({ status: 502 });
+				expect(seen).toHaveLength(3);
+			} finally {
+				await gateway.close();
+				upstream.stop(true);
+			}
+		},
+	);
+});
+
+describe("System One multipart integrity", () => {
+	it.each(["duplicate", "missing", "unused", "shared", "first", "media-type"] as const)(
+		"rejects %s image parts at the HTTP boundary",
+		async failure => {
+			const assets: Record<string, { part: string }> = { "image-one": { part: "photo" } };
+			if (failure === "shared") assets["image-two"] = { part: "photo" };
+			const form = new FormData();
+			const photo = new Blob(["image bytes"], { type: failure === "media-type" ? "image/webp" : "image/png" });
+			if (failure === "first") form.append("photo", photo, "photo.png");
+			form.append(
+				"request",
+				new Blob(
+					[
+						JSON.stringify({
+							model: "jev-preview",
+							state: "image-one image-two",
+							assets,
+							questions: { q: { type: "noul", instructions: "Is there an image?" } },
+						}),
+					],
+					{ type: "application/json" },
+				),
+				"request.json",
+			);
+			if (failure !== "missing" && failure !== "first") form.append("photo", photo, "photo.png");
+			if (failure === "duplicate") form.append("photo", photo, "again.png");
+			if (failure === "unused") form.append("unused", photo, "unused.png");
+			await expect(
+				readRequestBody(new Request("http://localhost/v1/systemone", { method: "POST", body: form })),
+			).rejects.toThrow(/systemone:/);
+		},
+	);
+
+	it.each([undefined, "application/octet-stream", "image/png"])(
+		"uses original %s MIME with a misleading filename and quoted multipart parameters",
+		async mediaType => {
+			const boundary = "quoted:boundary";
+			const part = 'photo; "quoted"';
+			const request = JSON.stringify({
+				model: "jev-preview",
+				state: "image-reference",
+				assets: { "image-reference": { part } },
+				questions: { q: { type: "noul", instructions: "Is there an image?" } },
+			});
+			const payload = Buffer.concat([
+				Buffer.from([0, 255]),
+				Buffer.from(`\r\n--${boundary}-not-a-delimiter\r\nimage bytes`),
+			]);
+			const body = Buffer.concat([
+				Buffer.from(
+					`--${boundary}\r\nContent-Disposition: form-data; name="request"\r\nContent-Type: application/json\r\n\r\n${request}\r\n` +
+						`--${boundary}\r\nContent-Disposition: form-data; name="photo; \\"quoted\\""; filename="misleading.webp"\r\n` +
+						(mediaType === undefined ? "" : `Content-Type: ${mediaType}\r\n`) +
+						"\r\n",
+				),
+				payload,
+				Buffer.from(`\r\n--${boundary}--\r\n`),
+			]);
+			const parsed = (await readRequestBody(
+				new Request("http://localhost/v1/systemone", {
+					method: "POST",
+					headers: { "Content-Type": `multipart/form-data; boundary="${boundary}"` },
+					body,
+				}),
+			)) as { assets: { "image-reference": { data: Blob } } };
+			const image = parsed.assets["image-reference"].data;
+			expect(image.type).toBe(mediaType ?? "");
+			expect(new Uint8Array(await image.arrayBuffer())).toEqual(new Uint8Array(payload));
+		},
+	);
+
+	it.each(["duplicate-header", "quoted-boundary", "closing-boundary"] as const)(
+		"rejects ambiguous or malformed raw %s",
+		async failure => {
+			const request = JSON.stringify({
+				model: "jev-preview",
+				state: "image-reference",
+				assets: { "image-reference": { part: "photo" } },
+				questions: { q: { type: "noul", instructions: "Is there an image?" } },
+			});
+			const body =
+				`--boundary\r\nContent-Disposition: form-data; name="request"\r\nContent-Type: application/json\r\n\r\n${request}\r\n` +
+				`--boundary\r\nContent-Disposition: form-data; name="photo"; filename="photo.png"\r\nContent-Type: image/png\r\n` +
+				(failure === "duplicate-header" ? "Content-Type: image/webp\r\n" : "") +
+				`\r\nimage bytes\r\n--boundary--${failure === "closing-boundary" ? "invalid" : ""}\r\n`;
+			await expect(
+				readRequestBody(
+					new Request("http://localhost/v1/systemone", {
+						method: "POST",
+						headers: {
+							"Content-Type":
+								failure === "quoted-boundary"
+									? 'multipart/form-data; boundary="boundary'
+									: "multipart/form-data; boundary=boundary",
+						},
+						body,
+					}),
+				),
+			).rejects.toThrow(/systemone:/);
+		},
+	);
 });

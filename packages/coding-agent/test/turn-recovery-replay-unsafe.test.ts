@@ -153,12 +153,14 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		modelRegistry,
 		configWarnings: [],
 		model: () => current,
+		executionSlot: () => undefined,
 		contextFitsModel: () => options.contextFits !== false,
 		textOutputCommitted: () => options.textOutputCommitted !== false,
 		thinkingLevel: () => undefined,
 		configuredThinkingLevel: () => undefined,
 		setThinkingLevel: () => {},
 		thinkingLevelCeiling: () => undefined,
+		requiredThinkingLevel: () => undefined,
 		isDisposed: () => false,
 		isStreaming: () => false,
 		isCompacting: () => false,
@@ -876,4 +878,17 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			false,
 		);
 	});
+
+	it.each([AIError.Flag.UserInterrupt, AIError.Flag.SilentAbort])(
+		"honors structured interrupt %p rather than generic abort replay",
+		interrupt => {
+			const message = msg([], {
+				stopReason: "aborted",
+				errorId: AIError.create(interrupt),
+				errorMessage: "abort()",
+			});
+			expect(rec().isRetryableReasonlessAbort(message)).toBe(false);
+			expect(AIError.is(message.errorId, interrupt)).toBe(true);
+		},
+	);
 });

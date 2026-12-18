@@ -37,6 +37,8 @@ export type StreamFn = (
 export interface QueuedMessagePreparation {
 	/** Append context after the originals; undefined stops this attempt, retaining originals unless explicitly removed. */
 	commit(): readonly AgentMessage[] | undefined;
+	/** Await host durability before the final synchronous ownership-checked commit. */
+	beforeDelivery?(): void | Promise<void>;
 }
 
 /** Which agent queue a batch came from: steering amends the running task, follow-ups start the next one. */
@@ -47,6 +49,8 @@ export type PrepareQueuedMessages = (
 	messages: readonly AgentMessage[],
 	signal: AbortSignal,
 	queue: QueuedMessageQueue,
+	/** Loop-owned plaintext history at a safe injection boundary; absent for in-flight live steering. */
+	liveMessages?: AgentMessage[],
 ) => QueuedMessagePreparation | undefined | Promise<QueuedMessagePreparation | undefined>;
 
 /**
@@ -83,8 +87,11 @@ export type CommittableAsideMessage = AgentMessage & {
  */
 export type AsideMessage = CommittableAsideMessage | (() => CommittableAsideMessage | null);
 
-/** Where the loop polls asides: after a tool batch (`"work"`) or after a turn without tool calls (`"stop"`). */
-export type AsideBoundary = "work" | "stop";
+/**
+ * Where the loop polls asides: after a tool batch (`"work"`), after a turn without tool calls (`"stop"`), or after
+ * that once a steer or follow-up continues the run anyway (`"continue"`).
+ */
+export type AsideBoundary = "work" | "stop" | "continue";
 
 export interface AgentTurnEndContext {
 	/** Assistant/user message that just completed this turn boundary. */
@@ -391,7 +398,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * mid-batch interrupt poll uses {@link hasSteeringMessages} instead and
 	 * never consumes the queue.
 	 */
-	getSteeringMessages?: (signal?: AbortSignal) => Promise<AgentMessage[]>;
+	getSteeringMessages?: (signal?: AbortSignal, liveMessages?: AgentMessage[]) => Promise<AgentMessage[]>;
 
 	/** Whether input is still owned by a queue and must be restored if a model call is aborted before it starts. */
 	isUndeliveredQueuedMessage?: (message: AgentMessage) => boolean;
@@ -492,7 +499,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * If messages are returned, they're added to the context and the agent
 	 * continues with another turn.
 	 */
-	getFollowUpMessages?: (signal?: AbortSignal) => Promise<AgentMessage[]>;
+	getFollowUpMessages?: (signal?: AbortSignal, liveMessages?: AgentMessage[]) => Promise<AgentMessage[]>;
 	/**
 	 * Returns non-interrupting "aside" messages to inject at a step boundary.
 	 *
@@ -506,9 +513,20 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 *
 	 * `boundary` is `"work"` after a tool batch and `"stop"` when the model ended
 	 * its turn without tool calls; a provider may hold back messages that should
-	 * not extend a finished turn.
+	 * not extend a finished turn. When a steer or follow-up continues that turn
+	 * anyway, the loop polls `"continue"`: what was held back may ride along
+	 * with the request the run makes regardless.
 	 */
 	getAsideMessages?: (boundary: AsideBoundary) => Promise<AsideMessage[]>;
+	/**
+	 * Fired at a mid-work tool boundary, immediately before asides are polled.
+	 *
+	 * Lets the host hold the next request open for a bounded moment so work that
+	 * is about to produce an aside (a background job seconds from finishing)
+	 * rides the request already carrying this turn's tool results instead of
+	 * costing a separate model turn. Must be bounded by the host.
+	 */
+	settleAsidesBeforeContinue?: (signal?: AbortSignal) => Promise<void>;
 	/**
 	 * Hook fired right before the loop would exit.
 	 *
@@ -1181,7 +1199,7 @@ export interface AgentTool<
 	 * before ordinary dispatch commits its result.
 	 */
 	speculation?: ToolSpeculationPolicy;
-	/** If true, schema validation errors are non-fatal: raw args are passed to execute() instead of returning an error to the LLM, and unknown root keys a closed schema would drop stay on the args. Malformed argument JSON still returns the parse error. */
+	/** If true, schema validation errors are non-fatal: raw args are passed to execute() instead of returning an error to the LLM, and unknown keys at every object depth that a closed schema would drop stay on the args. Malformed argument JSON still returns the parse error. */
 	lenientArgValidation?: boolean;
 	/**
 	 * Whether the agent loop may abort this tool mid-execution — or skip it
@@ -1240,6 +1258,16 @@ export interface AgentTool<
 	 * returns `undefined` (or empty) to fall back to the combined hooks.
 	 */
 	matcherEntries?: (args: unknown) => readonly { path: string; digest: string }[] | undefined;
+
+	/**
+	 * Each touched file paired with its section of a multi-file payload, wire
+	 * grammar kept: what the call removes from that file, whether it deletes or
+	 * moves it (a move destination shares its source's section), and nothing
+	 * about the payload's other files. Pre-execution TTSR gates judge each one
+	 * under that file alone. Returns `undefined` (or empty) when the whole
+	 * payload is about one file.
+	 */
+	matcherSections?: (args: unknown) => readonly { path: string; text: string }[] | undefined;
 
 	/** Capability tier declaration used by approval gates. Omitted means "exec". */
 	approval?: ToolApproval;

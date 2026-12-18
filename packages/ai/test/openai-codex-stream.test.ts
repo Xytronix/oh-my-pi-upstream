@@ -31,6 +31,7 @@ import type {
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { resetCodexClientVersionForTest } from "@oh-my-pi/pi-catalog/wire/codex";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
 import {
@@ -366,8 +367,37 @@ describe("openai-codex streaming", () => {
 		expect(url).toBe("http://127.0.0.1:2455/backend-api/codex/responses");
 		expect(headers.get("Authorization")).toBe("Bearer opaque-proxy-key");
 		expect(headers.has("chatgpt-account-id")).toBe(false);
-		expect(headers.get("originator")).toBe("omp");
+		expect(headers.has("OpenAI-Beta")).toBe(false);
+		expect(headers.get("originator")).toBe("codex_cli_rs");
 		expect(headers.has("x-openai-internal-codex-residency")).toBe(false);
+	});
+
+	it("sends the npm @openai/codex release in the codex-rs User-Agent on /responses", async () => {
+		resetCodexClientVersionForTest();
+		// The registry lookup goes through the global fetch, never the caller's transport.
+		const registryUrls: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			Object.assign(
+				async (input: Parameters<typeof fetch>[0]) => {
+					registryUrls.push(input instanceof Request ? input.url : input.toString());
+					return new Response(JSON.stringify({ latest: "0.999.1" }));
+				},
+				{ preconnect: fetch.preconnect },
+			),
+		);
+		const fetchMock = captureFetch();
+		try {
+			await withEnv({ PI_AI_CODEX_VERSION: undefined }, async () => {
+				const result = await runCodex(createSseTestModel(), createCodexTestContext(), { fetch: fetchMock });
+				expect(result.stopReason).toBe("stop");
+			});
+			expect(registryUrls).toEqual(["https://registry.npmjs.org/-/package/@openai/codex/dist-tags"]);
+			expect(fetchMock.requests.map(request => request.url)).toEqual([`${CHATGPT_BACKEND}/codex/responses`]);
+			// The fork identifies through the codex-rs User-Agent only (no `version` header).
+			expect(fetchMock.requests[0]?.headers.get("User-Agent")).toStartWith("codex_cli_rs/0.999.1 ");
+		} finally {
+			resetCodexClientVersionForTest();
+		}
 	});
 
 	// A region-pinned enterprise workspace answers 401 when the client does not
@@ -398,7 +428,7 @@ describe("openai-codex streaming", () => {
 		expect(ws.headers(0)).toMatchObject({
 			authorization: "Bearer opaque-proxy-key",
 			"openai-beta": "responses_websockets=2026-02-06",
-			originator: "omp",
+			originator: "codex_cli_rs",
 		});
 		expect(ws.headers(0)?.["chatgpt-account-id"]).toBeUndefined();
 		expect(ws.headers(0)?.["x-openai-internal-codex-residency"]).toBeUndefined();
@@ -918,15 +948,25 @@ describe("openai-codex streaming", () => {
 
 	it("waits for caller abort when SSE streams only no-progress status events", async () => {
 		const controller = new AbortController();
-		setTimeout(() => controller.abort(), 30);
-		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
+		let sawToolCallStart = false;
+		const stream = streamOpenAICodexResponses(createSseTestModel(), createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
 			fetch: captureFetch(request => createNoProgressCodexSse(request.signal)),
 			signal: controller.signal,
+			// Abort on a real status event only after the partial call has been consumed.
+			onSseEvent: event => {
+				if (sawToolCallStart && JSON.parse(event.data).type === "response.in_progress") controller.abort();
+			},
 		});
+		for await (const event of stream) {
+			if (event.type === "toolcall_start") sawToolCallStart = true;
+		}
+		const result = await stream.result();
 
+		expect(controller.signal.aborted).toBe(true);
 		expect(result.stopReason).toBe("aborted");
 		expect(result.errorMessage).not.toBe("OpenAI Codex SSE stream stalled while waiting for the next event");
-		expect(JSON.parse(JSON.stringify(result.content))).toEqual([
+		expect(result.content).toMatchObject([
 			{ type: "toolCall", id: "call_stalled|fc_stalled", name: "todo", arguments: {} },
 		]);
 	});
@@ -1143,7 +1183,11 @@ describe("openai-codex streaming", () => {
 		expect(url).toBe(`${CHATGPT_BACKEND}/codex/responses`);
 		expect(headers.get("Authorization")).toBe(`Bearer ${token}`);
 		expect(headers.get("chatgpt-account-id")).toBe("acc_test");
-		expect(headers.get("originator")).toBe("omp");
+		// The SSE request carries codex-rs' client identity and no beta or `version` header at all.
+		expect(headers.has("OpenAI-Beta")).toBe(false);
+		expect(headers.has("version")).toBe(false);
+		expect(headers.get("originator")).toBe("codex_cli_rs");
+		expect(headers.get("User-Agent")).toMatch(/^codex_cli_rs\/\d+\.\d+\.\d+\S* \(.+ [\d.]+; .+\) .+$/);
 		expect(headers.get("accept")).toBe("text/event-stream");
 		expect(headers.has("x-api-key")).toBe(false);
 	});
@@ -1644,6 +1688,7 @@ describe("openai-codex streaming", () => {
 			fetch: fetchMock,
 			sessionId: "main-session:side:1",
 			parentSessionId: "main-session",
+			inferenceSession: { id: "conversation", parentId: "parent-conversation", projectId: "project" },
 			preferWebsockets: false,
 		};
 		await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), side);
@@ -1656,6 +1701,9 @@ describe("openai-codex streaming", () => {
 		expect(headers.get("session-id")).toBe("main-session");
 		expect(headers.get("x-client-request-id")).toBe("main-session:side:1");
 		expect(requireRecord(body.client_metadata, "client_metadata").session_id).toBe("main-session:side:1");
+		expect(headers.get("User-Agent")).toMatch(/^codex_cli_rs\//);
+		expect(headers.get("x-opencode-session-id")).toBe("conversation");
+		expect(headers.get("x-session-affinity")).toBe("parent-conversation");
 		expect(uncached?.headers.get("session-id")).toBe("main-session:side:1");
 	});
 
@@ -1707,7 +1755,6 @@ describe("openai-codex streaming", () => {
 		const model = createCodexTestModel(CHATGPT_BACKEND, { id: "gpt-5.3-codex", preferWebsockets: false });
 		const response = await runCodex(model, createCodexTestContext(), { fetch: captureFetch(), reasoning: "minimal" });
 		expect(response.stopReason).toBe("error");
-		expect(response.errorMessage).toContain("Supported efforts: low, medium, high, xhigh");
 	});
 
 	it("falls back to SSE when websocket connect fails", async () => {

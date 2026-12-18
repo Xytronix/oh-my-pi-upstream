@@ -14,6 +14,7 @@ import {
 	type Context,
 	Effort,
 	type FetchImpl,
+	type InferenceSessionContext,
 	type Message,
 	type MessageAttribution,
 	type Model,
@@ -27,6 +28,7 @@ import {
 	withAuth,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { isBifrostGateway } from "@oh-my-pi/pi-ai/providers/inference-headers";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
@@ -37,9 +39,9 @@ import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messag
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
-import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
-import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
+import { clampSelectableThinkingLevelForModel, clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
+import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { isRecord, logger, prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { countContextOverrun } from "../output-budget";
@@ -76,12 +78,14 @@ import {
 	defaultConvertToLlm,
 	getMessageFromEntry,
 } from "./messages";
+import { type NumberCheckReport, numbersSeenInContext, SummaryNumberCheck } from "./number-check";
 import {
 	assertRemoteCompactionInputFits,
 	buildOpenAiNativeHistory,
 	degradeUnresolvedBlobHistoryItems,
 	getPreservedOpenAiRemoteCompactionData,
 	isOpenAiRemoteCompactionApi,
+	remoteCompactionInputLimit,
 	requestOpenAiRemoteCompaction,
 	requestRemoteCompaction,
 	shouldUseOpenAiRemoteCompaction,
@@ -110,9 +114,11 @@ import {
 // ============================================================================
 
 /** Details stored in CompactionEntry.details for file tracking */
-export interface CompactionDetails {
+export interface CompactionDetails extends Pick<AssistantMessage, "gatewayRequestId" | "gatewayRequestIds"> {
 	readFiles: string[];
 	modifiedFiles: string[];
+	/** Numbers the summary gave that its input never showed, when `compaction.numberCheck` found any. */
+	numberCheck?: NumberCheckReport;
 }
 
 /**
@@ -200,6 +206,12 @@ export interface CompactionSettings {
 	remoteEndpoint?: string;
 	remoteStreamingV2Enabled?: boolean;
 	v2RetainedMessageBudget?: number;
+	/**
+	 * Check every number a locally generated summary or handoff document writes
+	 * against the input its writer was sent; unseen numbers get one fix round in
+	 * the same request fork, then any still unseen become `?`.
+	 */
+	numberCheck?: boolean;
 }
 
 /** Reserve applied when {@link CompactionSettings.reserveTokens} is unset. */
@@ -390,11 +402,37 @@ export function resolveBudgetReserveTokens(contextWindow: number, settings: Comp
 }
 
 /**
+ * Cap a window-derived prompt budget by the model's published input limit
+ * (`Model.maxInputTokens`). The window budget already sets output aside, so the
+ * limit applies as is.
+ */
+export function capInputTokens(budgetTokens: number, maxInputTokens: number | undefined): number {
+	return maxInputTokens !== undefined && maxInputTokens > 0 ? Math.min(budgetTokens, maxInputTokens) : budgetTokens;
+}
+
+/** Prompt tokens a request may carry: `min(contextWindow − reserve, maxInputTokens)`. */
+export function resolveInputBudgetTokens(
+	contextWindow: number,
+	settings: CompactionSettings,
+	maxInputTokens?: number,
+): number {
+	return capInputTokens(
+		Math.max(0, contextWindow - resolveBudgetReserveTokens(contextWindow, settings)),
+		maxInputTokens,
+	);
+}
+
+/**
  * Check if compaction should trigger based on context usage.
  */
-export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
+export function shouldCompact(
+	contextTokens: number,
+	contextWindow: number,
+	settings: CompactionSettings,
+	maxInputTokens?: number,
+): boolean {
 	if (!settings.enabled || settings.strategy === "off" || contextWindow <= 0) return false;
-	const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
+	const thresholdTokens = resolveThresholdTokens(contextWindow, settings, maxInputTokens);
 	return contextTokens > thresholdTokens;
 }
 
@@ -418,6 +456,18 @@ export function compactionContextTokens(providerContextTokens: number, storedCon
 }
 
 /**
+ * Context tokens at which compaction triggers. A published input limit caps the
+ * window-derived threshold, so compaction runs before a prompt exceeds it.
+ */
+export function resolveThresholdTokens(
+	contextWindow: number,
+	settings: CompactionSettings,
+	maxInputTokens?: number,
+): number {
+	return capInputTokens(windowThresholdTokens(contextWindow, settings), maxInputTokens);
+}
+
+/**
  * The prompt budget below `contextWindow`: the window less
  * {@link resolveBudgetReserveTokens}, capped at `contextWindow - 1` so it never
  * reaches the whole window even when the reserve resolves to 0. Independent of
@@ -428,17 +478,15 @@ export function promptBudgetTokens(contextWindow: number, settings: CompactionSe
 	return Math.max(0, Math.min(contextWindow - 1, contextWindow - resolveBudgetReserveTokens(contextWindow, settings)));
 }
 
-export function resolveThresholdTokens(contextWindow: number, settings: CompactionSettings): number {
+function windowThresholdTokens(contextWindow: number, settings: CompactionSettings): number {
 	// Fixed token limit takes priority over percentage, and is checked against
 	// the real window: `baseWindowTokens` only rescales the policies below.
 	const thresholdTokens = settings.thresholdTokens;
 	if (typeof thresholdTokens === "number" && Number.isFinite(thresholdTokens) && thresholdTokens > 0) {
 		// A trigger at or past the window can never fire before the request
-		// overflows (a provider may cap the window below the configured point);
-		// fall back to the window's prompt budget, as the reserve policy does.
-		// A trigger below the window is exact, as the `f` model entries promise,
-		// even one inside the reserve: the user chose that headroom. The step at
-		// the window is inherent; a monotone fallback would sit at window - 1.
+		// overflows; fall back to the window's prompt budget. A trigger below the
+		// window is exact, including one inside the reserve, because the user chose
+		// that headroom.
 		if (thresholdTokens >= contextWindow) return promptBudgetTokens(contextWindow, settings);
 		return Math.min(contextWindow - 1, Math.max(1, thresholdTokens));
 	}
@@ -448,10 +496,8 @@ export function resolveThresholdTokens(contextWindow: number, settings: Compacti
 	if (scaledFromBase) contextWindow = Math.min(contextWindow, baseWindowTokens);
 
 	// Percentage-based threshold. The default absolute reserve can exceed bundled
-	// small-context windows, or nearly consume a 16k-class window; in those
-	// known-impossible default configurations, fall back to the proportional
-	// reserve so threshold/recovery-band checks stay usable. Explicit valid
-	// configured reserves still define the usable prompt budget.
+	// small-context windows; in that case the proportional reserve keeps recovery
+	// usable. Explicit reserves still define the usable prompt budget.
 	const thresholdPercent = settings.thresholdPercent;
 	if (typeof thresholdPercent !== "number" || !Number.isFinite(thresholdPercent) || thresholdPercent <= 0) {
 		const budget = promptBudgetTokens(contextWindow, settings);
@@ -671,7 +717,9 @@ function formatAdditionalContext(context: string[] | undefined): string {
 function resolveCompactionEffort(model: Model, level: ThinkingLevel | undefined): Effort | undefined {
 	if (level === ThinkingLevel.Off) return undefined;
 	const requested = level === undefined || level === ThinkingLevel.Inherit ? Effort.High : level;
-	return clampThinkingLevelForModel(model, requested);
+	return level === undefined || level === ThinkingLevel.Inherit
+		? clampThinkingLevelForModel(model, requested)
+		: clampSelectableThinkingLevelForModel(model, requested);
 }
 
 /** Effort for a native compaction request, which re-issues the live turn: the live turns' own where known. */
@@ -690,9 +738,9 @@ function nativeCompactionEffort(model: Model, options: SummaryOptions): Effort |
  */
 function createSummarizationError(prefix: string, response: AssistantMessage): Error {
 	const text = `${prefix}: ${response.errorMessage || "Unknown error"}`;
-	return response.errorStatus === undefined
-		? new Error(text)
-		: new AIError.ProviderHttpError(text, response.errorStatus);
+	const error =
+		response.errorStatus === undefined ? new Error(text) : new AIError.ProviderHttpError(text, response.errorStatus);
+	return response.errorId === undefined ? error : AIError.attach(error, response.errorId);
 }
 
 function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boolean {
@@ -700,6 +748,11 @@ function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boole
 	const message = response.errorMessage ?? "";
 	return /\btool_choice\b/i.test(message) && /\bauto\b/i.test(message) && /\bsupported\b/i.test(message);
 }
+
+export type CompactionModelUsage = Pick<
+	AssistantMessage,
+	"api" | "provider" | "model" | "usage" | "stopReason" | "errorMessage" | "gatewayRequestId" | "gatewayRequestIds"
+>;
 
 /**
  * Generate a summary of the conversation using the LLM.
@@ -771,6 +824,12 @@ export interface SummaryOptions {
 	liveEffort?: { effort: Effort | undefined };
 	/** Session routing key for remote compaction transports with sticky provider sessions. */
 	sessionId?: string;
+	/** Actual requester context, independent of provider routing and prompt-cache keys. */
+	inferenceSession?: InferenceSessionContext;
+	/** Gateway request classification; summarization defaults to compaction. */
+	requestPurpose?: string;
+	/** Called only when a provider returned actual model usage. */
+	onUsage?: (response: CompactionModelUsage) => void;
 	/** Prompt-cache key for conventional summary requests, gated against the summarizing model. */
 	promptCacheKey?: string;
 	/**
@@ -815,9 +874,10 @@ export interface SummaryOptions {
 	) => Promise<AssistantMessage>;
 	/**
 	 * Receives each OpenAI remote compaction request (V1 `/responses/compact`,
-	 * V2 streaming) whose response reported usage. Those transports bypass
-	 * {@link completeImpl}, so this is the only record of their spend: a
-	 * content-less assistant message carrying the priced usage and duration.
+	 * V2 streaming) whose response reported usage, as a content-less assistant
+	 * message carrying the priced usage and duration. Those transports bypass
+	 * {@link completeImpl}; {@link onUsage} reports the same requests, so a
+	 * caller journals from one of the two.
 	 */
 	onRemoteUsage?: (message: AssistantMessage) => void;
 	/**
@@ -828,6 +888,12 @@ export interface SummaryOptions {
 	 * the caller owns retries for the whole compaction attempt.
 	 */
 	oneshotRetry?: OneshotRetryOptions | false;
+	/**
+	 * Enables the numeric faithfulness check on local summaries
+	 * (`generateSummary`, the split-turn prefix) and accumulates its findings.
+	 * Remote summarizer endpoints are not checked: they offer no request fork.
+	 */
+	numberCheck?: SummaryNumberCheck;
 }
 
 /**
@@ -927,13 +993,34 @@ function minSummaryInputTokens(model: Model): number {
  * Input available for the conversation and carried summary together, after
  * reserving output and discounting the window for prompt scaffolding and
  * differences between provider and local tokenizer counts.
+ *
+ * A published input limit is authoritative: it holds no output, but it must
+ * leave room for a full carried summary next to the conversation, and a limit
+ * that cannot hold one fails as a context overflow instead of sending a request
+ * the provider must reject.
+ *
+ * @throws Error flagged `ContextOverflow` when `maxInputTokens` leaves no room for conversation.
  */
 function summaryInputBudgetTokens(model: Model, maxTokens: number): number {
 	const window = model.contextWindow && model.contextWindow > 0 ? model.contextWindow : DEFAULT_SUMMARY_INPUT_WINDOW;
 	// 0.8, not "window minus reserves": provider tokenizers disagree with the
 	// local cl100k estimate by a few percent, and being wrong here is a hard
 	// 400 on the one call that is supposed to rescue an oversized session.
-	return Math.max(1, Math.floor(window * 0.8) - maxTokens);
+	const windowBudget = Math.max(1, Math.floor(window * 0.8) - maxTokens);
+	const maxInputTokens = model.maxInputTokens;
+	if (maxInputTokens === undefined || !(maxInputTokens > 0)) return windowBudget;
+	// The input limit holds no output; the caller subtracts the summary it actually carries.
+	const inputBudget = Math.floor(maxInputTokens * 0.8);
+	if (inputBudget <= MAX_SUMMARY_TOKENS) {
+		throw AIError.attach(
+			new Error(
+				`Summarization cannot fit ${model.provider}/${model.id}: its ${maxInputTokens}-token input limit ` +
+					`leaves no room next to the ${MAX_SUMMARY_TOKENS}-token carried summary`,
+			),
+			AIError.create(AIError.Flag.ContextOverflow),
+		);
+	}
+	return Math.min(windowBudget, inputBudget);
 }
 
 /**
@@ -1064,15 +1151,41 @@ async function requestRemoteSummary(
 				endpoint,
 				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
 				signal,
-				{ fetch: options.fetch, model, apiKey: key, onPayload: options.onPayload },
+				{
+					fetch: options.fetch,
+					model,
+					apiKey: key,
+					sessionId: options.sessionId,
+					inferenceSession: options.inferenceSession,
+					requestPurpose: options.requestPurpose ?? "compaction",
+					onPayload: options.onPayload,
+				},
 			),
 		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
 	);
+	if (remote.usage) {
+		options.onUsage?.({
+			api: model.remoteCompaction?.api ?? model.api,
+			provider: model.provider,
+			model: remote.model ?? model.remoteCompaction?.model ?? model.requestModelId ?? model.id,
+			usage: remote.usage,
+			stopReason: "stop",
+			gatewayRequestId: remote.gatewayRequestId,
+			gatewayRequestIds: remote.gatewayRequestIds,
+		});
+	}
 	return remote.summary;
 }
 
+/** A local summarization completion with the request that produced it, so a follow-up turn can fork that request. */
+interface SummaryCompletion {
+	response: AssistantMessage;
+	context: Context;
+	requestOptions: SimpleStreamOptions;
+}
+
 /** One local summarization completion of `promptText` at the session's compaction effort; `oneshotKind` labels its telemetry. */
-function completeSummaryPrompt(
+async function completeSummaryPrompt(
 	promptText: string,
 	model: Model,
 	maxTokens: number,
@@ -1080,33 +1193,33 @@ function completeSummaryPrompt(
 	signal: AbortSignal | undefined,
 	options: SummaryOptions | undefined,
 	oneshotKind: string,
-): Promise<AssistantMessage> {
-	return instrumentedCompleteSimple(
-		model,
-		{
-			systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT],
-			messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }],
-		},
-		{
-			maxTokens,
-			signal,
-			apiKey,
-			reasoning: resolveCompactionEffort(model, options?.thinkingLevel),
-			initiatorOverride: options?.initiatorOverride,
-			metadata: options?.metadata,
-			fetch: options?.fetch,
-			sessionId: options?.sessionId,
-			promptCacheKey: options?.promptCacheKey,
-			providerSessionState: options?.providerSessionState,
-			codexCompaction: localCodexCompaction(options),
-		},
-		{
-			telemetry: options?.telemetry,
-			oneshotKind,
-			completeImpl: options?.completeImpl,
-			retry: summaryOneshotRetry(options),
-		},
-	);
+): Promise<SummaryCompletion> {
+	const context: Context = {
+		systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT],
+		messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }],
+	};
+	const requestOptions: SimpleStreamOptions = {
+		maxTokens,
+		signal,
+		apiKey,
+		reasoning: resolveCompactionEffort(model, options?.thinkingLevel),
+		initiatorOverride: options?.initiatorOverride,
+		metadata: options?.metadata,
+		fetch: options?.fetch,
+		sessionId: options?.sessionId,
+		inferenceSession: options?.inferenceSession,
+		requestPurpose: options?.requestPurpose ?? "compaction",
+		promptCacheKey: options?.promptCacheKey,
+		providerSessionState: options?.providerSessionState,
+		codexCompaction: localCodexCompaction(options),
+	};
+	const response = await instrumentedCompleteSimple(model, context, requestOptions, {
+		telemetry: options?.telemetry,
+		oneshotKind,
+		completeImpl: options?.completeImpl,
+		retry: summaryOneshotRetry(options),
+	});
+	return { response, context, requestOptions };
 }
 
 /** One summarization call over a single conversation window. */
@@ -1141,7 +1254,7 @@ async function summarizeConversationWindow(
 		return requestRemoteSummary(options.remoteEndpoint, promptText, model, maxTokens, apiKey, signal, options);
 	}
 
-	const response = await completeSummaryPrompt(
+	const { response, context, requestOptions } = await completeSummaryPrompt(
 		promptText,
 		model,
 		maxTokens,
@@ -1150,6 +1263,7 @@ async function summarizeConversationWindow(
 		options,
 		"compaction_summary",
 	);
+	options?.onUsage?.(response);
 
 	// Providers report cancellation as a resolved message with partial output.
 	// It is no summary, and the next window would start on the same aborted signal.
@@ -1163,7 +1277,60 @@ async function summarizeConversationWindow(
 		throw new Error(incompleteOutputError("Summarization failed"));
 	}
 
-	return joinTextContent(response.content);
+	return verifySummaryNumbers(
+		options?.numberCheck,
+		joinTextContent(response.content),
+		context,
+		response,
+		model,
+		requestOptions,
+		{ telemetry: options?.telemetry, completeImpl: options?.completeImpl, onUsage: options?.onUsage },
+	);
+}
+
+/**
+ * Run `check` on a summary `response` gave for `context`. The fix question goes
+ * out as the next user turn after `response`, with the same request options, so
+ * the provider reuses the cached prefix of the summary request. Without a check,
+ * the summary is returned as written.
+ */
+function verifySummaryNumbers(
+	check: SummaryNumberCheck | undefined,
+	summary: string,
+	context: Context,
+	response: AssistantMessage,
+	model: Model,
+	requestOptions: SimpleStreamOptions,
+	span: Pick<HandoffFromContextOptions, "telemetry" | "completeImpl" | "onUsage">,
+): Promise<string> {
+	if (!check) return Promise.resolve(summary);
+	return check.verify(
+		summary,
+		numbersSeenInContext(context),
+		async fixPrompt => {
+			const fork: Context = {
+				...context,
+				messages: [
+					...context.messages,
+					response,
+					{
+						role: "user",
+						content: [{ type: "text", text: fixPrompt }],
+						attribution: "agent",
+						timestamp: Date.now(),
+					},
+				],
+			};
+			const fix = await instrumentedCompleteSimple(model, fork, requestOptions, {
+				telemetry: span.telemetry,
+				oneshotKind: "compaction_number_fix",
+				completeImpl: span.completeImpl,
+			});
+			span.onUsage?.(fix);
+			return fix.stopReason === "stop" ? joinTextContent(fix.content) : undefined;
+		},
+		requestOptions.signal,
+	);
 }
 
 // ============================================================================
@@ -1179,6 +1346,9 @@ export interface HandoffOptions {
 	convertToLlm?: ConvertToLlm;
 	initiatorOverride?: MessageAttribution;
 	metadata?: Record<string, unknown>;
+	inferenceSession?: InferenceSessionContext;
+	requestPurpose?: string;
+	onUsage?: (response: CompactionModelUsage) => void;
 	/**
 	 * Optional telemetry handle. When provided, the handoff LLM call is
 	 * wrapped in an OTEL chat span tagged with `omp.gen_ai.oneshot.kind = "handoff"`.
@@ -1221,6 +1391,9 @@ export interface HandoffFromContextOptions {
 	telemetry?: AgentTelemetry;
 	/** See {@link HandoffOptions.thinkingLevel}. Unused when {@link conversationShaped}. */
 	thinkingLevel?: ThinkingLevel;
+	onUsage?: (response: CompactionModelUsage) => void;
+	/** Enables the numeric faithfulness check on the document and accumulates its findings. */
+	numberCheck?: SummaryNumberCheck;
 	/**
 	 * `streamOptions` carry the live conversation's reasoning for this model (the host shaped the
 	 * request as one more turn over it): keep them, so the request matches the cached prefix,
@@ -1254,8 +1427,9 @@ export async function generateHandoffFromContext(
 				`leave no room for output in its ${model.contextWindow}-token window`,
 		);
 	}
-	const requestOptions: SimpleStreamOptions = {
+	let requestOptions: SimpleStreamOptions = {
 		...options.streamOptions,
+		requestPurpose: options.streamOptions.requestPurpose ?? "handoff",
 		// Bound the document like a summary: without an explicit cap a local
 		// server falls back to its own (possibly unlimited) output limit, so a
 		// runaway stream never ends and maintenance never reaches its next method.
@@ -1270,13 +1444,16 @@ export async function generateHandoffFromContext(
 		completeImpl: options.completeImpl,
 		retry: {},
 	});
+	options.onUsage?.(response);
 	if (response.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(response)) {
-		response = await instrumentedCompleteSimple(
-			model,
-			context,
-			{ ...requestOptions, toolChoice: "auto" },
-			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
-		);
+		requestOptions = { ...requestOptions, toolChoice: "auto" };
+		response = await instrumentedCompleteSimple(model, context, requestOptions, {
+			telemetry: options.telemetry,
+			oneshotKind: "handoff",
+			completeImpl: options.completeImpl,
+			retry: {},
+		});
+		options.onUsage?.(response);
 	}
 
 	if (response.stopReason === "error") {
@@ -1286,7 +1463,15 @@ export async function generateHandoffFromContext(
 		throw new Error(incompleteOutputError("Handoff generation failed"));
 	}
 
-	return joinTextContent(response.content);
+	return verifySummaryNumbers(
+		options.numberCheck,
+		joinTextContent(response.content),
+		context,
+		response,
+		model,
+		requestOptions,
+		{ telemetry: options.telemetry, completeImpl: options.completeImpl, onUsage: options.onUsage },
+	);
 }
 
 export async function generateHandoff(
@@ -1316,9 +1501,12 @@ export async function generateHandoff(
 				signal,
 				initiatorOverride: options.initiatorOverride,
 				metadata: options.metadata,
+				inferenceSession: options.inferenceSession,
+				requestPurpose: options.requestPurpose ?? "handoff",
 			},
 			telemetry: options.telemetry,
 			thinkingLevel: options.thinkingLevel,
+			onUsage: options.onUsage,
 		},
 	);
 }
@@ -1386,6 +1574,8 @@ async function generateShortSummary(
 					metadata: options?.metadata,
 					fetch: options?.fetch,
 					sessionId: options?.sessionId,
+					inferenceSession: options?.inferenceSession,
+					requestPurpose: options?.requestPurpose ?? "compaction",
 					promptCacheKey: options?.promptCacheKey,
 					providerSessionState: options?.providerSessionState,
 					codexCompaction: localCodexCompaction(options),
@@ -1397,6 +1587,7 @@ async function generateShortSummary(
 					retry: summaryOneshotRetry(options),
 				},
 			);
+			options?.onUsage?.(response);
 			switch (response.stopReason) {
 				case "aborted":
 					outcome = { kind: "aborted" };
@@ -1492,6 +1683,19 @@ export function canReplayRemoteCompaction(
 ): boolean {
 	const remote = getCompactionV2PreserveData(preserveData) ?? getPreservedOpenAiRemoteCompactionData(preserveData);
 	return !remote || (remote.provider === activeModel.provider && isOpenAiRemoteCompactionApi(activeModel.api));
+}
+
+/**
+ * Whether `preserveData` carries an OpenAI remote-compaction payload. Such an
+ * entry keeps its durable history in the provider replay and stores only the
+ * {@link formatRemoteCompactionSummary} placeholder as summary text, so callers
+ * that inspect or annotate summary text have nothing to work with.
+ */
+export function hasOpenAiRemoteCompactionPayload(preserveData: Record<string, unknown> | undefined): boolean {
+	return (
+		getCompactionV2PreserveData(preserveData) !== undefined ||
+		getPreservedOpenAiRemoteCompactionData(preserveData) !== undefined
+	);
 }
 
 /**
@@ -1661,7 +1865,9 @@ function prepareCompactionUnlabeled(
 	const lastUsage = getLastAssistantUsage(
 		postCompactionStart > 0 ? pathEntries.slice(postCompactionStart) : pathEntries,
 	);
-	const tokensBefore = lastUsage ? calculateContextTokens(lastUsage) : 0;
+	// Output-only totals are not context. Callers with system/tools overhead
+	// floor a zero here with a local full-context estimate.
+	const tokensBefore = lastUsage && hasContextTokenUsage(lastUsage) ? calculateContextTokens(lastUsage) : 0;
 	let keepRecentTokens = settings.keepRecentTokens;
 	if (activeModel?.contextWindow && activeModel.contextWindow > 0) {
 		// The compacted context (kept tail + summary/prompt overhead) must land in
@@ -1670,7 +1876,9 @@ function prepareCompactionUnlabeled(
 		// it gets what the band leaves after the reserve floor (an upper bound on the
 		// summary), or half the band when the floor alone fills it.
 		const contextWindow = activeModel.contextWindow;
-		const recoveryBand = Math.floor(resolveThresholdTokens(contextWindow, settings) * COMPACTION_RECOVERY_BAND);
+		const recoveryBand = Math.floor(
+			resolveThresholdTokens(contextWindow, settings, activeModel.maxInputTokens) * COMPACTION_RECOVERY_BAND,
+		);
 		const reserveFloor = Math.min(
 			resolveBudgetReserveTokens(contextWindow, settings),
 			settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS,
@@ -1678,7 +1886,7 @@ function prepareCompactionUnlabeled(
 		const tailBudget = recoveryBand > reserveFloor ? recoveryBand - reserveFloor : Math.floor(recoveryBand / 2);
 		keepRecentTokens = Math.min(keepRecentTokens, Math.max(1, tailBudget));
 	}
-	if (lastUsage) {
+	if (lastUsage && tokensBefore > 0) {
 		const estimatedTokens = tokenizer.countMessages(compactionMessages);
 		const promptTokens = calculatePromptTokens(lastUsage);
 		const ratio = estimatedTokens > 0 ? promptTokens / estimatedTokens : 0;
@@ -1899,6 +2107,33 @@ export async function compact(
 
 	const reserveTokens = settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
 
+	let gatewayRequestIds: string[] | undefined;
+	const recordGatewayRequestId = (id: string): void => {
+		if (!gatewayRequestIds?.includes(id)) (gatewayRequestIds ??= []).push(id);
+	};
+	const recordUsage = (response: CompactionModelUsage): void => {
+		for (const id of response.gatewayRequestIds ?? []) recordGatewayRequestId(id);
+		if (response.gatewayRequestId) recordGatewayRequestId(response.gatewayRequestId);
+		options?.onUsage?.(response);
+	};
+	let compactionFetch = options?.fetch;
+	if (isBifrostGateway(model)) {
+		const baseFetch = compactionFetch ?? globalThis.fetch;
+		compactionFetch = (input, init) => {
+			try {
+				const url = new URL(input instanceof Request ? input.url : input);
+				if (url.origin === new URL(model.baseUrl).origin) {
+					const headers = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+					const id = new Headers(headers).get("x-request-id");
+					if (id) recordGatewayRequestId(id);
+				}
+			} catch {
+				// Custom fetch implementations may accept relative endpoints.
+			}
+			return baseFetch(input, init);
+		};
+	}
+	const numberCheck = settings.numberCheck ? new SummaryNumberCheck() : undefined;
 	const summaryOptions: SummaryOptions = {
 		promptOverride: options?.promptOverride,
 		extraContext: options?.extraContext,
@@ -1921,6 +2156,9 @@ export async function compact(
 		omitDemotedReasoning: options?.omitDemotedReasoning,
 		liveEffort: options?.liveEffort,
 		sessionId: options?.sessionId,
+		inferenceSession: options?.inferenceSession,
+		requestPurpose: options?.requestPurpose ?? "compaction",
+		onUsage: recordUsage,
 		promptCacheKey: options?.promptCacheKey,
 		remotePromptCacheKey:
 			options && Object.hasOwn(options, "remotePromptCacheKey")
@@ -1932,13 +2170,14 @@ export async function compact(
 		codexAccessPrograms: options?.codexAccessPrograms,
 		codexCompaction: options?.codexCompaction,
 		tools: options?.tools,
-		fetch: options?.fetch,
+		fetch: compactionFetch,
 		onPayload: options?.onPayload,
 		completeImpl: options?.completeImpl,
 		onRemoteUsage: options?.onRemoteUsage,
 		// The caller's opt-out must reach every summarization oneshot, otherwise
 		// an outer retry loop multiplies with the inner one (see SummaryOptions).
 		oneshotRetry: options?.oneshotRetry,
+		numberCheck,
 	};
 	let extraContextLoaded = false;
 	const ensureExtraContext = async (): Promise<void> => {
@@ -2057,10 +2296,30 @@ export async function compact(
 	 * rewrite the tail's trailing tool outputs: the prefix keeps them intact.
 	 */
 	const canCompactBeforeTail = lastSummarizedEntryId !== undefined && recentMessages.length > 0;
-	const reportRemoteUsage = (usage: ResponsesCompactionUsage | undefined, startedAt: number): void => {
-		if (usage && summaryOptions.onRemoteUsage) {
-			summaryOptions.onRemoteUsage(remoteCompactionUsageMessage(model, usage, startedAt));
-		}
+	// One record per OpenAI remote request that reported usage. `onUsage` gets it under the model id the
+	// request named and feeds the gateway correlation of the result; `onRemoteUsage` gets the same spend
+	// as a content-less assistant message. A caller that journals subscribes to one of them.
+	const reportRemoteUsage = (
+		remote: { usage?: ResponsesCompactionUsage } & Pick<AssistantMessage, "gatewayRequestId" | "gatewayRequestIds">,
+		startedAt: number,
+		requestModel: string,
+	): void => {
+		if (!remote.usage) return;
+		const message: AssistantMessage = {
+			...remoteCompactionUsageMessage(model, remote.usage, startedAt),
+			...(remote.gatewayRequestId ? { gatewayRequestId: remote.gatewayRequestId } : {}),
+			...(remote.gatewayRequestIds ? { gatewayRequestIds: remote.gatewayRequestIds } : {}),
+		};
+		recordUsage({
+			api: message.api,
+			provider: message.provider,
+			model: requestModel,
+			usage: message.usage,
+			stopReason: message.stopReason,
+			gatewayRequestId: message.gatewayRequestId,
+			gatewayRequestIds: message.gatewayRequestIds,
+		});
+		summaryOptions.onRemoteUsage?.(message);
 	};
 	const sendRemoteCompaction = async (
 		sendWhole: () => Promise<void>,
@@ -2160,6 +2419,8 @@ export async function compact(
 							summaryOptions.thinkingLevel === ThinkingLevel.Off || summaryOptions.forceReasoningOff,
 						responsesLite: compactionUsesResponsesLite(model),
 						sessionId: summaryOptions.sessionId,
+						inferenceSession: summaryOptions.inferenceSession,
+						requestPurpose: summaryOptions.requestPurpose,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
 						providerSessionState: summaryOptions.providerSessionState,
 						forkEffortControls: true,
@@ -2215,6 +2476,8 @@ export async function compact(
 		): Promise<void> => {
 			const requestOptions = {
 				sessionId: summaryOptions.sessionId,
+				inferenceSession: summaryOptions.inferenceSession,
+				requestPurpose: summaryOptions.requestPurpose,
 				promptCacheKey: summaryOptions.remotePromptCacheKey,
 				retainedMessageBudget: settings.v2RetainedMessageBudget,
 				retainedUserItems,
@@ -2225,7 +2488,7 @@ export async function compact(
 			const trimmed = trimRemoteCompactionInputToContextWindow(
 				request.input,
 				new Tokenizer(model),
-				model.contextWindow,
+				remoteCompactionInputLimit(model),
 				typeof request.body.instructions === "string" ? request.body.instructions : undefined,
 				Array.isArray(request.body.tools) ? request.body.tools : undefined,
 				{ rewriteOutputs },
@@ -2237,7 +2500,7 @@ export async function compact(
 					rewrittenOutputs: trimmed.rewrittenOutputs,
 					estimatedTokensBefore: trimmed.estimatedTokensBefore,
 					estimatedTokensAfter: trimmed.estimatedTokensAfter,
-					contextWindow: model.contextWindow,
+					contextWindow: remoteCompactionInputLimit(model),
 				});
 			}
 			assertRemoteCompactionInputFits(trimmed, model);
@@ -2258,7 +2521,7 @@ export async function compact(
 					}),
 				{ signal },
 			);
-			reportRemoteUsage(remote.usage, startedAt);
+			reportRemoteUsage(remote, startedAt, request.body.model);
 			preserveData = { ...preserveData, ...storeCompactionV2PreserveData(remote, model) };
 		};
 		// The input build awaits the host's live context: a failure there falls back too.
@@ -2323,6 +2586,8 @@ export async function compact(
 					requestOpenAiRemoteCompaction(model, key, remoteHistory, instructions, signal, {
 						fetch: summaryOptions.fetch,
 						sessionId: summaryOptions.sessionId,
+						inferenceSession: summaryOptions.inferenceSession,
+						requestPurpose: summaryOptions.requestPurpose,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
 						providerSessionState: summaryOptions.providerSessionState,
 						codexCompaction: summaryOptions.codexCompaction,
@@ -2330,7 +2595,11 @@ export async function compact(
 					}),
 				{ signal },
 			);
-			reportRemoteUsage(usage, startedAt);
+			reportRemoteUsage(
+				{ ...remote, usage },
+				startedAt,
+				remote.model ?? model.remoteCompaction?.model ?? model.requestModelId ?? model.id,
+			);
 			preserveData = withOpenAiRemoteCompactionPreserveData(preserveData, remote);
 		};
 		const buildV1Input = async (
@@ -2490,12 +2759,15 @@ export async function compact(
 					metadata: summaryOptions.metadata,
 					fetch: summaryOptions.fetch,
 					sessionId: summaryOptions.sessionId,
+					inferenceSession: summaryOptions.inferenceSession,
+					requestPurpose: summaryOptions.requestPurpose,
 					promptCacheKey: summaryOptions.promptCacheKey,
 					providerSessionState: summaryOptions.providerSessionState,
 					forceReasoningOff: summaryOptions.forceReasoningOff,
 					omitDemotedReasoning: summaryOptions.omitDemotedReasoning,
 					completeImpl: summaryOptions.completeImpl,
 					telemetry: summaryOptions.telemetry,
+					onUsage: summaryOptions.onUsage,
 					retry: summaryOneshotRetry(summaryOptions),
 				},
 			);
@@ -2639,7 +2911,12 @@ export async function compact(
 		...(shortSummary !== undefined ? { shortSummary } : {}),
 		firstKeptEntryId: nativeSummary !== undefined ? nativeFirstKeptEntryId : firstKeptEntryId,
 		tokensBefore,
-		details: { readFiles, modifiedFiles } as CompactionDetails,
+		details: {
+			readFiles,
+			modifiedFiles,
+			...(gatewayRequestIds?.length ? { gatewayRequestId: gatewayRequestIds.at(-1), gatewayRequestIds } : {}),
+			...(numberCheck?.report ? { numberCheck: numberCheck.report } : {}),
+		} as CompactionDetails,
 		preserveData: finalPreserveData,
 		...(remoteReplayThroughEntryId ? { providerReplayThroughEntryId: remoteReplayThroughEntryId } : {}),
 	};
@@ -2665,7 +2942,7 @@ async function generateTurnPrefixSummary(
 		resolveCatalogPolicy(model).classifierCotExtraction === true,
 	);
 	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${formatAdditionalContext(options?.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
-	const response = await completeSummaryPrompt(
+	const { response, context, requestOptions } = await completeSummaryPrompt(
 		promptText,
 		model,
 		maxTokens,
@@ -2674,6 +2951,7 @@ async function generateTurnPrefixSummary(
 		options,
 		"compaction_turn_prefix",
 	);
+	options?.onUsage?.(response);
 
 	if (response.stopReason === "error") {
 		throw createSummarizationError("Turn prefix summarization failed", response);
@@ -2682,5 +2960,13 @@ async function generateTurnPrefixSummary(
 		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
 	}
 
-	return joinTextContent(response.content);
+	return verifySummaryNumbers(
+		options?.numberCheck,
+		joinTextContent(response.content),
+		context,
+		response,
+		model,
+		requestOptions,
+		{ telemetry: options?.telemetry, completeImpl: options?.completeImpl, onUsage: options?.onUsage },
+	);
 }

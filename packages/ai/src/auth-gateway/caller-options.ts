@@ -103,14 +103,18 @@ const OPTION_TIERS = {
 	execHandlers: "server",
 	cursorExecHandlers: "server",
 	cursorOnToolResult: "server",
-	cursorExternalToolExecutor: "server",
 	codexCompaction: "server",
 	codexSseMaxAttempts: "server",
 	fallbackCreditRedemption: "server",
 	anthropicSlowMode: "server",
+	antigravityEndpointMode: "server",
 	fallbacks: "server",
 	disableServerSideFallback: "server",
 	textVerbosity: "server",
+	// Fork: Bifrost correlation and client-side tool execution stay with the caller process.
+	inferenceSession: "server",
+	requestPurpose: "server",
+	clientExecutesTools: "server",
 	// Writes request bodies to the gateway host's disk.
 	dumpRefusals: "server",
 } as const satisfies Record<keyof SimpleStreamOptions, OptionTier>;

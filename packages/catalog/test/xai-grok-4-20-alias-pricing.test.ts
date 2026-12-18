@@ -21,12 +21,14 @@ const cases: [Provider, string, TokenCost, TokenCost][] = [
 it.each(cases)("uses the correct generation card on %s/%s (#18404)", (provider, id, cost, expected) => {
 	const model = buildModel(fixtureModel(id, "openai-responses", provider, { cost, baseUrl: "https://api.x.ai/v1" }));
 	expect(model.cost).toMatchObject(expected);
-	expect(model.cost.longContext).toEqual({
-		inputThreshold: 200_000,
-		inputThresholdInclusive: true,
-		input: expected.input * 2,
-		output: expected.output * 2,
-		cacheRead: expected.cacheRead * 2,
-		cacheWrite: 0,
-	});
+	expect(model.cost.longContext).toEqual([
+		{
+			inputThreshold: 200_000,
+			inputThresholdInclusive: true,
+			input: expected.input * 2,
+			output: expected.output * 2,
+			cacheRead: expected.cacheRead * 2,
+			cacheWrite: 0,
+		},
+	]);
 });

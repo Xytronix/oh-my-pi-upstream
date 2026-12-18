@@ -1,0 +1,3 @@
+[test]
+# Keep version lookups offline and allow tests to supply their own transport.
+preload = ["../../scripts/test-preload-client-versions.ts", "../../scripts/test-preload-antigravity-http.ts"]

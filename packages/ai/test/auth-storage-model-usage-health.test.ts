@@ -9,6 +9,7 @@ import {
 } from "@oh-my-pi/pi-ai/auth-storage";
 import type { CredentialRankingStrategy, UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { claudeRankingStrategy } from "@oh-my-pi/pi-ai/usage/claude";
+import { litellmUsageProvider } from "@oh-my-pi/pi-ai/usage/litellm";
 import { logger } from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { oauthCredential, seededAuthStore } from "./helpers/uai1";
@@ -99,6 +100,108 @@ describe("AuthStorage model usage health", () => {
 	): Promise<AuthStorage> {
 		return openStorage(makeStore(rows, blocked), makeUsageProvider(reports));
 	}
+
+	it("blocks cached exhausted usage without fetching or changing credential selection", async () => {
+		const storage = await createStorage([oauthRow(1)], {
+			"account-1": report("account-1", [limit("short", 1)]),
+		});
+		expect(storage.isModelUsageDepleted("anthropic", { modelId: "claude" })).toBe(false);
+		await storage.health.model("anthropic", { modelId: "claude", reserveFraction: 0 });
+		expect(storage.isModelUsageDepleted("anthropic", { modelId: "claude" })).toBe(true);
+	});
+
+	it.each([0.3, undefined])(
+		"keeps a model selectable when a sibling has healthy or unknown usage (%s)",
+		async fraction => {
+			const storage = await createStorage([oauthRow(1), oauthRow(2)], {
+				"account-1": report("account-1", [limit("short", 1)]),
+				"account-2": fraction === undefined ? null : report("account-2", [limit("short", fraction)]),
+			});
+			await storage.health.model("anthropic", { modelId: "claude", reserveFraction: 0 });
+			expect(storage.isModelUsageDepleted("anthropic", { modelId: "claude" })).toBe(false);
+		},
+	);
+
+	it("keeps cached exhaustion scoped to the affected model", async () => {
+		const storage = await createStorage([oauthRow(1)], {
+			"account-1": report("account-1", [limit("claude", 1, "claude"), limit("haiku", 0.4, "haiku")]),
+		});
+		await storage.health.model("anthropic", { modelId: "claude", reserveFraction: 0 });
+		expect(storage.isModelUsageDepleted("anthropic", { modelId: "claude" })).toBe(true);
+		expect(storage.isModelUsageDepleted("anthropic", { modelId: "haiku" })).toBe(false);
+	});
+
+	it("honors live persisted blocks and releases them after their reset", async () => {
+		const reset = Date.now() + 60_000;
+		const blocks = new Map([[1, reset]]);
+		const storage = await createStorage([oauthRow(1)], {}, blocks);
+		expect(storage.isModelUsageDepleted("anthropic", { modelId: "claude" })).toBe(true);
+		const clock = vi.spyOn(Date, "now").mockReturnValue(reset + 1);
+		try {
+			expect(storage.isModelUsageDepleted("anthropic", { modelId: "claude" })).toBe(false);
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
+	it("does not retain cached exhaustion beyond its window reset", async () => {
+		const usage = report("account-1", [limit("short", 1)]);
+		const storage = await createStorage([oauthRow(1)], { "account-1": usage });
+		await storage.health.model("anthropic", { modelId: "claude", reserveFraction: 0 });
+		expect(storage.isModelUsageDepleted("anthropic", { modelId: "claude" })).toBe(true);
+		const clock = vi.spyOn(Date, "now").mockReturnValue((usage.limits[0].window?.resetsAt ?? 0) + 1);
+		try {
+			expect(storage.isModelUsageDepleted("anthropic", { modelId: "claude" })).toBe(false);
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
+	it("does not apply pooled exhaustion to a runtime credential override", async () => {
+		const storage = await createStorage([oauthRow(1)], {
+			"account-1": report("account-1", [limit("short", 1)]),
+		});
+		await storage.health.model("anthropic", { modelId: "claude", reserveFraction: 0 });
+		storage.keys.setRuntime("anthropic", "override");
+		expect(storage.isModelUsageDepleted("anthropic", { modelId: "claude" })).toBe(false);
+	});
+
+	it("honors broker widget snapshots without querying the provider or per-account broker", async () => {
+		const store = makeStore([oauthRow(1)]);
+		store.fetchUsageReports = async () => [report("account-1", [limit("short", 1)])];
+		store.getUsageReport = async () => {
+			throw new Error("Unexpected broker account probe");
+		};
+		const storage = new AuthStorage(store, { rankingStrategyResolver: () => strategy });
+		await storage.credentials.reload();
+		storages.push(storage);
+		await storage.usage.reports();
+		expect(
+			storage.isModelUsageDepleted("anthropic", { modelId: "claude", baseUrl: "https://api.anthropic.com" }),
+		).toBe(true);
+		store.fetchUsageReports = async () => [report("account-1", [limit("short", 0.2)])];
+		await storage.usage.reports();
+		expect(
+			storage.isModelUsageDepleted("anthropic", { modelId: "claude", baseUrl: "https://api.anthropic.com" }),
+		).toBe(false);
+	});
+
+	it("caches per-account broker health for subsequent synchronous selection", async () => {
+		const store = makeStore([oauthRow(1)]);
+		let requests = 0;
+		store.getUsageReport = async () => {
+			requests++;
+			return report("account-1", [limit("short", 1)]);
+		};
+		const storage = new AuthStorage(store, { rankingStrategyResolver: () => strategy });
+		await storage.credentials.reload();
+		storages.push(storage);
+		await storage.health.model("anthropic", { modelId: "claude", reserveFraction: 0 });
+		expect(
+			storage.isModelUsageDepleted("anthropic", { modelId: "claude", baseUrl: "https://api.anthropic.com" }),
+		).toBe(true);
+		expect(requests).toBe(1);
+	});
 
 	it("prefetches selection usage without pinning, and an aborted warmup does not cancel foreground resolution", async () => {
 		const release = Promise.withResolvers<void>();
@@ -379,8 +482,50 @@ describe("AuthStorage model usage health", () => {
 			credentialId: 1,
 			state: "reserve",
 		});
-		expect(storage.sessions.release("anthropic", "session-1")).toBe(true);
+		expect(storage.sessions.release("anthropic", "session-1", { automaticOnly: true })).toBe(true);
 		expect(await storage.keys.get("anthropic", "session-1", { modelId: "claude" })).toBe("key-2");
+	});
+
+	it("preserves inherited explicit reserve pins during automatic account reselection", async () => {
+		const storage = await createStorage([oauthRow(1), oauthRow(2)], {
+			"account-1": report("account-1", [limit("short", 0.95)]),
+			"account-2": report("account-2", [limit("short", 0.2)]),
+		});
+		expect(storage.sessions.pin("anthropic", "parent", 1)).toBe(true);
+		expect(storage.sessions.inherit("parent", "child")).toBe(1);
+		const health = await storage.health.model("anthropic", {
+			modelId: "claude",
+			sessionId: "child",
+			reserveFraction: 0.1,
+		});
+		expect(health.state).toBe("healthy");
+		expect(health.accounts.find(account => account.selected)).toMatchObject({
+			credentialId: 1,
+			state: "reserve",
+		});
+		expect(storage.sessions.release("anthropic", "child", { automaticOnly: true })).toBe(false);
+		expect(await storage.keys.get("anthropic", "child", { modelId: "claude" })).toBe("access-1");
+
+		// A deliberate release retains its existing unconditional semantics.
+		expect(storage.sessions.release("anthropic", "child")).toBe(true);
+		expect(await storage.keys.get("anthropic", "child", { modelId: "claude" })).toBe("access-2");
+	});
+
+	it("honors an explicit pin installed after an automatic headroom assessment", async () => {
+		const storage = await createStorage([oauthRow(1), oauthRow(2)], {
+			"account-1": report("account-1", [limit("short", 0.95)]),
+			"account-2": report("account-2", [limit("short", 0.2)]),
+		});
+		expect(storage.sessions.pin("anthropic", "session-1", 1, { restoredAtMs: Date.now() })).toBe(true);
+		const health = await storage.health.model("anthropic", {
+			modelId: "claude",
+			sessionId: "session-1",
+			reserveFraction: 0.1,
+		});
+		expect(health.accounts.find(account => account.selected)?.state).toBe("reserve");
+		expect(storage.sessions.pin("anthropic", "session-1", 1)).toBe(true);
+		expect(storage.sessions.release("anthropic", "session-1", { automaticOnly: true })).toBe(false);
+		expect(await storage.keys.get("anthropic", "session-1", { modelId: "claude" })).toBe("access-1");
 	});
 
 	it("does not consume the native API-key round-robin cursor", async () => {
@@ -399,6 +544,39 @@ describe("AuthStorage model usage health", () => {
 		storage.keys.setRuntime("anthropic", "override-key");
 		const health = await storage.health.model("anthropic", model);
 		expect(health).toEqual({ state: "unknown", accounts: [] });
+	});
+
+	it("evaluates a config key as one account when the usage adapter reads the request key", async () => {
+		const fetchImpl = Object.assign(
+			async (input: string | URL | Request) =>
+				String(input) === "https://gw.example/key/info"
+					? Response.json({
+							info: {
+								spend: 50,
+								max_budget: 50,
+								budget_duration: "30d",
+								budget_reset_at: "2030-01-31T00:00:00",
+							},
+						})
+					: new Response(null, { status: 404 }),
+			{ preconnect: fetch.preconnect },
+		);
+		const storage = new AuthStorage(makeStore([]), {
+			usageProviderResolver: provider => (provider === "litellm" ? litellmUsageProvider : undefined),
+			configValueResolver: async value => value,
+			usageFetch: fetchImpl,
+		});
+		storages.push(storage);
+		storage.keys.setConfig("litellm", "sk-gateway");
+		const health = await storage.health.model("litellm", {
+			modelId: "gpt-5",
+			baseUrl: "https://gw.example/v1",
+			reserveFraction: 0.1,
+		});
+		expect(health.state).toBe("depleted");
+		expect(health.accounts).toMatchObject([
+			{ credentialType: "api_key", state: "depleted", resetsAt: Date.UTC(2030, 0, 31) },
+		]);
 	});
 
 	it("cancels the caller without cancelling the shared local usage fetch", async () => {
@@ -643,5 +821,28 @@ describe("AuthStorage Claude tier reserve health", () => {
 		expect(health.state).toBe(state);
 		if (state === "depleted") expect(health.accounts[0]?.resetsAt).toBeGreaterThan(Date.now());
 		else expect(health.accounts[0]?.remainingFraction).toBeCloseTo(remaining);
+	});
+	it("keeps Fable 5.1 exhaustion local to its tier while Opus remains usable", async () => {
+		const storage = await createClaudeStorage({ "account-1": tieredReport(1, true) });
+		const fable = await storage.health.model("anthropic", { modelId: "claude-fable-5-1", reserveFraction: 0 });
+		const opus = await storage.health.model("anthropic", { modelId: "claude-opus-5", reserveFraction: 0 });
+		expect(fable.state).toBe("depleted");
+		expect(opus.state).toBe("healthy");
+		expect(storage.isModelUsageDepleted("anthropic", { modelId: "claude-fable-5-1" })).toBe(true);
+		expect(storage.isModelUsageDepleted("anthropic", { modelId: "claude-opus-5" })).toBe(false);
+	});
+	it("still enforces the shared weekly allowance for Fable 5.1", async () => {
+		const usage = tieredReport(0.68);
+		usage.limits[1] = claudeLimit({
+			id: "anthropic:7d",
+			windowId: "7d",
+			usedFraction: 1,
+			shared: true,
+			exhausted: true,
+		});
+		const storage = await createClaudeStorage({ "account-1": usage });
+		expect((await storage.health.model("anthropic", { modelId: "claude-fable-5-1", reserveFraction: 0 })).state).toBe(
+			"depleted",
+		);
 	});
 });

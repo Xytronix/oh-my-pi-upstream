@@ -13,7 +13,9 @@ import { assistantMessage, userMessage } from "../helpers/agent-session-8";
 const acp = () => {
 	const compact = vi.fn(async (_instructions?: string, _options?: CompactOptions) => {});
 	const backgroundTasks: Promise<void>[] = [];
-	const h = acpSlash({ compact, getContextUsage: () => undefined });
+	// `/handoff` resolves a leading model target first; nothing here resolves.
+	const modelRegistry = { getAll: () => [], getAvailable: () => [] };
+	const h = acpSlash({ compact, getContextUsage: () => undefined, scopedModels: [], modelRegistry });
 	return { compact, backgroundTasks, ...h };
 };
 

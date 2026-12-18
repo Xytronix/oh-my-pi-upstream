@@ -1,9 +1,11 @@
 import * as fs from "node:fs/promises";
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { isEnoent, isGzipContent, readFileInflated } from "@oh-my-pi/pi-utils";
+import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import { type AgentRef, AgentRegistry } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-entries";
 import { parseSessionEntries } from "../../session/session-loader";
+import type { ExternalAgentControls, ExternalAgentExecution } from "../../registry/agent-hub-types";
 import { type AgentProgress } from "../../task/task-details";
 import {
 	type SubagentEventPayload,
@@ -14,7 +16,9 @@ import {
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "../../task";
 import type { EventBus } from "../../utils/event-bus";
+import { toRpcGoalState } from "./rpc-goal";
 import type {
+	RpcGoalUpdatedEventFrame,
 	RpcSubagentEventFrame,
 	RpcSubagentFrame,
 	RpcSubagentMessagesResult,
@@ -84,13 +88,22 @@ export async function readRpcSubagentTranscript(sessionFile: string, fromByte = 
 			messages: [],
 		};
 	}
+	// Offsets are content offsets: a finished subagent's transcript that gc compressed inflates whole.
+	const content =
+		size >= 2 && (await peekFile(sessionFile, 2, isGzipContent)) ? await readFileInflated(sessionFile) : undefined;
+	if (content) size = content.byteLength;
 	let reset = false;
 	if (startByte > size) {
 		startByte = 0;
 		reset = true;
 	}
 
-	const text = startByte >= size ? "" : await file.slice(startByte).text();
+	const text =
+		startByte >= size
+			? ""
+			: content
+				? new TextDecoder().decode(content.subarray(startByte))
+				: await file.slice(startByte).text();
 	const lastNewline = text.lastIndexOf("\n");
 	const completeText = lastNewline >= 0 ? text.slice(0, lastNewline + 1) : "";
 	const entries = completeText.length > 0 ? parseSessionEntries(completeText) : [];
@@ -100,6 +113,34 @@ export async function readRpcSubagentTranscript(sessionFile: string, fromByte = 
 		sessionFile,
 		fromByte: startByte,
 		nextByte,
+		reset,
+		entries,
+		messages: entries.filter(isSessionMessageEntry).map(entry => entry.message),
+	};
+}
+
+/** Reads only the parent-authorized capability supplied by the owning session. */
+export async function readRpcExternalSubagentTranscript(
+	subagentId: string,
+	controls: ExternalAgentControls,
+	execution: ExternalAgentExecution,
+	fromByte = 0,
+): Promise<RpcSubagentMessagesResult> {
+	const startByte = Number.isFinite(fromByte) ? Math.max(0, Math.trunc(fromByte)) : 0;
+	const page = await controls.readTranscript(startByte);
+	if (!page) throw new Error(`Supervisor transcript unavailable: ${subagentId}`);
+	if (page.error) throw new Error(page.error);
+	const reset = page.reset === true || page.newSize < startByte;
+	const legacyReset = reset && !page.reset;
+	const lastNewline = page.text.lastIndexOf("\n");
+	const text = !legacyReset && lastNewline >= 0 ? page.text.slice(0, lastNewline + 1) : "";
+	const entries = text ? parseSessionEntries(text) : [];
+	const pageStart = page.newSize - Buffer.byteLength(page.text, "utf8");
+	return {
+		subagentId,
+		execution,
+		fromByte: legacyReset ? 0 : page.reset ? pageStart : startByte,
+		nextByte: legacyReset ? 0 : pageStart + Buffer.byteLength(text, "utf8"),
 		reset,
 		entries,
 		messages: entries.filter(isSessionMessageEntry).map(entry => entry.message),
@@ -185,7 +226,7 @@ export class RpcSubagentRegistry {
 
 	#hasTranscriptSessionFile(sessionFile: string): boolean {
 		for (const snapshot of this.#subagents.values()) {
-			if (snapshot.sessionFile === sessionFile) return true;
+			if (!snapshot.execution && snapshot.sessionFile === sessionFile) return true;
 		}
 		for (const transcriptSessionFile of this.#transcriptSessionFilesBySubagentId.values()) {
 			if (transcriptSessionFile === sessionFile) return true;
@@ -214,8 +255,9 @@ export class RpcSubagentRegistry {
 			parentToolCallId: payload.parentToolCallId ?? existing?.parentToolCallId,
 			lastUpdate: Date.now(),
 			progress: existing?.progress,
+			execution: payload.execution ?? existing?.execution,
 		};
-		this.#rememberTranscriptSession(payload.id, sessionFile);
+		if (!snapshot.execution) this.#rememberTranscriptSession(payload.id, sessionFile);
 		if (isTerminalLifecycleStatus(payload.status)) {
 			this.#subagents.delete(payload.id);
 		} else {
@@ -233,7 +275,7 @@ export class RpcSubagentRegistry {
 		if (!existing) return;
 		if (!hasSameOwner(payload, existing)) return;
 		const sessionFile = payload.sessionFile ?? existing?.sessionFile;
-		this.#rememberTranscriptSession(progress.id, sessionFile);
+		if (!payload.execution && !existing.execution) this.#rememberTranscriptSession(progress.id, sessionFile);
 		this.#subagents.set(progress.id, {
 			id: progress.id,
 			index: payload.index,
@@ -247,6 +289,7 @@ export class RpcSubagentRegistry {
 			lastUpdate: Date.now(),
 			parentToolCallId: payload.parentToolCallId ?? existing?.parentToolCallId,
 			progress,
+			execution: payload.execution ?? existing?.execution,
 		});
 		if (this.#subscriptionLevel !== "off") {
 			this.#output({ type: "subagent_progress", payload });
@@ -256,12 +299,20 @@ export class RpcSubagentRegistry {
 	handleEvent(payload: SubagentEventPayload): void {
 		if (this.#staleSubagentIds.has(payload.id)) return;
 		if (this.#subscriptionLevel !== "events") return;
+		if (payload.event.type === "goal_updated") {
+			const event: RpcGoalUpdatedEventFrame = { type: "goal_updated", goal: payload.event.goal };
+			const state = toRpcGoalState(payload.event.state);
+			if (state) event.state = state;
+			this.#output({ type: "subagent_event", payload: { id: payload.id, event } });
+			return;
+		}
 		this.#output({ type: "subagent_event", payload } satisfies RpcSubagentEventFrame);
 	}
 
 	resolveSessionFile(selector: RpcSubagentTranscriptSelector): string {
 		if (selector.subagentId) {
 			const snapshot = this.#subagents.get(selector.subagentId);
+			if (snapshot?.execution) throw new Error("External transcripts require the owning backend capability");
 			const sessionFile = snapshot?.sessionFile ?? this.#transcriptSessionFilesBySubagentId.get(selector.subagentId);
 			if (!sessionFile) {
 				throw new Error(`Unknown subagent or session file unavailable: ${selector.subagentId}`);

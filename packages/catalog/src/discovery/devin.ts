@@ -3,7 +3,13 @@ import { collapseVariants, type EffortVariantFamily } from "../compat/collapse";
 import { Effort, STANDARD_EFFORTS } from "../effort";
 import type { DevinCompat, FetchImpl, ModelCost, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
-import { DEVIN_DEFAULT_BASE_URL, devinDiscoveryMetadata } from "../wire/devin";
+import {
+	DEVIN_DEFAULT_BASE_URL,
+	DEVIN_USER_AGENT_HEADER,
+	devinDiscoveryMetadata,
+	parseDevinCredential,
+	resolveDevinBaseUrl,
+} from "../wire/devin";
 import { decodeDevinUnaryMessage } from "../wire/devin-proto";
 import {
 	type ClientModelConfig,
@@ -318,8 +324,8 @@ export async function fetchDevinModels(
 	// and often takes 7-15s to send headers; 5s silently fell back to the seed.
 	// 15s matches coding-agent's runtime discovery bound.
 	const timeoutMs = options.timeoutMs ?? 15_000;
-	const resolvedBaseUrl = options.baseUrl ?? DEVIN_DEFAULT_BASE_URL;
-	const requestUrl = `${resolvedBaseUrl.replace(/\/+$/, "")}${DEVIN_GET_CLI_MODEL_CONFIGS_PATH}`;
+	const resolvedBaseUrl = resolveDevinBaseUrl(options.baseUrl, parseDevinCredential(options.apiKey).apiServerUrl);
+	const requestUrl = `${resolvedBaseUrl}${DEVIN_GET_CLI_MODEL_CONFIGS_PATH}`;
 
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -339,6 +345,7 @@ export async function fetchDevinModels(
 				"content-type": "application/proto",
 				"connect-protocol-version": "1",
 				accept: "*/*",
+				...DEVIN_USER_AGENT_HEADER,
 			},
 			body: toBinary(GetCliModelConfigsRequestSchema, request),
 			signal,

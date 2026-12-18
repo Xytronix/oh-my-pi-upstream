@@ -7,8 +7,21 @@
  * compaction item as replacement history.
  */
 
-import type { Api, CodexCompactionContext, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	AssistantMessage,
+	CodexCompactionContext,
+	FetchImpl,
+	InferenceSessionContext,
+	Model,
+	ProviderSessionState,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import {
+	applyInferenceHeaders,
+	isBifrostGateway,
+	withGatewayRequestHeaders,
+} from "@oh-my-pi/pi-ai/providers/inference-headers";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import {
 	applyCodexResponsesLiteShape,
@@ -70,7 +83,7 @@ const CONTEXTUAL_USER_PREFIXES = [
 ];
 
 /** Token usage a Responses compaction request reported: the V1 `/responses/compact` body, or the V2 stream's completed response. */
-export interface ResponsesCompactionUsage {
+export interface ResponsesCompactionUsage extends Pick<AssistantMessage, "gatewayRequestId" | "gatewayRequestIds"> {
 	inputTokens: number;
 	outputTokens: number;
 	totalTokens: number;
@@ -88,11 +101,13 @@ export interface CompactionV2Request {
 	retainedUserItems: unknown[];
 	retainedMessageBudget: number;
 	sessionId?: string;
+	inferenceSession?: InferenceSessionContext;
+	requestPurpose?: string;
 	promptCacheKey?: string;
 }
 
 /** Response collected from the V2 stream and converted into replacement history. */
-export interface CompactionV2Response {
+export interface CompactionV2Response extends Pick<AssistantMessage, "gatewayRequestId" | "gatewayRequestIds"> {
 	compactionItem: Record<string, unknown>;
 	replacementHistory: Array<Record<string, unknown>>;
 	usedTokens: number;
@@ -228,6 +243,8 @@ export function buildCompactionV2Request(
 	turnBody: OpenAICodexCompactionBody,
 	options?: {
 		sessionId?: string;
+		inferenceSession?: InferenceSessionContext;
+		requestPurpose?: string;
 		promptCacheKey?: string;
 		retainedMessageBudget?: number;
 		retainedUserItems?: unknown[];
@@ -254,6 +271,8 @@ export function buildCompactionV2RequestFromBody(
 	body: OpenAICodexCompactionBody,
 	options?: {
 		sessionId?: string;
+		inferenceSession?: InferenceSessionContext;
+		requestPurpose?: string;
 		promptCacheKey?: string;
 		retainedMessageBudget?: number;
 		retainedUserItems?: unknown[];
@@ -266,6 +285,8 @@ export function buildCompactionV2RequestFromBody(
 		retainedUserItems: options?.retainedUserItems ?? input,
 		retainedMessageBudget: resolveCompactionV2RetainedMessageBudget(options?.retainedMessageBudget),
 		sessionId: options?.sessionId,
+		inferenceSession: options?.inferenceSession,
+		requestPurpose: options?.requestPurpose ?? "compaction",
 		promptCacheKey: options?.promptCacheKey,
 	};
 }
@@ -304,6 +325,23 @@ export async function requestCompactionV2Streaming(
 		throw new Error(`Model ${model.id} does not support V2 streaming compaction`);
 	}
 
+	let gatewayRequestIds: string[] | undefined;
+	if (isBifrostGateway(model)) {
+		const baseFetch = fetchImpl;
+		fetchImpl = (input, init) => {
+			const requestInit = withGatewayRequestHeaders(input, init, {
+				...model,
+				sessionId: request.sessionId,
+				inferenceSession: request.inferenceSession,
+				requestPurpose: request.requestPurpose ?? "compaction",
+			});
+			if (requestInit !== init) {
+				const requestId = new Headers(requestInit?.headers).get("x-request-id");
+				if (requestId) (gatewayRequestIds ??= []).push(requestId);
+			}
+			return baseFetch(input, requestInit);
+		};
+	}
 	const retryWait = options?.retryWait ?? ((delayMs: number) => Bun.sleep(delayMs));
 	const isCodexResponses = compactionV2Api(model) === "openai-codex-responses" || model.provider === "openai-codex";
 	let codexMetadata: OpenAICodexCompatibilityMetadata | undefined;
@@ -326,13 +364,28 @@ export async function requestCompactionV2Streaming(
 	for (let attempt = 0; attempt <= V2_COMPACTION_MAX_RETRIES; attempt++) {
 		const timeoutSignal = ptree.combineSignals(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS);
 		try {
-			return await attemptCompactionV2Streaming(endpoint, apiKey, model, request, fetchImpl, timeoutSignal, {
-				codexMetadata,
-				providerSessionState: options?.providerSessionState,
-				codexCompaction: options?.codexCompaction,
-				preferWebsockets: options?.preferWebsockets,
-				codexAccessPrograms: options?.codexAccessPrograms,
-			});
+			const response = await attemptCompactionV2Streaming(
+				endpoint,
+				apiKey,
+				model,
+				request,
+				fetchImpl,
+				timeoutSignal,
+				{
+					codexMetadata,
+					providerSessionState: options?.providerSessionState,
+					codexCompaction: options?.codexCompaction,
+					preferWebsockets: options?.preferWebsockets,
+					codexAccessPrograms: options?.codexAccessPrograms,
+				},
+			);
+			if (!gatewayRequestIds?.length) return response;
+			const correlation = { gatewayRequestId: gatewayRequestIds.at(-1), gatewayRequestIds };
+			return {
+				...response,
+				...correlation,
+				...(response.usage ? { usage: { ...response.usage, ...correlation } } : {}),
+			};
 		} catch (err) {
 			const error = toError(err);
 			if (signal?.aborted) throw error;
@@ -385,6 +438,14 @@ async function attemptCompactionV2Streaming(
 	}
 
 	if (shouldUseCodexProviderTransport(model)) {
+		// Preserve provider routing while forwarding the requester's gateway provenance.
+		const headers = { ...model.headers };
+		applyInferenceHeaders(headers, {
+			provider: model.provider,
+			providerType: model.providerType,
+			protocol: "openai",
+			sessionId: request.sessionId,
+		});
 		// The native transport is only needed when sending a Codex compaction request.
 		const { openCodexCompactionEventStream } = await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
 		const eventStream = await openCodexCompactionEventStream(model, body, {
@@ -392,6 +453,9 @@ async function attemptCompactionV2Streaming(
 			signal,
 			fetch: fetchImpl,
 			sessionId: request.sessionId,
+			headers,
+			inferenceSession: request.inferenceSession,
+			requestPurpose: request.requestPurpose ?? "compaction",
 			providerSessionState: options.providerSessionState,
 			preferWebsockets: options.preferWebsockets,
 			codexAccessPrograms: options.codexAccessPrograms,

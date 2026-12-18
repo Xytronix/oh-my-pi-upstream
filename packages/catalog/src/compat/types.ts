@@ -5,7 +5,7 @@
  * `behavior.ts`, `resolve.ts`) exposes to consumers.
  */
 import type { Effort } from "../effort";
-import type { Api, KindApiKind, ModelTokenizer, ThinkingControlMode, TokenCost } from "../types";
+import type { Api, KindApiKind, ModelCost, ModelTokenizer, ThinkingControlMode } from "../types";
 import type { RevisionOp } from "./revision";
 
 /** Class-membership matcher kinds, most to least specific. */
@@ -67,6 +67,8 @@ export type CompiledIdentityOverride = CompiledIdentityOverrideFields &
 /** One compiled model class: matchers, families, revision rules, overrides. */
 export interface CompiledClass {
 	id: string;
+	/** Provider id whose brand logo the class's models show (`logo "<id>"`): the lab that makes them. */
+	logo?: string;
 	matchers: CompiledMatcher[];
 	families: CompiledFamily[];
 	revisionPrefixes: CompiledRevisionPrefix[];
@@ -606,6 +608,11 @@ export type CompiledRefresh =
 			userinfo?: CompiledUserinfo;
 			afterRefresh?: string;
 			headersHook?: string;
+			/**
+			 * Refresh an account only when a request is about to use it: the auth
+			 * broker's background sweep and model discovery leave expiring tokens alone.
+			 */
+			onUseOnly?: boolean;
 	  };
 
 /** One provider's compiled auth policy (`auth/<id>.kdl`). */
@@ -653,6 +660,14 @@ export interface CompiledAuthProvider {
 	 * `kimi-code-global`).
 	 */
 	logo?: string;
+	/**
+	 * Whose logo each of the provider's model rows shows instead of the
+	 * provider's own, for a gateway that serves other providers' models:
+	 * `maker` is the model's class logo, else the provider its id routes
+	 * through (`openrouter/...`); `model-id` is the provider the model id
+	 * names (a web search engine).
+	 */
+	modelLogos?: "maker" | "model-id";
 	/** Account risk a user must accept (by typing "yes") before a new login starts. */
 	loginWarning?: string;
 	/**
@@ -738,7 +753,7 @@ export interface CompiledSeedModel {
 	/** Wire model id sent upstream when it differs from the row id (`request-model-id`). */
 	requestModelId?: string;
 	supportsTools?: boolean;
-	cost: TokenCost;
+	cost: ModelCost;
 	contextWindow: number | null;
 	maxTokens: number | null;
 	thinking?: Record<string, unknown>;
@@ -784,6 +799,14 @@ export interface CompiledProvider {
 	skipCrossProviderReferenceFills?: boolean;
 	/** Runtime discovery keeps a bundled row's display name instead of the live one. */
 	keepBundledNames?: boolean;
+	/**
+	 * The built-in API that alone serves this provider. An extension registration
+	 * of the provider that brings its own `api`, `streamSimple`, `oauth`, or a
+	 * provider-level `transport` without models of its own is ignored with a
+	 * warning, the provider id cannot be registered as a custom OAuth provider,
+	 * and a provider `transport` override never reroutes rows on this API.
+	 */
+	nativeTransportOnly?: Api;
 	/** Use the catalog display name instead of the model ID on model picker rows. */
 	useModelNamesInPicker?: boolean;
 	/** Present only for providers enrolled in `generate-models.ts` discovery. */

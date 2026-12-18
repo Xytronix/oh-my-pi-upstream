@@ -30,6 +30,7 @@ function createContext(settings: Record<string, unknown> = {}) {
 			return handle;
 		},
 		showError: vi.fn(),
+		showStatus: vi.fn(),
 		present: vi.fn(),
 		presentAssistant: vi.fn(),
 	} as unknown as InteractiveModeContext;
@@ -67,6 +68,18 @@ afterEach(() => {
 });
 
 describe("LiveCommandController", () => {
+	it("starts Opera's voice call with Opera's voice and no limitation notice", async () => {
+		const { ctx } = createContext({ "live.model": "opera-neon/opera-live" });
+		const { controller, created } = stubbed(ctx);
+		try {
+			await controller.handleCommand();
+			expect(created[0]?.voice).toBe("auto");
+			expect(ctx.showStatus).not.toHaveBeenCalled();
+		} finally {
+			await controller.stop();
+		}
+	});
+
 	it("forwards the selected voice and stops the session from the focused visualizer's live-toggle chord", async () => {
 		const { ctx, shell, dialogs } = createContext();
 		const stop = vi.fn(async () => {});

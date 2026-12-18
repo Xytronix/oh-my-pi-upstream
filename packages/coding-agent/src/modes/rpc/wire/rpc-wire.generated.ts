@@ -5,6 +5,27 @@ export type Attribution = "user" | "agent";
 
 export type StopReason = "stop" | "length" | "toolUse" | "error" | "aborted";
 
+export interface AgentPeerMetadata {
+	name?: string;
+	title?: string;
+	route?: "omp" | "supervisor" | "grok-webhook";
+}
+
+export interface AgentCommunication {
+	kind: "irc";
+	from: string;
+	body: string;
+	fromPeer?: AgentPeerMetadata;
+}
+
+export interface PromptSource {
+	kind: "agent";
+	from: string;
+	name?: string;
+	title?: string;
+	route?: "omp" | "supervisor" | "grok-webhook";
+}
+
 export interface TextContent {
 	type: "text";
 	text: string;
@@ -58,6 +79,14 @@ export interface ToolCall {
 	rawBlock?: string;
 	customWireName?: string;
 	providerMetadata?: Record<string, unknown>;
+}
+
+/** Tool-call identity on a delta toolcall_start or toolcall_delta, so a card can render without the accumulated partial snapshot. */
+export interface ToolCallMetadata {
+	id: string;
+	name: string;
+	intent?: string;
+	customWireName?: string;
 }
 
 /** Anthropic server-side fallback boundary marker; consumers other than Anthropic ignore it. */
@@ -126,6 +155,7 @@ export interface UserMessage {
 	liveSteered?: boolean;
 	historyRewriteAt?: number;
 	attribution?: Attribution;
+	agentCommunication?: AgentCommunication;
 	providerPayload?: Record<string, unknown>;
 }
 
@@ -312,6 +342,7 @@ export interface AssistantToolCallStartEvent {
 	type: "toolcall_start";
 	contentIndex: number;
 	partial: AssistantMessage;
+	toolCallMetadata?: ToolCallMetadata;
 }
 
 export interface AssistantToolCallDeltaEvent {
@@ -319,6 +350,7 @@ export interface AssistantToolCallDeltaEvent {
 	contentIndex: number;
 	delta: string;
 	partial: AssistantMessage;
+	toolCallMetadata?: ToolCallMetadata;
 }
 
 export interface AssistantToolCallEndEvent {
@@ -402,6 +434,8 @@ export type InterruptMode = "immediate" | "wait";
 
 export type StreamingBehavior = "steer" | "followUp";
 
+export type PromptStreamingBehavior = "steer" | "followUp" | "aside";
+
 export type QueuedMessageQueue = "steering" | "followUp";
 
 export type CacheWarmingMode = "off" | "streaming" | "idle";
@@ -448,6 +482,22 @@ export interface QueuedMessagesState {
 	followUp: string[];
 	/** Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them. */
 	liveSteered?: number;
+}
+
+/** Durable human input awaiting explicit confirmation. In-flight input may already have reached the provider; confirming it can duplicate delivery. */
+export interface PendingInputRecovery {
+	/** Unique submission id; identical text submissions have distinct ids. */
+	id: string;
+	order: number;
+	mode: StreamingBehavior;
+	state: "pending" | "in-flight";
+	source: "queue" | "compaction";
+	/** Only unprepared raw host input requires command dispatch; prepared groups and saved custom snapshots are false. */
+	requiresDispatch: boolean;
+	text: string;
+	rawText: string;
+	submittedAt: number;
+	images?: ImageContent[];
 }
 
 export interface ToolDescriptor {
@@ -507,6 +557,50 @@ export interface UsageLimitWrapUp {
 /** Provider-neutral state of an account past its usage limit, discriminated by `stage`. */
 export type UsageLimitState = UsageLimitLowPriority | UsageLimitWrapUp;
 
+/** Cause of a model hop: usage preflight, missing credentials, retry fallback chain, or a gateway reroute. */
+export type ModelSwitchKind = "usage" | "auth" | "retry" | "gateway";
+
+/** One hop away from the model that was running. */
+export interface ModelSwitch {
+	/** Selector (provider/id) the session left. */
+	from: string;
+	/** Selector (provider/id) the session moved to. */
+	to: string;
+	/** Human-readable cause of the hop. */
+	reason: string;
+	kind: ModelSwitchKind;
+	/** Effective effort before the hop. */
+	effortFrom?: string;
+	/** Effective effort after the hop. */
+	effortTo?: string;
+}
+
+/** Requested versus served model and effort for one session. */
+export interface ModelReport {
+	/** Every hop, in order. */
+	switches: ModelSwitch[];
+	/** Selector as asked, e.g. `@smol:low` or `anthropic/claude-opus-5-5`. */
+	requested?: string;
+	/** Model (provider/id) that served the session last. */
+	ran?: string;
+	/** Effective effort of `ran`. */
+	effort?: string;
+	/** Effort the caller asked for explicitly. */
+	effortRequested?: string;
+	/** Model-policy findings for the request. */
+	policyViolations?: string[];
+}
+
+/** The configured model a retry fallback replaced. */
+export interface RetryFallbackState {
+	/** Fallback chain role that owns the switch. */
+	role: string;
+	/** Selector the fallback replaced, with its thinking level. */
+	originalSelector: string;
+	/** Why startup could not use the configured primary, e.g. `Model "x/y" not found`; absent for runtime fallbacks. */
+	reason?: string;
+}
+
 export interface SessionState {
 	sessionId: string;
 	model?: ModelInfo;
@@ -535,9 +629,15 @@ export interface SessionState {
 	slowModeScope?: SlowModeScope;
 	/** Usage-limit stage of the active model's account; absent outside wrap-up and low priority. */
 	usageLimit?: UsageLimitState;
+	/** Set while a retry fallback (including one chosen at startup) owns the session model. */
+	retryFallback?: RetryFallbackState;
+	/** Requested versus served model and effort, with every hop; absent from servers that predate it. */
+	modelReport?: ModelReport;
 	tokensPerSecond?: number | null;
 	messageCount?: number;
 	queuedMessageCount?: number;
+	/** Durable inputs awaiting explicit confirmation, excluding active runtime queues. */
+	pendingInputRecoveryCount?: number;
 	/** Background jobs, their deliveries, child agents or queued peer messages can still wake the session. */
 	hasPendingAsyncWork?: boolean;
 	/** Idle with nothing queued or pending; same predicate as `session_settled`. */
@@ -821,6 +921,27 @@ export interface SessionTree {
 	leafId: string | null;
 }
 
+/** Confirmed execution metadata for an externally owned subagent. */
+export interface ExternalAgentExecution {
+	backend: string;
+	jobId: string;
+	machine?: string;
+	sessionId?: string;
+	sessionTitle?: string;
+	startedAt?: number;
+	endedAt?: number;
+	model?: string;
+	thinking?: string;
+	/** Some turn ran on a model other than the one requested. */
+	fallback?: boolean;
+	/** Selector, with its thinking level, that a retry fallback replaced. */
+	fallbackFrom?: string;
+	connection?: "connected" | "disconnected";
+	status?: "running" | "done" | "error" | "canceled" | "timed_out";
+	durationMs?: number;
+	name?: string;
+}
+
 export interface SubagentSnapshot {
 	id: string;
 	index: number;
@@ -835,11 +956,11 @@ export interface SubagentSnapshot {
 	/** Raw `AgentProgress` record. */
 	progress?: Record<string, unknown>;
 	parentToolCallId?: string;
+	execution?: ExternalAgentExecution;
 }
 
-/** Incremental subagent transcript read. */
+/** Incremental subagent transcript read; external transcripts use the owning session's backend capability. */
 export interface SubagentMessages {
-	sessionFile: string;
 	fromByte: number;
 	/** Pass as the next `fromByte` to read incrementally. */
 	nextByte: number;
@@ -847,6 +968,11 @@ export interface SubagentMessages {
 	reset: boolean;
 	entries: Record<string, unknown>[];
 	messages: AgentMessage[];
+	/** Local transcript path; absent for externally owned subagents. */
+	sessionFile?: string;
+	/** Address of an externally owned subagent in this session. */
+	subagentId?: string;
+	execution?: ExternalAgentExecution;
 }
 
 /** Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran. */
@@ -1059,6 +1185,8 @@ export interface AutoRetryStartEvent {
 	delayMs: number;
 	errorMessage: string;
 	errorId?: number;
+	/** Provider quota reset in epoch milliseconds, or zero when not recoverable. */
+	quotaResetAtMs?: number;
 }
 
 export interface AutoRetryEndEvent {
@@ -1066,6 +1194,8 @@ export interface AutoRetryEndEvent {
 	success: boolean;
 	attempt: number;
 	finalError?: string;
+	/** Provider quota reset in epoch milliseconds, or zero when not recoverable. */
+	quotaResetAtMs?: number;
 	/** Persisted retry errors whose presentation changed when the retry settled. */
 	retryErrors?: Record<string, unknown>[];
 }
@@ -1107,8 +1237,29 @@ export interface RetryFallbackSucceededEvent {
 	role: string;
 }
 
+/** The active model changed. */
 export interface ModelChangedEvent {
 	type: "model_changed";
+	/** Active model selector (provider/id with routing) after the change. */
+	model?: string;
+	/** Effective thinking level applied with it. */
+	thinkingLevel?: ThinkingLevel;
+}
+
+/** One hop away from the running model (fallback, auth, usage or gateway); also persisted as a `model_switch` entry. */
+export interface ModelSwitchEvent {
+	type: "model_switch";
+	/** Selector (provider/id) the session left. */
+	from: string;
+	/** Selector (provider/id) the session moved to. */
+	to: string;
+	/** Human-readable cause of the hop. */
+	reason: string;
+	kind: ModelSwitchKind;
+	/** Effective effort before the hop. */
+	effortFrom?: string;
+	/** Effective effort after the hop. */
+	effortTo?: string;
 }
 
 export interface ConfigWarningsChangedEvent {
@@ -1135,10 +1286,11 @@ export interface AdvisorCatchupEndEvent {
 	type: "advisor_catchup_end";
 }
 
-/** Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`. */
+/** Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`. With `overridden`, the rules matched while a `/ttsr` command suspended them: nothing was injected. */
 export interface TtsrTriggeredEvent {
 	type: "ttsr_triggered";
 	rules: Record<string, unknown>[];
+	overridden?: boolean;
 }
 
 export interface TodoReminderEvent {
@@ -1191,7 +1343,7 @@ export interface QueueUpdateEvent {
 }
 
 /** A session event, discriminated by `type`; `set_event_filter` selects which are sent. */
-export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
+export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ModelSwitchEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
 
 /** First frame after startup; transport fields are absent on servers without protocol v2. */
 export interface ReadyEvent {
@@ -1257,6 +1409,7 @@ export interface SubagentLifecyclePayload {
 	index: number;
 	description?: string;
 	sessionFile?: string;
+	execution?: ExternalAgentExecution;
 	parentToolCallId?: string;
 	/** The subagent runs as a detached background job. */
 	detached?: boolean;
@@ -1272,6 +1425,7 @@ export interface SubagentProgressPayload {
 	parentToolCallId?: string;
 	assignment?: string;
 	sessionFile?: string;
+	execution?: ExternalAgentExecution;
 	detached?: boolean;
 }
 
@@ -1721,7 +1875,8 @@ export interface PromptParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
-	streamingBehavior?: StreamingBehavior;
+	streamingBehavior?: PromptStreamingBehavior;
+	source?: PromptSource;
 }
 
 export interface SteerParams {
@@ -1743,6 +1898,26 @@ export interface RemoveQueuedMessageParams {
 
 export interface PromoteQueuedMessageParams {
 	message: string;
+}
+
+export interface GetPendingInputRecoveryResult {
+	inputs: PendingInputRecovery[];
+}
+
+export interface ConfirmPendingInputsParams {
+	ids: string[];
+}
+
+export interface ConfirmPendingInputsResult {
+	confirmed: string[];
+}
+
+export interface DiscardPendingInputsParams {
+	ids: string[];
+}
+
+export interface DiscardPendingInputsResult {
+	discarded: string[];
 }
 
 export interface AbortAndPromptParams {
@@ -2119,6 +2294,9 @@ export interface RpcWireCommands {
 	follow_up: { params: FollowUpParams; result: undefined };
 	remove_queued_message: { params: RemoveQueuedMessageParams; result: RemoveQueuedMessageResult };
 	promote_queued_message: { params: PromoteQueuedMessageParams; result: PromoteQueuedMessageResult };
+	get_pending_input_recovery: { params: undefined; result: GetPendingInputRecoveryResult };
+	confirm_pending_inputs: { params: ConfirmPendingInputsParams; result: ConfirmPendingInputsResult };
+	discard_pending_inputs: { params: DiscardPendingInputsParams; result: DiscardPendingInputsResult };
 	abort: { params: undefined; result: undefined };
 	abort_and_prompt: { params: AbortAndPromptParams; result: undefined };
 	abort_and_restore_queue: { params: undefined; result: AbortAndRestoreQueueResult };

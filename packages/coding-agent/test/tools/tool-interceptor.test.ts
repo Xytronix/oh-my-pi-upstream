@@ -20,7 +20,7 @@ function makeMockJudge(decide: (question: string, request: JudgmentRequest) => n
 	const spy = vi.fn(async <Q extends Questions>(request: JudgmentRequest<Q>): Promise<JudgmentResult<Q>> => {
 		const answers: Record<string, unknown> = {};
 		for (const [id, q] of Object.entries(request.questions)) {
-			answers[id] = { type: "noul", noul: decide(q.instructions, request) };
+			answers[id] = { type: "noul", noul: decide(String(q.instructions), request) };
 		}
 		return {
 			api: "typesafe",

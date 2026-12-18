@@ -561,13 +561,19 @@ export async function adoptService(
 	return { unit, retiredJobId };
 }
 
+/**
+ * Send input to a service. By default a line without a trailing CR/LF gets an
+ * Enter appended; `exact` sends `content` byte-for-byte (keystrokes, partial
+ * lines, control characters).
+ */
 export async function sendService(
 	session: ToolSession,
 	name: string,
 	content: string,
 	signal?: AbortSignal,
+	options?: { exact?: boolean },
 ): Promise<UnitSnapshot> {
-	const data = /[\r\n]$/.test(content) ? content : `${content}\r`;
+	const data = options?.exact || /[\r\n]$/.test(content) ? content : `${content}\r`;
 	const { unit } = await request(session, { op: "send", unit: await serviceRef(session, name), data }, signal);
 	track(session, unit);
 	return unit;

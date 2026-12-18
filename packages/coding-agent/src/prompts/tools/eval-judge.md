@@ -14,32 +14,41 @@ await completion(prompt, { model?: "default"|"smol"|"slow"|"m<N>"|"@role", syste
 {% endif %}
 {% endif %}
 {% if py %}
-await judge(state, questions, *, images?=[path | ImageContent, …]) → `{id: answer}`
+await judge(state, questions, *, images=None, assets=None, headers=None) → `{id: answer}`
 {% else %}
-await judge(state, questions, { images?: [path | ImageContent, …] }) → `{id: answer}`
+await judge(state, questions, { images?, assets?, headers? }) → `{id: answer}`
 {% endif %}
-    Typed judgment over one `state` (non-empty {% if py %}str{% else %}string{% endif %} | JSON object | JSON array).
+    Typed judgment over one `state` (non-empty {% if py %}str{% else %}string{% endif %} | JSON object | JSON array), selected by the session's `judge` role.
+    - Only native judgment candidates are eligible, in configured relative order; no completion substitute or session-model append.
     - Every question sees the same state and is answered independently: batch independent questions into one call.
-    - Cheap and fast (TypeSafe when credentialed, else the tiny/smol chat model); prefer over `completion()` for classification, yes/no, ranking.
+    - Prefer over `completion()` for classification, yes/no, ranking.
     - Two or more states → `{% if py %}judge_batch{% else %}judgeBatch{% endif %}`, never a loop of `judge()`.
     - The judge does not reason: ask explicit, atomic questions about observable facts and combine the answers in code. Not "is this spam?" but "promises an unexpected prize?", "sender name conflicts with email domain?", "pressures to act fast?".
-    `questions`: `{id: q}` where q is one of
-      `{type: "choice", instructions, criteria: {label: rubric | {% if py %}None{% else %}null{% endif %}, …}}` → `{choice, probabilities: {label: p}, confidence}` (≥2 labels)
-      `{type: "bool", instructions, criteria?: {true?: {% if py %}str{% else %}string{% endif %}, false?: {% if py %}str{% else %}string{% endif %}}}` → `{bool: P(yes)}`
-      `{type: "score", instructions, criteria: [lowest, …, highest]}` → `{score, probabilities: {"0": p, …}, confidence}`
-        (≥2 levels; score is the probability-weighted level index)
-      `{type: "box", instructions, image?: 0}` → `{box: {top, bottom, left, right}, confidence}`: where the target `instructions` names is in `images[image]`, edges as 0–1 fractions of its height and width
-        (TypeSafe Jev 1.14+ only; ask a `bool` first when the target may be absent, since a box always comes back)
+    `instructions` and each criterion entry: str | JSON object | JSON array | null (nested finite JSON allowed); old text rubrics still work. `questions`: `{id: q}` where q is one of
+      `{type: "choice", instructions, criteria: {label: rubric, …}}` → `{choice, probabilities: {label: p}, confidence}` (2–255 labels including any sentinel)
+      `{type: "bool", instructions, criteria?: {true?: content, false?: content}}` → `{bool: support}` in [0,1], not a boolean; native Noul has no confidence
+      `{type: "score", instructions, criteria: [lowest, …, highest]}` → `{score, probabilities: {"0": p, …}, confidence, legend?}`
+        (2–10 levels; weighted level index; legend preserves structured values)
+      `{type: "box", instructions, image?}` → `{box: {top,bottom,left,right}, confidence}`: where the target `instructions` names is in `images[image]` (or a referenced asset), edges as 0–1 fractions of its height and width
+        (native scalar confidence, no distribution; finite [0,1], top<bottom, left<right; no criteria; image visible in state or its own instructions; ask a `bool` first when the target may be absent, since a box always comes back)
+    `assets`: `{reference: {type?: "image", format: "png"|"jpg"|"jpeg", data_base64: str}}`; JSON/base64 only in eval, not Blob. Each reference must appear in state/instruction/criterion strings (not keys). Text is redacted without rewriting image bytes.
+    Explicit `headers: {"TypeSafe-Danger-Zone-Images":"true"}` is required for native reference assets/Box.
+    - Per-call headers override model/default headers case-insensitively; selected auth/framing stay authoritative.
+    - All judge-role requests use native candidates only, never lossy chat/text fallback.
+    - Vendor docs: images JEV1.13/1.14; Box JEV1.14 or compatible third-party native model; experimental, not production-ready.
+    Optional `headers: {"TypeSafe-Danger-Zone-Long-Context":"true"}` opts 64k total/32k per question into 262k both; never enabled automatically.
+    `images`: `[path | ImageContent, …]` attaches local paths or embedded `{type: "image", data: base64, mimeType, detail?}` separately from state.
+    - Only candidates whose selected transport supports separate images are eligible; images are never silently dropped.
+    - Native reference assets use `assets`, independently of this capability.
 {% if py and js %}
-    JS: ONE trailing object — `await judge(state, questions, { images })`.
+    JS: ONE trailing object — `await judge(state, questions, { images, assets, headers })`.
 {% endif %}
 {% if py %}
-judge_batch(states, questions, *, concurrency?=32, retries?=1, min_ok?=1, intent?=None, images?={key: [path | ImageContent, …]}) → JudgmentBatch
+judge_batch(states, questions, *, concurrency?=32, retries?=1, min_ok?=1, intent?=None, images?={key: [path | ImageContent, …]}, assets?=None, headers?=None) → JudgmentBatch
 {% else %}
-await judgeBatch(states, questions, { intent?, concurrency?, retries?, minOk?, images?: {key: [path | ImageContent, …]} }) → JudgmentBatch
+await judgeBatch(states, questions, { intent?, concurrency?, retries?, minOk?, images?: {key: [path | ImageContent, …]}, assets?, headers? }) → JudgmentBatch
 {% endif %}
-    Images accept local paths or embedded `ImageContent`; batch attachments map each state key to its list (array inputs use zero-based index keys).
-    Image requests skip candidates without image support, never silently drop images, and fail if no compatible judge remains.
+    Batch images map each state key to its list (array inputs use zero-based index keys). Image requests fail if no compatible judge remains.
     Same `questions` over every state (`{key: state}` or a list keyed by index), run and owned by the host — it outlives the cell.
     - `concurrency` is capped at 32.
     - `intent` is an optional nonempty progress/job label (default `"Judging"`).
@@ -60,7 +69,7 @@ await judgeBatch(states, questions, { intent?, concurrency?, retries?, minOk?, i
 {% endif %}
     - `{% if py %}judge_batch.attach(id){% else %}await judgeBatch.attach(id){% endif %}` re-creates the ref after a reset.
 {% if py and js %}
-    JS: ONE trailing object — `b = await judgeBatch(states, questions, { intent, concurrency, retries, minOk, images })`.
+    JS: ONE trailing object — `b = await judgeBatch(states, questions, { intent, concurrency, retries, minOk, images, assets, headers })`.
     - `await` every `b` method except `drainIter`, which you iterate with `for await (const [k, item] of b.drainIter({ timeout }))`.
     - `drain` yields `[key, item]` arrays.
     - `await judgeBatch.attach(id)`.

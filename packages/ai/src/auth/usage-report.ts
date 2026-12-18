@@ -25,6 +25,11 @@ export function usageReportScopeAccountId(report: UsageReport): string | undefin
 	return usageReportScopeId(report, "accountId") ?? undefined;
 }
 
+/** Resolve a single report-scoped project ID. */
+export function usageReportScopeProjectId(report: UsageReport): string | undefined {
+	return usageReportScopeId(report, "projectId") ?? undefined;
+}
+
 // Null distinguishes conflicting scopes from a report that supplies no scope ID.
 function usageReportScopeId(report: UsageReport, key: "accountId" | "projectId"): string | null | undefined {
 	let id: string | undefined;
@@ -85,7 +90,9 @@ export function matchesUsageAccount(
 
 function usageReportIdentifiers(report: UsageReport): string[] {
 	const identifiers: string[] = [];
-	const email = usageReportMetadataValue(report, "email");
+	// One email can sign in to Kiro more than once and each login is its own
+	// account, so a Kiro report's email only labels it.
+	const email = report.provider === "kiro" ? undefined : usageReportMetadataValue(report, "email");
 	if (email) identifiers.push(`email:${email.toLowerCase()}`);
 	if (authPolicyFor(report.provider)?.orgScopedIdentity === true) {
 		// One account email can hold several org-scoped subscriptions

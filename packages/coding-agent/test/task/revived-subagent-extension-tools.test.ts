@@ -3,8 +3,9 @@
  * but its turns are agent-initiated (IRC wakes), which skip `before_agent_start`. A tool an extension
  * registers from that hook must still reach the revived session's first request.
  */
-import { expect, it, vi } from "bun:test";
+import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import { registerCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -107,8 +108,25 @@ async function spawnAndPark() {
 			return { content: ["ack"] };
 		},
 	});
-	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
-	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+	registerCustomApi("mock", mock.stream, MOCK_API_SOURCE);
+	// Journal-based revival resolves the saved identity through the real catalog.
+	modelRegistry.registerProvider("mock", {
+		api: "mock",
+		baseUrl: "http://127.0.0.1:1",
+		apiKey: "test-key",
+		models: [
+			{
+				id: mock.id,
+				name: mock.name,
+				reasoning: mock.reasoning,
+				input: mock.input,
+				supportsTools: true,
+				cost: mock.cost,
+				contextWindow: mock.contextWindow,
+				maxTokens: mock.maxTokens,
+			},
+		],
+	});
 	const settings = quietWorkerSettings({
 		"todo.enabled": false,
 		modelRoles: { default: "mock/mock-model" },

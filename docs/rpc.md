@@ -32,7 +32,7 @@ Behavior notes:
 - At startup it writes a `ready` frame before processing commands. The frame advertises supported protocol versions and transport limits.
 - A startup resume (`--continue`, `--resume`) whose saved models can no longer be resolved (a provider was renamed or removed, a model id changed, or credentials are missing) fails closed rather than send the transcript to another model: the process writes `{ type: "notice", level: "error", message: "Could not restore model <provider/id>", source: "session-model-restore" }` to stdout, then exits with code `1` without a `ready` frame. `--model` at startup picks the model explicitly and skips the check. A host that needs to recover in-process should start without `--continue`/`--resume` and bind the session with [`open_session`](#open_session-payload) or `switch_session`, which fail as a recoverable command error on the same condition and accept an explicit `provider`/`modelId`.
 - Extension startup (`session_start`) runs after `ready`. While it runs, only `extension_ui_response` (an extension may be waiting on a dialog) and `set_ask_dialog` are handled; every other valid frame is read and waits, in order, until startup finishes (a malformed line still gets its `parse` failure at once). If stdin closes during startup, dialogs the extension awaits are rejected so startup can finish.
-- When stdin closes, pending extension UI, host-tool, and host-URI requests are rejected; accepted commands are drained, the session is disposed, pending stdout is delivered, and normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame.
+- When stdin closes, pending extension UI, host-tool, and host-URI requests are rejected; accepted commands are drained, the session is disposed, pending stdout is delivered, and normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame. Output delivery failures use the transport failure path and a nonzero exit.
 - Responses/events are written as one JSON object per line.
 
 ## Transport and Framing
@@ -79,9 +79,13 @@ For an oversized `agent_end` in either version, the encoder first removes the le
 
 Legacy clients may ignore the added ready fields and remain on v1. In v1, an oversized response becomes `success: false` with `error: "RPC response exceeded the transport limit"`; oversized events may have strings, arrays, or object fields elided. If a v2 logical frame exceeds 64 MiB after terminal-frame compaction, responses receive the same overflow error, other events produce `rpc_frame_error`, and `agent_end` falls back to an empty `messages` array plus `messageCount`. Large history APIs should use pagination rather than depending on arbitrarily large logical frames.
 
-Output goes directly to stdout while the reader keeps up. Under backpressure, the server spills pending bytes to private temporary files and drains them in 64 KiB blocks, preserving frame order. At most **128 MiB** of undelivered output is spooled; a reader that keeps draining is never cut off however much output passes through, because each spool file stops taking appends at 16 MiB and is removed once delivered. A frame that would take the undelivered backlog past the limit is not written: the spool is removed and output fails instead of silently dropping protocol events. While the backlog lasts, consecutive `text_delta`, `thinking_delta`, and `toolcall_delta` updates of the same content block (in the session's `message_update` frames and in `subagent_event` payloads) are merged into one `message_update` whose `delta` is their concatenation and whose `message`/`partial` snapshots are the latest, so the spool does not store a full snapshot per token. Merging never crosses another frame of the same stream or any non-delta frame; updates of different streams (the session's message, each subagent) may arrive reordered relative to each other. The files are also removed when the process shuts down. Output or spool failures are logged, dispose the session, and exit with code `1`.
+Output goes directly to stdout while the reader keeps up. Under backpressure, the server spills pending bytes to private temporary files and drains them in 64 KiB blocks, preserving frame order. At most **128 MiB** of undelivered output is spooled; a reader that keeps draining is never cut off however much output passes through, because each spool file stops taking appends at 16 MiB and is removed once delivered. While the backlog lasts, consecutive `text_delta`, `thinking_delta`, and `toolcall_delta` updates of the same content block (in the session's `message_update` frames and in `subagent_event` payloads) are merged into one `message_update` whose `delta` is their concatenation and whose `message`/`partial` snapshots are the latest, so the spool does not store a full snapshot per token. Merging never crosses another frame of the same stream or any non-delta frame; updates of different streams (the session's message, each subagent) may arrive reordered relative to each other. A frame that would take the undelivered backlog past the limit is not written: the spool is removed and output fails instead of silently dropping protocol events. The files are also removed when the process shuts down. Output or spool failures are logged, dispose the session, and exit with code `1` through the existing transport failure path.
 
-Clients MUST keep reading stdout, including after closing stdin. Normal EOF and extension-requested shutdown wait for pending output delivery as long as the reader keeps accepting it; once no write completes for **30 seconds**, delivery fails (exit code `1`). The deadline applies only to output delivery at shutdown, not to active output, accepted commands or session disposal.
+On Windows, RPC uses an asynchronous stdout stream so a connected pipe reader that stops draining cannot block the event loop before backpressure handling or the output-close deadline.
+
+Clients MUST continuously drain stdout, including while their UI is paused, an external editor is open, and after closing stdin. Once the output writer is closed, pending delivery waits as long as the reader keeps accepting it; once no write completes for **30 seconds**, shared by concurrent close calls, delivery fails. A connected reader that stops draining or never completes a pending write causes that output-delivery failure. Successful delivery or another failure cancels the timer; it does not run during normal active output.
+
+These limits bound output buffering and output close only: they do not impose a task timeout, bound session disposal, or turn stdin EOF into a durable detach/reconnect operation. Accepted work and session disposal still precede normal output close. Do not automatically replay side-effecting commands after an ambiguous transport failure.
 
 ### Outbound frame categories (stdout)
 
@@ -131,11 +135,14 @@ Important edge behavior from runtime:
 
 ### Prompting
 
-- `{ id?, type: "prompt", message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp" }`
+- `{ id?, type: "prompt", message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp" | "aside", source?: RpcPromptSource }`
 - `{ id?, type: "steer", message: string, images?: ImageContent[] }`
 - `{ id?, type: "follow_up", message: string, images?: ImageContent[] }`
 - `{ id?, type: "remove_queued_message", message: string, queue: "steering" | "followUp" }`
 - `{ id?, type: "promote_queued_message", message: string }`
+- `{ id?, type: "get_pending_input_recovery" }`
+- `{ id?, type: "confirm_pending_inputs", ids: string[] }`
+- `{ id?, type: "discard_pending_inputs", ids: string[] }`
 - `{ id?, type: "abort" }`
 - `{ id?, type: "abort_and_prompt", message: string, images?: ImageContent[] }`
 - `{ id?, type: "abort_and_restore_queue" }`
@@ -144,6 +151,8 @@ Important edge behavior from runtime:
 - `{ id?, type: "new_session", parentSession?: string, sessionId?: string }` — `sessionId` names the new session in place of a minted ID: a lowercase UUID that no saved or running session carries, else the request fails and the current session stays. Launch with `--session-id <uuid>` to name the first session.
 - `{ id?, type: "clear_context" }` — clears the conversation in place like the TUI's `/clear`: session ID, title, model, settings and transcript file are kept, a reset boundary is appended, and extensions receive `session_clear`. On success, earlier queued input does not run in the cleared conversation and outstanding prompts settle. Returns `{ droppedCount }`; fails with `session_busy` while a response streams or a foreground bash/eval runs.
 - `{ id?, type: "open_session", sessionDir?: string, sessionId?: string, provider?: string, modelId?: string }`
+
+`RpcPromptSource` is `{ kind: "agent", from: string, name?: string, title?: string, route?: "omp" | "supervisor" | "grok-webhook" }`. `kind` and the stable sender `from` supply provenance; optional name, title, and route are presentation only. Human prompts omit `source`. Agent-sourced text remains attributed IRC context, not a human prompt or executable slash command.
 
 ### Protocol
 
@@ -176,7 +185,7 @@ Important edge behavior from runtime:
 - `{ id?, type: "get_available_models" }`
 - `{ id?, type: "get_model_picker", query?: string, limit?: number }`
 
-`get_available_models` waits for background model discovery before returning. `set_model` also waits when the requested model is not already in the available catalog; it returns the selected `Model` or a `Model not found: <provider>/<modelId>` failure. An optional `role` records the model role the switch belongs to (a quick-role pick passes its role); nothing is persisted either way.
+`get_available_models` waits for background model discovery before returning. `set_model` also waits when the requested model is not already in the available catalog; it returns the selected `Model` or a `Model not found: <provider>/<modelId>` failure. An optional `role` records the model role the switch belongs to (a quick-role pick passes its role) and applies that role's `modelRoleFast` preference as a role switch does; without one the session's fast tier is left alone. Nothing is persisted either way.
 
 `get_model_picker` returns `{ rows, recent, total }`: omp's session model picker (alt+p) served to any client, so a remote picker lists and ranks models exactly as the TUI does. A blank `query` browses with the Recent block first (`recent` counts its leading rows; role-held and recently used models), `provider/` limits matches to a provider, and a query starting with `@` lists the ctrl+p quick roles. A row carries the roles the model holds (`roles`), the steps of its thinking slider (`thinking`) with the level the session would run it at (`thinkingLevel`), `overContext`, and `current`; a quick-role row carries `role`, which `set_model` takes back.
 
@@ -458,6 +467,63 @@ Since `prompt` acknowledges only once the message is admitted (see above), a `pr
 
 The official Python client exposes `promote_queued_message(message) -> PromoteQueuedMessageResult`; inspect its `.promoted` boolean rather than the result object's truthiness.
 
+### Durable pending input recovery
+
+File-backed sessions preserve unreceipted human steering, follow-ups, and raw
+input submitted during TUI compaction. Reopening, listing recovery, or sending
+an unrelated prompt **does not enqueue or execute recovered input**. Only an
+explicit `confirm_pending_inputs` admits selected submission ids; an idle session
+can start a turn from that confirmation. Current-runtime queues are not offered
+again as recovery.
+
+```json
+{"id":"recover","type":"get_pending_input_recovery"}
+{"id":"recover","type":"response","command":"get_pending_input_recovery","success":true,"data":{"inputs":[{"id":"submission-uuid","order":1,"mode":"followUp","state":"pending","source":"queue","requiresDispatch":false,"text":"Use the parser","rawText":"Use the parser","submittedAt":1792022400000}]}}
+{"id":"confirm","type":"confirm_pending_inputs","ids":["submission-uuid"]}
+{"id":"confirm","type":"response","command":"confirm_pending_inputs","success":true,"data":{"confirmed":["submission-uuid"]}}
+{"id":"discard","type":"discard_pending_inputs","ids":["other-submission-uuid"]}
+{"id":"discard","type":"response","command":"discard_pending_inputs","success":true,"data":{"discarded":["other-submission-uuid"]}}
+```
+
+`inputs` is ordered by submission `order`; each record includes `id`, `order`,
+`mode: "steer" | "followUp"`, `state: "pending" | "in-flight"`,
+`source: "queue" | "compaction"`, `requiresDispatch: boolean`, `text`, original
+`rawText`, `submittedAt` (Unix milliseconds), and optional `images: ImageContent[]`.
+A UUID identifies each submission, so identical text with attachments remains distinct. Prepared
+queue groups are reused without re-expansion. Confirmation rejects a selection
+containing an unavailable or already-completed id before admitting any selected
+input. Discard omits unavailable ids from `discarded`, so repeating a discard is
+safe. Both selection commands require an array of strings.
+The direct command and `/pending-inputs confirm ...` share whole-selection
+preflight. Model-bound raw input is queued behind earlier restored groups before
+the batch wakes; local extension commands remain claimed until their handlers
+finish. Abort/session-switch invalidation is rechecked after asynchronous skill
+preparation and before admission.
+
+`text` is the accepted dispatch payload; `rawText` preserves the original
+submission for display. Recovery uses the accepted text/images and does not
+rerun input hooks.
+
+**Warn before confirming `in-flight` input:** a native provider may already
+have accepted it even if no local transcript receipt exists. Confirmation can
+duplicate delivery. There is no automatic approval, replay, or timeout.
+Discard persists without sending anything. Queue removal/Esc restoration also
+durably cancels the removed submission; disposal preserves it instead.
+
+When `requiresDispatch` is true, RPC uses its actual headless builtin dispatcher
+before residual prompt/skill/custom-command processing. Known TUI-only builtins
+(for example `/new`) reject confirmation before any selected record changes
+state; resume them in the TUI or discard them. Prepared groups and saved custom
+snapshots expose `requiresDispatch: false` and are never re-expanded, even when
+their text resembles a slash command. The flag, not text or source, determines
+whether host command dispatch is needed.
+Confirmation acknowledges admission or local handling, not model completion;
+observe normal session events and `session_settled` for the resulting turn.
+
+The TypeScript client exposes `getPendingInputRecovery()`,
+`confirmPendingInputs(ids)`, and `discardPendingInputs(ids)`. Generated Python,
+Rust, and Go clients expose the same commands and typed records.
+
 ### `abort_and_restore_queue` payload
 
 Take queued user input back and abort, atomically — the RPC equivalent of pressing Esc in the TUI:
@@ -467,7 +533,7 @@ Take queued user input back and abort, atomically — the RPC equivalent of pres
 {"id":"req_4","type":"response","command":"abort_and_restore_queue","success":true,"data":{"steering":[{"text":"Use the existing parser"}],"followUp":[{"text":"Then run the tests","images":[{"type":"image","mimeType":"image/png","data":"..."}]}]}}
 ```
 
-Before aborting, the server withdraws every user-authored steering and follow-up message, including input the run already took from the queue but never recorded in the transcript: steering the aborted response claimed live, and steering or follow-ups dequeued for its next model call. Visible queued messages that an extension or agent sent (extension cards from `pi.sendMessage`, a parent agent's steer, agent-attributed prompts with their hidden companions, advisor cards) are not returned and not lost: once the run stops, the abort records them in the transcript without starting a turn, so the model sees them with the next prompt. Other hidden queued context is dropped: `display: false` custom messages (goal/plan/budget notices) and synthetic developer directives. The abort starts no turn from the old queue; if another source started a turn while it was finishing, the visible messages join that turn as follow-ups. A plain `abort` instead requeues stranded steers and drains them into a fresh turn; withdrawing them first with `remove_queued_message` races the agent loop.
+Before aborting, the server withdraws every user-authored steering and follow-up message, including input the run already took from the queue but never recorded in the transcript: steering the aborted response claimed live, and steering or follow-ups dequeued for its next model call. Visible queued messages that an extension or agent sent (extension cards from `pi.sendMessage`, a parent agent's steer, agent-attributed prompts with their hidden companions, advisor cards) are not returned and not lost: once the run stops, the abort records them in the transcript without starting a turn, so the model sees them with the next prompt. Other hidden queued context is dropped: `display: false` custom messages (goal/plan/budget notices) and synthetic developer directives. The abort starts no turn from the old queue, and its withdrawn user inputs' durable recovery entries are cancelled too; if another source started a turn while it was finishing, the visible messages join that turn as follow-ups. A plain `abort` retains possibly delivered durable native live steering as `in-flight` recovery requiring explicit confirmation rather than automatically resending it; ordinary non-durable/internal queue behavior is unchanged.
 
 `data.steering` and `data.followUp` list the withdrawn messages oldest first, as `{ text, images? }` with `text` being the queue-chip text, so a client can put them back in its editor. The command otherwise behaves like `abort`: it stops goal continuation, cancels input received before it that is not yet admitted (that input is dropped, not returned), and responds after the abort completes. Older runtimes reject this command. The TypeScript client exposes `abortAndRestoreQueue(): Promise<{ steering, followUp }>`.
 
@@ -527,6 +593,24 @@ may also report `allowanceLeftPercent`, while wrap-up reports whether
 field is absent outside both stages. No event carries it, so re-read
 `get_state` while a run is active, after `agent_end`, and after slash commands.
 
+`modelReport` compares what the caller asked for with what ran:
+`{ requested?, ran?, effort?, effortRequested?, switches, policyViolations? }`.
+`requested` is the selector as given (`--model`, or a subagent's `@role[:level]`
+or exact id), `effortRequested` the explicit effort (`--thinking` or a `:level`),
+`ran`/`effort` the model and effort serving the session now. `switches` lists
+every hop away from the requested model in order, each
+`{ from, to, effortFrom?, effortTo?, reason, kind }` with `kind` one of `usage`,
+`auth`, `retry` or `gateway`; each hop is also a `model_switch` event and session
+entry. `policyViolations` holds `modelPolicy` findings for the request or its
+hops under `mode: report` (an enforcing policy refuses instead). Supervisor reads
+this field instead of inferring fallbacks.
+
+`retryFallback` is `{ role, originalSelector, reason? }` while a retry fallback
+owns the session model. `reason` is set when startup could not use the
+configured primary and began on a later chain entry, e.g.
+`Model "bifrost/team-gateway/anthropic/claude-opus-5-5" not found`; it is absent for
+fallbacks applied after a failed request, which `retry_fallback_applied` reports.
+
 ```json
 {
 	"model": { "provider": "...", "id": "..." },
@@ -555,6 +639,7 @@ field is absent outside both stages. No event carries it, so re-read
 	"autoCompactionEnabled": true,
 	"messageCount": 0,
 	"queuedMessageCount": 0,
+	"pendingInputRecoveryCount": 0,
 	"hasPendingAsyncWork": false,
 	"isSettled": true,
 	"queuedMessages": { "steering": [], "followUp": [] },
@@ -623,6 +708,12 @@ Clients should render the queue from these snapshots instead of tracking chips
 independently, and treat removal responses as confirmation rather than a second
 source of truth. `queuedMessageCount` also includes advisor cards and pending
 next-turn messages, so it is not necessarily the number of user-authored chips.
+
+`pendingInputRecoveryCount` counts durable inputs awaiting explicit confirmation,
+separately from active queues. It does not make an idle session unsettled and
+does not imply that any model work is scheduled. Read
+`get_pending_input_recovery` to present the records and their possibly-delivered
+`in-flight` warning.
 
 ### `goal` payload
 
@@ -1129,12 +1220,31 @@ Subagent forwarding defaults to `"off"`. `set_subagent_subscription` selects:
 `get_subagent_messages` selects a transcript by `subagentId` or a registered
 `sessionFile` (`subagentId` takes precedence); arbitrary file paths are rejected.
 `fromByte` supports incremental reads, defaults to zero, and is clamped to a
-non-negative integer. Non-finite values fail. The result contains `sessionFile`,
-`fromByte`, `nextByte`, `reset`, raw transcript `entries`, and `messages` from
-message entries. Only complete newline-terminated records are consumed; reuse
-`nextByte` on the next request. A missing transcript returns empty arrays.
-If `fromByte` exceeds the current file size, reading restarts at byte zero and
-reports `reset: true`.
+non-negative integer. Non-finite values fail. The result contains `fromByte`,
+`nextByte`, `reset`, raw transcript `entries`, and `messages` from message
+entries. Native results also contain `sessionFile`. Only complete
+newline-terminated records are consumed; reuse `nextByte` on the next request.
+A missing native transcript returns empty arrays. If `fromByte` exceeds the
+current file size, reading restarts at byte zero and reports `reset: true`.
+
+Owned Supervisor children share these lifecycle/progress/event channels, but
+carry `execution: { backend: "supervisor", jobId, machine?, sessionId?,
+sessionTitle?, startedAt?, endedAt?, model?, thinking?, connection? }` and have
+no local `AgentSession` or native transcript path. `sessionTitle` is the
+observed OMP session title, separate from the launch/display name. Optional
+`startedAt` and `endedAt` are observed execution boundaries in epoch milliseconds,
+not registry age or the start of a webhook callback wait. Select transcripts by
+`subagentId`; results include `subagentId` and `execution` instead of
+`sessionFile`. Execution values are observations, not launch-request defaults;
+unknown values remain absent. Terminal elapsed time freezes at a confirmed
+observation. Restored children are replayed before RPC `ready`.
+
+Treat external `nextByte` as an opaque generation-aware byte cursor and pass it
+back unchanged. When `reset` is true, replace the old transcript with that same
+response's entries even when the new cursor is larger. Terminal transcripts
+remain readable. Capture failures produce an explicit incomplete-capture note;
+they must not be presented as complete output. External controls remain
+Supervisor-owned and do not grant local revival or cross-session access.
 
 ### Cancelling subagents
 
@@ -1323,14 +1433,16 @@ That means:
 
 `AgentSession.prompt()` requires `streamingBehavior` during active streaming:
 
-- `"steer"` => queued steering message (interrupt path)
-- `"followUp"` => queued follow-up message (post-turn path)
+- `"steer"` => queued steering message (interrupt path, including owned-parent control)
+- `"followUp"` => queued work for when the agent would otherwise finish/yield
+- `"aside"` => ordinary peer input at the next agent-step boundary, without interrupting the current tool batch; it can wake an interruptible `wait`
 
 If omitted while a turn the agent started on its own streams (an IRC wake, a background-job delivery, a scheduled continuation), the prompt waits for that run to end and takes the next turn. It fails only while another client prompt is in flight.
 
 Providers supporting live steering may consume queued steering during the
 streaming response; otherwise it is delivered at a turn/tool-batch boundary.
-`follow_up` waits until the agent would otherwise stop.
+`follow_up` waits until the agent would otherwise stop, not merely its next
+tool iteration. An aside is neither steering nor an after-yield follow-up.
 
 ### Queue defaults
 
@@ -1568,12 +1680,14 @@ Set top-level `isError: true` on `host_tool_result` to reject the pending host t
 
 ## Live Voice Sub-Protocol
 
-RPC hosts can run a GPT live voice session (the realtime surface behind the
+RPC hosts can run a live voice session (the realtime surface behind the
 terminal's `/live`) bound to the RPC session. The realtime model talks to the
 user through the machine's microphone and speakers and delegates work into the
 RPC session as ordinary turns, so delegated work runs with the session's model
-and any host tools registered through `set_host_tools`. At most one live
-session runs per RPC server.
+and any host tools registered through `set_host_tools`. The `live` model role
+(else the `live.model` setting) picks the realtime model: the Codex WebRTC call by default, or an
+OpenAI-Realtime-compatible WebSocket (Grok Voice, OpenAI Realtime, a gateway);
+see [Settings](settings.md). At most one live session runs per RPC server.
 
 ### Commands
 
@@ -1585,9 +1699,13 @@ session runs per RPC server.
 `live_start` responds once the session is connected and recording, so it is
 dispatched concurrently like `bash`; `live_stop` sent meanwhile cancels the
 connection and the pending `live_start` then fails. `voice` defaults to the
-`live.voice` setting and the response reports it; with neither, the response
-has no `voice` and the call uses the voice selected in the ChatGPT account. An
-unknown Codex voice fails the start, naming the available ones. `instructions`
+selected model's voice setting (`live.voice`, `live.xaiVoice` or
+`live.openaiVoice`; `auto` for Opera, which picks its own), and the response
+reports the voice requested. A Codex voice is an id or display name from the
+account's voice list; with neither `voice` nor `live.voice`, the response has
+no `voice` and the call uses the voice selected in the ChatGPT account, and an
+unknown Codex voice fails the start, naming the available ones. Other models'
+voices must be one of that model's voices. `instructions`
 replaces the bundled live prompt; it is rendered as a template with
 `{{username}}` and `{{firstName}}` of the local OS account. Starting while a
 session is connecting, active, or closing, or while dictation is active, fails.
@@ -1597,7 +1715,8 @@ WebRTC peer instead of the host's microphone and speakers. `sdpOffer` is that
 peer's offer: one sendrecv Opus audio track plus an `oai-events` data channel.
 Apply the returned `sdpAnswer` to the peer right away; the response comes once
 the call is signaled and its control socket is open. A missing or empty
-`sdpOffer` fails without starting anything. The peer handles echo cancellation
+`sdpOffer` fails without starting anything, and so does a live model other
+than `openai-codex/live`. The peer handles echo cancellation
 and mute: `live_mute` only moves the phase to `muted`, so silence the peer's
 microphone track while that phase lasts. The server sends no `live_levels` and
 no `speaking` phase for these sessions. `voice`, `instructions`, `live_stop` and
@@ -1628,12 +1747,14 @@ process exits.
 
 ### Custom live endpoint
 
-Live sessions signal Codex with the session's ChatGPT (Codex) sign-in. Set
-`live.endpoint` to a server's base URL (for example `http://127.0.0.1:8080/v1`)
-to run every live session (`/live`, `live_start`, `live_connect`, extension
-`startLive`) on that server instead; no Codex sign-in is needed, and offline mode
-(`models.offline`) allows it. Empty uses Codex. The server speaks the public
-OpenAI Realtime WebRTC API relative to the base:
+Live sessions on `live.model: openai-codex/live` (the default) signal Codex with
+the session's ChatGPT (Codex) sign-in. Set `live.endpoint` to a server's base URL
+(for example `http://127.0.0.1:8080/v1`) to run those live sessions (`/live`,
+`live_start`, `live_connect`, extension `startLive`) on that server instead; no
+Codex sign-in is needed, and offline mode (`models.offline`) allows it. Empty uses
+Codex. The WebSocket live models (Grok Voice, OpenAI Realtime, gateways) keep
+their own provider endpoint and ignore `live.endpoint`. The server speaks the
+public OpenAI Realtime WebRTC API relative to the base:
 
 1. `POST {base}/realtime/calls` with the SDP offer as the body
    (`Content-Type: application/sdp`); the response body is the SDP answer and
@@ -1912,6 +2033,7 @@ Current helper characteristics:
 - Exposes `onPromptResult()`, `onSessionSettled()`, command-availability and subagent listeners, plus extension UI requests
 - Supports host-owned custom tools via `setCustomTools()` and automatic handling of `host_tool_call` / `host_tool_cancel`
 - Drives live voice sessions with `liveStart()`, `liveStop()`, `liveMute()`, and delivers live frames through `onLive()`
+- Lists durable recovery with `getPendingInputRecovery()` and explicitly acts on submission ids with `confirmPendingInputs(ids)` / `discardPendingInputs(ids)`; no client method automatically replays recovery.
 - Drives draft-only speech input with `dictationStart(captureId)`, `dictationStop()`, and `onDictation()`
 - `promptAndWait()` waits for that prompt's result (or synchronous local completion); `waitForSettled()` also waits for session quiescence. `waitForIdle()` and `collectEvents()` stop at the next `agent_end`, including a non-terminal one, and are not settle barriers.
 - Wraps common protocol commands including OAuth `getLoginProviders()` / `login(...)` and `getLogoutAccounts(...)` / `logout(...)`; use raw protocol frames for unwrapped surfaces such as host-URI registration or delta-only message updates.

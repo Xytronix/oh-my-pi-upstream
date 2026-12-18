@@ -16,17 +16,23 @@ import { buildPiReadResult, piTruncation } from "@oh-my-pi/pi-ai/providers/curso
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import {
+	type AgentClientMessage,
 	AgentClientMessageSchema,
 	AgentServerMessageSchema,
+	AskQuestionArgsSchema,
 	DeleteArgsSchema,
 	type ExecServerMessage,
 	ExecServerMessageSchema,
+	ForceBackgroundShellArgsSchema,
+	ForceBackgroundShellStatus,
 	McpArgsSchema,
 	ReadArgsSchema,
 	ShellArgsSchema,
+	ShellBackgroundReason,
 	WriteArgsSchema,
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create, fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import {
@@ -41,12 +47,22 @@ import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/ex
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { BUILTIN_TOOLS, GrepTool, ReadTool, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
+import { AskTool } from "@oh-my-pi/pi-coding-agent/tools/ask";
+import type { ExtensionFormDialogResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { parseHtmlForm } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
+import { HtmlFormModel } from "@oh-my-pi/pi-coding-agent/ui/forms/html-form/model";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
+import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import type { TruncationMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { removeWithRetries, spillFileName, spillUrl, TempDir } from "@oh-my-pi/pi-utils";
 import { AdviseTool } from "../src/advisor/advise-tool";
+import { daemonClient } from "../src/daemon/client";
+import { listServices, stopService } from "../src/launch/services";
+import { IsolatedDaemon } from "./fixtures/daemon-harness";
 import { initWorktreeFixture } from "./helpers/git-worktree";
 
 type BridgeOptions = ConstructorParameters<typeof CursorExecHandlers>[0];
@@ -656,6 +672,313 @@ describe("bash deadline translation", () => {
 	])("%s", async (_, frame, args, seconds, disabled) => {
 		expect(await deadline(frame, args)).toEqual({ seconds, disabled });
 	});
+
+	it.each(["shellArgs", "shellStreamArgs", "miniSweAgentBashArgs"] as const)(
+		"executes %s hard deadlines without treating the foreground wait as a deadline",
+		async frameCase => {
+			// No job manager, so the command runs to its deadline in the foreground.
+			const handlers = bridge({
+				tools: {
+					bash: new BashTool(testSession({ settings: Settings.isolated() })),
+				},
+			});
+			const run = async (hardTimeout: number, command: string) => {
+				const output = cursorAssistantMessage();
+				const results: ToolResultMessage[] = [];
+				await handleServerMessage(
+					create(AgentServerMessageSchema, {
+						message: {
+							case: "execServerMessage",
+							value: create(ExecServerMessageSchema, {
+								id: 1,
+								execId: "legacy-timeout",
+								message: {
+									case: frameCase,
+									value: create(ShellArgsSchema, {
+										command,
+										timeout: 1_000,
+										hardTimeout,
+										toolCallId: "legacy-timeout",
+									}),
+								},
+							}),
+						},
+					}),
+					output,
+					new AssistantMessageEventStream(),
+					newBlockState(),
+					new Map(),
+					{ write: () => true } as unknown as Parameters<typeof handleServerMessage>[5],
+					handlers,
+					result => {
+						results.push(result);
+					},
+					{ sawTokenDelta: false },
+					[],
+				);
+				expect(results).toHaveLength(1);
+				return results[0]!;
+			};
+			const completed = await run(15_000, "sleep 2; printf completed-after-wait");
+			expect(completed.isError).toBe(false);
+			const completedText = completed.content.map(block => (block.type === "text" ? block.text : "")).join("");
+			expect(completedText).toContain("completed-after-wait");
+
+			// This executes a real deadline, not an argument-echo mock. Treating
+			// 1000ms as 1000s would let the command finish and write the marker.
+			const expired = await run(1_000, "sleep 2; printf deadline-missed");
+			expect(expired.isError).toBe(true);
+			expect(expired.details).toMatchObject({ timedOut: true });
+			const text = expired.content.map(block => (block.type === "text" ? block.text : "")).join("");
+			expect(text).not.toContain("deadline-missed");
+		},
+		10_000,
+	);
+});
+
+/**
+ * Drive exec frames through the real provider dispatcher against `handlers`,
+ * decoding every answer from the wire bytes. `started` resolves once a
+ * shell's stdout carrying "started" reached the wire.
+ */
+function cursorExecWire(handlers: CursorExecHandlers) {
+	const frames: AgentClientMessage[] = [];
+	const started = Promise.withResolvers<void>();
+	const h2Request = {
+		write: (chunk: Buffer) => {
+			const frame = fromBinary(AgentClientMessageSchema, chunk.subarray(5, 5 + chunk.readUInt32BE(1)));
+			frames.push(frame);
+			const answer = frame.message.case === "execClientMessage" ? frame.message.value.message : undefined;
+			if (
+				answer?.case === "shellStream" &&
+				answer.value.event.case === "stdout" &&
+				answer.value.event.value.data.includes("started")
+			) {
+				started.resolve();
+			}
+			return true;
+		},
+	} as unknown as Parameters<typeof handleServerMessage>[5];
+	const dispatch = (message: ExecServerMessage["message"]) =>
+		handleServerMessage(
+			create(AgentServerMessageSchema, {
+				message: {
+					case: "execServerMessage",
+					value: create(ExecServerMessageSchema, { id: 1, execId: "force-bg", message }),
+				},
+			}),
+			cursorAssistantMessage(),
+			new AssistantMessageEventStream(),
+			newBlockState(),
+			new Map(),
+			h2Request,
+			handlers,
+			() => {},
+			{ sawTokenDelta: false },
+			[],
+		);
+	const answers = () =>
+		frames.flatMap(frame => (frame.message.case === "execClientMessage" ? [frame.message.value.message] : []));
+	return { frames, started: started.promise, dispatch, answers };
+}
+
+describe("Cursor foreground shell moved to the background", () => {
+	let cwd: string;
+	let manager: AsyncJobManager;
+
+	beforeEach(async () => {
+		cwd = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-force-bg-"));
+		manager = new AsyncJobManager({ onJobComplete: () => {} });
+	});
+
+	afterEach(async () => {
+		manager.cancelAll();
+		await manager.dispose({ timeoutMs: 1_000 });
+		await removeWithRetries(cwd);
+	});
+
+	function bridge(autoBackground: boolean): CursorExecHandlers {
+		const session = testSession({
+			cwd,
+			settings: Settings.isolated(),
+			// Without a job manager bash cannot background, so the command stays in the foreground.
+			asyncJobManager: autoBackground ? manager : undefined,
+			getArtifactsDir: () => path.join(cwd, "artifacts"),
+		});
+		return new CursorExecHandlers({
+			cwd,
+			tools: new Map<string, Tool>([["bash", new BashTool(session)]]),
+			getToolContext: yolo,
+			toolSession: session,
+		});
+	}
+
+	it("ends the stream with `backgrounded` for the shell it became, and keeps the command running", async () => {
+		const handlers = bridge(true);
+		const { frames, started, dispatch, answers } = cursorExecWire(handlers);
+
+		const shell = dispatch({
+			case: "shellStreamArgs",
+			value: create(ShellArgsSchema, {
+				command: "printf 'started\\n'; sleep 1; printf 'later\\n'; sleep 30",
+				toolCallId: "long-shell",
+			}),
+		});
+		await started;
+
+		await dispatch({
+			case: "forceBackgroundShellArgs",
+			value: create(ForceBackgroundShellArgsSchema, { toolCallId: "long-shell" }),
+		});
+		await shell;
+
+		const force = answers().find(answer => answer.case === "forceBackgroundShellResult");
+		if (force?.case !== "forceBackgroundShellResult") throw new Error("expected a force-background answer");
+		expect(force.value.status).toBe(ForceBackgroundShellStatus.ACCEPTED);
+		const events = answers().flatMap(answer => (answer.case === "shellStream" ? [answer.value.event] : []));
+		// The command has not exited; reporting an exit would tell the model it finished.
+		expect(events.some(event => event.case === "exit")).toBe(false);
+		const backgrounded = events.find(event => event.case === "backgrounded");
+		if (backgrounded?.case !== "backgrounded") throw new Error("expected a backgrounded event");
+		expect(backgrounded.value.reason).toBe(ShellBackgroundReason.USER_REQUEST);
+		const shellResult = answers().find(answer => answer.case === "shellResult");
+		if (shellResult?.case !== "shellResult" || shellResult.value.result.case !== "success") {
+			throw new Error("expected a backgrounded shell result");
+		}
+		expect(shellResult.value.isBackground).toBe(true);
+		expect(shellResult.value.result.value.shellId).toBe(backgrounded.value.shellId);
+		expect(shellResult.value.result.value.stdout).toContain("started");
+		expect(manager.getRunningJobs().filter(job => job.type === "bash")).toHaveLength(1);
+
+		// The numeric id names a real output file the model can read, and it
+		// keeps following the command after it left the foreground.
+		const terminalFile = path.join(handlers.terminalsFolder!, `${backgrounded.value.shellId}.txt`);
+		expect(await Bun.file(terminalFile).text()).toContain("started");
+		// A real process writes "later" after a real second and the mirror
+		// refreshes on its own real-time interval; fake timers cannot drive a
+		// child process, so poll the file for the observable result.
+		const deadline = Date.now() + 5_000;
+		while (!(await Bun.file(terminalFile).text()).includes("later") && Date.now() < deadline) await Bun.sleep(100);
+		expect(await Bun.file(terminalFile).text()).toContain("later");
+
+		// A command backgrounded from the foreground is a bash job with no stdin.
+		const stdin = await handlers.writeShellStdin!({ shellId: backgrounded.value.shellId, chars: "q" });
+		expect(stdin).toHaveProperty("error");
+
+		// A second force for the same call finds nothing left running in the foreground.
+		frames.length = 0;
+		await dispatch({
+			case: "forceBackgroundShellArgs",
+			value: create(ForceBackgroundShellArgsSchema, { toolCallId: "long-shell" }),
+		});
+		const repeat = answers().find(answer => answer.case === "forceBackgroundShellResult");
+		if (repeat?.case !== "forceBackgroundShellResult") throw new Error("expected a force-background answer");
+		expect(repeat.value.status).toBe(ForceBackgroundShellStatus.NOT_FOUND);
+	}, 15_000);
+
+	it("refuses the force at once when bash cannot background, and lets the command finish in the foreground", async () => {
+		const handlers = bridge(false);
+		const { started, dispatch, answers } = cursorExecWire(handlers);
+
+		const shell = dispatch({
+			case: "shellStreamArgs",
+			value: create(ShellArgsSchema, { command: "printf 'started\\n'; sleep 2; echo done", toolCallId: "fg-shell" }),
+		});
+		await started;
+
+		const forcedAt = Date.now();
+		await dispatch({
+			case: "forceBackgroundShellArgs",
+			value: create(ForceBackgroundShellArgsSchema, { toolCallId: "fg-shell" }),
+		});
+		// Answered long before the two-second command could finish.
+		expect(Date.now() - forcedAt).toBeLessThan(1_000);
+		const force = answers().find(answer => answer.case === "forceBackgroundShellResult");
+		if (force?.case !== "forceBackgroundShellResult") throw new Error("expected a force-background answer");
+		expect(force.value.status).toBe(ForceBackgroundShellStatus.NOT_FOUND);
+		expect(answers().some(answer => answer.case === "shellResult")).toBe(false);
+
+		await shell;
+		const events = answers().flatMap(answer => (answer.case === "shellStream" ? [answer.value.event] : []));
+		expect(events.some(event => event.case === "backgrounded")).toBe(false);
+		expect(events.some(event => event.case === "exit")).toBe(true);
+		expect(manager.getAllJobs()).toEqual([]);
+	}, 15_000);
+});
+
+describe("Cursor background shell through the session's daemon", () => {
+	it("writes stdin exactly, without an implied Enter, and links the shell's live output", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-bg-shell-"));
+		const daemon = await IsolatedDaemon.create();
+		const session = testSession({
+			cwd,
+			getAgentId: () => "Main",
+			getSessionId: () => "Main",
+			getArtifactsDir: () => path.join(cwd, "artifacts"),
+			settings: Settings.isolated({
+				"launch.enabled": true,
+				"bashInterceptor.enabled": false,
+				shellPath: "/bin/sh",
+			}),
+		});
+		const handlers = new CursorExecHandlers({
+			cwd,
+			tools: new Map<string, Tool>([
+				["bash", new BashTool(session)],
+				["write", new WriteTool(session)],
+			]),
+			getToolContext: yolo,
+			toolSession: session,
+		});
+		let serviceName: string | undefined;
+		try {
+			// A resumed session's folder already holds an earlier process's shell.
+			const folder = handlers.terminalsFolder!;
+			await fs.mkdir(folder, { recursive: true });
+			await Bun.write(path.join(folder, "1.txt"), "earlier shell");
+
+			const spawned = await handlers.backgroundShellSpawn!({
+				toolCallId: "spawn-1",
+				command: "printf 'READY\\n'; IFS= read -r line; printf 'GOT:[%s]\\n' \"$line\"",
+				workingDirectory: cwd,
+			});
+			if ("error" in spawned) throw new Error(spawned.error);
+			expect(spawned.shellId).not.toBe(1);
+			expect(await Bun.file(path.join(folder, "1.txt")).text()).toBe("earlier shell");
+			const unit = (await listServices(session)).find(service => service.owner === "Main");
+			if (!unit) throw new Error("expected the spawned service");
+			serviceName = unit.key;
+			const client = await daemonClient();
+			await client.request({ op: "wait", unit: unit.id, for: "exit", pattern: "READY", timeoutMs: 5_000 });
+			// A logs read settles the daemon's queued log writes onto disk.
+			const flushLog = () =>
+				client.request({ op: "logs", unit: unit.id, lines: 10, head: false, follow: false, timeoutMs: 1_000 });
+			await flushLog();
+
+			// Two writes form one line only if neither gets an Enter appended.
+			const first = await handlers.writeShellStdin!({ shellId: spawned.shellId, chars: "hel" });
+			if ("error" in first) throw new Error(first.error);
+			expect(first.shellId).toBe(spawned.shellId);
+			expect(first.terminalFileLengthBeforeInputWritten).toBeGreaterThan(0);
+			const second = await handlers.writeShellStdin!({ shellId: spawned.shellId, chars: "lo\n" });
+			if ("error" in second) throw new Error(second.error);
+			const observed = await client.request({
+				op: "wait",
+				unit: unit.id,
+				for: "exit",
+				pattern: "GOT:\\[[^\\]]*\\]",
+				timeoutMs: 5_000,
+			});
+			expect(observed.matched).toBe(true);
+			expect(observed.match).toBe("GOT:[hello]");
+			await flushLog();
+			expect(await Bun.file(path.join(folder, `${spawned.shellId}.txt`)).text()).toContain("GOT:[hello]");
+		} finally {
+			if (serviceName) await stopService(session, serviceName).catch(() => {});
+			await daemon.dispose();
+			await removeWithRetries(cwd);
+		}
+	}, 25_000);
 });
 
 describe("CursorExecHandlers error results", () => {
@@ -1072,7 +1395,9 @@ describe("CursorExecHandlers advise routing (issue #5680)", () => {
 		const advised: Array<{ note: string; severity?: string }> = [];
 		const adviseTool = new AdviseTool((note, severity) => advised.push({ note, severity }));
 		const { dispatch, written } = dispatcher(bridge({ tools: { advise: adviseTool as unknown as AgentTool } }));
-		await dispatch(mcpFrame("advise", "call-advise-1", { note: "Consider the empty-input edge case" }));
+		await dispatch(
+			mcpFrame("advise", "call-advise-1", { action: "advise", note: "Consider the empty-input edge case" }),
+		);
 		expect(advised).toEqual([{ note: "Consider the empty-input edge case", severity: undefined }]);
 		expect(written).toHaveLength(1);
 		expect(mcpResultCase(written[0])).toBe("success");
@@ -1080,7 +1405,7 @@ describe("CursorExecHandlers advise routing (issue #5680)", () => {
 
 	it("returns toolNotFound when no bridge is wired (the unfixed advisor path)", async () => {
 		const { dispatch, written } = dispatcher(undefined);
-		await dispatch(mcpFrame("advise", "call-advise-1", { note: "never delivered" }));
+		await dispatch(mcpFrame("advise", "call-advise-1", { action: "advise", note: "never delivered" }));
 		expect(written).toHaveLength(1);
 		expect(mcpResultCase(written[0])).toBe("toolNotFound");
 	});
@@ -1357,6 +1682,276 @@ describe("CursorExecHandlers passive tool context", () => {
 			expect(JSON.stringify(result)).not.toContain("tool context");
 		},
 	);
+});
+
+describe("CursorExecHandlers MCP execution signals", () => {
+	let cwd: string;
+
+	beforeEach(async () => {
+		cwd = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-mcp-signals-"));
+	});
+
+	afterEach(async () => {
+		await removeWithRetries(cwd);
+	});
+
+	function call(name: string, args: Record<string, unknown> = {}) {
+		return {
+			name,
+			providerIdentifier: "pi-agent",
+			toolName: name,
+			toolCallId: `call-${name}`,
+			args,
+			rawArgs: {},
+		};
+	}
+
+	for (const policy of ["flag", "predicate", "normalized predicate"] as const) {
+		it(`settles an interruptible ${policy} wait on steering without cancelling its background job`, async () => {
+			const manager = new AsyncJobManager({ onJobComplete: () => {} });
+			const delivered: string[] = [];
+			manager.registerDeliverySink("cursor-wait", (_id, text) => {
+				delivered.push(text);
+			});
+			const job = Promise.withResolvers<string>();
+			const jobId = manager.register("bash", "pending build", async () => job.promise, { ownerId: "cursor-wait" });
+			const wait = new WaitTool(
+				testSession({
+					cwd,
+					settings: Settings.isolated({ "launch.enabled": false }),
+					asyncJobManager: manager,
+					getAgentId: () => "cursor-wait",
+				}),
+			);
+			const parameters = type({ mode: "'wait' | 'commit'", "timeout?": "number" });
+			const tool: Tool =
+				policy === "flag"
+					? wait
+					: ({
+							name: "wait",
+							label: wait.label,
+							description: wait.description,
+							parameters,
+							approval: "read",
+							interruptible: args => args.mode === "wait" && args.timeout === undefined,
+							execute: (id, _args, signal, onUpdate) => wait.execute(id, {}, signal, onUpdate),
+						} satisfies AgentTool<typeof parameters>);
+			const wrapped = new ExtensionToolWrapper(tool, passthroughRunner());
+			const started = Promise.withResolvers<void>();
+			const events: AgentEvent[] = [];
+			const handlers = new CursorExecHandlers({
+				cwd,
+				tools: new Map([[tool.name, tool]]),
+				getExecutableTool: () => wrapped,
+				getToolContext: yolo,
+				emitEvent(event) {
+					events.push(event);
+					if (event.type === "tool_execution_update") started.resolve();
+				},
+			});
+			const external = new AbortController();
+			const steering = new AbortController();
+			const waiting = handlers.mcp(
+				call(
+					"wait",
+					policy === "flag" ? {} : { mode: "wait", timeout: policy === "normalized predicate" ? null : undefined },
+				),
+				{
+					signal: external.signal,
+					steeringSignal: steering.signal,
+				},
+			);
+			try {
+				await started.promise;
+				steering.abort(new Error("peer message queued"));
+				const result = await waiting;
+				expect(result).toMatchObject({
+					toolCallId: "call-wait",
+					toolName: "wait",
+					isError: false,
+					details: { op: "wait", interrupted: true },
+				});
+				expect(events.filter(event => event.type === "tool_execution_end")).toMatchObject([
+					{ toolCallId: "call-wait", isError: false },
+				]);
+				expect(external.signal.aborted).toBe(false);
+				expect(manager.getJob(jobId)?.status).toBe("running");
+				expect(manager.isJobResultConsumed(jobId)).toBe(false);
+				job.resolve("build completed after steering");
+				await manager.waitForAll();
+				await manager.drainDeliveries({ timeoutMs: 500 });
+				expect(delivered).toEqual(["build completed after steering"]);
+			} finally {
+				external.abort();
+				job.resolve("cleanup");
+				await waiting;
+				await manager.waitForAll();
+			}
+		});
+	}
+
+	for (const policy of ["absent", "predicate", "throwing predicate"] as const) {
+		it(`preserves a noninterruptible ${policy} side effect until external cancellation`, async () => {
+			const started = Promise.withResolvers<void>();
+			const proceed = Promise.withResolvers<void>();
+			const committed = Promise.withResolvers<void>();
+			const target = path.join(cwd, "committed.txt");
+			const parameters = type({ mode: "'wait' | 'commit'" });
+			const tool: AgentTool<typeof parameters> = {
+				name: "commit",
+				label: "Commit",
+				description: "Commits data before waiting for cancellation",
+				parameters,
+				interruptible:
+					policy === "absent"
+						? undefined
+						: args => {
+								if (policy === "throwing predicate") throw new Error("invalid interruption policy");
+								return args.mode === "wait";
+							},
+				async execute(_id, _args, signal, _onUpdate, context) {
+					if (!signal) throw new Error("missing execution signal");
+					const stopped = Promise.withResolvers<void>();
+					const onAbort = () => stopped.resolve();
+					signal.addEventListener("abort", onAbort, { once: true });
+					started.resolve();
+					try {
+						await proceed.promise;
+						signal.throwIfAborted();
+						await Bun.write(target, "committed after steering");
+						context?.addAdditionalContext?.("commit remains authoritative");
+						committed.resolve();
+						await stopped.promise;
+						signal.throwIfAborted();
+						return { content: [{ type: "text", text: "committed" }], details: {} };
+					} finally {
+						signal.removeEventListener("abort", onAbort);
+					}
+				},
+			};
+			const handlers = new CursorExecHandlers({
+				cwd,
+				tools: new Map([[tool.name, tool]]),
+				getToolContext: yolo,
+			});
+			const external = new AbortController();
+			const steering = new AbortController();
+			let settled = false;
+			const waiting = handlers
+				.mcp(call("commit", { mode: "commit" }), {
+					signal: external.signal,
+					steeringSignal: steering.signal,
+				})
+				.then(result => {
+					settled = true;
+					return result;
+				});
+			try {
+				await started.promise;
+				steering.abort();
+				proceed.resolve();
+				await Promise.race([committed.promise, waiting]);
+				expect(await Bun.file(target).text()).toBe("committed after steering");
+				expect(settled).toBe(false);
+				external.abort(new Error("run cancelled"));
+				const result = (await waiting) as ToolResultWithAdditionalContext;
+				expect(result).toMatchObject({
+					toolCallId: "call-commit",
+					isError: true,
+					content: [{ type: "text", text: "run cancelled" }],
+				});
+				expect(result[TOOL_RESULT_ADDITIONAL_CONTEXT]).toBe("commit remains authoritative");
+			} finally {
+				external.abort();
+				proceed.resolve();
+				await waiting;
+			}
+		});
+	}
+
+	it("does not launch a side effect when external cancellation already happened", async () => {
+		const target = path.join(cwd, "must-not-exist.txt");
+		const tool: AgentTool = {
+			name: "commit",
+			label: "Commit",
+			description: "Writes without observing its signal",
+			parameters: type({}),
+			async execute() {
+				await Bun.write(target, "unexpected side effect");
+				return { content: [{ type: "text", text: "committed" }], details: {} };
+			},
+		};
+		const handlers = new CursorExecHandlers({ cwd, tools: new Map([[tool.name, tool]]) });
+		const external = new AbortController();
+		external.abort(new Error("cancelled before dispatch"));
+		const result = await handlers.mcp(call("commit"), { signal: external.signal });
+		expect(result).toMatchObject({
+			toolCallId: "call-commit",
+			isError: true,
+			content: [{ type: "text", text: "cancelled before dispatch" }],
+		});
+		expect(await Bun.file(target).exists()).toBe(false);
+	});
+});
+
+it("preserves a custom Cursor answer without inventing an option ID", async () => {
+	initTheme({ symbolPreset: "ascii" });
+	const session = testSession({
+		cwd: "/tmp",
+		hasUI: true,
+		settings: Settings.isolated({ "ask.notify": "off", "ask.timeout": 0, "speech.enabled": false }),
+	});
+	const ask = new AskTool(session);
+	// Registry execution validates AskTool.parameters before invoking its typed body.
+	const registeredAsk = ask as unknown as AgentTool;
+	const handlers = new CursorExecHandlers({
+		cwd: "/tmp",
+		canPromptUser: true,
+		tools: new Map([["ask", registeredAsk]]),
+		// The host supplies the real form dialog model, driven by deterministic key input.
+		getToolContext: () =>
+			({
+				hasUI: true,
+				ui: {
+					formDialog: (html: string) => {
+						const { promise, resolve } = Promise.withResolvers<ExtensionFormDialogResult>();
+						const model = new HtmlFormModel(parseHtmlForm(html), {
+							onSubmit: result => resolve(result),
+							onCancel: () => {
+								throw new Error("Unexpected cancellation");
+							},
+						});
+						const press = (id: string, text?: string): void => {
+							const key: KeyEvent = { id, kind: "press", raw: text ?? "", ...(text ? { text } : {}) };
+							model.key(key);
+						};
+						press("down"); // Postgres
+						press("down"); // Other
+						for (const char of "Use Redis instead") press(char === " " ? "space" : char, char);
+						press("enter"); // keep the text and move on to Submit
+						press("enter");
+						return promise;
+					},
+				},
+			}) as AgentToolContext,
+	});
+	const result = await handlers.askQuestion!(
+		create(AskQuestionArgsSchema, {
+			questions: [
+				{
+					id: "storage",
+					prompt: "Choose storage",
+					allowMultiple: false,
+					options: [
+						{ id: "sqlite", label: "SQLite" },
+						{ id: "postgres", label: "Postgres" },
+					],
+				},
+			],
+		}),
+	);
+	expect(result).not.toHaveProperty("answers");
+	expect("rejected" in result && result.rejected).toContain("Use Redis instead");
 });
 
 describe("CursorExecHandlers.write edit materialization worktree notice", () => {

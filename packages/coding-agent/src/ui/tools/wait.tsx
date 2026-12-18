@@ -8,11 +8,12 @@
  * cancelled, done; longest first) and a row per agent outside job control.
  * A single job other than a subagent instead lends its name to the disclosure and its output to
  * the body, without a tile; a subagent keeps its tile, which opens its chat. A wait cut short by a
- * message says so; a wait with nothing to show says
- * why, unless it just ran out its time (`expired`): its card has no body and
- * the head strikes its icon through. A click on a command or eval job's tile
- * shows its output under the tiles in a run box (live while the job runs, its
- * result once it settled;
+ * message says so; a wait that just ran out its time (`expired`) has no body and the head strikes
+ * its icon through; an elapsed window recorded before `expired` existed is one quiet
+ * `Wait no change · 30s` line; a wait with nothing to show says why (a warning only when there was
+ * nothing to wait for). Jobs and agents carry their captured peer identity (name, title, route).
+ * A click on a command or eval job's tile shows its output under the tiles in a run box (live while
+ * the job runs, its result once it settled;
  * the card's open console, `openJob`, lives on its tool call), and closes
  * it again; a task's tile or an agent row opens that agent's chat
  * (`fleet.open=<id>`).
@@ -28,15 +29,24 @@
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
-import { formatCount, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatCount, formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import { jobDisplayLabel } from "../../async/job-label";
+import { formatAgentPeer } from "../../irc/irc-types";
 import type { AsyncNotifyReport } from "../../session/transcript/messages";
-import type { AgentActivitySnapshot, CoordinationDetails, JobSnapshot } from "../../tools/details/wait";
+import {
+	type AgentActivitySnapshot,
+	agentActivityDuration,
+	agentActivityLabel,
+	type CoordinationDetails,
+	isAgentActivityRunning,
+	type JobSnapshot,
+} from "../../tools/details/wait";
+import { formatArtifactErrorNotice, type OutputMeta } from "../../tools/output-meta-format";
 import type { FleetView, JobRun } from "../fleet/types";
 import { countText, ErrorText } from "./agent-common";
 import type { ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { resultText } from "./default";
-import { type JobTile, JobTiles, type TileClick, tileTitle } from "./jobs/widget";
+import { type JobTile, JobTiles, plainLine, type TileClick, tileTitle } from "./jobs/widget";
 import { registerToolPresenter } from "./registry";
 import { NoteText, RunBox, RunFoot, RunOutput, type RunState } from "./run";
 
@@ -87,7 +97,15 @@ const STATUS_ORDER: Record<JobSnapshot["status"], number> = { running: 0, failed
 
 /** What the terminal draws a wait from. */
 export type WaitTerm =
-	| { readonly kind: "empty"; readonly text: string }
+	| {
+			readonly kind: "empty";
+			readonly text: string;
+			/** `warning` only when there was nothing to wait for; any other jobless outcome is news. */
+			readonly tone: "warning" | "info";
+			/** Window of a wait that elapsed with nothing new (`""` when unknown); absent for other outcomes. */
+			readonly idle?: string;
+			readonly artifactError?: OutputMeta["artifactError"];
+	  }
 	| { readonly kind: "interrupted" }
 	/** Cut short by the job output of its run (`term.run`). */
 	| { readonly kind: "run" }
@@ -96,7 +114,64 @@ export type WaitTerm =
 			readonly jobs: readonly JobSnapshot[];
 			readonly agents: readonly AgentActivitySnapshot[];
 			readonly meta?: CoordinationDetails["meta"];
+			/** As on `empty`: the window of an elapsed wait. */
+			readonly idle?: string;
 	  };
+
+/**
+ * The user-facing text of a wait result: its first text block. Later blocks
+ * (the idle `<system-notice>`) address the model and never reach the card.
+ */
+function waitResultLead(result: Pick<ToolResult, "content">): string {
+	return result.content?.find(block => block.type === "text" && block.text)?.text?.trim() ?? "";
+}
+
+/** Legacy elapsed text: `No reply within 5.0s. …` -> `5.0s`. */
+const LEGACY_ELAPSED = /^No [^.\n]*? within (.+?)\.(?:\s|$)/;
+
+/**
+ * Window of a wait that elapsed with nothing new: the formatted duration, `""`
+ * when unknown, or undefined for any other outcome. Results recorded before
+ * `outcome` existed are recognised by their text.
+ */
+function elapsedWindow(result: ToolResult<CoordinationDetails>): string | undefined {
+	const details = result.details;
+	if (details?.outcome === "elapsed") return details.windowMs !== undefined ? formatDuration(details.windowMs) : "";
+	if (details?.outcome !== undefined || (details?.jobs?.length ?? 0) > 0) return undefined;
+	return LEGACY_ELAPSED.exec(waitResultLead(result))?.[1];
+}
+
+/** Whether a jobless wait found nothing it may wait on: the one empty outcome that warns. */
+function isNothingToWaitFor(result: ToolResult<CoordinationDetails>): boolean {
+	const outcome = result.details?.outcome;
+	return outcome === "nothing" || (outcome === undefined && waitResultLead(result).startsWith("Nothing to wait for"));
+}
+
+/** The idle head meta: `no change · 30.0s`, or `no change` when the window is unknown. */
+function idleText(idle: string): string {
+	return idle ? `no change · ${idle}` : "no change";
+}
+
+/**
+ * A job's peer identity: its captured peer presentation on its `agent://`
+ * address, then the job id when that address differs.
+ */
+export function jobIdentity(job: JobSnapshot): string {
+	const address = job.agentUrlId ?? job.id;
+	const suffix = job.agentUrlId && job.agentUrlId !== job.id ? ` · job ${plainLine(job.id)}` : "";
+	return `${formatAgentPeer(address, job.peer)}${suffix}`;
+}
+
+/** The root capture failure no job row owns (or the report's own failure). */
+export function aggregateArtifactError(
+	jobs: readonly JobSnapshot[],
+	meta: CoordinationDetails["meta"],
+): OutputMeta["artifactError"] | undefined {
+	const error = meta?.artifactError;
+	if (!error) return undefined;
+	if (meta.source?.type === "report") return error;
+	return jobs.some(job => (job.meta?.artifactError ?? job.artifactError) === error) ? undefined : error;
+}
 
 /** Running first, then failed, cancelled, done; longest first within each. */
 export function sortJobs(jobs: readonly JobSnapshot[]): JobSnapshot[] {
@@ -106,6 +181,13 @@ export function sortJobs(jobs: readonly JobSnapshot[]): JobSnapshot[] {
 /** A job as its tile; `live` while the card's clocks run. */
 export function jobTile(job: JobSnapshot, live: boolean): JobTile {
 	const label = jobDisplayLabel(job);
+	// A job with captured peer metadata leads its stage with that identity, once.
+	const identity = job.peer ? jobIdentity(job) : undefined;
+	const reportedStage = identity ? plainLine(job.widget?.stage ?? job.stage ?? "") : job.stage;
+	const stage =
+		identity && reportedStage !== identity && !reportedStage?.startsWith(`${identity} · `)
+			? `${identity}${reportedStage ? ` · ${reportedStage}` : ""}`
+			: reportedStage;
 	let widget = job.widget;
 	// A saved fallback title was clipped from the job intent; an authored title is independent of it.
 	if (widget && widget.state !== "live" && job.intent && label !== job.intent) {
@@ -114,6 +196,8 @@ export function jobTile(job: JobSnapshot, live: boolean): JobTile {
 			flat.length > widget.title.length ? `${flat.slice(0, Math.max(0, widget.title.length - 1))}…` : flat;
 		if (title !== widget.title) widget = { ...widget, title };
 	}
+	// A widget's stage wins over the task report, so enrich that display copy too.
+	if (identity && widget?.stage !== undefined && widget.stage !== stage) widget = { ...widget, stage };
 	return {
 		id: job.id,
 		type: job.type,
@@ -125,20 +209,44 @@ export function jobTile(job: JobSnapshot, live: boolean): JobTile {
 		...(job.status === "running" && job.completionPercent !== undefined
 			? { completionPercent: job.completionPercent }
 			: {}),
-		...(job.stage ? { stage: job.stage } : {}),
+		...(stage ? { stage } : {}),
 		...(job.exitCode === undefined ? {} : { exitCode: job.exitCode }),
 	};
 }
 
-/** `waiting on 2 of 5 jobs`, `5 jobs settled`, `2 running agents — no jobs`. */
-export function waitTitle(jobs: readonly JobSnapshot[], agents: readonly unknown[]): string {
+/**
+ * `waiting on 2 of 5 jobs`, `5 jobs settled`, `2 agents — no jobs` (agents may
+ * be draining, not running), or plain `Wait` for an elapsed jobless window.
+ */
+export function waitTitle(jobs: readonly JobSnapshot[], agents: readonly unknown[], idle?: string): string {
 	const running = jobs.filter(job => job.status === "running").length;
 	const noun = jobs.length === 1 ? "job" : "jobs";
-	if (jobs.length === 0) return `${agents.length} running agent${agents.length === 1 ? "" : "s"} — no jobs`;
+	if (jobs.length === 0) {
+		if (idle !== undefined) return "Wait";
+		return `${agents.length} agent${agents.length === 1 ? "" : "s"} — no jobs`;
+	}
 	if (running === 0) return `${jobs.length} ${noun} settled`;
 	return running === jobs.length
 		? `waiting on ${jobs.length} ${noun}`
 		: `waiting on ${running} of ${jobs.length} ${noun}`;
+}
+
+/** The run clock of an agent row: current runtime (`elapsed`/`ran`), else its registration age spelled out. */
+function AgentDuration(props: { readonly agent: AgentActivitySnapshot; readonly live: boolean }): JSXNode {
+	const agent = props.agent;
+	if (agent.durationMs === undefined) return <text spans={[{ s: "dim", t: agentActivityDuration(agent) }]} />;
+	const running = isAgentActivityRunning(agent);
+	const age = Math.max(0, Math.round(agent.durationMs));
+	return (
+		<row gap="xs">
+			<text spans={[{ s: "dim", t: running ? "elapsed" : "ran" }]} />
+			{running && props.live ? (
+				<elapsed age={age} format="short" />
+			) : (
+				<elapsed age={age} stopped={age} format="short" />
+			)}
+		</row>
+	);
 }
 
 /** What a click on job `job`'s tile does: a task's opens its agent's chat, any other job's toggles its console. */
@@ -200,10 +308,11 @@ function JobConsole(props: {
 
 function AgentRow(props: { readonly agent: AgentActivitySnapshot; readonly live: boolean }): JSXNode {
 	const agent = props.agent;
-	const spans: TspSpan[] = [{ s: "muted", t: plainText(agent.id) }];
+	const running = isAgentActivityRunning(agent);
+	const identity = formatAgentPeer(agent.id, { name: agent.name, title: agent.sessionTitle, route: agent.route });
+	const spans: TspSpan[] = [{ s: "muted", t: identity }];
 	if (agent.activity) spans.push({ s: "toolOutput", t: ` ${plainText(agent.activity)}` });
 	if (agent.parentId) spans.push({ s: "dim", t: ` ← ${plainText(agent.parentId)}` });
-	const age = Math.max(0, Math.round(agent.ageMs));
 	return (
 		<row
 			key={`agent:${agent.id}`}
@@ -212,15 +321,22 @@ function AgentRow(props: { readonly agent: AgentActivitySnapshot; readonly live:
 			actions={{ click: `fleet.open=${agent.id}` }}
 			title="Open its chat"
 		>
-			<badge text={agent.live ? "agent" : "agent · no turn"} tone={agent.live ? "accent" : "warning"} />
+			<badge text={agentActivityLabel(agent)} tone={running ? "accent" : "warning"} />
 			<text spans={spans} truncate="end" grow={1} />
-			{agent.live && props.live ? (
-				<elapsed age={age} format="short" />
-			) : (
-				<elapsed age={age} stopped={age} format="short" />
-			)}
+			<AgentDuration agent={agent} live={props.live} />
 		</row>
 	);
+}
+
+/** A capture-failure notice; job notices lead with the job's identity. */
+function ArtifactNotice(props: {
+	readonly nodeKey: string;
+	readonly error: NonNullable<OutputMeta["artifactError"]>;
+	readonly owner?: string;
+}): JSXNode {
+	const spans: TspSpan[] = props.owner ? [{ s: "muted", t: `${props.owner}: ` }] : [];
+	spans.push({ s: "warning", t: formatArtifactErrorNotice(props.error) });
+	return <text key={props.nodeKey} role="omp.tool.notice" spans={spans} wrap="word" />;
 }
 
 /** Text with escapes and control characters dropped, tabs as spaces. */
@@ -297,24 +413,52 @@ function jobsView(result: ToolResult<CoordinationDetails>, state: ToolViewState)
 			term: { look: "wait", spinning, wait: { kind: "interrupted" } satisfies WaitTerm },
 		};
 	}
+	const idle = elapsedWindow(result);
+	const aggregate = aggregateArtifactError(jobs, details?.meta);
+	const notices: JSXNode[] = aggregate ? [<ArtifactNotice nodeKey="artifact:report" error={aggregate} />] : [];
 	if (jobs.length === 0 && agents.length === 0) {
+		const term = jobsTerm(result);
 		// Ran out with nothing to show: the struck icon says so, with no body to unfold.
-		if (details?.expired) {
-			return { label: waitHead(), expired: true, term: { look: "wait", spinning, wait: jobsTerm(result) } };
+		if (details?.expired && notices.length === 0) {
+			return { label: waitHead(), expired: true, term: { look: "wait", spinning, wait: term } };
+		}
+		// An idle window is routine: one quiet line. Only the first text block is
+		// user-facing; the idle `<system-notice>` after it addresses the model.
+		if (idle !== undefined) {
+			return {
+				label: waitHead({ t: " " }, { s: "muted", t: idleText(idle) }),
+				tone: "info",
+				...(notices.length > 0 ? { body: notices, inline: false } : {}),
+				term: { look: "wait", spinning, wait: term },
+			};
 		}
 		return {
 			label: waitHead(),
-			tone: "warning",
-			body: <text spans={[{ s: "dim", t: plainText(resultText(result) || "No jobs to process") }]} />,
+			tone: isNothingToWaitFor(result) ? "warning" : "info",
+			body: [
+				<text spans={[{ s: "dim", t: plainText(waitResultLead(result) || "No jobs to process") }]} />,
+				...notices,
+			],
 			inline: false,
-			term: { look: "wait", spinning, wait: jobsTerm(result) },
+			term: { look: "wait", spinning, wait: term },
 		};
 	}
 	const counts = { completed: 0, failed: 0, cancelled: 0, running: 0 };
 	for (const job of jobs) counts[job.status]++;
-	const tone: TspTone = counts.failed > 0 ? "warning" : counts.running > 0 || agents.length > 0 ? "info" : "success";
 	const context = (state.renderContext ?? {}) as WaitContext;
 	const term = { look: "wait", spinning, wait: jobsTerm(result) };
+	const sorted = sortJobs(jobs);
+	// Tiles keep output on the originating tool card; capture warnings must remain visible here.
+	for (const job of sorted) {
+		const error = job.meta?.artifactError ?? job.artifactError;
+		if (error) notices.push(<ArtifactNotice nodeKey={`artifact:${job.id}`} error={error} owner={jobIdentity(job)} />);
+	}
+	const tone: TspTone =
+		counts.failed > 0 || aggregate || jobs.some(job => job.meta?.artifactError ?? job.artifactError)
+			? "warning"
+			: counts.running > 0 || agents.length > 0
+				? "info"
+				: "success";
 	const single = jobs.length === 1 && agents.length === 0 ? jobs[0] : undefined;
 	if (single && single.type !== "task") {
 		return {
@@ -323,15 +467,15 @@ function jobsView(result: ToolResult<CoordinationDetails>, state: ToolViewState)
 			preview: "none",
 			...(live ? { folded: true } : {}),
 			inline: false,
-			body: <JobConsole job={single} run={jobRun(single, context.fleet)} live={live} outputOnly />,
+			body: [<JobConsole job={single} run={jobRun(single, context.fleet)} live={live} outputOnly />, ...notices],
 			term,
 		};
 	}
-	const head: TspSpan[] = [{ s: "toolTitle strong", t: waitTitle(jobs, agents) }];
+	const head: TspSpan[] = [{ s: "toolTitle strong", t: waitTitle(jobs, agents, idle) }];
+	if (idle !== undefined) head.push({ s: "muted", t: ` ${idleText(idle)}` });
 	if (counts.completed > 0) head.push({ s: "success", t: ` ${counts.completed} done` });
 	if (counts.failed > 0) head.push({ s: "error", t: ` ${counts.failed} failed` });
 	if (counts.cancelled > 0) head.push({ s: "warning", t: ` ${counts.cancelled} cancelled` });
-	const sorted = sortJobs(jobs);
 	const shown = sorted.slice(0, TILES_SHOWN);
 	const rest = sorted.length - TILES_SHOWN;
 	const open = shown.find(job => job.id === context.openJob && job.type !== "task");
@@ -362,6 +506,7 @@ function jobsView(result: ToolResult<CoordinationDetails>, state: ToolViewState)
 					spans={[{ s: "dim", t: `+${rest} more ${rest === 1 ? "job" : "jobs"} · /jobs` }]}
 				/>
 			) : undefined,
+			...notices,
 			...agents.map(agent => <AgentRow agent={agent} live={live} />),
 		],
 		term,
@@ -373,9 +518,18 @@ function jobsTerm(result: ToolResult<CoordinationDetails>): WaitTerm {
 	const details = result.details;
 	const jobs = details?.jobs ?? [];
 	const agents = details?.agents ?? [];
-	if (jobs.length === 0 && agents.length === 0)
-		return { kind: "empty", text: resultText(result) || "No jobs to process" };
-	return { kind: "jobs", jobs, agents, meta: details?.meta };
+	const idle = elapsedWindow(result);
+	if (jobs.length === 0 && agents.length === 0) {
+		const artifactError = details?.meta?.artifactError;
+		return {
+			kind: "empty",
+			text: waitResultLead(result) || "No jobs to process",
+			tone: isNothingToWaitFor(result) ? "warning" : "info",
+			...(idle === undefined ? {} : { idle }),
+			...(artifactError ? { artifactError } : {}),
+		};
+	}
+	return { kind: "jobs", jobs, agents, meta: details?.meta, ...(idle === undefined ? {} : { idle }) };
 }
 
 export const waitPresenter: ToolPresenter<Record<string, unknown>, CoordinationDetails> = {
@@ -384,7 +538,17 @@ export const waitPresenter: ToolPresenter<Record<string, unknown>, CoordinationD
 	activity: () => ({ label: "Wait", detail: "Background work or peer message" }),
 	call: (_args, state) =>
 		withRun({ label: waitHead(), term: { look: "wait" } }, (state.renderContext as WaitContext | undefined)?.run),
-	result: (result, state) => resultView(result, state),
+	result(result, state) {
+		const view = resultView(result, state);
+		// Tern's work fold reads the step as what it waited for: the jobs' and agents' names.
+		const names = [
+			...(result.details?.jobs ?? []).map(jobDisplayLabel),
+			...(result.details?.agents ?? []).map(agent =>
+				formatAgentPeer(agent.id, { name: agent.name, title: agent.sessionTitle, route: agent.route }),
+			),
+		];
+		return names.length > 0 ? { ...view, intent: plainText(names.join(", ")) } : view;
+	},
 };
 
 registerToolPresenter("wait", waitPresenter);

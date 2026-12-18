@@ -27,7 +27,11 @@ import * as path from "node:path";
 import { logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi, AsyncJobRunResult } from "../async/job-manager";
 import { validateAgentAccountPools } from "../config/account-pools";
-import { resolveAgentModelSelection } from "../config/model-resolver";
+import {
+	type ModelSelectionTier,
+	resolveEffectiveAgentModelSelection,
+	resolveExplicitModelRole,
+} from "../config/model-resolver";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
@@ -64,7 +68,7 @@ import { cfgTaskAgentAccountPools, cfgTaskAgentModelOverrides } from "../task/se
  * CLI flavor → bundled agent type. This IS the model-tier mapping: `sonic`
  * carries `model: "@smol"` (the configured fast/low-latency role) and `task`
  * carries `model: "@task"` (inherits the session's strong model).
- * Resolution goes through {@link resolveAgentModelSelection} exactly like a
+ * Resolution goes through {@link resolveEffectiveAgentModelSelection} exactly like a
  * `task` spawn, so `task.agentModelOverrides` and model-role settings apply.
  */
 export const VIBE_CLI_AGENT: Record<VibeCli, string> = {
@@ -109,7 +113,11 @@ export interface VibeParentSession {
 		>;
 	asyncJobManager?: AsyncJobManagerApi;
 	settings: ToolSession["settings"];
+	modelRegistry?: ToolSession["modelRegistry"];
 	getActiveModelString?: () => string | undefined;
+	getActiveModelSelector?: ToolSession["getActiveModelSelector"];
+	getActiveModel?: ToolSession["getActiveModel"];
+	isDisposed?: ToolSession["isDisposed"];
 	getModelString?: () => string | undefined;
 }
 
@@ -126,6 +134,8 @@ interface ResolvedVibeWorker {
 	modelOverride?: string | string[];
 	/** Pre-expansion role alias behind {@link modelOverride}, when the worker agent named one. */
 	modelRole?: string;
+	/** Which setting chose {@link modelOverride}; the executor's model-policy check names it. */
+	selectionTier?: ModelSelectionTier;
 }
 
 interface VibeTurn {
@@ -152,6 +162,7 @@ interface VibeRecord {
 	modelOverride?: string | string[];
 	/** Pre-expansion role alias behind {@link modelOverride}, when the worker agent named one. */
 	modelRole?: string;
+	selectionTier?: ModelSelectionTier;
 	state: VibeSessionState;
 	createdAt: number;
 	lastActivityAt: number;
@@ -366,17 +377,24 @@ export class VibeSessionRegistry {
 			throw new ToolError(`Bundled agent "${agentName}" for vibe cli "${cli}" is unavailable.`);
 		}
 		const agentModelOverrides = cfgTaskAgentModelOverrides.get(session.settings);
+		const override = Object.hasOwn(agentModelOverrides, agentName) ? agentModelOverrides[agentName] : undefined;
 		// Same contract as the task spawn path: the expansion discards the role
 		// alias (`@task`, `@smol`), so patterns and role identity come from one
 		// call — the child's inherited retry-fallback chain is keyed off the role.
-		const { patterns, role } = resolveAgentModelSelection({
-			settingsOverride: agentModelOverrides[agentName],
+		const selection = resolveEffectiveAgentModelSelection({
+			settingsOverride: override,
 			agentModel: agent.model,
 			settings: session.settings,
-			activeModelPattern: session.getActiveModelString?.(),
+			modelRegistry: session.modelRegistry,
+			activeModelPattern: session.getActiveModelSelector?.() ?? session.getActiveModelString?.(),
 			fallbackModelPattern: session.getModelString?.(),
 		});
-		return { agent, modelOverride: patterns, modelRole: role };
+		return {
+			agent,
+			modelOverride: selection.patterns.length > 0 ? selection.patterns : undefined,
+			modelRole: resolveExplicitModelRole(selection.source, session.settings),
+			selectionTier: selection.tier,
+		};
 	}
 
 	async #appendLifecycleEvent(
@@ -774,7 +792,7 @@ export class VibeSessionRegistry {
 				agentTranscriptStorage(existing) === sessionStorage &&
 				(existing.status === "idle" || existing.status === "parked");
 			const blockedByCollision = Boolean(existing && !existingIsResumable);
-			const { agent, modelOverride, modelRole } = this.#resolveWorker(session, spawn.cli);
+			const { agent, modelOverride, modelRole, selectionTier } = this.#resolveWorker(session, spawn.cli);
 			if (!existing) {
 				AgentRegistry.global().register({
 					id: spawn.id,
@@ -798,6 +816,7 @@ export class VibeSessionRegistry {
 				agent,
 				modelOverride,
 				modelRole,
+				selectionTier,
 				state: "idle",
 				createdAt: spawn.createdAt,
 				lastActivityAt: candidate.lastActivityAt,
@@ -832,7 +851,7 @@ export class VibeSessionRegistry {
 			throw new ToolError("Vibe mode has exited; enter Vibe mode again before spawning a worker.");
 		}
 		const manager = this.#manager(session);
-		const { agent, modelOverride, modelRole } = this.#resolveWorker(session, args.cli);
+		const { agent, modelOverride, modelRole, selectionTier } = this.#resolveWorker(session, args.cli);
 		if (!session.agentOutputManager) {
 			session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
 				sessionStorage: session.sessionManager?.getStorage?.(),
@@ -860,6 +879,7 @@ export class VibeSessionRegistry {
 			agent,
 			modelOverride,
 			modelRole,
+			selectionTier,
 			state: "starting",
 			createdAt,
 			lastActivityAt: createdAt,
@@ -1361,7 +1381,8 @@ export class VibeSessionRegistry {
 			detached: true,
 			modelOverride: record.modelOverride,
 			modelRole: record.modelRole,
-			parentActiveModelPattern: session.getActiveModelString?.(),
+			selectionTier: record.selectionTier,
+			parentActiveModelPattern: session.getActiveModelSelector?.() ?? session.getActiveModelString?.(),
 			thinkingLevel: record.agent.thinkingLevel,
 			sessionFile,
 			sessionStorage: record.sessionStorage,

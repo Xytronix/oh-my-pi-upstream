@@ -37,6 +37,7 @@ import {
 } from "@oh-my-pi/pi-ai/auth-broker/discover";
 import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
+import { setProviderCooldownMs } from "@oh-my-pi/pi-ai/auth/provider-cooldown";
 import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import { providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getAgentDbPath, getAgentDir, isInteractiveHost, logger } from "@oh-my-pi/pi-utils";
@@ -48,11 +49,12 @@ import type { AuthStorage } from "./auth-storage";
 
 import {
 	cfgAuthAccountPolicies,
+	cfgOperatorUnattributedRefusalCooldownMinutes,
 	cfgOperatorUnpausedProviders,
 	cfgUsageRefreshInterval,
 	usageRefreshIntervalMs,
 } from "../config/model-settings";
-import { cfgRetryUsageReservePct } from "./settings";
+import { cfgAuthPaidOverage, cfgRetryUsageReservePct } from "./settings";
 
 export { type AuthBrokerClientConfig, getAuthBrokerTokenFilePath };
 
@@ -117,7 +119,7 @@ export async function resolveEffectiveSettings({
 	return Settings.loadReadOnly({ cwd, agentDir });
 }
 
-/** Resolve `auth.accountPolicies` + `retry.usageReservePct` from effective settings (SDK discovery, auth-gateway). */
+/** Resolve `auth.accountPolicies`, `retry.usageReservePct` and `auth.paidOverage` from effective settings (SDK discovery, auth-gateway). */
 export async function loadEffectiveAuthAccountPolicyConfig(
 	scope: EffectiveSettingsScope = {},
 ): Promise<AuthAccountPolicyConfig> {
@@ -125,6 +127,7 @@ export async function loadEffectiveAuthAccountPolicyConfig(
 	return loadAuthAccountPolicyConfig({
 		accountPolicies: cfgAuthAccountPolicies.get(settings),
 		usageReservePct: cfgRetryUsageReservePct.get(settings),
+		paidOverage: cfgAuthPaidOverage.get(settings),
 	});
 }
 
@@ -187,21 +190,25 @@ export async function credentialStoreLabel(provider: string): Promise<string> {
 const cfgAuthStorageSettings = combine({
 	accountPolicies: cfgAuthAccountPolicies,
 	usageReservePct: cfgRetryUsageReservePct,
+	paidOverage: cfgAuthPaidOverage,
 	unpausedProviders: cfgOperatorUnpausedProviders,
+	refusalCooldownMinutes: cfgOperatorUnattributedRefusalCooldownMinutes,
 	usageRefreshInterval: cfgUsageRefreshInterval,
 });
 
 /**
- * Applies the operator's `auth.unpausedProviders` (never a project layer's) to this process.
- * The pause set is process-wide: while a settings instance drives effects (`bindEffects`), its
- * effect owns it and other instances leave it alone. Commands that build auth storage from
- * read-only or resolved settings, with nothing bound, call this themselves, or the providers
- * stay paused there. Loaded credential pools refilter on their next read, so order does not matter.
+ * Applies the operator's `auth.unpausedProviders` and `auth.unattributedRefusalCooldownMinutes`
+ * (never a project layer's) to this process. Both are process-wide: while a settings instance
+ * drives effects (`bindEffects`), its effects own them and other instances leave them alone.
+ * Commands that build auth storage from read-only or resolved settings, with nothing bound, call
+ * this themselves, or the providers stay paused and the refusal pause keeps its default there.
+ * Loaded credential pools refilter on their next read, so order does not matter.
  */
-export function applyUnpausedProviders(settings: Settings): void {
+export function applyOperatorAuthSettings(settings: Settings): void {
 	const owner = effectsSettings();
 	if (owner !== undefined && owner !== settings) return;
 	setUnpausedProviders(cfgOperatorUnpausedProviders.get(settings));
+	setProviderCooldownMs(cfgOperatorUnattributedRefusalCooldownMinutes.get(settings) * 60_000);
 }
 
 /** Live link between settings and a long-lived `AuthStorage`; see {@link createAuthStorageSettingsSync}. */
@@ -214,10 +221,12 @@ export interface AuthStorageSettingsSync {
 
 /**
  * Keeps a long-lived `authStorage` in step with the auth settings of `scope`:
- * - `auth.accountPolicies` / `retry.usageReservePct` re-apply account routing policy.
+ * - `auth.accountPolicies` / `retry.usageReservePct` / `auth.paidOverage` re-apply account routing policy.
  * - `auth.unpausedProviders` (operator layers only) re-applies which paused providers are back
  *   on — loaded credential pools refilter on their next read — and refreshes `modelRegistry`'s
  *   catalog for each newly unpaused provider, as a login does.
+ * - `auth.unattributedRefusalCooldownMinutes` (operator layers only) sets the pause later
+ *   unattributed refusals start.
  * - On main-config `auth.broker.url` / `auth.broker.token` edits, flush staged
  *   writes and resolve the connection from the adopted global layer. Project,
  *   `--config` and runtime layers never redirect credentials.
@@ -288,7 +297,7 @@ export function createAuthStorageSettingsSync(
 	};
 
 	const applyUnpaused = async (added: readonly string[]) => {
-		applyUnpausedProviders(settings);
+		applyOperatorAuthSettings(settings);
 		if (!modelRegistry) return;
 		try {
 			await Promise.all(added.map(provider => modelRegistry.refreshProvider(provider, "online")));
@@ -319,8 +328,10 @@ export function createAuthStorageSettingsSync(
 	const stopPolicies = cfgAuthStorageSettings.listen(settings, (next, previous) => {
 		const policiesChanged =
 			next.usageReservePct !== previous.usageReservePct ||
+			next.paidOverage !== previous.paidOverage ||
 			!Bun.deepEquals(next.accountPolicies, previous.accountPolicies);
 		const unpausedChanged = !Bun.deepEquals(next.unpausedProviders, previous.unpausedProviders);
+		const cooldownChanged = next.refusalCooldownMinutes !== previous.refusalCooldownMinutes;
 		const unpausedAdded = next.unpausedProviders.filter(provider => !previous.unpausedProviders.includes(provider));
 		if (next.usageRefreshInterval !== previous.usageRefreshInterval) {
 			authStorage.usage.setRefreshInterval(usageRefreshIntervalMs(settings));
@@ -328,6 +339,7 @@ export function createAuthStorageSettingsSync(
 		pending = pending.then(async () => {
 			if (policiesChanged) await applyPolicies();
 			if (unpausedChanged) await applyUnpaused(unpausedAdded);
+			else if (cooldownChanged) applyOperatorAuthSettings(settings);
 		});
 		return pending;
 	});
@@ -387,7 +399,7 @@ export async function discoverAuthStorage(
  * back into the broker through the {@link AuthStorageOptions.refreshOAuthCredential}
  * override to re-mint access tokens when needed.
  *
- * Account routing (`auth.accountPolicies`, `retry.usageReservePct`) comes from
+ * Account routing (`auth.accountPolicies`, `retry.usageReservePct`, `auth.paidOverage`) comes from
  * effective settings: `options.settings` when given, else the matching global
  * instance, else a read-only load for `options.cwd`; explicit option values win.
  */
@@ -397,15 +409,16 @@ export async function discoverSessionAuthStorage(
 ): Promise<AuthStorage> {
 	const { settings, cwd, ...discoveryOptions } = options;
 	const effective = await resolveEffectiveSettings({ settings, cwd, agentDir });
-	applyUnpausedProviders(effective);
+	applyOperatorAuthSettings(effective);
+	const policy = await loadEffectiveAuthAccountPolicyConfig({ settings: effective });
 	return discoverAuthStorage(agentDir, {
 		...discoveryOptions,
 		persistedSettings: readAuthSettings(persistedRoot(effective, agentDir)),
 		accountPolicies: discoveryOptions.accountPolicies ?? cfgAuthAccountPolicies.get(effective),
 		authStorageOptions: {
 			...discoveryOptions.authStorageOptions,
-			defaultReservePct:
-				discoveryOptions.authStorageOptions?.defaultReservePct ?? cfgRetryUsageReservePct.get(effective),
+			defaultReservePct: discoveryOptions.authStorageOptions?.defaultReservePct ?? policy.defaultReservePct,
+			paidOverage: discoveryOptions.authStorageOptions?.paidOverage ?? policy.paidOverage,
 		},
 	});
 }

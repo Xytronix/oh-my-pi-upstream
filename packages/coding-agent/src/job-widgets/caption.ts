@@ -67,6 +67,7 @@ export function createModelJobCaptionWriter(options: ModelJobWidgetAuthorOptions
 				}),
 				maxTokens: MAX_CAPTION_TOKENS,
 				oneshotKind: "job_caption",
+				requestPurpose: "job-caption",
 			},
 			signal,
 		);

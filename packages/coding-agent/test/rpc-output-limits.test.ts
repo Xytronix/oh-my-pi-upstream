@@ -96,6 +96,76 @@ it("fails close when a connected reader stops draining and removes its spool", a
 	}
 });
 
+it("bounds close when only the sink write callback remains pending", async () => {
+	const sink = new Writable({ highWaterMark: 1024, write() {} });
+	const failures: Error[] = [];
+	const writer = new RpcOutputWriter(sink, error => failures.push(error), { closeStallMs: 20 });
+	writer.write(["accepted but never completed"]);
+	const closing = writer.close().then(
+		() => null,
+		(error: Error) => error,
+	);
+	try {
+		const result = await Promise.race([closing, Bun.sleep(500).then(() => "deadline missed")]);
+		expect(result).toBeInstanceOf(Error);
+		expect(failures).toHaveLength(1);
+	} finally {
+		sink.destroy();
+		await closing;
+	}
+});
+
+it("rejects invalid resource limits before installing stream listeners", () => {
+	const sink = new Writable({
+		write(_chunk, _encoding, callback) {
+			callback();
+		},
+	});
+	const baseline = sink.eventNames().map(name => [name, sink.listenerCount(name)]);
+	for (const options of [
+		{ maxSpoolBytes: -1 },
+		{ maxSpoolBytes: Number.POSITIVE_INFINITY },
+		{ maxSpoolBytes: 1.5 },
+		{ segmentBytes: 0 },
+		{ segmentBytes: Number.NaN },
+		{ closeStallMs: 0 },
+		{ closeStallMs: Number.NaN },
+		{ closeStallMs: 2 ** 31 },
+	]) {
+		expect(() => new RpcOutputWriter(sink, () => {}, options)).toThrow(RangeError);
+	}
+	expect(sink.eventNames().map(name => [name, sink.listenerCount(name)])).toEqual(baseline);
+	sink.destroy();
+});
+
+it("does not time out active output and cancels the close deadline after successful delivery", async () => {
+	const chunks: Buffer[] = [];
+	let release: (() => void) | undefined;
+	const sink = new Writable({
+		highWaterMark: 1,
+		write(chunk, _encoding, callback) {
+			chunks.push(Buffer.from(chunk));
+			if (chunks.length === 1) release = callback;
+			else callback();
+		},
+	});
+	const failures: Error[] = [];
+	const writer = new RpcOutputWriter(sink, error => failures.push(error), { closeStallMs: 20 });
+	writer.write(["first", "second"]);
+	try {
+		await Bun.sleep(40);
+		expect(failures).toEqual([]);
+		const closing = writer.close();
+		release?.();
+		await closing;
+		await Bun.sleep(40);
+		expect(Buffer.concat(chunks).toString()).toBe("firstsecond");
+		expect(failures).toEqual([]);
+	} finally {
+		sink.destroy();
+	}
+});
+
 it("lets close finish for a reader that keeps draining slowly past the stall deadline in total", async () => {
 	const chunks: Buffer[] = [];
 	const sink = new Writable({
@@ -115,6 +185,24 @@ it("lets close finish for a reader that keeps draining slowly past the stall dea
 		await writer.close();
 		expect(Buffer.concat(chunks).toString()).toBe(lines.join(""));
 		expect(failures).toEqual([]);
+	} finally {
+		sink.destroy();
+	}
+});
+
+it("rejects concurrent closes with the same single delivery failure", async () => {
+	const sink = new Writable({ highWaterMark: 1, write() {} });
+	const failures: Error[] = [];
+	const writer = new RpcOutputWriter(sink, error => failures.push(error), { closeStallMs: 20 });
+	writer.write(["pending"]);
+	const first = writer.close().catch((error: Error) => error);
+	const second = writer.close().catch((error: Error) => error);
+	try {
+		const [left, right] = await Promise.all([first, second]);
+		expect(left).toBeInstanceOf(Error);
+		if (!(left instanceof Error)) throw new Error("Expected the output close to fail");
+		expect(right).toBe(left);
+		expect(failures).toEqual([left]);
 	} finally {
 		sink.destroy();
 	}

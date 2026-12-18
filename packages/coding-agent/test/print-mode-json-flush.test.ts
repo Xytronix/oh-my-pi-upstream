@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { ModelReport } from "@oh-my-pi/pi-coding-agent/session/model-report";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { assistantText, fakePrintSession } from "./helpers/ucodingagen17";
 
@@ -30,6 +31,7 @@ function createFlushHarness(dispose: () => Promise<void> = async () => {}) {
 			await promptReleased.promise;
 			return true;
 		},
+		getModelReport: () => ({ switches: [] }),
 		prepareForHeadlessAdvisorDrain: () => {
 			advisorDrainPrepared = true;
 		},
@@ -128,7 +130,9 @@ describe("print-mode JSON flush (#7635)", () => {
 			.trimEnd()
 			.split("\n")
 			.map(line => JSON.parse(line));
-		expect(records.slice(1).map(event => event.assistantMessageEvent.delta)).toEqual(deltas);
+		// The run closes its JSON output with a `model_report` record after the burst.
+		const updates = records.slice(1).filter(event => event.type === "message_update");
+		expect(updates.map(event => event.assistantMessageEvent.delta)).toEqual(deltas);
 	});
 
 	it("waits for the last record emitted during normal disposal", async () => {
@@ -192,6 +196,35 @@ describe("print-mode JSON flush (#7635)", () => {
 		// The complete payload survives, not a pipe-buffer-sized prefix.
 		expect(agentEndLine).toContain(payload);
 		expect(JSON.parse(agentEndLine as string)).toMatchObject({ type: "agent_end" });
+	});
+
+	it("replays startup hops as model_switch and ends with the model_report record", async () => {
+		const held = holdAgentEndWrite();
+		const harness = createFlushHarness();
+		const report: ModelReport = {
+			requested: "@smol:low",
+			ran: "anthropic/claude-haiku-5-5",
+			effort: "xhigh",
+			effortRequested: "low",
+			switches: [
+				{
+					from: "factory-droid/claude-haiku-5-5",
+					to: "anthropic/claude-haiku-5-5",
+					reason: "usage",
+					kind: "usage",
+				},
+			],
+		};
+		Object.assign(harness.session, { getModelReport: () => report });
+
+		const run = runPrintMode(harness.session, { mode: "json", initialMessage: "hello" });
+		await harness.promptStarted;
+		harness.resolvePrompt();
+		expect(await run).toBe(0);
+
+		const records = held.writes.map(line => JSON.parse(line) as unknown);
+		expect(records[0]).toEqual({ type: "model_switch", ...report.switches[0] });
+		expect(records.at(-1)).toEqual({ type: "model_report", report });
 	});
 });
 

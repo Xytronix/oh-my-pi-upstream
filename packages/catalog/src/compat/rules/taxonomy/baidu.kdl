@@ -1,4 +1,5 @@
 class "baidu" {
+	logo "qianfan"
 	bounded "ernie"
 
 	family "ernie" glob="*ernie*"

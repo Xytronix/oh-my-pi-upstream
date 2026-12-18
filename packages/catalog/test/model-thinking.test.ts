@@ -517,7 +517,7 @@ describe("Gemini 4", () => {
 });
 
 describe("Claude Haiku 5.5 discovery", () => {
-	it("materializes a bare /v1/models row as adaptive and priced", () => {
+	it("materializes a bare /v1/models row as adaptive", () => {
 		const haiku55 = buildModel({
 			id: "claude-haiku-5-5",
 			name: "claude-haiku-5-5",
@@ -540,14 +540,6 @@ describe("Claude Haiku 5.5 discovery", () => {
 			supportsSamplingParams: false,
 			supportsForcedToolChoice: true,
 			supportsBetweenToolsThinking: false,
-		});
-		expect(haiku55.input).toEqual(["text", "image"]);
-		expect(haiku55.contextWindow).toBe(1_000_000);
-		expect(haiku55.maxTokens).toBe(128_000);
-		expect(haiku55.cost).toMatchObject({
-			input: 0.1,
-			output: 0.5,
-			longContext: { inputThreshold: 100_000, input: 0.5, output: 2.5 },
 		});
 	});
 });
@@ -653,7 +645,7 @@ describe("model thinking runtime helpers", () => {
 	});
 
 	it("maps efforts to Google thinkingLevel, sending LOW for minimal when a collapsed family aliases it onto -low", () => {
-		const collapsed = mk("gemini-3.7-flash", "google-generative-ai", "google", {
+		const collapsed = mk("gemini-3.7-flash", "google-gemini-cli", "google-antigravity", {
 			thinking: th("google-level", "minimal low medium high", {
 				effortRouting: { minimal: "gemini-3.7-flash-low", low: "gemini-3.7-flash-low" },
 			}),

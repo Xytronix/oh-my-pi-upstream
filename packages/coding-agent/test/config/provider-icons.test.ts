@@ -3,15 +3,19 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
+import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
 	configuredProviderIconValue,
+	type MarkedModel,
+	modelMarkProvider,
 	providerIconPng,
 	saveProviderIcon,
 	setConfiguredProviderIcons,
 	showProviderIconsFrom,
 	writeProviderIconValue,
 } from "@oh-my-pi/pi-coding-agent/config/provider-icons";
+import { modelMark } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser";
 import { readRgba } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
@@ -156,5 +160,55 @@ describe("writeProviderIconValue", () => {
 		} finally {
 			setConfiguredProviderIcons(file, {});
 		}
+	});
+});
+
+describe("modelMarkProvider", () => {
+	const row = (provider: string, id: string): MarkedModel => ({
+		provider,
+		id,
+		identity: classifyModel(provider, id, { lenient: true }),
+	});
+
+	test("a Bifrost row shows its model's maker, ahead of the route it goes through", () => {
+		expect(modelMarkProvider({ provider: "bifrost", id: "Muxufo/deepseek-v4" })).toBe("deepseek");
+		expect(modelMarkProvider(row("bifrost", "ExperientalLabs/claude-opus-4.8"))).toBe("anthropic");
+		expect(modelMarkProvider(row("bifrost", "openrouter/z-ai/glm-5"))).toBe("zai");
+		expect(modelMarkProvider(row("bifrost", "gemini/gemini-3-pro"))).toBe("google");
+		expect(modelMarkProvider(row("bifrost", "Cline/x-ai/grok-4"))).toBe("xai");
+		expect(modelMark(row("bifrost", "Raycast/gpt-5.5")).icon).toBe("provider:openai");
+	});
+
+	test("a Bifrost row of an unknown maker shows the provider its id routes through, else Bifrost", () => {
+		expect(modelMarkProvider(row("bifrost", "NVIDIA/nvidia/nemotron-3-super"))).toBe("nvidia");
+		expect(modelMarkProvider(row("bifrost", "mistral/codestral-2"))).toBe("mistral");
+		expect(modelMarkProvider(row("bifrost", "Classifier/foo"))).toBe("bifrost");
+		expect(modelMarkProvider(row("bifrost", "Raycast/sonar-pro"))).toBe("bifrost");
+	});
+
+	test("a Bifrost row through a gateway route shows the first routed provider with a logo", () => {
+		expect(modelMarkProvider(row("bifrost", "team-gateway/devin/swe-2-1"))).toBe("devin");
+		expect(modelMarkProvider(row("bifrost", "team-gateway/anthropic/claude-opus-5-5"))).toBe("anthropic");
+		expect(modelMarkProvider(row("bifrost", "team-gateway/unknownthing/x"))).toBe("bifrost");
+	});
+
+	test("a web search row shows its engine's logo or configured icon, else the web provider's", () => {
+		const file = path.join(os.tmpdir(), "omp-model-marks-missing", "models.yml");
+		expect(modelMarkProvider(row("web", "exa"))).toBe("exa");
+		expect(modelMarkProvider(row("web", "zai"))).toBe("zai");
+		expect(modelMarkProvider(row("web", "hosted"))).toBe("web");
+		expect(modelMarkProvider(row("web", "tinyfish"))).toBe("web");
+		try {
+			setConfiguredProviderIcons(file, { tinyfish: "search" });
+			showProviderIconsFrom(file);
+			expect(modelMarkProvider(row("web", "tinyfish"))).toBe("tinyfish");
+		} finally {
+			setConfiguredProviderIcons(file, {});
+		}
+	});
+
+	test("rows of a provider without `model-logos` keep its own mark", () => {
+		expect(modelMarkProvider(row("openrouter", "anthropic/claude-opus-4.8"))).toBe("openrouter");
+		expect(modelMarkProvider(row("github-copilot", "claude-opus-4.8"))).toBe("github-copilot");
 	});
 });

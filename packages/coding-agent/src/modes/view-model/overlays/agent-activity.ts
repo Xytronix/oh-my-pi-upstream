@@ -1,5 +1,6 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentProgress } from "../../../task/task-details";
+import { displayToolArgs } from "../../../tools/agent-name";
 import { shortenPath } from "../../../utils/render-utils";
 
 export type AgentActivityKind = "response" | "tool" | "irc" | "lifecycle";
@@ -59,6 +60,8 @@ function argumentsSummary(toolName: string, args: Record<string, unknown>): stri
 	const intent = firstString(args, "intent");
 	if (intent) return intent;
 	switch (toolName) {
+		case "context_notes":
+			return args.text === undefined ? "Read notes" : args.text === "" ? "Clear notes" : "Save notes";
 		case "read":
 			return pathSummary(args) ?? "Read resource";
 		case "grep": {
@@ -108,7 +111,23 @@ export function compareActivityRows(a: AgentActivityRow, b: AgentActivityRow): n
 	return a.timestamp - b.timestamp || a.id.localeCompare(b.id);
 }
 
-export function activityRowsFromProgress(progress: AgentProgress, lastUpdate = Date.now()): AgentActivityRow[] {
+/**
+ * What a progress frame's owner may truthfully claim when the frame still says `running`
+ * but the execution has settled (a backend-finished job whose result is draining).
+ */
+export interface SettledActivity {
+	/** State words shown instead of the frame's `running`, e.g. `done · draining`. */
+	label: string;
+	status: Exclude<AgentActivityStatus, "pending">;
+	/** Observed end of the run; without one the settled lifecycle row is omitted, never stamped now. */
+	at?: number;
+}
+
+export function activityRowsFromProgress(
+	progress: AgentProgress,
+	lastUpdate = Date.now(),
+	settled?: SettledActivity,
+): AgentActivityRow[] {
 	const rows: AgentActivityRow[] = [];
 	const recentTools = progress.recentTools ?? [];
 	for (let index = recentTools.length - 1; index >= 0; index--) {
@@ -119,53 +138,77 @@ export function activityRowsFromProgress(progress: AgentProgress, lastUpdate = D
 			timestamp: tool.endMs,
 			kind: "tool",
 			title: tool.tool,
-			summary: tool.args || tool.tool,
+			summary: tool.tool === "context_notes" ? "Context notes" : displayToolArgs(tool.args) || tool.tool,
 			status: "success",
 			toolName: tool.tool,
 			source: "live",
 		});
 	}
-	if (progress.currentTool) {
+	// A settled run has no tool in flight; its last call is already among the recent tools.
+	if (progress.currentTool && !settled) {
 		rows.push({
 			id: `live:${progress.id}:current-tool`,
 			agentId: progress.id,
 			timestamp: progress.currentToolStartMs ?? lastUpdate,
 			kind: "tool",
 			title: progress.currentTool,
-			summary: progress.lastIntent ?? progress.currentToolArgs ?? progress.currentTool,
+			summary:
+				progress.lastIntent ??
+				(progress.currentTool === "context_notes"
+					? "Context notes"
+					: displayToolArgs(progress.currentToolArgs) || progress.currentTool),
 			summaryIsToolIntent: progress.lastIntent !== undefined,
 			status: "pending",
 			toolName: progress.currentTool,
 			source: "live",
 		});
 	}
-	rows.push({
-		id: `live:${progress.id}:lifecycle`,
-		agentId: progress.id,
-		timestamp: lastUpdate,
-		kind: "lifecycle",
-		title: progress.status ?? "running",
-		summary: progress.assignment ?? progress.task ?? progress.description ?? "Agent activity",
-		status:
-			progress.status === "completed"
-				? "success"
-				: progress.status === "failed"
-					? "error"
-					: progress.status === "aborted"
-						? "aborted"
-						: "pending",
-		source: "live",
-	});
+	if (!settled) {
+		rows.push({
+			id: `live:${progress.id}:lifecycle`,
+			agentId: progress.id,
+			timestamp: lastUpdate,
+			kind: "lifecycle",
+			title: progress.status ?? "running",
+			summary: progress.assignment ?? progress.task ?? progress.description ?? "Agent activity",
+			status:
+				progress.status === "completed"
+					? "success"
+					: progress.status === "failed"
+						? "error"
+						: progress.status === "aborted"
+							? "aborted"
+							: "pending",
+			source: "live",
+		});
+	} else if (settled.at !== undefined) {
+		rows.push({
+			id: `live:${progress.id}:lifecycle`,
+			agentId: progress.id,
+			timestamp: settled.at,
+			kind: "lifecycle",
+			title: settled.label,
+			summary: progress.assignment ?? progress.task ?? progress.description ?? "Agent activity",
+			status: settled.status,
+			source: "live",
+		});
+	}
 	const response = activityOneLine((progress.recentOutput ?? []).join(" "));
 	if (response) {
 		rows.push({
 			id: `live:${progress.id}:response`,
 			agentId: progress.id,
-			timestamp: lastUpdate,
+			timestamp: settled?.at ?? lastUpdate,
 			kind: "response",
 			title: "Response",
 			summary: response,
-			status: progress.status === "failed" ? "error" : progress.status === "aborted" ? "aborted" : "pending",
+			status: settled
+				? settled.status
+				: progress.status === "failed"
+					? "error"
+					: progress.status === "aborted"
+						? "aborted"
+						: "pending",
 			source: "live",
 		});
 	}

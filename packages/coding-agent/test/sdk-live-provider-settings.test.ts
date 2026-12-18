@@ -5,6 +5,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgToolsFormat } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	cfgProvidersKimiApiFormat,
 	cfgProvidersOpenaiWebsockets,
@@ -23,7 +24,10 @@ describe("primary-agent provider settings changed mid-session", () => {
 		else Bun.env.PI_DIALECT = previousDialectEnv;
 	});
 
-	it("applies thinking budgets, Kimi format, and tool format on the next request without leaking Codex websocket policy", async () => {
+	it.each([
+		["main", undefined],
+		["subagent", "parent-session"],
+	] as const)("applies live provider settings with %s request attribution", async (purpose, parentId) => {
 		delete Bun.env.PI_DIALECT;
 		const api = "test-live-provider-settings";
 		const requests: Array<{ context: Context; options: SimpleStreamOptions | undefined }> = [];
@@ -33,6 +37,8 @@ describe("primary-agent provider settings changed mid-session", () => {
 			queueMicrotask(() => {
 				const message = createAssistantMessage("ok");
 				stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
+				message.gatewayRequestId = "gateway-final";
+				message.gatewayRequestIds = ["gateway-first", "gateway-final"];
 				stream.push({ type: "done", reason: "stop", message });
 			});
 			return stream;
@@ -51,7 +57,17 @@ describe("primary-agent provider settings changed mid-session", () => {
 		} as ModelSpec<Api>) as Model<Api>;
 		kit = new LeanSessionKit("pi-live-provider-settings-", { keys: [model.provider] });
 		const settings = Settings.isolated({ "compaction.enabled": false });
-		const session = await kit.start({ settings, model, taskDepth: 1, agentId: "SubAgent" });
+		const sessionManager = SessionManager.inMemory(kit.dir.path());
+		if (parentId) await sessionManager.newSession({ parentSession: parentId });
+		const session = await kit.start({
+			sessionManager,
+			providerSessionId: "provider-affinity",
+			settings,
+			model,
+			taskDepth: 1,
+			agentId: "SubAgent",
+			agentName: "reviewer",
+		});
 
 		await session.sendUserMessage("first");
 		const first = requests.at(-1)!;
@@ -59,6 +75,19 @@ describe("primary-agent provider settings changed mid-session", () => {
 		expect(first.options?.kimiApiFormat).toBeUndefined();
 		expect(first.options?.preferWebsockets).toBeUndefined();
 		expect(first.context.tools?.length).toBeGreaterThan(0);
+		expect(first.options?.sessionId).toBe("provider-affinity");
+		expect(first.options?.requestPurpose).toBe(purpose);
+		expect(first.options?.inferenceSession).toMatchObject({
+			id: sessionManager.getSessionId(),
+			agent: "reviewer",
+			purpose,
+			...(parentId ? { parentId } : {}),
+		});
+		expect(
+			sessionManager.getEntries().find(entry => entry.type === "message" && entry.message.role === "assistant"),
+		).toMatchObject({
+			message: { gatewayRequestId: "gateway-final", gatewayRequestIds: ["gateway-first", "gateway-final"] },
+		});
 
 		cfgThinkingBudgetsLow.set(settings, 777);
 		cfgProvidersKimiApiFormat.set(settings, "openai");

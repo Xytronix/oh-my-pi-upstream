@@ -66,12 +66,14 @@ describe("createLspWritethrough batching", () => {
 		expect(await Bun.file(file("a.ts")).text()).toBe("const a = 1;\n");
 
 		expect((await write("b.ts", "const b = 2;\n", true)).finalContent).toBe("const b = 2;\n");
-		expect(getServers).toHaveBeenCalledTimes(2);
+		// Two lookups per flushed file: the project-root resolver probes the default servers for root markers
+		// before the writethrough selects the servers that actually run.
+		expect(getServers).toHaveBeenCalledTimes(4);
 		expect(loadConfig).toHaveBeenCalledTimes(1);
 		expect(await Bun.file(file("b.ts")).text()).toBe("const b = 2;\n");
 
 		expect((await write("single.ts", "const single = true;\n")).finalContent).toBe("const single = true;\n");
-		expect(getServers).toHaveBeenCalledTimes(3);
+		expect(getServers).toHaveBeenCalledTimes(6);
 	});
 
 	it("keeps external changes and deletions made before the batch flush", async () => {
@@ -113,7 +115,8 @@ describe("createLspWritethrough batching", () => {
 		vi.spyOn(Bun, "write").mockRejectedValueOnce(new Error("ENOSPC"));
 		await expect(write("b.ts", "const failed = true;\n", true)).rejects.toThrow("ENOSPC");
 
-		expect(getServers).toHaveBeenCalledTimes(1);
+		// Root-marker probe plus server selection for the one file that flushed.
+		expect(getServers).toHaveBeenCalledTimes(2);
 		expect(loadConfig).toHaveBeenCalledTimes(1);
 		expect(await Bun.file(file("a.ts")).text()).toBe("const applied = true;\n");
 		expect(await Bun.file(file("b.ts")).exists()).toBe(false);

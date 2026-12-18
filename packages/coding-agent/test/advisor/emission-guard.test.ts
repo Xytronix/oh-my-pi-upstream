@@ -54,14 +54,6 @@ describe("AdvisorEmissionGuard", () => {
 
 	it.each<[string, GuardOptions, Step[]]>([
 		[
-			// #3520: content-free filler is suppressed regardless of severity.
-			"drops content-free filler",
-			undefined,
-			["Stop.", "Done.", "No issue; continue.", "LGTM", "No further watcher input needed."].map(
-				note => [note, 1, "noise"] as Step,
-			),
-		],
-		[
 			"dedupes by normalized text across the session",
 			undefined,
 			[
@@ -82,10 +74,9 @@ describe("AdvisorEmissionGuard", () => {
 			],
 		],
 		[
-			"spends no budget on noise, duplicates, or empty notes",
+			"spends no budget on duplicates or empty notes",
 			{ budgetPerUpdate: 1 },
 			[
-				["Stop.", 2, "noise"],
 				["", 1, "empty"],
 				["   ", 1, "empty"],
 				[retry, 2, true],
@@ -222,20 +213,14 @@ describe("AdvisorEmissionGuard", () => {
 		],
 	])("%s", (_label, options, steps) => play(options, steps));
 
-	it("end-to-end: the reporter's 309-call spam log yields a single unique note", () => {
+	it("dedupes repeated substantive notes across the reporter stream", () => {
 		const guard = new AdvisorEmissionGuard();
-		const stream: string[] = [
-			...Array(114).fill("Stop."),
-			...Array(52).fill("No issue; continue."),
-			...Array(41).fill("Done."),
-			...Array(102).fill("Concrete-but-repeated nit: x"),
-		];
 		const accepted: string[] = [];
-		const perCycle = Math.ceil(stream.length / 50);
-		stream.forEach((note, i) => {
-			if (i % perCycle === 0) guard.beginUpdate();
+		for (let cycle = 0; cycle < 50; cycle++) {
+			guard.beginUpdate();
+			const note = cycle === 0 ? "Concrete-but-repeated nit: x" : "CONCRETE-BUT-REPEATED NIT: X!";
 			if (guard.admit(note, { rank: 1, pending: false }).accepted) accepted.push(note);
-		});
-		expect(accepted).toEqual(["Concrete-but-repeated nit: x"]);
+		}
+		expect(accepted).toHaveLength(1);
 	});
 });

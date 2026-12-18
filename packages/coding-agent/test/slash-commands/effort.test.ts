@@ -20,7 +20,6 @@ import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/re
 function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ceiling?: Effort } = {}) {
 	const outputs: string[] = [];
 	const events: string[] = [];
-	let configured: ConfiguredThinkingLevel | undefined;
 	let configChanges = 0;
 	const model = {
 		provider: "test",
@@ -38,15 +37,14 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 			clearInheritedProviderPromptCacheKey: () => {},
 			clearActiveRetryFallback: () => {},
 			emit: () => {},
+			emitNotice: () => {},
 		} as unknown as ModelControlsHost,
 		{ thinkingLevelCeiling: options.ceiling },
 	);
 	const session = {
 		model,
-		configuredThinkingLevel: () => configured,
-		setThinkingLevel: (level: ConfiguredThinkingLevel | undefined) => {
-			configured = level;
-		},
+		configuredThinkingLevel: () => controls.configuredThinkingLevel(),
+		setThinkingLevel: (level: ConfiguredThinkingLevel | undefined) => controls.setThinkingLevel(level),
 		getAvailableThinkingLevels: () => controls.getAvailableThinkingLevels(),
 		getAvailableEffortSelectors: () => controls.getAvailableEffortSelectors(),
 	} as unknown as AgentSession;
@@ -68,7 +66,7 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 		events,
 		controls,
 		effort,
-		level: () => configured,
+		level: () => controls.configuredThinkingLevel(),
 		configChanges: () => configChanges,
 		completions: async (prefix = "") =>
 			(await Promise.resolve(effort?.getArgumentCompletions?.(prefix)))?.map(item => item.label),
@@ -82,15 +80,16 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 }
 
 describe("/effort slash command", () => {
-	it("is found by thinking and intelligence without registering a thinking alias", async () => {
+	it("is found by thinking and intelligence and executes the thinking alias", async () => {
 		const provider = new CombinedAutocompleteProvider([...BUILTIN_SLASH_COMMANDS], process.cwd());
 		for (const query of ["/thinking", "/intelligence"]) {
 			const suggestions = await provider.getSuggestions([query], 0, query.length);
 			expect(suggestions?.items.map(item => lookupBuiltinSlashCommand(item.value)?.name)).toContain("effort");
 		}
 		const h = harness();
-		expect(await h.tui("/thinking high")).toBe(false);
-		expect(h.level()).toBeUndefined();
+		// The fork registers `thinking` as an executable alias of /effort.
+		expect(await h.tui("/thinking high")).toBe(true);
+		expect(h.level()).toBe(ThinkingLevel.High);
 	});
 
 	it("completes exactly the model's effort selectors that the cycle walks", async () => {
@@ -100,6 +99,7 @@ describe("/effort slash command", () => {
 		expect(Array.from({ length: 4 }, () => String(h.controls.cycleThinkingLevel()))).toEqual(
 			(await h.completions()) ?? [],
 		);
+		expect(await h.completions()).not.toContain("xhigh");
 		expect(h.effort?.getInlineHint?.("x")).toBeNull();
 		expect(h.effort?.getInlineHint?.("me")).toBe("dium");
 		expect(h.effort?.getInlineHint?.("me ")).toBeNull();
@@ -123,7 +123,8 @@ describe("/effort slash command", () => {
 		expect(await h.completions()).toEqual(["off", "auto", "low"]);
 		expect(h.effort?.getInlineHint?.("hi")).toBeNull();
 		await h.run("high");
-		expect(h.level()).toBeUndefined();
+		// An unknown provider default is already pinned below the session ceiling.
+		expect(h.level()).toBe(Effort.Low);
 		expect(h.outputs[0]).toContain("Unknown thinking level: high");
 		expect(h.configChanges()).toBe(0);
 		const cycled = Array.from({ length: 4 }, () => h.controls.cycleThinkingLevel());

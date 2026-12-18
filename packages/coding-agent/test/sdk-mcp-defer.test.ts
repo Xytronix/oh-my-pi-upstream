@@ -185,7 +185,7 @@ describe("createAgentSession MCP catalog handoff", () => {
 				// Return only once the manager holds the changed catalog, so the change lands inside the covered window.
 				const adopted = Promise.withResolvers<void>();
 				const unsubscribe = manager.addToolsChangedListener(() => {
-					const probe = manager.getTools().find(tool => tool.name === "mcp__fund_probe");
+					const probe = manager.getTools().find(tool => tool.name === "mcp__fund__probe");
 					if (probe?.description === expected) adopted.resolve();
 				});
 				fund!.announce(next);
@@ -200,7 +200,7 @@ describe("createAgentSession MCP catalog handoff", () => {
 				extensions: [changeToolsDuringLoad],
 				rules: [],
 			});
-			expect(session.getToolByName("mcp__fund_probe")?.description).toBe(expected);
+			expect(session.getToolByName("mcp__fund__probe")?.description).toBe(expected);
 		},
 		20_000,
 	);

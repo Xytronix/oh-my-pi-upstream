@@ -5,7 +5,15 @@
  * a summary of the branch being left so context isn't lost.
  */
 
-import type { Api, ApiKey, AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	ApiKey,
+	AssistantMessage,
+	Context,
+	InferenceSessionContext,
+	Model,
+	SimpleStreamOptions,
+} from "@oh-my-pi/pi-ai";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
@@ -14,6 +22,7 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import { Tokenizer } from "../tokenizer";
 import type { AgentMessage } from "../types";
+import { capInputTokens, type CompactionModelUsage } from "./compaction";
 import type { ReadonlySessionManager, SessionEntry } from "./entries";
 import {
 	type ConvertToLlm,
@@ -80,6 +89,10 @@ export interface GenerateBranchSummaryOptions {
 	reserveTokens?: number;
 	/** Optional metadata forwarded to the underlying API request (e.g. user_id for session attribution). */
 	metadata?: Record<string, unknown>;
+	sessionId?: string;
+	inferenceSession?: InferenceSessionContext;
+	requestPurpose?: string;
+	onUsage?: (response: CompactionModelUsage) => void;
 	/** Convert app-specific messages before serializing the branch summary prompt. */
 	convertToLlm?: ConvertToLlm;
 	/**
@@ -313,7 +326,7 @@ export async function generateBranchSummary(
 
 	// Token budget = context window minus reserved space for prompt + response
 	const contextWindow = model.contextWindow || 128000;
-	const tokenBudget = contextWindow - reserveTokens;
+	const tokenBudget = capInputTokens(contextWindow - reserveTokens, model.maxInputTokens);
 	const tokenizer = new Tokenizer(model);
 
 	const { messages: branchMessages, fileOps } = prepareBranchEntries(entries, tokenizer, tokenBudget);
@@ -359,9 +372,18 @@ export async function generateBranchSummary(
 		response = await instrumentedCompleteSimple(
 			model,
 			{ systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT], messages: summarizationMessages },
-			{ apiKey, signal, maxTokens: 2048, metadata },
+			{
+				apiKey,
+				signal,
+				maxTokens: 2048,
+				metadata,
+				sessionId: options.sessionId,
+				inferenceSession: options.inferenceSession,
+				requestPurpose: options.requestPurpose ?? "compaction",
+			},
 			{ telemetry: options.telemetry, oneshotKind: "branch_summary", completeImpl: options.completeImpl, retry: {} },
 		);
+		options.onUsage?.(response);
 	} catch (error) {
 		if (signal.aborted) return { aborted: true };
 		throw error;

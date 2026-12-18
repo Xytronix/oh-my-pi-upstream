@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { BlobStore, isBlobRef } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { BlobStore, blobPackPath, isBlobRef, parseBlobPackRef } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { FileEntry, SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile, resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -31,8 +31,9 @@ describe("omp session pack/unpack archive", () => {
 	const cloudCwd = () => path.join(dirs.dir, "cloud", "project");
 
 	/** Packs a laptop session (image turn, subagent transcript, tool artifact) and switches to the cloud agent dir. */
-	async function packLaptopSession(): Promise<{ source: string; archive: string; id: string }> {
+	async function packLaptopSession(): Promise<{ source: string; archive: string; id: string; packRef: string }> {
 		const session = SessionManager.create(dirs.cwd);
+		const packRef = session.putPackedSync(Buffer.from("packed transcript line\n"))!;
 		session.appendMessage({
 			role: "user",
 			content: [
@@ -42,6 +43,7 @@ describe("omp session pack/unpack archive", () => {
 			timestamp: 1,
 		});
 		session.appendMessage(makeAssistantMessage());
+		session.appendCustomEntry("supervisor-job", { checkpoint: { linesRef: { ref: packRef } } });
 		await session.flush();
 		const source = session.getSessionFile()!;
 		await session.close();
@@ -52,7 +54,7 @@ describe("omp session pack/unpack archive", () => {
 		expect((await packSession(source, archive)).missingBlobs).toEqual([]);
 		fs.mkdirSync(cloudCwd(), { recursive: true });
 		setAgentDir(path.join(dirs.dir, "cloud-agent"));
-		return { source, archive, id: session.getSessionId() };
+		return { source, archive, id: session.getSessionId(), packRef };
 	}
 
 	/** Rewrites one archive member and returns the edited archive's path. */
@@ -65,7 +67,7 @@ describe("omp session pack/unpack archive", () => {
 	}
 
 	it("lands in the target cwd with identical entries, rewritten cwd, artifacts, and hydratable images", async () => {
-		const { source, archive } = await packLaptopSession();
+		const { source, archive, packRef } = await packLaptopSession();
 		const result = await unpackSession(archive, { cwd: cloudCwd() });
 
 		expect(result.mode).toBe("created");
@@ -90,6 +92,90 @@ describe("omp session pack/unpack archive", () => {
 		expect(isBlobRef(userImage(after)?.data ?? "")).toBe(true);
 		await resolveBlobRefsInEntries(after, new BlobStore(getBlobsDir()));
 		expect(userImage(after)?.data).toBe(IMAGE_DATA);
+
+		// A pack record lands back at its ref's offset in this machine's pack, not as a loose blob.
+		const cloudBlobs = new BlobStore(getBlobsDir());
+		expect(cloudBlobs.getPackedSync(packRef)?.toString()).toBe("packed transcript line\n");
+		const members = await readArchiveEntries({ path: archive, format: "tar" });
+		const manifest = JSON.parse(new TextDecoder().decode(members.get("manifest.json")));
+		expect(manifest.version).toBe(2);
+		const frameHash: string = manifest.blobPackFrames[packRef];
+		expect(members.has(`blobs/${frameHash}`)).toBe(true);
+		expect(await cloudBlobs.has(frameHash)).toBe(false);
+	});
+
+	it("still unpacks a version 1 archive", async () => {
+		const { archive, id } = await packLaptopSession();
+		const legacy = await editArchive(archive, members => {
+			const manifest = JSON.parse(new TextDecoder().decode(members.get("manifest.json")));
+			const { blobPackFrames, ...v1 } = manifest;
+			for (const frameHash of Object.values(blobPackFrames as Record<string, string>))
+				members.delete(`blobs/${frameHash}`);
+			members.set("manifest.json", new TextEncoder().encode(JSON.stringify({ ...v1, version: 1 })));
+		});
+		const result = await unpackSession(legacy, { cwd: cloudCwd() });
+		expect(result.mode).toBe("created");
+		expect(await findSessionFiles(id)).toHaveLength(1);
+	});
+
+	it("carries the pack records a gzip-compressed child transcript references", async () => {
+		const packRef = new BlobStore(getBlobsDir()).putPackedSync(Buffer.from("child trace"))!;
+		const parent = SessionManager.create(dirs.cwd);
+		parent.appendMessage({ role: "user", content: "delegate", timestamp: 1 });
+		parent.appendMessage(makeAssistantMessage());
+		await parent.flush();
+		const source = parent.getSessionFile()!;
+		await parent.close();
+		const child = {
+			type: "message",
+			id: "r1",
+			message: { role: "toolResult", toolName: "bash", content: [], details: { trace: packRef } },
+		};
+		const childArchive = path.join(source.slice(0, -".jsonl".length), "0-Child.jsonl.gz");
+		await Bun.write(childArchive, Bun.gzipSync(Buffer.from(`${JSON.stringify(child)}\n`)));
+
+		const archive = path.join(dirs.dir, "out", "gz-child.tar");
+		expect((await packSession(source, archive)).missingBlobs).toEqual([]);
+		fs.mkdirSync(cloudCwd(), { recursive: true });
+		setAgentDir(path.join(dirs.dir, "cloud-agent"));
+		await unpackSession(archive, { cwd: cloudCwd() });
+		expect(new BlobStore(getBlobsDir()).getPackedSync(packRef)?.toString()).toBe("child trace");
+	});
+
+	it("leaves out a pack record that fails its hash, reports it missing, and the archive still unpacks", async () => {
+		const session = SessionManager.create(dirs.cwd);
+		const packRef = session.putPackedSync(Buffer.from("will be damaged\n"))!;
+		session.appendMessage({ role: "user", content: "hi", timestamp: 1 });
+		session.appendMessage(makeAssistantMessage());
+		session.appendCustomEntry("supervisor-job", { checkpoint: { linesRef: { ref: packRef } } });
+		await session.flush();
+		const source = session.getSessionFile()!;
+		await session.close();
+		const parsed = parseBlobPackRef(packRef)!;
+		const packFile = blobPackPath(getBlobsDir(), parsed.pack);
+		const bytes = fs.readFileSync(packFile);
+		bytes.fill(0, parsed.offset, parsed.offset + parsed.length);
+		fs.writeFileSync(packFile, bytes);
+
+		const archive = path.join(dirs.dir, "out", "damaged.tar");
+		expect((await packSession(source, archive)).missingBlobs).toEqual([packRef]);
+		fs.mkdirSync(cloudCwd(), { recursive: true });
+		setAgentDir(path.join(dirs.dir, "cloud-agent"));
+		expect((await unpackSession(archive, { cwd: cloudCwd() })).mode).toBe("created");
+	});
+
+	it("refuses a pack record whose local pack holds other bytes there, before writing anything", async () => {
+		const { archive, id, packRef } = await packLaptopSession();
+		const parsed = parseBlobPackRef(packRef)!;
+		const localPack = blobPackPath(getBlobsDir(), parsed.pack);
+		const localBytes = Buffer.concat([Buffer.from("OMPPACK1"), Buffer.alloc(parsed.offset + parsed.length, 0x5a)]);
+		fs.mkdirSync(path.dirname(localPack), { recursive: true });
+		fs.writeFileSync(localPack, localBytes);
+
+		await expect(unpackSession(archive, { cwd: cloudCwd() })).rejects.toThrow(/would overwrite/);
+		expect(await findSessionFiles(id)).toEqual([]);
+		expect(fs.readFileSync(localPack).equals(localBytes)).toBe(true);
+		expect(fs.readdirSync(getBlobsDir()).filter(name => name !== "packs")).toEqual([]);
 	});
 
 	it("rejects a tampered blob before writing anything", async () => {
@@ -111,10 +197,10 @@ describe("omp session pack/unpack archive", () => {
 		const { archive, id } = await packLaptopSession();
 		const future = await editArchive(archive, members => {
 			const manifest = JSON.parse(new TextDecoder().decode(members.get("manifest.json")));
-			members.set("manifest.json", new TextEncoder().encode(JSON.stringify({ ...manifest, version: 2 })));
+			members.set("manifest.json", new TextEncoder().encode(JSON.stringify({ ...manifest, version: 3 })));
 		});
 
-		await expect(unpackSession(future, { cwd: cloudCwd() })).rejects.toThrow(/version 2/);
+		await expect(unpackSession(future, { cwd: cloudCwd() })).rejects.toThrow(/version 3.*Update omp/);
 		expect(await findSessionFiles(id)).toEqual([]);
 	});
 });

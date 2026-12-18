@@ -1,12 +1,15 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import * as ai from "@oh-my-pi/pi-ai";
+import * as vm from "node:vm";
+import type { Api, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 import { AsyncJobManager } from "../../src/async";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import { EVAL_HANDLE_CONCURRENCY, evalRequestSlots } from "../../src/eval/completion-bridge";
 import { disposeAllVmContexts } from "../../src/eval/js/context-manager";
+import { JAVASCRIPT_PRELUDE_SOURCE } from "../../src/eval/js/shared/prelude";
 import { executeJs } from "../../src/eval/js/executor";
 import {
 	type JudgmentBatchItem,
@@ -19,85 +22,154 @@ import {
 	JUDGMENT_BATCH_PROGRESS_EVENT_CHANNEL,
 	type JudgmentBatchProgress,
 } from "../../src/eval/judgment-batch-events";
+import { EventBus } from "../../src/utils/event-bus";
 import type { PythonResult } from "../../src/eval/py/executor";
 import type { ToolSession } from "../../src/tools";
-import { EventBus } from "../../src/utils/event-bus";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import {
-	assistant,
-	captureCompletions,
-	expectUpscaledImage,
-	IMAGE_ONE,
-	IMAGE_TWO,
-	makeModel,
-	trapImageSources,
-	userPrompt,
-	withSaturatedEvalSlots,
-} from "../helpers/tcodingagen23";
+import { asGlobalFetch } from "../helpers/fetch-mock";
 
-const SMOL = makeModel("p", "smol");
-const QUESTIONS = { tests: { type: "bool", instructions: "Does the request mention tests?" } };
-const YES = { tests: { type: "bool", bool: 1 } } as const;
-const NO = { tests: { type: "bool", bool: 0 } } as const;
-/** Billed amount per mocked judgment attempt; batches sum it into `status().cost`. */
-const REPLY_COST = 0.001;
+const SMOL: Model<Api> = {
+	id: "smol",
+	name: "smol",
+	api: "openai-responses",
+	provider: "p",
+	baseUrl: "https://example.test/v1",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 128000,
+	maxTokens: 4096,
+} as Model<Api>;
+const VISION: Model<Api> = {
+	...SMOL,
+	id: "vision-decisions",
+	requestModelId: "vision-native",
+	api: "openai-decisions",
+	kind: "judge",
+	input: ["text", "image"],
+} as Model<Api>;
+
+const IMAGE_ONE: ImageContent = {
+	type: "image",
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+	mimeType: "image/png",
+};
+const IMAGE_TWO: ImageContent = {
+	type: "image",
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+	mimeType: "image/png",
+};
+
+const JEV_PREVIEW = {
+	...SMOL,
+	id: "jev-preview",
+	name: "JEV Preview",
+	api: "typesafe",
+	provider: "typesafe",
+	baseUrl: "https://judge.example.test/",
+	kind: "judge",
+	input: ["text", "image"],
+} as Model<Api>;
+
+const IMAGE = {
+	format: "png",
+	data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jY5kAAAAASUVORK5CYII=",
+} as const;
+
+const QUESTIONS = {
+	tests: { type: "bool", instructions: "Does the request mention tests?" },
+};
 
 const managers = new Set<AsyncJobManager>();
 
-function makeSession(opts: { agentId?: string; jobs?: boolean; vision?: boolean; cwd?: string } = {}) {
+interface BatchSession {
+	session: ToolSession;
+	manager?: AsyncJobManager;
+}
+
+function makeSession(opts: { agentId?: string; jobs?: boolean; vision?: boolean; cwd?: string } = {}): BatchSession {
 	const settings = Settings.isolated({
 		"task.isolation.enabled": false,
-		modelRoles: { judge: "p/smol" },
+		modelRoles: { judge: opts.vision ? "p/vision-decisions" : "typesafe/jev-preview" },
+		"retry.fallbackChains": { judge: [] },
 	});
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("p", "test-key");
+	authStorage.keys.setRuntime("typesafe", "ts-key");
 	const modelRegistry = new ModelRegistry(authStorage, "/nonexistent/judgment-batch-models.yml");
-	vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([
-		opts.vision ? makeModel("p", "smol", { input: ["text", "image"] }) : SMOL,
-	]);
-	const manager =
-		opts.jobs === false ? undefined : new AsyncJobManager({ retentionMs: 60_000, onJobComplete: () => {} });
-	if (manager) managers.add(manager);
-	const session = {
+	vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([opts.vision ? VISION : JEV_PREVIEW, SMOL]);
+	const session: Record<string, unknown> = {
 		cwd: opts.cwd ?? process.cwd(),
 		settings,
 		modelRegistry,
 		getSessionId: () => "sess-1",
 		getAgentId: () => opts.agentId ?? "Main",
-		asyncJobManager: manager,
-	} as unknown as ToolSession;
-	return { session, manager };
-}
-
-/** Route each completion by the state text embedded in the prompt; gated states block until released. */
-function mockJudge(answers: Record<string, string | Promise<string>>): void {
-	vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
-		const { prompt } = userPrompt(context);
-		let text = "tests: no";
-		for (const state in answers) {
-			if (prompt.includes(state)) {
-				text = await answers[state];
-				break;
-			}
-		}
-		const message = assistant({ text, cost: REPLY_COST });
-		return message;
+	};
+	if (opts.jobs === false) return { session: session as unknown as ToolSession };
+	const manager = new AsyncJobManager({
+		retentionMs: 60_000,
+		onJobComplete: () => {},
 	});
+	managers.add(manager);
+	session.asyncJobManager = manager;
+	return { session: session as unknown as ToolSession, manager };
 }
 
-async function createItems(session: ToolSession, items: unknown[], extra: Record<string, unknown> = {}) {
+/** Billed amount per valid native reply; batches sum observed usage into `status().cost`. */
+const REPLY_COST = 0.001;
+
+function expectNativeImageInput(input: unknown, original: ImageContent): void {
+	const serialized = JSON.stringify(input);
+	expect(serialized).toContain(`data:${original.mimeType};base64,${original.data}`);
+	expect(serialized.match(/"type":"input_image"/g)).toHaveLength(1);
+	if (original.detail !== undefined) expect(serialized).toContain(`"detail":"${original.detail}"`);
+}
+
+function mockImageJudge(captures: Array<{ prompt: string; images: unknown[] }>) {
+	return vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(async (_url, init) => {
+			const body = JSON.parse(String(init?.body)) as { input: unknown[] };
+			captures.push({ prompt: JSON.stringify(body.input), images: body.input });
+			return Response.json({
+				model: VISION.requestModelId,
+				answers: [{ type: "predicate", name: "tests", probability: 1 }],
+				usage: { input_tokens: 1, output_tokens: 0 },
+			});
+		}),
+	);
+}
+
+/** Route native System One requests by state; gated states block until released. */
+function mockJudge(answers: Record<string, string | Promise<string>>): void {
+	vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(async (_url, init) => {
+			const body = JSON.parse(String(init?.body)) as { state: unknown };
+			const stateText = JSON.stringify(body.state);
+			let answer = "tests: no";
+			for (const state in answers) {
+				if (stateText.includes(state)) {
+					answer = await answers[state];
+					break;
+				}
+			}
+			return Response.json({
+				model: "jev-1.14.0",
+				answers:
+					answer === "tests: yes" || answer === "tests: no"
+						? { tests: { type: "noul", noul: answer === "tests: yes" ? 1 : 0 } }
+						: {},
+				usage: { input_tokens: 1, output_tokens: 0 },
+			});
+		}),
+	);
+}
+
+async function create(session: ToolSession, states: unknown[], extra: Record<string, unknown> = {}) {
+	const items = states.map((state, key) => ({ key, state }));
 	return (await runEvalJudgmentBatch(
 		{ op: "create", items, questions: QUESTIONS, ...extra },
 		{ session },
 	)) as JudgmentBatchStatus;
-}
-
-function create(session: ToolSession, states: unknown[], extra: Record<string, unknown> = {}) {
-	return createItems(
-		session,
-		states.map((state, key) => ({ key, state })),
-		extra,
-	);
 }
 
 async function drain(session: ToolSession, id: string, timeoutMs?: number): Promise<JudgmentBatchItem[]> {
@@ -139,7 +211,9 @@ describe("judge_batch bridge", () => {
 			if (!event.running) finished.resolve();
 		});
 		try {
-			await create(session, ["state-fast", "state-gated"], { intent: "Classifying: Test idiomacy" });
+			await create(session, ["state-fast", "state-gated"], {
+				intent: "Classifying: Test idiomacy",
+			});
 			await intermediate.promise;
 			expect(events[0]).toMatchObject({
 				intent: "Classifying: Test idiomacy",
@@ -153,126 +227,308 @@ describe("judge_batch bridge", () => {
 			gate.resolve("tests: no");
 		}
 		await finished.promise;
-		expect(events.at(-1)).toMatchObject({ done: 2, total: 2, failed: 0, running: false });
+		expect(events.at(-1)).toMatchObject({
+			done: 2,
+			total: 2,
+			failed: 0,
+			running: false,
+		});
 		expect(events.at(-1)?.cost).toBeCloseTo(2 * REPLY_COST, 6);
 	});
-
-	it.each([
-		{ args: { op: "create", items: [] }, error: "items must not be empty" },
-		{
-			args: {
-				op: "create",
-				items: [
-					{ key: "a", state: "x" },
-					{ key: "a", state: "y" },
-				],
-			},
-			error: 'duplicate item key "a"',
-		},
-		{ args: { op: "create", items: [{ key: "a", state: "" }] }, error: "state must not be empty" },
-		{
-			args: { op: "create", items: [{ key: "a", state: "x" }], concurrency: -1 },
-			error: "concurrency must be a non-negative integer",
-		},
-		{ args: { op: "drain", id: "jdgb-missing" }, error: 'unknown judge_batch "jdgb-missing"' },
-		{
-			args: { op: "create", items: [{ key: "a", state: "x" }], images: { unknown: [IMAGE_ONE] } },
-			error: "images must be provided on each item",
-		},
-	])("validates before starting: $error", async ({ args, error }) => {
-		const spy = vi.spyOn(ai, "completeSimple");
+	it("validates items and options before starting", async () => {
+		const { session } = makeSession();
+		const spy = vi.spyOn(globalThis, "fetch");
 		await expect(
-			runEvalJudgmentBatch({ questions: QUESTIONS, ...args }, { session: makeSession().session }),
-		).rejects.toThrow(error);
+			runEvalJudgmentBatch({ op: "create", items: [], questions: QUESTIONS }, { session }),
+		).rejects.toThrow("items must not be empty");
+		await expect(
+			runEvalJudgmentBatch(
+				{
+					op: "create",
+					items: [
+						{ key: "a", state: "x" },
+						{ key: "a", state: "y" },
+					],
+					questions: QUESTIONS,
+				},
+				{ session },
+			),
+		).rejects.toThrow('duplicate item key "a"');
+		await expect(
+			runEvalJudgmentBatch(
+				{
+					op: "create",
+					items: [{ key: "a", state: "" }],
+					questions: QUESTIONS,
+				},
+				{ session },
+			),
+		).rejects.toThrow("state must not be empty");
+		await expect(
+			runEvalJudgmentBatch(
+				{
+					op: "create",
+					items: [{ key: "a", state: "x" }],
+					questions: QUESTIONS,
+					concurrency: -1,
+				},
+				{ session },
+			),
+		).rejects.toThrow("concurrency must be a non-negative integer");
+		await expect(runEvalJudgmentBatch({ op: "drain", id: "jdgb-missing" }, { session })).rejects.toThrow(
+			'unknown judge_batch "jdgb-missing"',
+		);
+		await expect(create(session, ["x"], { headers: { "TypeSafe-Danger-Zone-Images": true } })).rejects.toThrow(
+			"headers must map header names to string values",
+		);
+		await expect(
+			create(session, ["<image>"], { assets: { "<image>": { data: new Blob(["image"]) } } }),
+		).rejects.toThrow("Blob assets cannot cross eval JSON");
+		const legacyImages = {
+			op: "create",
+			items: [{ key: "a", state: "x" }],
+			questions: QUESTIONS,
+			images: { unknown: [IMAGE_ONE] },
+		};
+		await expect(runEvalJudgmentBatch(legacyImages, { session })).rejects.toThrow(
+			"images must be provided on each item",
+		);
 		expect(spy).not.toHaveBeenCalled();
 	});
 
-	it("routes per-item images and keeps malformed images as per-item failures", async () => {
-		using tempDir = TempDir.createSync("omp-eval-judge-batch-bad-image-");
-		const brokenPath = tempDir.join("broken.png");
-		await Bun.write(brokenPath, "not an image");
-		const { prompts, spy } = captureCompletions("tests: yes");
+	it("settles completion-only role selections as failures without resolving credentials", async () => {
+		const { session } = makeSession({ jobs: false });
+		session.settings.setModelRole("judge", "p/smol");
+		vi.spyOn(session.modelRegistry!, "getAvailable").mockReturnValue([SMOL]);
+		const credentials = vi.spyOn(session.modelRegistry!, "getApiKey");
+		const fetch = vi.spyOn(globalThis, "fetch");
+		const created = await create(session, ["state-a"], { retries: 0 });
+		const [item] = await drain(session, created.id, 5_000);
+		expect(item?.error).toContain("judgment: no judge model available");
+		expect(credentials).not.toHaveBeenCalled();
+		expect(fetch).not.toHaveBeenCalled();
+		expect(await status(session, created.id)).toMatchObject({ failed: 1, running: false });
+	});
+
+	it("routes distinct image mappings to matching keyed batch items", async () => {
+		const completions: Array<{ prompt: string; images: unknown[] }> = [];
+		const complete = mockImageJudge(completions);
 		const { session } = makeSession({ vision: true, jobs: false });
-		const created = await createItems(
-			session,
-			[
-				{ key: 0, state: "state-zero", images: [IMAGE_ONE] },
-				{ key: 1, state: "state-one", images: [IMAGE_TWO] },
-				{ key: "broken", state: "state-broken", images: [brokenPath] },
-			],
-			{ concurrency: 3, retries: 0 },
-		);
+		const created = (await runEvalJudgmentBatch(
+			{
+				op: "create",
+				items: [
+					{ key: 0, state: "state-zero", images: [IMAGE_ONE] },
+					{ key: 1, state: "state-one", images: [IMAGE_TWO] },
+				],
+				questions: QUESTIONS,
+				concurrency: 2,
+				retries: 0,
+			},
+			{ session },
+		)) as JudgmentBatchStatus;
 
 		const items = await drain(session, created.id, 5_000);
-		expect(items.find(item => item.key === 0)?.answers).toEqual(YES);
-		expect(items.find(item => item.key === 1)?.answers).toEqual(YES);
-		expect(items.find(item => item.key === "broken")?.error).toContain("invalid judgment image source");
-		expect(spy).toHaveBeenCalledTimes(2);
-		await expectUpscaledImage(prompts.find(item => item.prompt.includes("state-zero"))?.images, IMAGE_ONE);
-		await expectUpscaledImage(prompts.find(item => item.prompt.includes("state-one"))?.images, IMAGE_TWO);
+		expect(items.find(item => item.key === 0)?.answers).toEqual({ tests: { type: "bool", bool: 1 } });
+		expect(items.find(item => item.key === 1)?.answers).toEqual({ tests: { type: "bool", bool: 1 } });
+		expect(complete).toHaveBeenCalledTimes(2);
+		for (const [state, original] of [
+			["state-zero", IMAGE_ONE],
+			["state-one", IMAGE_TWO],
+		] as const) {
+			expectNativeImageInput(completions.find(item => item.prompt.includes(state))?.images, original);
+		}
+	});
+
+	it("keeps malformed images as per-item failures without dropping valid sibling judgments", async () => {
+		const tempDir = TempDir.createSync("@omp-eval-judge-batch-bad-image-");
+		try {
+			const brokenPath = path.join(tempDir.path(), "broken.png");
+			await Bun.write(brokenPath, "not an image");
+			const completions: Array<{ prompt: string; images: unknown[] }> = [];
+			const complete = mockImageJudge(completions);
+			const { session } = makeSession({ vision: true, jobs: false });
+			const created = (await runEvalJudgmentBatch(
+				{
+					op: "create",
+					items: [
+						{ key: "valid", state: "state-valid", images: [IMAGE_ONE] },
+						{ key: "broken", state: "state-broken", images: [brokenPath] },
+					],
+					questions: QUESTIONS,
+					concurrency: 2,
+					retries: 0,
+				},
+				{ session },
+			)) as JudgmentBatchStatus;
+			const items = await drain(session, created.id, 5_000);
+
+			expect(items.find(item => item.key === "valid")?.answers).toEqual({ tests: { type: "bool", bool: 1 } });
+			expect(items.find(item => item.key === "broken")?.error).toContain("invalid judgment image source");
+			expect(complete).toHaveBeenCalledTimes(1);
+			expect(completions).toHaveLength(1);
+			expect(completions[0]?.prompt).toContain("state-valid");
+			expectNativeImageInput(completions[0]?.images, IMAGE_ONE);
+		} finally {
+			tempDir.removeSync();
+		}
 	});
 
 	it("waits for shared admission before loading images and releases after loader failure", async () => {
+		let held = 0;
 		const { session } = makeSession({ jobs: false });
-		await withSaturatedEvalSlots(async releaseOne => {
+		try {
+			while (held < EVAL_HANDLE_CONCURRENCY) {
+				await evalRequestSlots.acquire();
+				held++;
+			}
 			let loaderStarted = false;
-			const created = await createItems(
-				session,
-				[{ key: "broken", state: "state-broken", images: trapImageSources(() => (loaderStarted = true)) }],
-				{ concurrency: 1, retries: 0 },
-			);
+			const imageSources: unknown[] = [];
+			Object.defineProperty(imageSources, "0", {
+				get: () => {
+					loaderStarted = true;
+					return "";
+				},
+			});
+			const created = (await runEvalJudgmentBatch(
+				{
+					op: "create",
+					items: [{ key: "broken", state: "state-broken", images: imageSources }],
+					questions: QUESTIONS,
+					concurrency: 1,
+					retries: 0,
+				},
+				{ session },
+			)) as JudgmentBatchStatus;
 			expect(await status(session, created.id)).toMatchObject({ done: 0, running: true });
 			expect(await drain(session, created.id, 0)).toEqual([]);
 			expect(loaderStarted).toBe(false);
 
-			releaseOne();
+			evalRequestSlots.release();
+			held--;
 			const [item] = await drain(session, created.id, 5_000);
 			expect(loaderStarted).toBe(true);
 			expect(item?.error).toContain("images[0] path must not be empty");
-		});
+
+			const controller = new AbortController();
+			const admission = evalRequestSlots.acquire(controller.signal).then(
+				() => true,
+				() => false,
+			);
+			controller.abort();
+			const acquired = await admission;
+			if (acquired) evalRequestSlots.release();
+			expect(acquired).toBe(true);
+		} finally {
+			while (held > 0) {
+				evalRequestSlots.release();
+				held--;
+			}
+		}
 	});
 
 	it("cancels a batch item waiting for shared admission before image loading", async () => {
+		let held = 0;
 		const { session } = makeSession({ jobs: false });
-		await withSaturatedEvalSlots(async releaseOne => {
+		try {
+			while (held < EVAL_HANDLE_CONCURRENCY) {
+				await evalRequestSlots.acquire();
+				held++;
+			}
 			let loaderStarted = false;
-			const created = await createItems(
-				session,
-				[{ key: "cancelled", state: "state-cancelled", images: trapImageSources(() => (loaderStarted = true)) }],
-				{ concurrency: 1, retries: 0 },
-			);
-			expect(await runEvalJudgmentBatch({ op: "cancel", id: created.id }, { session })).toEqual({ cancelled: true });
+			const imageSources: unknown[] = [];
+			Object.defineProperty(imageSources, "0", {
+				get: () => {
+					loaderStarted = true;
+					return "";
+				},
+			});
+			const created = (await runEvalJudgmentBatch(
+				{
+					op: "create",
+					items: [{ key: "cancelled", state: "state-cancelled", images: imageSources }],
+					questions: QUESTIONS,
+					concurrency: 1,
+					retries: 0,
+				},
+				{ session },
+			)) as JudgmentBatchStatus;
+			expect(await status(session, created.id)).toMatchObject({ done: 0, running: true });
+			expect(await runEvalJudgmentBatch({ op: "cancel", id: created.id }, { session })).toEqual({
+				cancelled: true,
+			});
 			expect(await drain(session, created.id, 5_000)).toEqual([{ key: "cancelled", error: "cancelled" }]);
 			expect(loaderStarted).toBe(false);
-			releaseOne();
-		});
+
+			evalRequestSlots.release();
+			held--;
+			const controller = new AbortController();
+			const admission = evalRequestSlots.acquire(controller.signal).then(
+				() => true,
+				() => false,
+			);
+			controller.abort();
+			const acquired = await admission;
+			if (acquired) evalRequestSlots.release();
+			expect(acquired).toBe(true);
+		} finally {
+			while (held > 0) {
+				evalRequestSlots.release();
+				held--;
+			}
+		}
 	});
 
 	it("drains settled items through a cursor, records failures per item, and settles the job", async () => {
 		const gate = Promise.withResolvers<string>();
-		mockJudge({ "state-a": "tests: yes", "state-b": "I cannot decide.", "state-c": gate.promise });
+		mockJudge({
+			"state-a": "tests: yes",
+			"state-b": "I cannot decide.",
+			"state-c": gate.promise,
+		});
 		const { session, manager } = makeSession();
-		const created = await create(session, ["state-a", "state-b", "state-c"], { retries: 0 });
-		expect(created).toMatchObject({ total: 3, running: true });
+		const created = await create(session, ["state-a", "state-b", "state-c"], {
+			retries: 0,
+		});
+		expect(created.total).toBe(3);
+		expect(created.running).toBe(true);
 
 		// Near-simultaneous settles coalesce into one drain instead of one round-trip each.
 		const first = await drain(session, created.id, 5_000);
 		expect(first.map(item => item.key).sort()).toEqual([0, 1]);
-		expect(first.find(item => item.key === 0)).toEqual({ key: 0, answers: YES, model: "p/smol" });
-		expect(first.find(item => item.key === 1)?.error).toContain('judgment "tests"');
+		expect(first.find(item => item.key === 0)).toEqual({
+			key: 0,
+			answers: { tests: { type: "bool", bool: 1 } },
+			model: "typesafe/jev-1.14.0",
+		});
+		expect(first.find(item => item.key === 1)?.error).toContain('question "tests"');
 		// Nothing new and the run is still going: a zero timeout returns immediately with nothing.
 		expect(await drain(session, created.id, 0)).toEqual([]);
 
 		const pending = drain(session, created.id, 5_000);
 		gate.resolve("tests: no");
-		expect(await pending).toEqual([{ key: 2, answers: NO, model: "p/smol" }]);
+		expect(await pending).toEqual([
+			{
+				key: 2,
+				answers: { tests: { type: "bool", bool: 0 } },
+				model: "typesafe/jev-1.14.0",
+			},
+		]);
 		expect(await drain(session, created.id, 0)).toEqual([]);
 
 		const final = await status(session, created.id);
-		expect(final).toMatchObject({ done: 3, failed: 1, running: false, model: "p/smol" });
+		expect(final).toMatchObject({
+			done: 3,
+			failed: 1,
+			running: false,
+			model: "typesafe/jev-1.14.0",
+		});
 		expect(final.error).toBeUndefined();
 		expect(await runEvalJudgmentBatch({ op: "results", id: created.id }, { session })).toEqual({
-			results: { "0": YES, "2": NO },
+			results: {
+				"0": { tests: { type: "bool", bool: 1 } },
+				"2": { tests: { type: "bool", bool: 0 } },
+			},
 		});
 		const failed = (await runEvalJudgmentBatch({ op: "failed", id: created.id }, { session })) as {
 			failed: Record<string, string>;
@@ -281,33 +537,53 @@ describe("judge_batch bridge", () => {
 
 		const job = manager?.getJob(created.id);
 		expect(job?.status).toBe("completed");
-		// Five attempts: a, three parse retries on b, c — cost counts every attempt, not settled items.
-		expect(job?.resultText).toMatch(/^judged 3\/3 · 1 failed · \$0\.0050 · p\/smol · [\d.]+s$/);
+		// Two valid native replies expose usage; the malformed item reports a failed attempt without usage.
+		expect(job?.resultText).toMatch(/^judged 3\/3 · 1 failed · \$0\.0020 · typesafe\/jev-1\.14\.0 · [\d.]+s$/);
 	});
 
 	it("retries an image-backed item once and preserves its prepared image for the answer", async () => {
+		let attempts = 0;
 		const imageAttempts: unknown[][] = [];
-		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
-			imageAttempts.push(userPrompt(context).images);
-			return assistant({ text: imageAttempts.length <= 3 ? "I cannot decide." : "tests: yes" });
-		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (_url, init) => {
+				attempts++;
+				const body = JSON.parse(String(init?.body)) as { input: unknown[] };
+				imageAttempts.push(body.input);
+				return attempts === 1
+					? new Response("native item unavailable", { status: 400 })
+					: Response.json({
+							model: VISION.requestModelId,
+							answers: [{ type: "predicate", name: "tests", probability: 1 }],
+						});
+			}),
+		);
 		const { session } = makeSession({ vision: true });
-		const created = await createItems(session, [{ key: "retry", state: "state-a", images: [IMAGE_ONE] }]);
-
+		const created = (await runEvalJudgmentBatch(
+			{
+				op: "create",
+				items: [{ key: "retry", state: "state-a", images: [IMAGE_ONE] }],
+				questions: QUESTIONS,
+			},
+			{ session },
+		)) as JudgmentBatchStatus;
 		const [item] = await drain(session, created.id, 5_000);
-		expect(item?.answers).toEqual(YES);
-		// Three off-format turns exhaust the first judgment; the retry answers on its first turn.
-		expect(imageAttempts).toHaveLength(4);
-		for (const images of imageAttempts) await expectUpscaledImage(images, IMAGE_ONE);
+		expect(item?.answers).toEqual({ tests: { type: "bool", bool: 1 } });
+		expect(attempts).toBe(2);
+		expect(imageAttempts).toHaveLength(2);
+		expect(imageAttempts[0]).toEqual(imageAttempts[1]);
+		for (const images of imageAttempts) expectNativeImageInput(images, IMAGE_ONE);
 	});
 
 	it("raises from drain only after the cursor is exhausted when min_ok is unmet", async () => {
 		mockJudge({ "state-a": "I cannot decide." });
 		const { session, manager } = makeSession();
-		const created = await create(session, ["state-a"], { retries: 0, minOk: 1 });
+		const created = await create(session, ["state-a"], {
+			retries: 0,
+			minOk: 1,
+		});
 		const items = await drain(session, created.id, 5_000);
 		expect(items).toHaveLength(1);
-		expect(items[0]?.error).toContain('judgment "tests"');
+		expect(items[0]?.error).toContain('question "tests"');
 		await expect(drain(session, created.id, 0)).rejects.toThrow("only 0/1 item(s) judged (min_ok=1)");
 		expect(manager?.getJob(created.id)?.status).toBe("failed");
 	});
@@ -316,15 +592,17 @@ describe("judge_batch bridge", () => {
 		const gate = Promise.withResolvers<string>();
 		mockJudge({ "state-a": gate.promise, "state-b": gate.promise });
 		const { session, manager } = makeSession();
-		const created = await create(session, ["state-a", "state-b"], { concurrency: 1 });
-		const cancel = () => runEvalJudgmentBatch({ op: "cancel", id: created.id }, { session });
+		const created = await create(session, ["state-a", "state-b"], {
+			concurrency: 1,
+		});
 		expect(await drain(session, created.id, 0)).toEqual([]);
 
-		expect(await cancel()).toEqual({ cancelled: true });
+		expect(await runEvalJudgmentBatch({ op: "cancel", id: created.id }, { session })).toEqual({ cancelled: true });
 		gate.resolve("tests: yes");
-		expect((await drain(session, created.id, 5_000)).map(item => item.error)).toEqual(["cancelled", "cancelled"]);
+		const items = await drain(session, created.id, 5_000);
+		expect(items.map(item => item.error)).toEqual(["cancelled", "cancelled"]);
 		expect((await status(session, created.id)).running).toBe(false);
-		expect(await cancel()).toEqual({ cancelled: false });
+		expect(await runEvalJudgmentBatch({ op: "cancel", id: created.id }, { session })).toEqual({ cancelled: false });
 		expect(manager?.getJob(created.id)?.status).toBe("cancelled");
 	});
 
@@ -332,13 +610,34 @@ describe("judge_batch bridge", () => {
 		mockJudge({ "state-a": "tests: yes" });
 		const { session } = makeSession();
 		const created = await create(session, ["state-a"]);
-		const attach = (owner: ToolSession) => runEvalJudgmentBatch({ op: "attach", id: created.id }, { session: owner });
-		const unknown = `unknown judge_batch "${created.id}"`;
+		const attached = (await runEvalJudgmentBatch(
+			{ op: "attach", id: created.id },
+			{ session },
+		)) as JudgmentBatchStatus;
+		expect(attached.id).toBe(created.id);
+		expect(attached.total).toBe(1);
+		await expect(
+			runEvalJudgmentBatch({ op: "attach", id: created.id }, { session: makeSession({ agentId: "Other" }).session }),
+		).rejects.toThrow(`unknown judge_batch "${created.id}"`);
 
-		expect(await attach(session)).toMatchObject({ id: created.id, total: 1 });
-		await expect(attach(makeSession({ agentId: "Other" }).session)).rejects.toThrow(unknown);
 		releaseJudgmentBatches("Main");
-		await expect(attach(session)).rejects.toThrow(unknown);
+		await expect(runEvalJudgmentBatch({ op: "attach", id: created.id }, { session })).rejects.toThrow(
+			`unknown judge_batch "${created.id}"`,
+		);
+	});
+
+	it("runs without a job manager", async () => {
+		mockJudge({ "state-a": "tests: yes" });
+		const { session } = makeSession({ jobs: false });
+		const created = await create(session, ["state-a"]);
+		expect(await drain(session, created.id, 5_000)).toEqual([
+			{
+				key: 0,
+				answers: { tests: { type: "bool", bool: 1 } },
+				model: "typesafe/jev-1.14.0",
+			},
+		]);
+		expect((await status(session, created.id)).running).toBe(false);
 	});
 });
 
@@ -346,50 +645,137 @@ describe("judgeBatch() JS runtime", () => {
 	it("routes mapped images and settles malformed attachments per item through the actual bridge", async () => {
 		const tempDir = TempDir.createSync("omp-eval-judge-batch-js-");
 		try {
-			const { prompts, spy } = captureCompletions("tests: yes");
+			const completions: Array<{ prompt: string; images: unknown[] }> = [];
+			const complete = mockImageJudge(completions);
 			const { session } = makeSession({ vision: true, jobs: false, cwd: tempDir.path() });
 			const cell = [
 				'const questions = { tests: { type: "bool", instructions: "Does the request mention tests?" } };',
-				`const batch = await judgeBatch(["state-zero", "state-malformed"], questions, { images: { 0: [${JSON.stringify(IMAGE_ONE)}], 1: "not an image list" }, concurrency: 2, retries: 0 });`,
+				'const batch = await judgeBatch(["state-zero", "state-malformed"], questions, { images: { 0: [__IMAGE_ONE__], 1: "not an image list" }, concurrency: 2, retries: 0 });',
 				"const items = [];",
 				"for await (const entry of batch.drainIter({ timeout: 30 })) items.push(entry);",
 				"await batch.close();",
 				"let unknownImageError;",
-				`try { await judgeBatch(["known"], questions, { images: { unknown: [${JSON.stringify(IMAGE_TWO)}] } }); }`,
+				'try { await judgeBatch(["known"], questions, { images: { unknown: [__IMAGE_TWO__] } }); }',
 				"catch (error) { unknownImageError = error.message; }",
 				"return JSON.stringify({ items: items.map(([key, item]) => [key, item.ok, item.answers ?? item.error]), unknownImageError });",
-			].join("\n");
+			]
+				.join("\n")
+				.replaceAll("__IMAGE_ONE__", JSON.stringify(IMAGE_ONE))
+				.replaceAll("__IMAGE_TWO__", JSON.stringify(IMAGE_TWO));
 			const result = await executeJs(cell, {
 				cwd: tempDir.path(),
 				sessionId: "js-judge-batch-integration",
 				session,
-				sessionFile: tempDir.join("session.jsonl"),
+				sessionFile: path.join(tempDir.path(), "session.jsonl"),
 			});
 			expect(result.exitCode).toBe(0);
-			const report = JSON.parse(result.output.trim()) as { items: unknown[][]; unknownImageError: string };
+			const report = JSON.parse(result.output.trim()) as {
+				items: [JudgmentBatchItem["key"], boolean, JudgmentBatchItem["answers"] | JudgmentBatchItem["error"]][];
+				unknownImageError: string;
+			};
 			expect(report.items).toHaveLength(2);
-			expect(report.items.find(([key]) => key === 0)).toEqual([0, true, YES]);
+			expect(report.items.find(([key]) => key === 0)).toEqual([0, true, { tests: { type: "bool", bool: 1 } }]);
 			expect(report.items.find(([key]) => key === 1)?.[2]).toBe(
 				'images for input "1" must be an array of paths or image attachments',
 			);
 			expect(report.unknownImageError).toBe('images contains unknown input key "unknown"');
-			expect(spy).toHaveBeenCalledTimes(1);
-			expect(prompts[0]?.prompt).toContain("state-zero");
-			await expectUpscaledImage(prompts[0]?.images, IMAGE_ONE);
+			expect(complete).toHaveBeenCalledTimes(1);
+			expect(completions).toHaveLength(1);
+			expect(completions[0]?.prompt).toContain("state-zero");
+			expectNativeImageInput(completions[0]?.images, IMAGE_ONE);
 		} finally {
 			// The JS worker holds the temp cwd open; Windows refuses to remove it until disposal.
 			await disposeAllVmContexts();
 			tempDir.removeSync();
 		}
 	});
-});
 
+	it("retains batch retry, concurrency, and intent for native Box requests", async () => {
+		const { session } = makeSession({ jobs: false });
+		const attempts = new Map<string, number>();
+		let active = 0;
+		let peak = 0;
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (_url, init) => {
+				const body = JSON.parse(String(init?.body)) as { state: { label: string } };
+				const attempt = (attempts.get(body.state.label) ?? 0) + 1;
+				attempts.set(body.state.label, attempt);
+				active++;
+				peak = Math.max(peak, active);
+				await Promise.resolve();
+				active--;
+				return Response.json({
+					model: "jev-1.14.0",
+					answers: {
+						region: {
+							type: "box",
+							box:
+								body.state.label === "first" && attempt === 1
+									? { top: 0.8, bottom: 0.2, left: 0, right: 1 }
+									: { top: 0, bottom: 1, left: 0, right: 1 },
+							confidence: 0.02,
+						},
+					},
+				});
+			}),
+		);
+		const sandbox = {
+			__omp_call_tool__: async (name: string, args: unknown) => {
+				if (name !== "__judge_batch__") throw new Error(`unexpected bridge call ${name}`);
+				return runEvalJudgmentBatch(JSON.parse(JSON.stringify(args)), { session });
+			},
+		};
+		vm.createContext(sandbox);
+		vm.runInContext(JAVASCRIPT_PRELUDE_SOURCE, sandbox);
+		const result = await vm.runInContext(
+			`(async () => {
+				const batch = await judgeBatch(
+					[{ label: "first", image: "<image>" }, { label: "second", image: "<image>" }],
+					{ region: { type: "box", instructions: { target: ["the whole image", null] } } },
+					{
+						assets: { "<image>": ${JSON.stringify(IMAGE)} },
+						headers: { "TypeSafe-Danger-Zone-Images": "true" },
+						concurrency: 1, retries: 1, minOk: 2, intent: "Locating image boundaries",
+					},
+				);
+				const items = [];
+				while (items.length < 2) {
+					const settled = await batch.drain({ timeout: 5 });
+					if (!settled.length) break;
+					items.push(...settled.map(([key, item]) => ({ key, answers: item.answers, error: item.error })));
+				}
+				return { items, status: await batch.status() };
+			})()`,
+			sandbox,
+		);
+		expect(result.items).toEqual(
+			[0, 1].map(key => ({
+				key,
+				answers: {
+					region: { type: "box", box: { top: 0, bottom: 1, left: 0, right: 1 }, confidence: 0.02 },
+				},
+				error: undefined,
+			})),
+		);
+		expect(result.status).toMatchObject({
+			intent: "Locating image boundaries",
+			done: 2,
+			failed: 0,
+			running: false,
+		});
+		expect(attempts.get("first")).toBe(2);
+		expect(attempts.get("second")).toBe(1);
+		expect(peak).toBe(1);
+	});
+});
 async function runPythonJudgeBatchInSubprocess(tempDir: TempDir): Promise<PythonResult> {
 	const repoRoot = path.resolve(import.meta.dir, "../../..");
-	const scriptPath = tempDir.join("run-python-judge-batch.ts");
-	const resultPath = tempDir.join("python-judge-batch-result.json");
-	const sessionFile = tempDir.join("session.jsonl");
-	const resolve = (rel: string) => JSON.stringify(path.resolve(import.meta.dir, rel));
+	const scriptPath = path.join(tempDir.path(), "run-python-judge-batch.ts");
+	const resultPath = path.join(tempDir.path(), "python-judge-batch-result.json");
+	const executorPath = path.resolve(import.meta.dir, "../../src/eval/py/executor.ts");
+	const settingsPath = path.resolve(import.meta.dir, "../../src/config/settings.ts");
+	const registryPath = path.resolve(import.meta.dir, "../../src/config/model-registry.ts");
+	const setupPath = path.resolve(import.meta.dir, "../helpers/agent-session-setup.ts");
 	const cellOne = [
 		"import json",
 		'Q = {"tests": {"type": "bool", "instructions": "Does the request mention tests?"}}',
@@ -421,41 +807,40 @@ async function runPythonJudgeBatchInSubprocess(tempDir: TempDir): Promise<Python
 		scriptPath,
 		`
 import { vi } from "bun:test";
-import * as ai from ${resolve("../../../ai/src/index.ts")};
-import type { ImageContent } from ${resolve("../../../ai/src/index.ts")};
-import { executePython } from ${resolve("../../src/eval/py/executor.ts")};
-import { Settings } from ${resolve("../../src/config/settings.ts")};
-import { ModelRegistry } from ${resolve("../../src/config/model-registry.ts")};
-import { createInMemoryAuthStorage } from ${resolve("../helpers/agent-session-setup.ts")};
+import { executePython } from ${JSON.stringify(executorPath)};
+import { Settings } from ${JSON.stringify(settingsPath)};
+import { ModelRegistry } from ${JSON.stringify(registryPath)};
+import { createInMemoryAuthStorage } from ${JSON.stringify(setupPath)};
 
-const VISION = { ...${JSON.stringify(SMOL)}, input: ["text", "image"] };
-const settings = Settings.isolated({ "task.isolation.enabled": false, modelRoles: { judge: "p/smol" } });
+const VISION = ${JSON.stringify(VISION)};
+const settings = Settings.isolated({
+	"task.isolation.enabled": false,
+	modelRoles: { judge: "p/vision-decisions" },
+	"retry.fallbackChains": { judge: [] },
+});
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("p", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, "/nonexistent/judgment-batch-py-models.yml");
 vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([VISION]);
-const observedImageBlocks: Array<{ prompt: string; images: ImageContent[] }> = [];
-vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
-	const user = context.messages.find(message => message.role === "user");
-	const prompt = (typeof user?.content === "string" ? user.content : JSON.stringify(user?.content)) ?? "";
-	const images = Array.isArray(user?.content)
-		? user.content.filter((block): block is ImageContent => block.type === "image")
-		: [];
+const observedImageBlocks: Array<{ prompt: string; images: unknown[] }> = [];
+vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+	const body = JSON.parse(String(init?.body)) as { input: string | unknown[] };
+	const prompt = JSON.stringify(body.input);
+	const images = Array.isArray(body.input) ? body.input : [];
 	if (images.length > 0) observedImageBlocks.push({ prompt, images });
-	return {
-		role: "assistant",
-		api: "openai-responses",
-		provider: "p",
-		model: "smol",
-		stopReason: "stop",
-		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-		content: [{ type: "text", text: prompt.includes("tests") || prompt.includes("image-") ? "tests: yes" : "tests: no" }],
-	};
+	return Response.json({
+		model: VISION.requestModelId,
+		answers: [{
+			type: "predicate",
+			name: "tests",
+			probability: prompt.includes("tests") || prompt.includes("image-") ? 1 : 0,
+		}],
+	});
 });
 const session = {
 	cwd: ${JSON.stringify(tempDir.path())},
 	hasUI: false,
-	getSessionFile: () => ${JSON.stringify(sessionFile)},
+	getSessionFile: () => ${JSON.stringify(path.join(tempDir.path(), "session.jsonl"))},
 	getSessionSpawns: () => null,
 	settings,
 	modelRegistry,
@@ -463,7 +848,7 @@ const session = {
 const options = {
 	cwd: ${JSON.stringify(tempDir.path())},
 	sessionId: "py-judge-batch",
-	sessionFile: ${JSON.stringify(sessionFile)},
+	sessionFile: ${JSON.stringify(path.join(tempDir.path(), "session.jsonl"))},
 	toolSession: session,
 };
 const one = await executePython(${JSON.stringify(cellOne)}, options);
@@ -473,54 +858,65 @@ await Bun.write(${JSON.stringify(resultPath)}, JSON.stringify({ exitCode: one.ex
 process.exit(0);
 `,
 	);
-	const child = await $`${process.execPath} ${scriptPath}`.cwd(repoRoot).quiet().nothrow();
-	if (child.exitCode !== 0) {
-		throw new Error(
-			child.stderr.toString() ||
-				child.stdout.toString() ||
-				`Python judge_batch subprocess exited with ${child.exitCode}`,
-		);
-	}
+	// Keep mocked judgments out of the process-wide persistent answer cache.
+	const child = await $`${process.execPath} ${scriptPath}`
+		.cwd(repoRoot)
+		.env({ ...process.env, PI_TEST_RUNTIME: "1" })
+		.quiet()
+		.nothrow();
+	const stdout = child.stdout.toString();
+	const stderr = child.stderr.toString();
+	if (child.exitCode !== 0)
+		throw new Error(stderr || stdout || `Python judge_batch subprocess exited with ${child.exitCode}`);
 	return (await Bun.file(resultPath).json()) as PythonResult;
 }
 
 describe("judge_batch() Python prelude", () => {
 	it("drains across cells and re-attaches by id", async () => {
-		using tempDir = TempDir.createSync("omp-eval-judge-batch-py-");
-		const result = await runPythonJudgeBatchInSubprocess(tempDir);
-		expect(result.exitCode).toBe(0);
-		const lines = result.output.trim().split("\n");
-		const [one, two] = lines.filter(line => line.startsWith("{")).map(line => JSON.parse(line));
-		expect(one).toMatchObject({
-			total: 2,
-			items: [
-				["a", true, YES],
-				["b", true, NO],
-			],
-			single: YES,
-			image_items: {
-				"1": [true, YES],
-				"'1'": [true, YES],
-				"1.25": [true, YES],
+		const tempDir = TempDir.createSync("@omp-eval-judge-batch-py-");
+		try {
+			const result = await runPythonJudgeBatchInSubprocess(tempDir);
+			expect(result.exitCode).toBe(0);
+			const [one, two] = result.output
+				.trim()
+				.split("\n")
+				.filter(line => line.startsWith("{"))
+				.map(line => JSON.parse(line));
+			expect(one).toMatchObject({
+				total: 2,
+				items: [
+					["a", true, { tests: { type: "bool", bool: 1 } }],
+					["b", true, { tests: { type: "bool", bool: 0 } }],
+				],
+				single: { tests: { type: "bool", bool: 1 } },
+			});
+			expect(String(one.id)).toMatch(/^jdgb-/);
+			expect(two).toEqual({ rest: [], status: 2, results: ["a", "b"] });
+			expect(one.image_items).toEqual({
+				"1": [true, { tests: { type: "bool", bool: 1 } }],
+				"'1'": [true, { tests: { type: "bool", bool: 1 } }],
+				"1.25": [true, { tests: { type: "bool", bool: 1 } }],
 				"2.5": [false, 'images for input "2.5" must be an array of paths or image attachments'],
-			},
-			unknown_image_error: 'images contains unknown input key "unknown"',
-		});
-		expect(String(one.id)).toMatch(/^jdgb-/);
-		expect(two).toEqual({ rest: [], status: 2, results: ["a", "b"] });
-
-		const imageReport = lines.find(line => line.startsWith("__IMAGE_BLOCKS__"));
-		const imageCaptures = JSON.parse(imageReport?.slice("__IMAGE_BLOCKS__".length) ?? "[]") as Array<{
-			prompt: string;
-			images: unknown[];
-		}>;
-		expect(imageCaptures).toHaveLength(3);
-		for (const [prompt, original] of [
-			["image-float-one", IMAGE_ONE],
-			["image-string-one", IMAGE_TWO],
-			["image-fractional", IMAGE_TWO],
-		] as const) {
-			await expectUpscaledImage(imageCaptures.find(item => item.prompt.includes(prompt))?.images, original);
+			});
+			expect(one.unknown_image_error).toBe('images contains unknown input key "unknown"');
+			const imageReport = result.output.split("\n").find(line => line.startsWith("__IMAGE_BLOCKS__"));
+			expect(imageReport).toBeDefined();
+			const imageCaptures = JSON.parse(imageReport?.slice("__IMAGE_BLOCKS__".length) ?? "null") as Array<{
+				prompt: string;
+				images: unknown[];
+			}>;
+			expect(imageCaptures).toHaveLength(3);
+			for (const [prompt, original] of [
+				["image-float-one", IMAGE_ONE],
+				["image-string-one", IMAGE_TWO],
+				["image-fractional", IMAGE_TWO],
+			] as const) {
+				const capture = imageCaptures.find(item => item.prompt.includes(prompt));
+				expect(capture).toBeDefined();
+				expectNativeImageInput(capture?.images, original);
+			}
+		} finally {
+			tempDir.removeSync();
 		}
 	});
 });

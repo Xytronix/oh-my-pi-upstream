@@ -4,15 +4,15 @@
  * A {@link Judge} answers a map of named questions — {@link ChoiceQuestion}
  * (one option from a fixed set), {@link NoulQuestion} (probability that a
  * yes/no condition holds), {@link ScoreQuestion} (position on ordered levels),
- * {@link BoxQuestion} (where a target is in one of the request's images, native
- * judges only) — about one {@link JudgmentState}. Every question in a request sees the same
+ * and {@link BoxQuestion} (a target's region in a separate image or referenced native asset,
+ * native judges only) — about one {@link JudgmentState}. Every question in a request sees the same
  * state and is answered independently, so callers batch independent questions
  * into one call. The shape mirrors TypeSafe's System One API so the native
  * backend ({@link NativeJudge}) forwards requests verbatim, while the text
  * bridge ({@link TextJudge}) renders the same questions into keyword prompts
  * for an ordinary chat model.
  */
-import type { ImageContent, Usage } from "../types";
+import type { ImageContent, InferenceSessionContext, Usage } from "../types";
 
 /** JSON-compatible value; readonly containers are accepted so `as const` state passes through. */
 export type JsonValue = string | number | boolean | null | readonly JsonValue[] | { readonly [key: string]: JsonValue };
@@ -20,38 +20,47 @@ export type JsonValue = string | number | boolean | null | readonly JsonValue[] 
 /** The content a request evaluates: plain text, or a named-field object / array for multi-part context. */
 export type JudgmentState = string | { readonly [key: string]: JsonValue } | readonly JsonValue[];
 
+/** Instructions and rubric entries accept structured JSON, including null. */
+export type JudgmentContent = JudgmentState | null;
+
+/** An image uploaded once and inserted wherever its asset reference occurs in content. */
+export type JudgmentImageAsset =
+	| { type?: "image"; format: "png" | "jpg" | "jpeg"; data_base64: string }
+	| { type?: "image"; data: Blob; format?: "png" | "jpg" | "jpeg" };
+
 /** Pick one option from a fixed set. `criteria` maps option → rubric (`null` when the name suffices). */
 export interface ChoiceQuestion<L extends string = string> {
 	type: "choice";
-	instructions: string;
-	criteria: Record<L, string | null>;
+	instructions: JudgmentContent;
+	criteria: Record<L, JudgmentContent>;
 }
 
 /** Probability that a yes/no condition holds. `criteria` optionally spells out what yes and no mean. */
 export interface NoulQuestion {
 	type: "noul";
-	instructions: string;
-	criteria?: { true?: string; false?: string };
+	instructions: JudgmentContent;
+	criteria?: { true?: JudgmentContent; false?: JudgmentContent };
 }
 
-/** Position on ordered levels; `criteria` lists at least two level descriptions from lowest to highest. */
+/** Position on two to ten ordered level descriptions, from lowest to highest. */
 export interface ScoreQuestion {
 	type: "score";
-	instructions: string;
-	criteria: readonly [string, string, ...string[]];
+	instructions: JudgmentContent;
+	criteria: readonly [JudgmentContent, JudgmentContent, ...JudgmentContent[]];
 }
 
 /**
- * Where one target is in an image (TypeSafe Box, Jev 1.14+): https://docs.typesafe.ai/primitives/box.
- * Only native judges answer it. `instructions` must name the target and, among several images, which
- * one to search; `image` stays local and says which entry of {@link JudgmentRequest.images} the
- * answer's edges measure, so a judge that resizes or pads that image can map them back.
+ * Locate one target in an image (TypeSafe Box, Jev 1.14+). Only native judges answer it.
+ * Instructions may refer to a named image asset in the request's state or instructions.
+ * For separate images, `image` names the entry whose edges the answer measures, so a
+ * judge that resizes or pads it can map the answer back to the source.
  */
 export interface BoxQuestion {
 	type: "box";
-	instructions: string;
-	/** Index into the request's `images` of the image searched. */
-	image: number;
+	instructions: JudgmentContent;
+	criteria?: never;
+	/** Index into `JudgmentRequest.images`; omitted for a referenced native image asset. */
+	image?: number;
 }
 
 export type Question = ChoiceQuestion | NoulQuestion | ScoreQuestion | BoxQuestion;
@@ -92,6 +101,8 @@ export interface ScoreAnswer {
 	probabilities: Record<string, number>;
 	/** Concentration of the distribution, 0–1. */
 	confidence: number;
+	/** Original level descriptions keyed by their indices, when supplied by the backend. */
+	legend?: Record<string, JudgmentContent>;
 }
 
 /** A rectangle's edges as 0–1 fractions of an image's width (`left` < `right`) and height (`top` < `bottom`), from its top-left corner. */
@@ -104,7 +115,7 @@ export interface BoxEdges {
 
 export interface BoxAnswer {
 	type: "box";
-	/** Smallest rectangle containing the target, on the image the question's `image` names. Always present: absence is a separate yes/no question. */
+	/** Smallest rectangle containing the target on the named image or asset. Absence is a separate yes/no question. */
 	box: BoxEdges;
 	/** How sure the model is of the box, 0–1. */
 	confidence: number;
@@ -125,23 +136,34 @@ export type AnswerFor<Q extends Question> =
 export interface JudgmentRequest<Q extends Questions = Questions> {
 	state: JudgmentState;
 	questions: Q;
+	assets?: Record<string, JudgmentImageAsset>;
 	/** Images evaluated alongside the state; never part of the JSON state itself. */
 	images?: readonly ImageContent[];
 }
 
 export interface JudgmentResult<Q extends Questions = Questions> {
-	/** Transport that produced the answers (a judgment api such as `typesafe`, or the chat model's api). */
+	/** Box-containing native batches use native; individual Choice/Score answers still carry distributions. */
+	confidenceKind?: "distribution" | "categorical" | "native";
+	/** Selector requested before an alias resolved to the returned model. */
+	requestedModel?: string;
+	/** Transport that produced the answers (a native judgment API such as `typesafe`, or the chat model's api). */
 	api: string;
 	provider: string;
 	model: string;
 	answers: { [K in keyof Q]: AnswerFor<Q[K]> };
 	usage: Usage;
+	billedCostUsd?: number;
+	/** Gateway log identity, separate from the native response's model identity. */
+	gatewayRequestId?: string;
+	gatewayRequestIds?: string[];
 	/**
 	 * Provider and model a Bifrost gateway reports serving the judgment with in place of the one
 	 * requested (a routing rule rewrote it, or a fallback to another model answered). For a split
 	 * judgment, the first route any of its requests reported.
 	 */
 	gatewayRoute?: JudgmentGatewayRoute;
+	/** Every answer came from an answer cache: no provider request was made. */
+	cached?: boolean;
 }
 
 /** Provider and model a gateway reports serving a judgment with, from its response headers. */
@@ -152,6 +174,11 @@ export interface JudgmentGatewayRoute {
 
 export interface JudgeOptions {
 	signal?: AbortSignal;
+	/** Explicit per-call headers override model defaults case-insensitively, but never auth or content type. */
+	headers?: Record<string, string>;
+	sessionId?: string;
+	inferenceSession?: InferenceSessionContext;
+	requestPurpose?: string;
 }
 
 /** Answers typed questions about a state. Implementations are stateless and safe to share. */

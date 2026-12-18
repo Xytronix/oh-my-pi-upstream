@@ -72,21 +72,22 @@ Session files are JSONL: one JSON object per line. Current files physically begi
 
 ```json
 {
-	"type": "session",
-	"version": 3,
-	"id": "019c625b-b900-7000-8000-000000000001",
-	"timestamp": "2026-02-16T10:20:30.000Z",
-	"cwd": "/work/pi",
-	"title": "optional session title",
-	"titleSource": "auto",
-	"additionalDirectories": ["/work/shared"],
-	"previousSessionFiles": ["/old/location/session.jsonl"],
-	"providerPromptCacheKey": "optional inherited cache identity",
-	"taskPromptCacheKey": "optional local-only Task sibling family key",
-	"parentSession": "optional lineage marker",
-	"forkTrigger": "optional: what made this session from parentSession",
-	"forkedAt": "optional (rewind/edit/retry): last entry kept, or null",
-	"branchOf": "optional (rewind/edit/retry): session id it branches off"
+  "type": "session",
+  "version": 3,
+  "id": "019c625b-b900-7000-8000-000000000001",
+  "timestamp": "2026-02-16T10:20:30.000Z",
+  "cwd": "/work/pi",
+  "gitBranch": "optional branch of cwd's checkout",
+  "title": "optional session title",
+  "titleSource": "auto",
+  "additionalDirectories": ["/work/shared"],
+  "previousSessionFiles": ["/old/location/session.jsonl"],
+  "providerPromptCacheKey": "optional inherited cache identity",
+  "taskPromptCacheKey": "optional local-only Task sibling family key",
+  "parentSession": "optional lineage marker",
+  "forkTrigger": "optional: what made this session from parentSession",
+  "forkedAt": "optional (rewind/edit/retry): last entry kept, or null",
+  "branchOf": "optional (rewind/edit/retry): session id it branches off"
 }
 ```
 
@@ -94,6 +95,7 @@ Notes:
 
 - New session ids are UUIDv7 strings; readers also accept older string ids.
 - `additionalDirectories` records normalized, deduplicated workspace roots beyond `cwd`.
+- `gitBranch` records the branch of `cwd`'s checkout at session-file creation, re-resolved on a session move. It is absent outside a checkout, on a detached `HEAD`, in a pure-jj workspace, and on sessions written before the field existed. Mid-session checkouts are not tracked, so consumers should read it as session-level provenance rather than per-request state.
 - `previousSessionFiles` records prior absolute locations after successful moves.
 - `providerPromptCacheKey` carries an inherited provider prompt-cache identity for forks and branches.
 - `taskPromptCacheKey` is a local-only Task sibling family key (`<parent cache key>:<agent name>`), omitted from shares and HTML exports.
@@ -720,8 +722,9 @@ The compress phase is opt-in as well: `--compress` or `gc.compress` (default off
 
 - **APFS (macOS):** detected by matching the directory's device against `apfs` entries in the mount table. `ditto --hfsCompression` writes compressed copies, with the original mtime to the nanosecond, into a fresh `.omp-gc-compress-XXXXXX` scratch directory beside the originals that holds an owner marker. A copy replaces its original only when its size and SHA-256 match and it allocates less space; immediately before the rename, the original's inode, size, and mtime must still match their values at selection and it must still have a single link, and a transcript's check and rename run under the session publish lock that serializes appends. A scratch directory left by a killed run is removed by the next `--compress --apply` run, under the sessions root and the archive root; a directory with that name and no owner marker is removed only when empty. Stats sync and the dashboard watcher skip `.omp-gc-compress-*` directories, so they never ingest a scratch copy. The replaced file is a new inode, so the next stats sync re-reads each compressed transcript once from the start; it replaces the session's rows rather than duplicating them. Appending to a compressed file stores it uncompressed again, which a later run picks up.
 - **NTFS (Windows):** detected with `GetVolumeInformationW`, which must report NTFS with per-file compression support. `compact /c` sets LZNT1 compression on each file in place, keeping its inode and timestamps; later appends are stored compressed too. WOF (`compact /exe`) is not used because a write inflates the whole file.
+- **Linux (any filesystem):** Linux filesystems offer no transparent compression to drive, so the phase stores a transcript's content as gzip under the same name, keeping its mode and mtime ("gzip content"). Only transcripts are rewritten (the session's own and those nested in its artifact tree, recognized by their session header); tool output and other artifacts are read by path by tools outside omp and stay as written. A transcript qualifies from 4 KiB, unless it is already gzip. The gzip copy is staged beside the transcript and must inflate back to the original bytes; it replaces the transcript under the same checks and publish lock as an APFS copy, and only when it allocates less space. Every omp reader of transcripts (resume, the session picker, history, stats, archive search, subagent transcripts, `omp gc` itself) recognizes the gzip magic and reads the original content, so compressed sessions stay listed, resumable, and searchable. A write stores the transcript uncompressed again: the first append or title change of a resumed session inflates it in place, and a later run recompresses it. A strip of a compressed transcript stores it compressed again, and archiving gzips its original content once. Unlike APFS and NTFS, tools outside omp that read a transcript by path (`cat`, `grep`, `jq`) see gzip; `zcat` reads it. The files are standard gzip with up to two concatenated members (the last 1 MiB of content separately, so the session picker reads a transcript's status without inflating all of it).
 
-Other filesystems report the phase as unsupported.
+Other filesystems report the phase as unsupported. On Linux the phase is unsupported only when the sessions directory is not writable.
 
 The strip phase is opt-in too: `--strip` or `gc.strip` (default off). Providers return state only they can read back, which omp persists so a resumed turn replays natively: signed and encrypted reasoning, the verbatim wire response kept for prompt caching, request controls, uploaded-file references. Once a transcript has been idle for `gc.stripAfterDays` (default 30, `--strip-after-days`), past every provider's cache and response retention, the phase rewrites it without that state: incremental OpenAI Responses histories, Cursor and Gemini native histories, `requestControls`, `inputTransformations`, opaque `thinkingSignature`s, `itemId`s, `redactedThinking` blocks, tool-call `thoughtSignature`s and leftover streaming state, and image `providerFile` references. Each turn then reads like one recorded by another model, which every provider already replays (reasoning as plain text, or not at all). The latest replay turn keeps everything: its run of assistant responses joined by tool results, which a provider replays as one assistant message and validates as a unit, since a resumed tool loop must replay every one of those responses' reasoning unmodified. State with no copy elsewhere also stays: reasoning source markers (`reasoning_content`, including the one a chat-completions `reasoning_details` envelope carries, which the envelope is reduced to), text signatures (OpenAI message phase), Anthropic message controls and native compaction blocks, OpenAI snapshot histories, and compaction entries (an OpenAI remote compaction's stored summary is only a placeholder for its encrypted history). It covers each session's transcript and the subagent transcripts in its artifact tree, under the same ownership-lease rules as compression, and archived `.jsonl.gz` sessions, which are recompressed. Lines without replay data keep their bytes, the title slot included, and the transcript keeps its mtime, so session ordering is unchanged; the stats database reparses a rewritten transcript once. The phase runs before archiving and compression so both store the stripped transcripts.
 

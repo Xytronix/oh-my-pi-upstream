@@ -7,7 +7,7 @@ import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { getEnvApiKey, type ImageContent, type TextContent } from "@oh-my-pi/pi-ai";
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
-import { resolveXaiBaseUrl, XAI_DEFAULT_BASE_URL } from "@oh-my-pi/pi-ai/providers/xai-base-url";
+import { XAI_DEFAULT_BASE_URL } from "@oh-my-pi/pi-ai/providers/xai-base-url";
 import { notebookToEditableText, type ReaderRemoteBackend } from "@oh-my-pi/pi-natives";
 import { $env, errorMessage, formatBytes, openSqliteReader, USER_AGENT } from "@oh-my-pi/pi-utils";
 import {
@@ -26,6 +26,8 @@ import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "./streaming-
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
+import { resolveGatewayConfig } from "../web/gateway/bifrost-mcp";
+import { isGatewayReadable, readViaGateway } from "../web/gateway-reader";
 import { configuredFirecrawlBaseUrl, findFirecrawlApiKey } from "../web/firecrawl";
 import { findParallelApiKey } from "../web/parallel";
 import { type ReadOutput, readUrl } from "../web/read";
@@ -34,7 +36,8 @@ import type { RenderResult } from "../web/scrapers/types";
 import { finalizeOutput, MAX_BYTES } from "../web/scrapers/types";
 import { convertWithMarkit, fetchBinary } from "../web/scrapers/utils";
 import { findCredential } from "../web/search/providers/utils";
-import { xaiModelChain } from "../web/search/providers/xai";
+import { isXAIProvider, xaiModelChain, xaiSearchBaseUrl } from "../web/search/providers/xai";
+import { fetchYouTubeTranscript, renderYouTubeTranscript, youtubeVideoId } from "../web/youtube-transcript";
 import { parseXUrl } from "../web/x";
 import { cfgBrowserEnabled } from "./browser/settings";
 import { applyListLimit } from "./list-limit";
@@ -93,7 +96,21 @@ interface FetchImagePayload {
 	mimeType: string;
 }
 
-type FetchRenderResult = RenderResult & { image?: FetchImagePayload };
+type FetchRenderResult = RenderResult & {
+	image?: FetchImagePayload;
+	/**
+	 * HTTP status of the requested URL's own response, when one arrived. Unset
+	 * for transport failures and for content served by a special handler, which
+	 * never requests the URL itself.
+	 */
+	status?: number;
+};
+
+/**
+ * Ends the metadata header of a non-raw URL read's output; the body follows it.
+ * The header lines are single-line, so the first occurrence is the boundary.
+ */
+export const URL_READ_BODY_SEPARATOR = "\n---\n\n";
 
 /** The request identity every rendered result carries. */
 type ResultBase = Pick<RenderResult, "url" | "finalUrl" | "fetchedAt" | "notes">;
@@ -229,15 +246,26 @@ async function remoteReaderOptions(settings: Settings) {
 	const storage = settings.getStorage();
 	const provider = cfgProvidersFetch.get(settings);
 	const remote: ReaderRemoteBackend[] = [];
-	const [parallelKey, firecrawlKey, jinaCredential] = await Promise.all([
+	const steel = provider === "steel";
+	const [parallelKey, firecrawlKey, jinaCredential, steelCredential] = await Promise.all([
 		findParallelApiKey(storage),
 		findFirecrawlApiKey(storage),
 		findCredential(storage, getEnvApiKey("jina"), "jina"),
+		steel ? findCredential(storage, getEnvApiKey("steel"), "steel") : null,
 	]);
 	if (parallelKey) remote.push({ kind: "parallel", apiKey: parallelKey });
 	if (firecrawlKey) remote.push({ kind: "firecrawl", apiKey: firecrawlKey, baseUrl: configuredFirecrawlBaseUrl() });
 	const jinaKey = jinaCredential?.trim() || undefined;
 	if (jinaKey || cfgProvidersWebKeyless.get(settings)) remote.push({ kind: "jina", apiKey: jinaKey });
+	// Steel is a hosted browser and the only reader that also gets pages the site refused, so it runs
+	// only when chosen, never from a discovered key. It is a fallback, not a reader for every page.
+	// A self-hosted Steel Browser (`STEEL_BASE_URL`) needs no key.
+	if (steel) {
+		const apiKey = steelCredential?.trim() || undefined;
+		const baseUrl = process.env.STEEL_BASE_URL?.trim() || undefined;
+		if (apiKey || baseUrl) remote.push({ kind: "steel", apiKey, baseUrl });
+		return { remote, preferRemote: false };
+	}
 	const preferredIndex = remote.findIndex(({ kind }) => kind === provider);
 	if (preferredIndex > 0) remote.unshift(...remote.splice(preferredIndex, 1));
 	return { remote, preferRemote: provider !== "auto" && provider !== "local" };
@@ -245,15 +273,17 @@ async function remoteReaderOptions(settings: Settings) {
 
 /**
  * Settings and credentials the native reader's site handlers read: the GitHub token, the
- * `providers.fetch` preference (YouTube prefers Parallel under `auto`/`parallel`), and for X URLs
- * the resolved Grok request target.
+ * `providers.fetch` preference (YouTube prefers Parallel under `auto`/`parallel`; `steel` reaches
+ * them as `auto`, since Steel only adds a refusal fallback), and for X URLs the resolved Grok
+ * request target.
  */
 async function siteReaderOptions(url: string, { session, signal }: RenderContext) {
 	const siteCredentials: { site: string; token: string }[] = [];
 	const githubToken = $env.GITHUB_TOKEN || $env.GH_TOKEN;
 	if (githubToken) siteCredentials.push({ site: "github", token: githubToken });
+	const provider = cfgProvidersFetch.get(session.settings);
 	const siteSettings: { key: string; value: string }[] = [
-		{ key: "providers.fetch", value: cfgProvidersFetch.get(session.settings) },
+		{ key: "providers.fetch", value: provider === "steel" ? "auto" : provider },
 	];
 	const x = await resolveXReader(url, session, signal);
 	if (x) {
@@ -283,7 +313,7 @@ async function resolveXReader(url: string, session: ToolSession, signal: AbortSi
 	const offline = cfgOffline.get(settings);
 	const sessionProvider = session.getActiveModel?.()?.provider;
 	for (const model of xaiModelChain(modelRegistry, settings)) {
-		if (model.provider !== "xai" && model.provider !== "xai-oauth") continue;
+		if (!isXAIProvider(model.provider)) continue;
 		if (offline && model.provider !== sessionProvider) continue;
 		const customEndpoint = model.baseUrl.replace(/\/+$/, "") !== XAI_DEFAULT_BASE_URL;
 		const origin = modelRegistry.authStorage.keys.source(model.provider)?.kind;
@@ -295,9 +325,7 @@ async function resolveXReader(url: string, session: ToolSession, signal: AbortSi
 		try {
 			const token = await resolveApiKeyOnce(modelRegistry.resolver(model), signal);
 			if (!token) continue;
-			const baseUrl = officialOAuthCredential
-				? model.baseUrl
-				: (resolveXaiBaseUrl(model.provider, model.baseUrl, token) ?? model.baseUrl);
+			const baseUrl = xaiSearchBaseUrl(model, token, officialOAuthCredential);
 			const headers = (await modelRegistry.resolveModelHeaders(model, signal)) ?? {};
 			return { token, model: model.id, provider: model.provider, baseUrl, headers };
 		} catch {
@@ -371,6 +399,8 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 	const { session, raw, timeout, signal } = ctx;
 	const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
 	const fetchedAt = new Date().toISOString();
+	// One read timeout covers the native read and any gateway readers after it.
+	const deadlineMs = Date.now() + timeout * 1000;
 	if (signal?.aborted) throw new ToolAbortError();
 
 	if (url.startsWith("pi-internal://")) {
@@ -380,6 +410,27 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 
 	url = repairCollapsedScheme(url);
 	if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+
+	// A YouTube watch page carries no transcript for remote readers (Parallel returns page chrome), so
+	// rendered reads take the timestamped transcript from SerpApi through the gateway when it is
+	// configured; the native reader (Parallel, then YouTube's player captions) remains the fallback.
+	let transcriptFailure: string | undefined;
+	const videoId = raw ? undefined : youtubeVideoId(url);
+	if (videoId && cfgProvidersFetch.get(session.settings) !== "local" && resolveGatewayConfig()) {
+		try {
+			const transcript = await fetchYouTubeTranscript(videoId, {
+				signal,
+				timeoutMs: timeout * 1000,
+				fetch: session.fetch,
+			});
+			const notes = ["Transcript via SerpApi youtube_video_transcript (Bifrost gateway)"];
+			const content = finalizeOutput(renderYouTubeTranscript(transcript));
+			return result({ url, finalUrl: transcript.url, fetchedAt, notes }, "text/markdown", "serpapi", content);
+		} catch (error) {
+			if (signal?.aborted) throw new ToolAbortError();
+			transcriptFailure = `SerpApi transcript unavailable: ${errorMessage(error)}`;
+		}
+	}
 
 	const output = await readUrl(url, {
 		raw,
@@ -398,22 +449,59 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 		fetch: session.fetch,
 		skipBody: shouldSkipBodyDownload,
 	});
-	const base: ResultBase = { url, finalUrl: output.url || url, fetchedAt, notes: output.notes };
+	const notes = transcriptFailure ? [transcriptFailure, ...output.notes] : output.notes;
+	const base: ResultBase = { url, finalUrl: output.url || url, fetchedAt, notes };
 	const contentType = output.responseHeaders.find(({ name }) => name.toLowerCase() === "content-type")?.value;
 	const mime = normalizeMime(output.contentType ?? contentType ?? "") || "unknown";
-	if (output.status === 204) {
-		return result({ ...base, notes: [...base.notes, "HTTP 204 No Content"] }, mime, "no-content", "");
+	// The reader reports a transport failure (refused, DNS, timeout) as status 0: no response arrived.
+	const status = output.status || undefined;
+	if (status === 204) {
+		return { ...result({ ...base, notes: [...base.notes, "HTTP 204 No Content"] }, mime, "no-content", ""), status };
 	}
-	if (output.kind === "blob") return renderBlob(base, output, ctx, { excludeWebP });
+	if (output.kind === "blob") return { ...(await renderBlob(base, output, ctx, { excludeWebP })), status };
 	const wall = output.verdict === "wall";
 	if (output.kind === "failed" || (wall && !raw)) {
 		// The reader's notes already name the failure: HTTP status, wall and transport cause.
-		const status = output.status ?? 0;
-		const challenge = wall && status >= 200 && status < 300;
-		return result(base, mime, challenge ? "blocked" : "failed", "");
+		const notes = [...base.notes];
+		const challenge = wall && (status ?? 0) >= 200 && (status ?? 0) < 300;
+		// A missing page is missing for every reader; anything else may read through the gateway's
+		// own readers, unless the page lives on an intranet or loopback host.
+		const gateway =
+			!raw &&
+			status !== 404 &&
+			status !== 410 &&
+			cfgProvidersFetch.get(session.settings) !== "local" &&
+			resolveGatewayConfig() !== null &&
+			isGatewayReadable(url) &&
+			isGatewayReadable(base.finalUrl);
+		if (gateway) {
+			const { page, failures } = await readViaGateway(base.finalUrl, { signal, deadlineMs, fetch: session.fetch });
+			if (signal?.aborted) throw new ToolAbortError();
+			if (page) {
+				const cause = wall ? "hit a bot wall" : "failed";
+				const gatewayNotes = [
+					`Read via ${page.tool} (Bifrost gateway) after the native reader ${cause}${status ? ` (HTTP ${status})` : ""}`,
+					...failures,
+					...notes,
+				];
+				const pageBase = { ...base, finalUrl: page.url ?? base.finalUrl, notes: gatewayNotes };
+				return result(pageBase, "text/markdown", page.method, finalizeOutput(page.markdown), page.truncated);
+			}
+			notes.push(...failures);
+		}
+		// Raw mode returns the response verbatim, and an HTTP error page is still
+		// a response: its body is kept so a caller reporting the exchange as-is
+		// (the Cursor `fetch` frame) sees what the server sent. Rendered reads keep
+		// their empty failure body.
+		const errorBody =
+			raw && status !== undefined && output.errorBody ? decodeBody(output.errorBody, contentType ?? "") : undefined;
+		const truncated = errorBody !== undefined && Boolean(output.truncated);
+		const method = challenge ? "blocked" : "failed";
+		return { ...result({ ...base, notes }, mime, method, errorBody ?? "", truncated), status };
 	}
 	const content = raw ? (output.content ?? "") : finalizeOutput(output.content ?? "");
-	return result(base, mime, output.strategy ?? (raw ? "raw" : "local"), content, output.truncated ?? false);
+	const method = output.strategy ?? (raw ? "raw" : "local");
+	return { ...result(base, mime, method, content, output.truncated ?? false), status };
 }
 
 async function renderBlob(
@@ -537,7 +625,7 @@ export async function fetchReadUrl(
 	const output =
 		raw && result.content !== "" && !isFailedReadUrlMethod(result.method)
 			? result.content
-			: `URL: ${result.finalUrl}\nContent-Type: ${result.contentType}\nMethod: ${result.method}\n${notes}\n---\n\n${result.content}`;
+			: `URL: ${result.finalUrl}\nContent-Type: ${result.contentType}\nMethod: ${result.method}\n${notes}${URL_READ_BODY_SEPARATOR}${result.content}`;
 	const artifact = options?.ensureArtifact ? await persistReadUrlArtifact(session, output) : undefined;
 
 	return {
@@ -552,6 +640,7 @@ export async function fetchReadUrl(
 			raw: raw || undefined,
 			truncated: result.truncated,
 			notes: result.notes,
+			status: result.status,
 		},
 		image: result.image,
 		output,

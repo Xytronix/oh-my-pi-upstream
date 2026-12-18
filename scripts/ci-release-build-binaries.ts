@@ -1,8 +1,10 @@
 #!/usr/bin/env bun
 
 import * as fs from "node:fs/promises";
+import { createRequire } from "node:module";
 import * as path from "node:path";
 import { COMPILED_EXTERNAL_DEPENDENCIES, compileCodingAgent } from "../packages/coding-agent/scripts/compile-binary";
+import { ensureAddonForVersion } from "../packages/natives/scripts/ensure-addon";
 
 interface BinaryTarget {
 	id: string;
@@ -15,6 +17,16 @@ interface BinaryTarget {
 const repoRoot = path.join(import.meta.dir, "..");
 const binariesDir = path.join(repoRoot, "packages", "coding-agent", "binaries");
 const entrypoint = path.join(repoRoot, "packages", "coding-agent", "src", "cli.ts");
+const nativesManifest: unknown = createRequire(import.meta.url)("../packages/natives/package.json");
+if (
+	!nativesManifest ||
+	typeof nativesManifest !== "object" ||
+	!("version" in nativesManifest) ||
+	typeof nativesManifest.version !== "string"
+) {
+	throw new Error("@oh-my-pi/pi-natives package manifest has no string version");
+}
+const nativesVersion = nativesManifest.version;
 // Worker threads re-enter the binary's single CLI host entry.
 const isDryRun = process.argv.includes("--dry-run");
 const targets: BinaryTarget[] = [
@@ -99,9 +111,10 @@ function shouldAdhocSignDarwinBinary(target: BinaryTarget): boolean {
 	return target.platform === "darwin" && process.platform === "darwin";
 }
 
-async function runCommand(command: string[], cwd: string): Promise<void> {
+async function runCommand(command: string[], cwd: string, env?: Record<string, string>): Promise<void> {
 	const proc = Bun.spawn(command, {
 		cwd,
+		...(env ? { env } : {}),
 		stdout: "inherit",
 		stderr: "inherit",
 	});
@@ -111,8 +124,34 @@ async function runCommand(command: string[], cwd: string): Promise<void> {
 	}
 }
 
+/**
+ * `packages/natives/native/` is gitignored: the host addon comes from a local
+ * `build:bindings` run and cross-target addons are fetched from npm. After a
+ * version bump the leftover cross-target addon belongs to the previous
+ * release, so fetch the version-matched one before embedding.
+ */
+async function ensureNativeAddon(target: BinaryTarget): Promise<void> {
+	const platformTag = `${target.platform}-${target.arch}`;
+	if (isDryRun) {
+		console.log(`DRY RUN ensure native addon [${platformTag}@${nativesVersion}]`);
+		return;
+	}
+	await ensureAddonForVersion({
+		nativeDir: path.join(repoRoot, "packages", "natives", "native"),
+		platformTag,
+		version: nativesVersion,
+		// A shipping binary must embed the fork natives the native_addons/native_addons_cross
+		// jobs built. The npm prebuilt is an upstream build that silently drops fork
+		// capabilities (e.g. shellReservedCommandNames), so never fall back to it here:
+		// a missing artifact must fail the release rather than ship a degraded binary.
+		allowUpstreamDownload: false,
+		log: message => console.log(message),
+	});
+}
+
 async function buildBinary(target: BinaryTarget): Promise<void> {
 	console.log(`Building ${target.outfile}...`);
+	await ensureNativeAddon(target);
 	if (isDryRun) {
 		console.log(
 			`DRY RUN Bun.build target=${target.target} outfile=${target.outfile} external=${COMPILED_EXTERNAL_DEPENDENCIES.join(",")}`,

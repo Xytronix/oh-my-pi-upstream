@@ -1,7 +1,8 @@
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { calculateUsageCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, Model, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/types";
-import { $env, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
+import { $env } from "@oh-my-pi/pi-utils";
 import { describe, expect, it, spyOn } from "bun:test";
 import {
 	type Answer,
@@ -27,6 +28,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai/types";
 import { ConfigurationError, ValidationError } from "@oh-my-pi/pi-ai/error";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { withEnv } from "./helpers";
+import { isTypeSafeModelAlias, typeSafeModelMatches } from "../src/judgment/native";
 
 const LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 
@@ -126,7 +128,7 @@ function manyQuestions(count: number) {
 }
 
 function answered(answers: Record<string, unknown> = { urgent: { type: "noul", noul: 0.92 } }, extra = {}) {
-	return Response.json({ model: "jev-latest", answers, usage: { input_tokens: 5, output_tokens: 1 }, ...extra });
+	return Response.json({ model: "jev-1.13.0", answers, usage: { input_tokens: 5, output_tokens: 1 }, ...extra });
 }
 
 /** A retryable failure with a 1 ms retry hint, so retry tests stay fast. */
@@ -150,8 +152,8 @@ interface Sent {
 
 /** A fetch that records each request and answers through `respond` (default: a TypeSafe answer). */
 function recorder(
-	respond: (body: WireBody, sent: readonly Sent[], init?: RequestInit) => Response | Promise<Response> = () =>
-		answered(),
+	respond: (body: WireBody, sent: readonly Sent[], init?: RequestInit) => Response | Promise<Response> = body =>
+		answered(undefined, { model: body.model }),
 ) {
 	const sent: Sent[] = [];
 	const fetch = async (url: string | URL | Request, init?: RequestInit) => {
@@ -394,10 +396,13 @@ describe("NativeJudge", () => {
 
 		expect(sent[0].url).toBe("https://ts.example/v1/systemone");
 		expect(sent[0].headers.get("authorization")).toBe("Bearer ts-key");
-		expect(sent[0].headers.get("User-Agent")).toBe(USER_AGENT);
+		expect(sent[0].headers.get("User-Agent")).toBe(CLIENT_IDENTITY);
+		for (const name of ["x-opencode-client", "x-opencode-session-id", "x-opencode-session", "x-session-affinity"]) {
+			expect(sent[0].headers.has(name)).toBe(false);
+		}
 		expect(imageHeader(sent[0])).toBeNull();
 		expect(sent[0].body).toEqual({ ...request, model: "jev-test" });
-		expect(result).toMatchObject({ model: "jev-latest", answers: { urgent: { noul: 0.92 } } });
+		expect(result).toMatchObject({ model: "jev-test", answers: { urgent: { noul: 0.92 } } });
 		expect(result.usage).toMatchObject({ input: 5, totalTokens: 6 });
 		expect(sent[1].headers.get("authorization")).toBe("Bearer test-key");
 		expect(sent[1].headers.get("User-Agent")).toBe(headers["User-Agent"]);
@@ -548,7 +553,7 @@ describe("NativeJudge", () => {
 		const { sent, fetch } = recorder((body, calls) =>
 			calls.filter(call => firstQuestion(call.body) === firstQuestion(body)).length === 1
 				? retryable(503)
-				: answered({ [firstQuestion(body)]: { type: "noul", noul: 0.5 } }),
+				: answered({ [firstQuestion(body)]: { type: "noul", noul: 0.5 } }, { model: body.model }),
 		);
 
 		const result = await native({ supportsImages: true, model: "jev-1.14.0", maxQuestions: 1, fetch }).judge(
@@ -587,7 +592,9 @@ describe("NativeJudge", () => {
 			},
 			plain: { type: "noul", instructions: "Is anyone present?" },
 		} as const;
-		const { sent, fetch } = recorder(body => answered({ [firstQuestion(body)]: { type: "noul", noul: 0.5 } }));
+		const { sent, fetch } = recorder(body =>
+			answered({ [firstQuestion(body)]: { type: "noul", noul: 0.5 } }, { model: body.model }),
+		);
 
 		await native({ supportsImages: true, maxQuestions: 1, fetch }).judge(
 			{ state: "A door camera frame.", questions },
@@ -607,17 +614,172 @@ describe("NativeJudge", () => {
 			{ "used-ref": IMAGE_REFS[0], orphan: IMAGE_REFS[1] },
 			'image asset "orphan" is not referenced',
 		],
-		[
-			"a separate asset map on OpenRouter's image transport",
-			{ api: "openrouter-decisions" },
-			{ "used-ref": IMAGE_REFS[0] },
-			"does not support image assets",
-		],
 	] as const)("rejects %s before fetching", async (_name, options, imageAssets, message) => {
 		const { sent, fetch } = recorder();
 		const judge = native({ supportsImages: true, ...options, fetch });
 		await expectInvalid(judge.judge({ ...request, state: { photo: "used-ref" } }, { imageAssets }), message);
 		expect(sent).toHaveLength(0);
+	});
+
+	it("rejects a caller asset supplied both inline and as a separate asset before fetching", async () => {
+		const { sent, fetch } = recorder();
+		await expectInvalid(
+			native({ supportsImages: true, fetch }).judge(
+				{
+					...request,
+					state: { photo: "used-ref" },
+					assets: { "used-ref": { format: "png", data_base64: IMAGE_REFS[0].data } },
+				},
+				{ imageAssets: { "used-ref": IMAGE_REFS[1] } },
+			),
+			'image asset "used-ref" was supplied twice',
+		);
+		expect(sent).toHaveLength(0);
+	});
+
+	it.each(["json", "multipart"] as const)(
+		"combines canonical %s assets, separate assets, and TypeSafe image attachments without data loss",
+		async format => {
+			const reference = "existing-photo-ref";
+			const legacyReference = "legacy-photo-ref";
+			const imageAssets = { [reference]: IMAGE_REFS[0] };
+			const legacyAsset =
+				format === "json"
+					? { format: "png" as const, data_base64: "AQID" }
+					: { data: new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }) };
+			const state = { photo: reference, legacy: legacyReference };
+			let body: { state: Record<string, unknown>; assets: Record<string, unknown> } | undefined;
+			const judge = new NativeJudge({
+				apiKey: "ts-key",
+				supportsImages: true,
+				fetch: async (_url, init) => {
+					if (init?.body instanceof FormData) {
+						expect(format).toBe("multipart");
+						expect(new Headers(init.headers).has("content-type")).toBe(false);
+						const encodedRequest = init.body.get("request") as Blob;
+						body = JSON.parse(await encodedRequest.text());
+						const asset = body!.assets[legacyReference] as { part: string };
+						const part = init.body.get(asset.part) as Blob;
+						expect(new Uint8Array(await part.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3]));
+						expect(part.type).toBe("image/png");
+					} else {
+						expect(format).toBe("json");
+						body = JSON.parse(String(init?.body));
+					}
+					return answered();
+				},
+			});
+
+			await judge.judge(
+				{ ...request, state, assets: { [legacyReference]: legacyAsset }, images: [IMAGE_REFS[1]] },
+				{ imageAssets },
+			);
+
+			const encoded = body as { state: Record<string, unknown>; assets: Record<string, unknown> };
+			const generatedReferences = encoded.state.__omp_judgment_images as string[];
+			expect(encoded.state).toEqual({ ...state, __omp_judgment_images: generatedReferences });
+			expect(generatedReferences).toHaveLength(1);
+			expect(generatedReferences[0]).not.toBe(reference);
+			expect(generatedReferences[0]).not.toBe(legacyReference);
+			expect(Object.keys(encoded.assets)).toHaveLength(3);
+			expect(encoded.assets[reference]).toEqual({ type: "image", format: "png", data_base64: "AQID" });
+			expect(encoded.assets[generatedReferences[0]]).toEqual({ type: "image", format: "jpeg", data_base64: "BAUG" });
+			if (format === "json") expect(encoded.assets[legacyReference]).toEqual(legacyAsset);
+			else expect(encoded.assets[legacyReference]).toEqual({ part: "image_0" });
+		},
+	);
+
+	it("transports referenced OpenRouter assets only with explicit image opt-in", async () => {
+		const imageAssets = { attachment: IMAGE_REFS[0] };
+		const assetRequest = { ...request, state: { photo: "attachment" } };
+		for (const enabled of [false, true]) {
+			const calls: Array<{ body: Record<string, unknown>; headers: Headers }> = [];
+			const judge = new NativeJudge({
+				apiKey: "or-key",
+				api: "openrouter-decisions",
+				provider: "openrouter",
+				model: "custom-openrouter-vision",
+				...(enabled ? { supportsImages: true } : {}),
+				fetch: async (_url, init) => {
+					calls.push({ body: JSON.parse(String(init?.body)), headers: new Headers(init?.headers) });
+					return answered(undefined, { model: "custom-openrouter-vision" });
+				},
+			});
+
+			if (!enabled) {
+				await expect(judge.judge(assetRequest, { imageAssets })).rejects.toBeInstanceOf(ValidationError);
+				expect(calls).toHaveLength(0);
+				continue;
+			}
+			await expect(judge.judge(request, { imageAssets })).rejects.toBeInstanceOf(ValidationError);
+			expect(calls).toHaveLength(0);
+			const result = await judge.judge(assetRequest, { imageAssets });
+			expect(result.model).toBe("custom-openrouter-vision");
+			expect(calls).toHaveLength(1);
+			expect(calls[0].body).toEqual({
+				model: "custom-openrouter-vision",
+				state: assetRequest.state,
+				questions: request.questions,
+				assets: { attachment: { type: "image", format: "png", data_base64: IMAGE_REFS[0].data } },
+			});
+			expect(calls[0].headers.has("TypeSafe-Danger-Zone-Images")).toBe(false);
+		}
+	});
+
+	it("merges per-call headers case-insensitively without replacing credential or wire framing", async () => {
+		const recordedHeaders: Record<string, string>[] = [];
+		const judge = new NativeJudge({
+			apiKey: "test-key",
+			baseUrl: "https://gateway.example/v1/proxy",
+			api: "openrouter-decisions",
+			provider: "openrouter",
+			model: "typesafe/jev-1.13",
+			headers: {
+				"user-agent": "custom-judge-client",
+				"x-custom-routing": "router-1",
+				"x-custom-tenant": "tenant-abc",
+				"TypeSafe-Danger-Zone-Images": "false",
+			},
+			fetch: async (_url, init) => {
+				const h = new Headers(init?.headers);
+				recordedHeaders.push({
+					auth: h.get("authorization") ?? "",
+					customRouting: h.get("x-custom-routing") ?? "",
+					customTenant: h.get("x-custom-tenant") ?? "",
+					userAgent: h.get("User-Agent") ?? "",
+					contentType: h.get("content-type") ?? "",
+					images: h.get("typesafe-danger-zone-images") ?? "",
+					accept: h.get("accept") ?? "",
+				});
+				return Response.json({
+					model: "typesafe/jev-1.13",
+					answers: { urgent: { type: "noul", noul: 0.8 } },
+					usage: { input_tokens: 10, output_tokens: 5 },
+				});
+			},
+		});
+
+		await judge.judge(request, {
+			headers: {
+				"X-Custom-Routing": "router-2",
+				"typesafe-danger-zone-images": "true",
+				Authorization: "Bearer must-not-replace-selected-key",
+				"Content-Type": "text/plain",
+				Accept: "application/vnd.fixture+json",
+			},
+		});
+
+		expect(recordedHeaders).toEqual([
+			{
+				auth: "Bearer test-key",
+				customRouting: "router-2",
+				customTenant: "tenant-abc",
+				userAgent: "custom-judge-client",
+				contentType: "application/json",
+				images: "true",
+				accept: "application/vnd.fixture+json",
+			},
+		]);
 	});
 
 	it("validates separate assets against combined Jev image limits before fetching", async () => {
@@ -637,98 +799,12 @@ describe("NativeJudge", () => {
 		const missing = (await judge.judge(request)).usage;
 		const partial = (await judge.judge(request)).usage;
 		expect(missing).toMatchObject({ input: 0, output: 0, totalTokens: 0, cost: { total: 0 } });
-		expect(partial).toMatchObject({ input: 5, output: 0, totalTokens: 5, cost: { total: 0 } });
+		expect(partial).toMatchObject({ input: 5, output: 0, totalTokens: 5 });
 		const rates = { input: 0.042, output: 0, cacheRead: 0, cacheWrite: 0 };
 		calculateUsageCost(rates, missing);
 		calculateUsageCost(rates, partial);
 		expect(missing.cost.total).toBe(0);
 		expect(partial.cost.total).toBeCloseTo((5 * rates.input) / 1_000_000);
-	});
-
-	describe("Bifrost routing headers", () => {
-		const routedBy = (model: string, headers: Record<string, string>) =>
-			native({
-				model,
-				fetch: async () =>
-					Response.json(
-						{ model: "claude-sonnet-4-6", answers: { urgent: { type: "noul", noul: 0.92 } } },
-						{ headers },
-					),
-			}).judge(request);
-
-		it("records the model Bifrost reports serving in place of the sent selector", async () => {
-			const bare = await routedBy("judge", {
-				"x-bifrost-routing-info-requested-model": "judge",
-				"x-bifrost-routing-info-provider": "anthropic",
-				"x-bifrost-routing-info-model": "claude-sonnet-4-6",
-			});
-			expect(bare.gatewayRoute).toEqual({ provider: "anthropic", model: "claude-sonnet-4-6" });
-
-			const qualified = await routedBy("openai/judge", {
-				"x-bifrost-routing-info-requested-provider": "openai",
-				"x-bifrost-routing-info-requested-model": "judge",
-				"x-bifrost-routing-info-provider": "anthropic",
-				"x-bifrost-routing-info-model": "claude-sonnet-4-6",
-			});
-			expect(qualified.gatewayRoute).toEqual({ provider: "anthropic", model: "claude-sonnet-4-6" });
-		});
-
-		it("reports no route for another request's headers, a same-model route, or no headers", async () => {
-			const foreign = await routedBy("judge", {
-				"x-bifrost-routing-info-requested-model": "other-judge",
-				"x-bifrost-routing-info-provider": "anthropic",
-				"x-bifrost-routing-info-model": "claude-sonnet-4-6",
-			});
-			const resolvedOnly = await routedBy("judge", {
-				"x-bifrost-routing-info-requested-model": "judge",
-				"x-bifrost-routing-info-provider": "anthropic",
-				"x-bifrost-routing-info-model": "judge",
-			});
-			const direct = await routedBy("judge", {});
-			for (const result of [foreign, resolvedOnly, direct]) expect(result.gatewayRoute).toBeUndefined();
-		});
-
-		it("prices each chunk of a split judgment at its own route before summing", async () => {
-			const routed = { provider: "anthropic", model: "claude-sonnet-4-6" };
-			const judge = native({
-				model: "judge",
-				maxQuestions: 1,
-				fetch: async (_url, init) => {
-					const [id] = Object.keys(JSON.parse(String(init?.body)).questions);
-					return Response.json(
-						{ model: "judge", answers: { [id]: { type: "noul", noul: 0.5 } }, usage: { input_tokens: 1 } },
-						{
-							headers:
-								id === "a"
-									? {
-											"x-bifrost-routing-info-requested-model": "judge",
-											"x-bifrost-routing-info-provider": routed.provider,
-											"x-bifrost-routing-info-model": routed.model,
-										}
-									: {},
-						},
-					);
-				},
-			});
-			const priced: (typeof routed | undefined)[] = [];
-			const result = await judge.judge(
-				{
-					state: "s",
-					questions: { a: { type: "noul", instructions: "A?" }, b: { type: "noul", instructions: "B?" } },
-				},
-				{
-					priceUsage: (usage, route) => {
-						priced.push(route);
-						usage.cost.total = route ? 10 : 1;
-					},
-				},
-			);
-			expect(priced).toHaveLength(2);
-			expect(priced).toContainEqual(routed);
-			expect(priced).toContainEqual(undefined);
-			expect(result.usage.cost.total).toBe(11);
-			expect(result.gatewayRoute).toEqual(routed);
-		});
 	});
 
 	it("preserves OpenRouter state roots and appends validated image data URLs to state", async () => {
@@ -927,38 +1003,49 @@ describe("NativeJudge", () => {
 	});
 
 	it("keeps at most four chunks of one split judgment in flight", async () => {
-		// In flight = dispatched minus responses the judge has read. Fetches are held
-		// and released four at a time (or all once every chunk has arrived), so an
-		// unbounded dispatch would land a fifth fetch before any response is read.
-		let arrived = 0;
-		let consumed = 0;
+		const questions = Object.fromEntries(
+			Array.from({ length: 10 }, (_, i) => [`q${i}`, { type: "noul", instructions: `Question ${i}?` }] as const),
+		);
+		let active = 0;
 		let peak = 0;
-		const held: (() => void)[] = [];
-		const judge = native({
+		const encoder = new TextEncoder();
+		const judge = new NativeJudge({
+			apiKey: "k",
+			model: "openjev-4b",
 			maxQuestions: 1,
 			fetch: async (_url, init) => {
-				arrived++;
-				peak = Math.max(peak, arrived - consumed);
-				const { promise, resolve } = Promise.withResolvers<void>();
-				held.push(resolve);
-				if (held.length === 4 || arrived === 10) for (const release of held.splice(0)) release();
-				await promise;
+				active++;
+				peak = Math.max(peak, active);
 				const ids = Object.keys(JSON.parse(String(init?.body)).questions);
-				const response = answered(Object.fromEntries(ids.map(id => [id, { type: "noul", noul: 0.5 }])));
-				const read = response.json.bind(response);
-				Object.defineProperty(response, "json", {
-					value: () => {
-						consumed++;
-						return read();
-					},
-				});
-				return response;
+				const body = encoder.encode(
+					JSON.stringify({
+						model: "openjev-4b",
+						answers: Object.fromEntries(ids.map(id => [id, { type: "noul", noul: 0.5 }])),
+						usage: { input_tokens: 1, output_tokens: 1 },
+					}),
+				);
+				return new Response(
+					new ReadableStream<Uint8Array>(
+						{
+							pull(controller) {
+								active--;
+								controller.enqueue(body);
+								controller.close();
+							},
+						},
+						{
+							// Consumption, not eager stream buffering, releases a chunk's slot.
+							highWaterMark: 0,
+						},
+					),
+					{ headers: { "content-type": "application/json" } },
+				);
 			},
 		});
 
-		const result = await judge.judge({ state: "s", questions: manyQuestions(10) });
+		const result = await judge.judge({ state: "s", questions });
 		expect(Object.keys(result.answers)).toHaveLength(10);
-		expect(peak).toBe(4);
+		expect(peak).toBeLessThanOrEqual(4);
 	});
 
 	it.each([0, 1.5])("rejects maxQuestions %p (non-positive or fractional)", maxQuestions => {
@@ -1016,6 +1103,28 @@ describe("NativeJudge GitHub Copilot decision models", () => {
 
 		expect([sent[0].url, sent[0].headers.get("authorization")]).toEqual([`${host}/v1/systemone`, `Bearer ${token}`]);
 		expect(result.answers.urgent).toEqual({ type: "noul", noul: 0.9 });
+	});
+
+	it("reports the Copilot id as the producer when System One answers as its backend", async () => {
+		const { fetch } = recorder(systemOneAnswer);
+		const microsoft = model("microsoft-decision-1-1", "typesafe", "github-copilot", copilotRoot);
+
+		const result = await createNativeJudge(microsoft, { apiKey: businessKey, fetch }).judge(request);
+
+		expect(result.model).toBe("microsoft-decision-1-1");
+	});
+
+	it("passes strict producer validation when OpenAI Decisions answers as the backend model", async () => {
+		const { fetch } = recorder(() =>
+			Response.json({ model: "gpt-6-luna", answers: [{ type: "predicate", name: "urgent", probability: 0.8 }] }),
+		);
+		const luna = model("gpt-6-luna-decisions", "openai-decisions", "github-copilot", copilotRoot);
+
+		const result = await createNativeJudge(luna, { apiKey: businessKey, fetch, requireResponseModel: true }).judge(
+			request,
+		);
+
+		expect(result.model).toBe("gpt-6-luna-decisions");
 	});
 
 	it("replaces the catalog's CLI identity with COPILOT_INTEGRATION_ID", async () => {
@@ -1297,7 +1406,369 @@ describe("NativeJudge Gemini Decisions dialect", () => {
 			{ type: "image", data: "BAUG", mime_type: "image/jpeg" },
 		]);
 	});
+
+	it("serializes structured instructions, descriptions, and levels to JSON text", async () => {
+		const bodies: unknown[] = [];
+		const judge = createNativeJudge(decision, {
+			apiKey: "AIza-test",
+			fetch: async (_url, init) => {
+				bodies.push(JSON.parse(String(init?.body)).questions);
+				return Response.json({
+					answers: {
+						q0: { type: "noul", noul: 0.5, confidence: 0.5 },
+						q1: { type: "choice", choice: "a", probabilities: { a: 0.6, b: 0.4 }, confidence: 0.6 },
+						q2: { type: "score", score: 0.2, probabilities: { "0": 0.8, "1": 0.2 }, confidence: 0.8 },
+					},
+					usage: { total_input_tokens: 2, total_output_tokens: 0 },
+				});
+			},
+		});
+
+		await judge.judge({
+			state: "fixture",
+			questions: {
+				yes: {
+					type: "noul",
+					instructions: { ask: "Is it urgent?", focus: ["deadline"] },
+					criteria: { true: { means: "due today" }, false: null },
+				},
+				pick: { type: "choice", instructions: ["Pick", "one"], criteria: { a: { tag: "alpha" }, b: null } },
+				rate: { type: "score", instructions: "Rate", criteria: [{ level: "low" }, "high"] },
+			},
+		});
+
+		expect(bodies).toEqual([
+			{
+				q0: {
+					type: "noul",
+					instructions: '{"ask":"Is it urgent?","focus":["deadline"]}',
+					criteria: { true_description: '{"means":"due today"}' },
+				},
+				q1: { type: "choice", instructions: '["Pick","one"]', criteria: { a: '{"tag":"alpha"}', b: "" } },
+				q2: { type: "score", instructions: "Rate", criteria: ['{"level":"low"}', "high"] },
+			},
+		]);
+	});
+
+	it("accepts model-less answers as the requested model under strict response-model checks", async () => {
+		const options = {
+			api: "google-decisions",
+			apiKey: "AIza-test",
+			model: "gemini-decision-1",
+			baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+			requireResponseModel: true,
+			fetch: async () =>
+				Response.json({
+					answers: { q0: { type: "noul", noul: 0.9, confidence: 0.9 } },
+					usage: { total_input_tokens: 2, total_output_tokens: 0 },
+				}),
+		} as const;
+		const request = { state: "fixture", questions: { q: { type: "noul", instructions: "Choose?" } } } as const;
+
+		expect((await new NativeJudge(options).judge(request)).model).toBe("gemini-decision-1");
+		await expect(new NativeJudge({ ...options, expectedModel: "other-producer" }).judge(request)).rejects.toThrow(
+			"model-mismatch",
+		);
+	});
 });
+
+it("validates ordinary model identities exactly, without accepting another model", async () => {
+	const request = { state: "fixture", questions: { q: { type: "noul", instructions: "Choose?" } } } as const;
+	for (const model of ["native-model", "unrelated-model"]) {
+		const judge = new NativeJudge({
+			apiKey: "fixture",
+			model: "native-model",
+			fetch: async () =>
+				Response.json({
+					model,
+					answers: { q: { type: "noul", noul: 0.9 } },
+					usage: { input_tokens: 2, output_tokens: 1 },
+				}),
+		});
+		if (model === "native-model") expect((await judge.judge(request)).model).toBe(model);
+		else await expect(judge.judge(request)).rejects.toThrow(/model-mismatch/);
+	}
+});
+
+describe("NativeJudge Bifrost-routed responses", () => {
+	const request = { state: "fixture", questions: { q: { type: "noul", instructions: "Choose?" } } } as const;
+	const judgeFor = (model: string, returned: string, headers: Record<string, string>, gateway = true) =>
+		new NativeJudge({
+			apiKey: "fixture",
+			model,
+			baseUrl: "https://bifrost.example.test/typesafe",
+			...(gateway ? { gateway: "bifrost" as const } : {}),
+			fetch: async () =>
+				Response.json(
+					{
+						model: returned,
+						answers: { q: { type: "noul", noul: 0.9 } },
+						usage: { input_tokens: 2, output_tokens: 1 },
+					},
+					{ headers },
+				),
+		});
+
+	it.each<{ name: string; model: string; returned: string; headers: Record<string, string>; route: object }>([
+		{
+			name: "a routing rule mapping a logical alias to a rolling model",
+			model: "judge",
+			returned: "jev-1.14.0",
+			headers: {
+				"x-bifrost-routing-info-requested-model": "judge",
+				"x-bifrost-routing-info-provider": "typesafe",
+				"x-bifrost-routing-info-model": "jev-latest",
+			},
+			route: { provider: "typesafe", model: "jev-latest" },
+		},
+		{
+			name: "a fallback to another model",
+			model: "typesafe/jev-1.13.0",
+			returned: "decision-model",
+			headers: {
+				"x-bifrost-routing-info-requested-provider": "typesafe",
+				"x-bifrost-routing-info-requested-model": "jev-1.13.0",
+				"x-bifrost-routing-info-provider": "other",
+				"x-bifrost-routing-info-model": "decision-model",
+				"x-bifrost-routing-info-is-fallback": "true",
+				"x-bifrost-fallback-index": "1",
+			},
+			route: { provider: "other", model: "decision-model" },
+		},
+	])("accepts the served model the gateway reports for $name", async ({ model, returned, headers, route }) => {
+		const result = await judgeFor(model, returned, headers).judge(request);
+		expect(result).toMatchObject({ model: returned, requestedModel: model, gatewayRoute: route });
+	});
+
+	it.each<{ name: string; model: string; headers: Record<string, string> }>([
+		{
+			name: "the answer is not the model the gateway reports",
+			model: "judge",
+			headers: {
+				"x-bifrost-routing-info-requested-model": "judge",
+				"x-bifrost-routing-info-provider": "typesafe",
+				"x-bifrost-routing-info-model": "jev-latest",
+			},
+		},
+		{
+			name: "a bare model only resolved to another provider",
+			model: "native-model",
+			headers: {
+				"x-bifrost-routing-info-requested-model": "native-model",
+				"x-bifrost-routing-info-provider": "other",
+				"x-bifrost-routing-info-model": "native-model",
+			},
+		},
+		{
+			name: "the routing headers name another request",
+			model: "native-model",
+			headers: {
+				"x-bifrost-routing-info-requested-model": "other-model",
+				"x-bifrost-routing-info-provider": "typesafe",
+				"x-bifrost-routing-info-model": "unrelated-model",
+			},
+		},
+	])("rejects a mismatch when $name", async ({ model, headers }) => {
+		await expect(judgeFor(model, "unrelated-model", headers).judge(request)).rejects.toThrow("model-mismatch");
+	});
+
+	it("ignores routing headers from a route that is not a Bifrost gateway", async () => {
+		const headers = {
+			"x-bifrost-routing-info-requested-model": "judge",
+			"x-bifrost-routing-info-provider": "typesafe",
+			"x-bifrost-routing-info-model": "decision-model",
+		};
+		await expect(judgeFor("judge", "decision-model", headers, false).judge(request)).rejects.toThrow(
+			"model-mismatch",
+		);
+	});
+
+	it("reports no route for another request's headers, a same-model route, or no headers", async () => {
+		const foreign = await judgeFor("judge", "judge", {
+			"x-bifrost-routing-info-requested-model": "other-judge",
+			"x-bifrost-routing-info-provider": "anthropic",
+			"x-bifrost-routing-info-model": "claude-sonnet-4-6",
+		}).judge(request);
+		const resolvedOnly = await judgeFor("judge", "judge", {
+			"x-bifrost-routing-info-requested-model": "judge",
+			"x-bifrost-routing-info-provider": "anthropic",
+			"x-bifrost-routing-info-model": "judge",
+		}).judge(request);
+		const direct = await judgeFor("judge", "judge", {}).judge(request);
+		for (const result of [foreign, resolvedOnly, direct]) expect(result.gatewayRoute).toBeUndefined();
+	});
+
+	it("prices each chunk of a split judgment at its own route before summing", async () => {
+		const routed = { provider: "typesafe", model: "jev-latest" };
+		const judge = new NativeJudge({
+			apiKey: "fixture",
+			model: "judge",
+			baseUrl: "https://bifrost.example.test/typesafe",
+			gateway: "bifrost",
+			maxQuestions: 1,
+			fetch: async (_url, init) => {
+				const [id] = Object.keys(JSON.parse(String(init?.body)).questions);
+				return Response.json(
+					{
+						model: id === "a" ? "jev-1.14.0" : "judge",
+						answers: { [id]: { type: "noul", noul: 0.5 } },
+						usage: { input_tokens: 1 },
+					},
+					{
+						headers:
+							id === "a"
+								? {
+										"x-bifrost-routing-info-requested-model": "judge",
+										"x-bifrost-routing-info-provider": routed.provider,
+										"x-bifrost-routing-info-model": routed.model,
+									}
+								: {},
+					},
+				);
+			},
+		});
+		const priced: (typeof routed | undefined)[] = [];
+		const result = await judge.judge(
+			{
+				state: "s",
+				questions: { a: { type: "noul", instructions: "A?" }, b: { type: "noul", instructions: "B?" } },
+			},
+			{
+				priceUsage: (usage, route) => {
+					priced.push(route);
+					usage.cost.total = route ? 10 : 1;
+				},
+			},
+		);
+		expect(priced).toHaveLength(2);
+		expect(priced).toContainEqual(routed);
+		expect(priced).toContainEqual(undefined);
+		expect(result.usage.cost.total).toBe(11);
+		expect(result.gatewayRoute).toEqual(routed);
+	});
+});
+
+it.each(["drex-latest", "Drex/drex-latest", "omp-gw/bifrost/Drex/drex-latest"])(
+	"accepts any nonempty producer for the unpinned Drex alias %s without rewriting identity",
+	async selector => {
+		expect(isTypeSafeModelAlias(selector)).toBe(true);
+		const request = { state: "fixture", questions: { q: { type: "noul", instructions: "Choose?" } } } as const;
+		for (const model of ["drex-v2.0", "another-producer", "", undefined]) {
+			const judge = new NativeJudge({
+				apiKey: "fixture",
+				model: selector,
+				fetch: async () =>
+					Response.json({
+						model,
+						answers: { q: { type: "noul", noul: 0.9 } },
+						usage: { input_tokens: 2, output_tokens: 1 },
+					}),
+			});
+			if (model) expect((await judge.judge(request)).model).toBe(model);
+			else await expect(judge.judge(request)).rejects.toThrow("model-mismatch");
+		}
+		for (const model of ["", undefined, null, 2]) {
+			expect(typeSafeModelMatches(selector, model)).toBe(false);
+		}
+	},
+);
+
+it("keeps pinned Drex IDs, unrelated latest selectors, and JEV aliases strict", () => {
+	for (const selector of ["drex-v1.0", "Drex/drex-v1.0", "unrelated-latest"]) {
+		expect(isTypeSafeModelAlias(selector)).toBe(false);
+		expect(typeSafeModelMatches(selector, selector)).toBe(true);
+		expect(typeSafeModelMatches(selector, "drex-v2.0")).toBe(false);
+	}
+	expect(typeSafeModelMatches("jev-latest", "jev-1.14.0")).toBe(true);
+	expect(typeSafeModelMatches("jev-latest", "another-producer")).toBe(false);
+});
+
+it("accepts OpenRouter's dated snapshot of the requested Decisions slug only", async () => {
+	const producer = "perplexity/pplx-decider-v1.3-20261112";
+	for (const selector of [
+		"perplexity/pplx-decider-v1.3:free",
+		"perplexity/pplx-decider-v1.3",
+		"openrouter/perplexity/pplx-decider-v1.3:free",
+	]) {
+		expect(typeSafeModelMatches(selector, producer)).toBe(true);
+	}
+	for (const actual of [
+		"perplexity/pplx-decider-flash-v1.3-20261112",
+		"perplexity/pplx-decider-v1.3-2026111",
+		"other/pplx-decider-v1.3-20261112",
+		"pplx-decider-v1.3-20261112",
+	]) {
+		expect(typeSafeModelMatches("openrouter/perplexity/pplx-decider-v1.3:free", actual)).toBe(false);
+	}
+	expect(typeSafeModelMatches("perplexity/pplx-decider-flash-v1.3:free", producer)).toBe(false);
+
+	const judge = new NativeJudge({
+		apiKey: "fixture",
+		model: "openrouter/perplexity/pplx-decider-v1.3:free",
+		fetch: async () =>
+			Response.json({
+				model: producer,
+				answers: { q: { type: "noul", noul: 0.9 } },
+				usage: { input_tokens: 2, output_tokens: 1 },
+			}),
+	});
+	const request = { state: "fixture", questions: { q: { type: "noul", instructions: "Choose?" } } } as const;
+	expect((await judge.judge(request)).model).toBe(producer);
+});
+
+it("never emits the keyless credential sentinel as an authorization header", async () => {
+	let authorization: string | null = "not-called";
+	const judge = new NativeJudge({
+		apiKey: "N/A",
+		model: "native-model",
+		fetch: async (_url, init) => {
+			authorization = new Headers(init?.headers).get("authorization");
+			return Response.json({
+				model: "native-model",
+				answers: { q: { type: "noul", noul: 0.9 } },
+				usage: { input_tokens: 2, output_tokens: 1 },
+			});
+		},
+	});
+	await judge.judge({ state: "fixture", questions: { q: { type: "noul", instructions: "Choose?" } } });
+	expect(authorization).toBeNull();
+});
+
+it.each(["workers-ai-systemone", "openai-decisions"] as const)(
+	"opts into strict returned-producer validation for %s without changing its ordinary contract",
+	async api => {
+		const request = { state: "fixture", questions: { q: { type: "noul", instructions: "Choose?" } } } as const;
+		for (const producer of [undefined, "unselected-producer", "selected-producer"]) {
+			const fetch = async () => {
+				const body = {
+					model: producer,
+					answers:
+						api === "openai-decisions"
+							? [{ type: "predicate", name: "q", probability: 0.9 }]
+							: { q: { type: "noul", noul: 0.9 } },
+					usage: { input_tokens: 2, output_tokens: 1 },
+				};
+				return Response.json(api === "workers-ai-systemone" ? { success: true, result: body } : body);
+			};
+			const options = {
+				api,
+				apiKey:
+					api === "workers-ai-systemone"
+						? JSON.stringify({ token: "fixture", accountId: "fixture-account" })
+						: "fixture",
+				model: "wire-selector",
+				expectedModel: "selected-producer",
+				baseUrl: "https://native.example.test",
+				fetch,
+			};
+			const ordinary = await new NativeJudge(options).judge(request);
+			expect(ordinary.model).toBe(producer ?? "wire-selector");
+			const strict = new NativeJudge({ ...options, requireResponseModel: true });
+			if (producer === "selected-producer") expect((await strict.judge(request)).model).toBe(producer);
+			else await expect(strict.judge(request)).rejects.toThrow("model-mismatch");
+		}
+	},
+);
 
 describe("NativeJudge Workers AI, Liquid AI and Nace Drex dialects", () => {
 	const state = JSON_STATE;

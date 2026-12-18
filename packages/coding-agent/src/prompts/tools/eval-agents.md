@@ -1,26 +1,18 @@
 ```
 {% if py %}
-agent(prompt, *, agent?="{{spawnDefaultAgent}}", label?=None, schema?=None, schema_mode?=None, isolated?=None, apply?=None, merge?=None{% if evalTools %}, tools?=None{% endif %}{% if perCallModel %}, model?=None{% endif %}) → AgentHandle
+agent(prompt, *, agent?="{{spawnDefaultAgent}}", label?=None, schema?=None, schema_mode?=None, isolated?=None, apply?=None, merge?=None{% if evalTools %}, tools?=None{% endif %}, effort?=None{% if perCallModel %}, model?=None{% endif %}) → AgentHandle
 {% else %}
-await agent(prompt, { agent?, label?, schema?, schemaMode?, isolated?, apply?, merge?{% if evalTools %}, tools?{% endif %}{% if perCallModel %}, model?{% endif %} }) → AgentHandle
+await agent(prompt, { agent?, label?, schema?, schemaMode?, isolated?, apply?, merge?{% if evalTools %}, tools?{% endif %}, effort?{% if perCallModel %}, model?{% endif %} }) → AgentHandle
 {% endif %}
   Spawns a background subagent and returns immediately.
   - `agent` selects a discovered agent; omit it to use `{{spawnDefaultAgent}}`.{% if spawnAllowedAgentsText %} Allowed agents: {{spawnAllowedAgentsText}}.{% endif %}
   - Handle: `.id`, `.handle` ("agent://<id>"), {% if py %}`.status`{% else %}`.status()`{% endif %}, `.done()`, `.wait(timeout?)` → final text (parsed with `schema`),
     `.send(message)`, `.cancel()`, `.output()`.
   - Unwaited results auto-deliver like async jobs.
+  - `effort`: exact thinking level (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`); unsupported levels fail.
 {% if perCallModel %}
-  - `model`: one exact `provider/model-id[@upstream][:level]` string for this call only.
-    - `@upstream` pins an aggregator route and is part of the model identity.
-    - Only operator-approved models; no roles, arrays, globs or partial IDs.
-    - Approved: {% for role in perCallModelAdvertisement.roles %}{{ ", " if not loop.first }}{% for pattern in role.patterns %}{{ ", " if not loop.first }}`{{ pattern }}`{% endfor %} ({{ role.role }}){% endfor %}{% if perCallModelAdvertisement.roles %}; {% endif %}{% if not perCallModelAdvertisement.parentModelWithheld %}your own current model; {% endif %}the selected bundled/user agent's own configured model.
-    - A listed glob approves matching exact IDs; write the exact ID, NEVER the glob.
-{% if perCallModelAdvertisement.allowlist %}
-    - Allowlist: {% for item in perCallModelAdvertisement.allowlist %}{{ ", " if not loop.first }}`{{ item }}`{% endfor %} (must also be approved).
-{% endif %}
-    - An agent's `task.agentModelOverrides` entry or user-chosen effort conflicts with it.
-    - Unavailable → stop and report; NEVER substitute another.
-    - Every request requires an approved model; retry fallback, context promotion and prewalk are off.
+  - `model`: one selector or an ordered array of them (first available wins), for this call only; with it, context promotion and prewalk stay off. An agent's `task.agentModelOverrides` entry or user-chosen effort conflicts with it.
+{{modelMenu}}
 {% endif %}
   - `schema` overrides agent/session schemas.
   - `{% if py %}schema_mode{% else %}schemaMode{% endif %}`: "permissive" warns after retries, "strict" fails; omitted → session setting, else "permissive".
@@ -28,11 +20,11 @@ await agent(prompt, { agent?, label?, schema?, schemaMode?, isolated?, apply?, m
   - `{% if py %}apply=False{% else %}apply: false{% endif %}` keeps its changes as patch/branch artifacts instead of applying them.
   - `{% if py %}merge=False{% else %}merge: false{% endif %}` forces patch mode, otherwise `task.isolation.merge` decides.
 {% if evalTools %}
-  - `tools`: names of tools you defined with {% if py and js %}`@tool` / `tool(fn)`{% else %}{% if py %}`@tool`{% else %}`tool(fn)`{% endif %}{% endif %} that the child may call.
+  - `tools`: names of tools you defined with {% if py and js %}`@tool` / `tool(fn)`{% else %}{% if py %}`@tool`{% else %}`tool(fn)`{% endif %}{% endif %} that the child may call; child calls run in your kernel.
 {% endif %}
 {% if py and js %}
   - Python: call without `await`; `await agent(…)` returns the final result, not a handle (`await h` = `h.wait()`).
-  - JS: ONE trailing object — `h = await agent(prompt, { agent, label, schema, schemaMode, isolated, apply, merge{% if evalTools %}, tools{% endif %}{% if perCallModel %}, model{% endif %} })`.
+  - JS: ONE trailing object — `h = await agent(prompt, { agent, label, schema, schemaMode, isolated, apply, merge{% if evalTools %}, tools{% endif %}, effort{% if perCallModel %}, model{% endif %} })`.
     - Without `await agent(…)`, `.id`/`.handle` are undefined.
     - Every handle method returns a Promise; `.status` is `await h.status()`.
 {% else %}
@@ -55,6 +47,7 @@ await workpool(agent?, { name?, context?{% if evalTools %}, tools?{% endif %}{% 
 {% if perCallModel %}
   - `model` selects each worker on its first turn; follow-ups reuse that session.
 {% endif %}
+  - `eval.workpool.freshAgents=true` uses a new agent per item.
 {% if py and js %}
   - JS: `pool = await workpool(agent, { name, context{% if evalTools %}, tools{% endif %}{% if perCallModel %}, model{% endif %}, freshAgents })`; `await` each pool method.
 {% endif %}

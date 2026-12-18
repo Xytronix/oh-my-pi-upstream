@@ -8,6 +8,8 @@ export interface GoalModeState {
 	mode: "active" | "exiting";
 	reason?: "completed";
 	goal: Goal;
+	/** Human kickoff whose primary delivery receipt is required before automatic continuation. */
+	pendingInputId?: string;
 }
 
 export type GoalRuntimeEvent =

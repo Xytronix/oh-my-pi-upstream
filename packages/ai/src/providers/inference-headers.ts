@@ -2,9 +2,17 @@
 
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
-import { OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
-import { APP_NAME, APP_URL, CLIENT_IDENTITY, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { APP_NAME, APP_URL, CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
 import { STENCIL_CLIENT_HEADER, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
+import type { InferenceSessionContext } from "../types";
+
+export {
+	applyGatewayHeaders,
+	type GatewayHeaderOptions,
+	isBifrostGateway,
+	matchesGatewayBaseUrl,
+	withGatewayRequestHeaders,
+} from "@oh-my-pi/pi-catalog/wire/bifrost";
 
 /** Options controlling provider and protocol inference headers. */
 export interface InferenceHeaderOptions {
@@ -14,6 +22,7 @@ export interface InferenceHeaderOptions {
 	 * instead — see {@link providerType}.
 	 */
 	provider: string;
+	baseUrl?: string;
 	/**
 	 * Declared backend identity for a custom provider (`providerType ?? provider`,
 	 * the same target the catalog policy cascade resolves). Carried through so
@@ -22,44 +31,36 @@ export interface InferenceHeaderOptions {
 	 * {@link provider}.
 	 */
 	providerType?: string;
-	protocol: "anthropic" | "google" | "openai";
+	protocol: "anthropic" | "bedrock" | "google" | "ollama" | "openai";
+	/**
+	 * Resolved model compat; carries the free Zen client-identity opt-in and an
+	 * `additive-session-header` sent next to the standard session headers.
+	 */
+	compat?: object;
 	sessionId?: string;
+	inferenceSession?: InferenceSessionContext;
 	/**
 	 * Session the request routes under for prompt-cache affinity
-	 * (`resolveCacheAffinitySessionId`). Routing headers (`session-id`,
-	 * `x-session-id`, `x-opencode-session`) carry it; identity headers keep
-	 * {@link sessionId}. Unset routes by {@link sessionId}.
+	 * (`resolveCacheAffinitySessionId`: a side request's parent conversation
+	 * unless cache retention is off). The affinity headers
+	 * (`x-session-affinity`, `X-Session-Id`, `x-opencode-session`) carry it so
+	 * the side request lands on the worker holding the parent's prompt cache;
+	 * `x-opencode-session-id` keeps {@link sessionId}. An inference-session
+	 * parent and {@link cacheAffinity} on Go still win. Unset routes by
+	 * {@link sessionId}.
 	 */
 	affinitySessionId?: string;
 	/**
 	 * Shared prompt-cache affinity key (see {@link resolveOpenCodeGoCacheAffinity}).
-	 * Carried only by `x-opencode-session` on the `opencode-go` backend, where
-	 * it wins over {@link affinitySessionId}.
+	 * Carried only by `x-opencode-session` on the `opencode-go` backend;
+	 * conversation provenance and every other backend keep their normal identity.
 	 */
 	cacheAffinity?: string;
-	/**
-	 * Model compat. A session header it declares (KDL `session-header` or
-	 * `prompt-cache-session-header`) is the host's own affinity header, so the
-	 * generic `x-session-id` fallback stays off. An `additive-session-header`
-	 * is sent next to the protocol's session headers instead.
-	 */
-	compat?: object;
 }
-
-/** Session header most gateways and proxies route on (bifrost, llmgateway, agentgateway, …). */
-const GENERIC_SESSION_HEADER = "x-session-id";
 
 function additiveSessionHeader(compat: object | undefined): string | undefined {
 	if (!compat || !("additiveSessionHeader" in compat)) return undefined;
 	return typeof compat.additiveSessionHeader === "string" ? compat.additiveSessionHeader : undefined;
-}
-
-function declaresSessionHeader(compat: object | undefined): boolean {
-	if (!compat) return false;
-	return (
-		("sessionHeader" in compat && compat.sessionHeader !== undefined) ||
-		("promptCacheSessionHeader" in compat && compat.promptCacheSessionHeader !== undefined)
-	);
 }
 
 /**
@@ -111,7 +112,8 @@ export function applySessionHeader(
 	setHeaderIfAbsent(headers, name, sessionId);
 }
 
-function setHeader(headers: Record<string, string>, name: string, value: string): void {
+/** Replace a field case-insensitively, retaining only the winning spelling. */
+export function setHeader(headers: Record<string, string>, name: string, value: string): void {
 	const normalizedName = name.toLowerCase();
 	for (const existingName in headers) {
 		if (existingName.toLowerCase() !== normalizedName) continue;
@@ -121,10 +123,7 @@ function setHeader(headers: Record<string, string>, name: string, value: string)
 	headers[name] = value;
 }
 
-/**
- * Project omp's identity and authoritative conversation id onto the headers
- * understood by the active inference protocol and host.
- */
+/** Apply OpenCode's common chat identity, retaining explicit provider/configured fingerprints. */
 export function applyInferenceHeaders(headers: Record<string, string>, options: InferenceHeaderOptions): void {
 	// Wire identity: what the endpoint is, not which credential reaches it.
 	// A custom provider declaring `providerType` is that backend on the wire
@@ -140,55 +139,35 @@ export function applyInferenceHeaders(headers: Record<string, string>, options: 
 		setHeaderIfAbsent(headers, STENCIL_CLIENT_HEADER, CLIENT_IDENTITY);
 	}
 
-	const isOpenCode = backend === "opencode-go" || backend === "opencode-zen";
-	const sessionId = options.sessionId;
-	// The conversation id and the explicit cache key are independently
-	// optional: a Go sibling lane can carry its family affinity with no
-	// conversation session in hand (V1 compaction, direct client-options
-	// builds), while every other lane still needs the conversation id.
-	if (!sessionId && !options.cacheAffinity) return;
+	setHeaderIfAbsent(headers, "User-Agent", CLIENT_IDENTITY);
+	setHeaderIfAbsent(headers, "x-opencode-client", "omp");
+	setHeaderIfAbsent(headers, "Accept", "*/*");
+	const session = options.inferenceSession;
+	if (session?.projectId) setHeaderIfAbsent(headers, "x-opencode-project", session.projectId);
+	const sessionId = session?.id ?? options.sessionId;
+	// Explicit Go cache affinity can exist without a conversation id, but must
+	// never become conversation or parent provenance.
+	const cacheAffinity = backend === "opencode-go" ? options.cacheAffinity : undefined;
+	if (!sessionId && !cacheAffinity) return;
 
+	// A side request rides its parent conversation's affinity (`affinitySessionId`).
+	const affinity = session?.parentId ?? options.affinitySessionId ?? session?.forkSessionId ?? sessionId;
+	if (sessionId) setHeaderIfAbsent(headers, "x-opencode-session-id", sessionId);
+	if (session?.parentId) {
+		setHeaderIfAbsent(headers, "x-opencode-parent-session-id", session.parentId);
+		setHeaderIfAbsent(headers, "x-parent-session-id", session.parentId);
+	}
 	if (sessionId) {
-		const routingSessionId = options.affinitySessionId ?? sessionId;
-		// A host with its own session header gets only that. Every other OpenAI-
-		// or Anthropic-protocol host also gets `x-session-id`, which most
-		// gateways and proxies route on; a caller-set value wins.
-		let hostHeader = isOpenCode || declaresSessionHeader(options.compat);
-		if (options.protocol === "anthropic") {
-			setHeader(headers, "X-Claude-Code-Session-Id", sessionId);
-			// Official Anthropic keeps Claude Code's exact header set.
-			hostHeader ||= backend === "anthropic";
-		} else if (options.protocol === "openai" && backend === "openai") {
-			// codex-rs `build_session_headers` sends hyphenated ids on every auth
-			// path, API key included; a root thread's session and thread ids coincide.
-			// Gateways route prompt-cache affinity by `session-id`, so a side request
-			// shares its parent's while keeping its own thread and request ids.
-			setHeader(headers, OPENAI_HEADERS.SESSION_ID, routingSessionId);
-			setHeader(headers, OPENAI_HEADERS.THREAD_ID, sessionId);
-			setHeader(headers, "x-client-request-id", sessionId);
-			hostHeader = true;
-		} else if (backend === "openai-codex") {
-			// The Codex transport sets codex-rs's session headers itself.
-			hostHeader = true;
-		}
-		if (!hostHeader && options.protocol !== "google") {
-			setHeaderIfAbsent(headers, GENERIC_SESSION_HEADER, routingSessionId);
-		}
 		// e.g. Copilot's `/v1/messages` answers `msg_blocked` without `X-Client-Session-Id` (#20678).
 		const additive = additiveSessionHeader(options.compat);
 		if (additive) setHeaderIfAbsent(headers, additive, sessionId);
 	}
-
-	if (isOpenCode) {
-		setHeaderIfAbsent(headers, "User-Agent", USER_AGENT);
-		// Go's session header doubles as the gateway's cache-affinity handle:
-		// opted-in sibling lanes (see resolveOpenCodeGoCacheAffinity) share one
-		// task cache key there; side requests ride their parent conversation's
-		// id; every other lane keeps the conversation id.
-		const conversation = options.affinitySessionId ?? sessionId;
-		const goSession = backend === "opencode-go" ? (options.cacheAffinity ?? conversation) : conversation;
-		if (goSession) setHeader(headers, "x-opencode-session", goSession);
+	if (affinity) {
+		setHeaderIfAbsent(headers, "x-session-affinity", affinity);
+		setHeaderIfAbsent(headers, "X-Session-Id", affinity);
 	}
+	const openCodeSession = cacheAffinity ?? affinity;
+	if (openCodeSession) setHeaderIfAbsent(headers, "x-opencode-session", openCodeSession);
 }
 
 function isHeaderRecord(headers: RequestInit["headers"]): headers is Record<string, string> {
@@ -196,7 +175,7 @@ function isHeaderRecord(headers: RequestInit["headers"]): headers is Record<stri
 }
 
 /**
- * Return `init` with omp's process-wide inference User-Agent default applied.
+ * Return `init` with omp's process-wide User-Agent default applied.
  * Any explicit header, including Anthropic and Codex OAuth fingerprints,
  * remains authoritative. Called per request by `transportFetch`.
  *
@@ -210,12 +189,13 @@ export function withInferenceUserAgent(
 ): RequestInit | undefined {
 	const sourceHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
 	if (isHeaderRecord(sourceHeaders)) {
-		const headers = { ...sourceHeaders };
-		setHeaderIfAbsent(headers, "User-Agent", USER_AGENT);
-		return { ...init, headers };
+		for (const name in sourceHeaders) {
+			if (name.toLowerCase() === "user-agent" && Object.hasOwn(sourceHeaders, name)) return init;
+		}
+		return { ...init, headers: { ...sourceHeaders, "User-Agent": CLIENT_IDENTITY } };
 	}
 	const headers = new Headers(sourceHeaders);
 	if (headers.has("User-Agent")) return init;
-	headers.set("User-Agent", USER_AGENT);
+	headers.set("User-Agent", CLIENT_IDENTITY);
 	return { ...init, headers };
 }

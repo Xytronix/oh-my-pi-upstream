@@ -126,17 +126,41 @@ describe("handoff and branch summary oneshot telemetry", () => {
 	});
 
 	it("tags generateBranchSummary with kind branch_summary and its usage", async () => {
-		spyComplete(replyWithUsage("branch summary text", 50, 30));
+		const spy = spyComplete(replyWithUsage("branch summary text", 50, 30));
+		const inferenceSession = {
+			id: "real-branch-requester",
+			parentId: "parent",
+			projectId: "project",
+			agent: "worker",
+		};
+		const onUsage = vi.fn();
 		const timestamp = new Date().toISOString();
 		const result = await generateBranchSummary(
 			[
 				{ type: "message", id: "e1", parentId: null, timestamp, message: userMessage("first") },
 				{ type: "message", id: "e2", parentId: "e1", timestamp, message: textReply("response") },
 			],
-			{ model: MODEL, apiKey: "test-api-key", signal: new AbortController().signal, telemetry: telemetry() },
+			{
+				model: MODEL,
+				apiKey: "test-api-key",
+				signal: new AbortController().signal,
+				telemetry: telemetry(),
+				sessionId: "provider-session",
+				inferenceSession,
+				requestPurpose: "compaction",
+				onUsage,
+			},
 		);
 
 		expect(result.summary).toContain("branch summary text");
+		expect(spy).toHaveBeenCalledTimes(1);
+		expect(spy.mock.calls[0]?.[2]).toMatchObject({
+			sessionId: "provider-session",
+			inferenceSession,
+			requestPurpose: "compaction",
+		});
+		expect(onUsage).toHaveBeenCalledTimes(1);
+		expect(onUsage.mock.calls[0]?.[0].usage.input).toBe(50);
 		expect(chatSpans().map(s => s.attributes)).toMatchObject([
 			{
 				[OmpGenAIAttr.OneshotKind]: "branch_summary",

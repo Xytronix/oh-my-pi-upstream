@@ -527,7 +527,7 @@ describe("Bedrock native compaction transport", () => {
 				output: 2,
 				cacheRead: 3,
 				cacheWrite: 4,
-				longContext: { input: 10, output: 20, cacheRead: 30, cacheWrite: 40, inputThreshold: 50_000 },
+				longContext: [{ input: 10, output: 20, cacheRead: 30, cacheWrite: 40, inputThreshold: 50_000 }],
 			},
 		});
 		const run = async (usageFields: Body) =>

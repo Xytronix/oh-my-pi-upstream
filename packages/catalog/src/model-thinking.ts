@@ -7,7 +7,7 @@
  * id parsing, no host matching, no compat detection per request.
  */
 import { Effort, STANDARD_EFFORTS, type StandardEffort } from "./effort";
-import type { Api, Model, ModelSpec, ThinkingConfig } from "./types";
+import { modelKind, type Api, type Model, type ModelSpec, type ThinkingConfig } from "./types";
 
 /** Default positive Google thinking budgets, shared by request sizing and unknown-model probes. */
 export const GOOGLE_THINKING_BUDGETS: Readonly<Record<StandardEffort, number>> = {
@@ -24,6 +24,13 @@ export const GOOGLE_THINKING_BUDGETS: Readonly<Record<StandardEffort, number>> =
  * specs and built models.
  */
 type ApiModel<TApi extends Api = Api> = ModelSpec<TApi> | Model<TApi>;
+const NO_EFFORTS: readonly Effort[] = [];
+type ReasoningControls = {
+	supportsReasoningEffort?: boolean;
+	supportsReasoningParams?: boolean;
+	omitReasoningEffort?: boolean;
+	whenThinking?: ReasoningControls;
+};
 
 /**
  * Returns the supported thinking efforts declared on the model metadata.
@@ -31,10 +38,74 @@ type ApiModel<TApi extends Api = Api> = ModelSpec<TApi> | Model<TApi>;
  * controllable effort surface (`thinking: undefined`).
  */
 export function getSupportedEfforts<TApi extends Api>(model: ApiModel<TApi>): readonly Effort[] {
-	if (!model.reasoning) {
-		return [];
+	if (
+		!model.reasoning ||
+		model.reasoningEffortSupport === "unknown" ||
+		model.reasoningEffortSupport === "unsupported"
+	) {
+		return NO_EFFORTS;
 	}
-	return model.thinking?.efforts ?? [];
+	return model.thinking?.efforts ?? NO_EFFORTS;
+}
+
+/** Unknown is a manual override, never a declaration of verified support. */
+export function getSelectableEfforts<TApi extends Api>(model: ApiModel<TApi>): readonly Effort[] {
+	if (model.reasoningEffortSupport !== "unknown" || model.thinking !== undefined) return getSupportedEfforts(model);
+	if (modelKind(model) !== "chat") return NO_EFFORTS;
+	// These transports steer effort by verified sibling routes, or have no
+	// reasoning controls. An unknown row cannot invent a route or a dial.
+	if (
+		model.api === "cursor-agent" ||
+		model.api === "devin-agent" ||
+		model.api === "gitlab-duo-agent" ||
+		model.api === "apple-foundation-models"
+	)
+		return NO_EFFORTS;
+	// The generic compat union cannot expose the shared optional veto fields.
+	const authored = ("identity" in model ? model.compatConfig : model.compat) as ReasoningControls | undefined;
+	for (let controls = authored; controls; controls = controls.whenThinking) {
+		if (
+			controls.supportsReasoningEffort === false ||
+			controls.supportsReasoningParams === false ||
+			controls.omitReasoningEffort === true
+		)
+			return NO_EFFORTS;
+	}
+	if (model.publishedMetadata?.reasoning?.supportedEfforts?.length === 0) return NO_EFFORTS;
+	return STANDARD_EFFORTS;
+}
+
+/** Resolve a user/configured choice without promoting unknown metadata. */
+export function clampSelectableThinkingLevelForModel<TApi extends Api>(
+	model: ApiModel<TApi> | undefined,
+	requested: Effort | undefined,
+): Effort | undefined {
+	if (
+		model?.reasoningEffortSupport === "unknown" &&
+		requested !== undefined &&
+		getSelectableEfforts(model).includes(requested)
+	) {
+		return requested;
+	}
+	return clampThinkingLevelForModel(model, requested);
+}
+
+/** Exact manual request validation; automatic callers use verified support. */
+export function requireSelectableEffort<TApi extends Api>(model: ApiModel<TApi>, effort: string): Effort {
+	const selected = getSelectableEfforts(model).find(candidate => candidate === effort);
+	if (selected === undefined) {
+		throw new Error(
+			"Thinking effort " +
+				effort +
+				" cannot be selected for " +
+				model.provider +
+				"/" +
+				model.id +
+				". Selectable efforts: " +
+				(getSelectableEfforts(model).join(", ") || "none"),
+		);
+	}
+	return selected;
 }
 
 function isDepth(effort: Effort): effort is StandardEffort {
@@ -130,9 +201,10 @@ export function requireSupportedEffort<TApi extends Api>(model: ApiModel<TApi>, 
 }
 
 /** Maps a normalized thinking effort to Google's `thinkingLevel` values.
- * When a collapsed family routes `minimal` onto the same wire id as `low`,
- * emit `LOW`: such `-low` SKUs reject `MINIMAL`. `xhigh` reaches here only
- * for ladders that expose it (Gemini 4 Hydrogen); the Gemini API documents it as lowercase
+ * When a collapsed family routes `minimal` onto the same wire id as `low`
+ * (Antigravity Gemini 3.6/3.7 Flash), emit `LOW` — Cloud Code Assist rejects
+ * `MINIMAL` on those `-low` SKUs. `xhigh` reaches here only for ladders that
+ * expose it (Gemini 4 Hydrogen); the Gemini API documents it as lowercase
  * `xhigh`, which the SDK enum does not mirror yet.
  * https://ai.google.dev/gemini-api/docs/generate-content/thinking#thinking-levels
  */
@@ -198,8 +270,8 @@ export function resolveWireModelId<TApi extends Api>(model: ApiModel<TApi>, effo
  * thinking-off requests on `thinking.requiresEffort` models.
  */
 export function minimumSupportedEffort<TApi extends Api>(model: ApiModel<TApi>): Effort | undefined {
-	const efforts = model.thinking?.efforts;
-	if (!efforts || efforts.length === 0) return undefined;
+	const efforts = getSupportedEfforts(model);
+	if (efforts.length === 0) return undefined;
 	for (const effort of STANDARD_EFFORTS) {
 		if (efforts.includes(effort)) return effort;
 	}
@@ -220,7 +292,7 @@ export function defaultSupportedEffort<TApi extends Api>(model: ApiModel<TApi>):
 	const routing = model.thinking?.effortRouting;
 	const defaultWireId = model.requestModelId;
 	if (routing !== undefined && defaultWireId !== undefined) {
-		const efforts = model.thinking?.efforts;
+		const efforts = getSupportedEfforts(model);
 		for (const effort of STANDARD_EFFORTS) {
 			if (efforts?.includes(effort) && routing[effort] === defaultWireId) return effort;
 		}

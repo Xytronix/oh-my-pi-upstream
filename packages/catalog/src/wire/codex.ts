@@ -2,6 +2,11 @@
  * Constants for OpenAI Codex (ChatGPT OAuth) backend
  */
 
+import { readFileSync } from "node:fs";
+import { release } from "node:os";
+import type { FetchImpl } from "@oh-my-pi/pi-utils";
+import { createChannelVersionLookup } from "./client-version-lookup";
+
 export const CODEX_BASE_URL = "https://chatgpt.com/backend-api";
 
 const OFFICIAL_CODEX_URL = new URL(CODEX_BASE_URL);
@@ -22,18 +27,79 @@ export function isOfficialCodexApiUrl(baseUrl: string | undefined): boolean {
 }
 
 /**
- * Pinned OpenAI Codex client version (corresponds to @openai/codex package version):
- * the floor and offline fallback for `getCodexClientVersion()` in `./codex-version`,
- * which tracks the latest npm release at runtime. Read the version through that
- * function, not this constant. Updated from npm by `bun run check-spoofed-versions --update`.
+ * Offline fallback for the OpenAI Codex client version (corresponds to the
+ * @openai/codex package version), used until {@link ensureCodexClientVersion}
+ * resolves the current npm release, in the shape codex-rs' own
+ * `client_version_to_whole()` produces: `MAJOR.MINOR.PATCH` with any
+ * prerelease suffix stripped. This is the `/models?client_version=` value.
+ * Updated from npm by `bun run check-spoofed-versions --update`.
  *
- * The backend version-gates model availability against this value on both
- * `/models?client_version=` and `/responses`, independently of a model's
+ * The backend version-gates model availability against the client version on
+ * both `/models?client_version=` and `/responses`, independently of a model's
  * declared `minimal_client_version`: GPT-6.1 Sol declares 0.153.0 yet is
- * omitted from `/models` at 0.155.1 and listed at 0.159.0. An older pin
+ * omitted from `/models` at 0.155.1 and listed at 0.159.0. An older version
  * silently hides newer SKUs from discovery.
  */
 export const CODEX_CLIENT_VERSION = "0.172.0";
+
+/**
+ * Full build version codex-rs reports in its `User-Agent`
+ * (`env!("CARGO_PKG_VERSION")`), prerelease suffix included. Diverges from
+ * {@link CODEX_CLIENT_VERSION} whenever the pinned build is a prerelease —
+ * codex would send `client_version=0.159.0` while its agent string said
+ * `0.159.0-alpha.3`. The pinned build is a stable release, so both match.
+ */
+export const CODEX_CLIENT_BUILD_VERSION = "0.172.0";
+
+/**
+ * Follows the fork's `providers.clientVersionChannel`: by default the newest
+ * build on any dist-tag (Codex ships new model support on `alpha` first).
+ */
+const codexClientVersionLookup = createChannelVersionLookup("@openai/codex");
+
+/**
+ * Codex versions actually put on the wire: `PI_AI_CODEX_VERSION` → the version
+ * published to npm (resolved by {@link ensureCodexClientVersion}) → the pins
+ * above.
+ *
+ * The query parameter takes `MAJOR.MINOR.PATCH` (codex-rs
+ * `client_version_to_whole()`), the User-Agent keeps the full build string, so
+ * a prerelease build reports `client_version=0.157.0` while its agent says
+ * `0.157.0-alpha.11`.
+ */
+export function getCodexClientVersion(): string {
+	const override = process.env.PI_AI_CODEX_VERSION;
+	if (override) return override.split("-")[0]!;
+	return codexClientVersionLookup.current()?.split("-")[0] ?? CODEX_CLIENT_VERSION;
+}
+
+/** Full build version for the `User-Agent`; tracks the resolved client version. */
+export function getCodexBuildVersion(): string {
+	return process.env.PI_AI_CODEX_VERSION || codexClientVersionLookup.current() || CODEX_CLIENT_BUILD_VERSION;
+}
+
+/**
+ * Resolves the current `@openai/codex` release from npm, so the backend lists
+ * the models a current Codex client would see. Skipped entirely when
+ * PI_AI_CODEX_VERSION is set; see {@link createChannelVersionLookup} for
+ * caching, back-off, and `signal` semantics. Callers pass the global fetch: a
+ * provider transport only carries provider requests.
+ */
+export function ensureCodexClientVersion(fetcher: FetchImpl = fetch, signal?: AbortSignal): Promise<void> {
+	if (process.env.PI_AI_CODEX_VERSION) return Promise.resolve();
+	return codexClientVersionLookup.ensure(fetcher, signal);
+}
+
+/** Like {@link ensureCodexClientVersion}, but waits for a stale version's re-check. */
+export function refreshCodexClientVersion(fetcher: FetchImpl = fetch, signal?: AbortSignal): Promise<void> {
+	if (process.env.PI_AI_CODEX_VERSION) return Promise.resolve();
+	return codexClientVersionLookup.refresh(fetcher, signal);
+}
+
+/** Drops the resolved Codex client version and back-off; tests only. */
+export function resetCodexClientVersionForTest(): void {
+	codexClientVersionLookup.resetForTest();
+}
 
 export const OPENAI_HEADERS = {
 	BETA: "OpenAI-Beta",
@@ -63,12 +129,28 @@ export const OPENAI_HEADERS = {
 	 * {@link codexRoutingHint}.
 	 */
 	ROUTING_HINT: "x-codex-routing-hint",
+	/**
+	 * Luna Reserve opt-in on the rate-limit-status (usage) read
+	 * (codex-rs `backend-client` `get_rate_limits_with_luna_reserve`); value is
+	 * always `"1"`. Declares that the client can apply reserve capacity, so the
+	 * backend includes the reserve pool in `additional_rate_limits`. codex only
+	 * sends it under ChatGPT auth on non-FedRAMP accounts.
+	 */
+	LUNA_RESERVE: "x-openai-codex-luna-reserve",
 } as const;
 
 export const OPENAI_HEADER_VALUES = {
 	BETA_RESPONSES_WEBSOCKETS_V2: "responses_websockets=2026-02-06",
 	REMOTE_COMPACTION_V2: "remote_compaction_v2",
-	ORIGINATOR_CODEX: "omp",
+	/**
+	 * codex-rs `DEFAULT_ORIGINATOR` (`login/src/auth/default_client.rs`). The
+	 * backend treats this, `codex-tui` and `codex_vscode` as first-party
+	 * clients (`is_first_party_originator`); the value also prefixes the
+	 * `User-Agent` built by {@link codexUserAgent}.
+	 */
+	ORIGINATOR_CODEX: "codex_cli_rs",
+	/** Fixed opt-in value for {@link OPENAI_HEADERS.LUNA_RESERVE}. */
+	LUNA_RESERVE: "1",
 } as const;
 
 export const URL_PATHS = {
@@ -163,4 +245,156 @@ export function applyCodexResidencyHeader(headers: Headers | Record<string, stri
 	}
 	const residency = getCodexResidency(accessToken);
 	if (residency) headers[headerName] = residency;
+}
+
+/**
+ * Whether the token's ChatGPT account is a FedRAMP workspace
+ * (`chatgpt_account_is_fedramp`). codex withholds client capability opt-ins
+ * such as {@link OPENAI_HEADERS.LUNA_RESERVE} from these accounts, so callers
+ * must gate on it rather than sending the header unconditionally.
+ */
+export function isCodexFedrampAccount(accessToken: string): boolean {
+	try {
+		const parts = accessToken.split(".");
+		if (parts.length !== 3) return false;
+		const decoded = Buffer.from(parts[1] ?? "", "base64").toString("utf-8");
+		const payload = JSON.parse(decoded) as Record<string, unknown>;
+		const auth = payload[JWT_CLAIM_PATH] as { chatgpt_account_is_fedramp?: unknown } | undefined;
+		return auth?.chatgpt_account_is_fedramp === true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Operating-system identity in the shape codex-rs reports through the
+ * `os_info` crate: a distribution name (not the kernel) plus a three-part
+ * version. Linux reads `/etc/os-release` (`ID` + `VERSION_ID`, so Ubuntu
+ * 24.04 renders as `Ubuntu 24.4.0`); macOS asks `sw_vers` for the product
+ * version because `os.release()` there is the Darwin kernel; Windows and
+ * unknown platforms fall back to the kernel release.
+ */
+function codexOsInfo(): { type: string; version: string } {
+	switch (process.platform) {
+		case "linux": {
+			const osRelease = readOsRelease();
+			const id = osRelease.ID ?? "";
+			return {
+				type: id ? id.charAt(0).toUpperCase() + id.slice(1) : "Linux",
+				version: versionTriple(osRelease.VERSION_ID ?? release()),
+			};
+		}
+		case "darwin":
+			return { type: "Mac OS", version: versionTriple(macProductVersion() ?? release()) };
+		case "win32":
+			return { type: "Windows", version: versionTriple(release()) };
+		default:
+			return {
+				type: process.platform.charAt(0).toUpperCase() + process.platform.slice(1),
+				version: versionTriple(release()),
+			};
+	}
+}
+
+function readOsRelease(): Record<string, string> {
+	const fields: Record<string, string> = {};
+	let content: string;
+	try {
+		content = readFileSync("/etc/os-release", "utf-8");
+	} catch {
+		return fields;
+	}
+	for (const line of content.split("\n")) {
+		const separator = line.indexOf("=");
+		if (separator <= 0) continue;
+		fields[line.slice(0, separator).trim()] = line
+			.slice(separator + 1)
+			.trim()
+			.replace(/^"|"$/g, "");
+	}
+	return fields;
+}
+
+function macProductVersion(): string | undefined {
+	try {
+		const result = Bun.spawnSync(["sw_vers", "-productVersion"]);
+		const version = result.stdout.toString().trim();
+		return version.length > 0 ? version : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** `24.04` ⇒ `24.4.0`: numeric parts, zero-padded to three, as `os_info` renders a version. */
+function versionTriple(value: string): string {
+	const parts = value.split(/[.-]/);
+	const numbers: number[] = [];
+	for (const part of parts) {
+		const parsed = Number.parseInt(part, 10);
+		if (!Number.isFinite(parsed)) break;
+		numbers.push(parsed);
+		if (numbers.length === 3) break;
+	}
+	while (numbers.length < 3) numbers.push(0);
+	return numbers.join(".");
+}
+
+/**
+ * Terminal token codex-rs appends to its `User-Agent`
+ * (`terminal-detection` `user_agent_token`): the explicit `TERM_PROGRAM`
+ * (with its version when exported), else the `TERM` capability string, else
+ * `unknown`.
+ */
+function codexTerminalToken(): string {
+	const program = process.env.TERM_PROGRAM?.trim();
+	if (program) {
+		const version = process.env.TERM_PROGRAM_VERSION?.trim();
+		return version ? `${program}/${version}` : program;
+	}
+	const term = process.env.TERM?.trim();
+	return term && term.length > 0 ? term : "unknown";
+}
+
+let userAgent: { version: string; value: string } | undefined;
+
+/**
+ * Architecture token in the form `uname -m` reports it, which is what
+ * codex-rs' `os_info` reads. Bun's `os.machine()` answers with the Node
+ * `process.arch` spelling instead (`arm64` on Linux, where uname says
+ * `aarch64`), so the Linux names are mapped explicitly.
+ */
+function codexArch(): string {
+	if (process.platform === "linux") {
+		switch (process.arch) {
+			case "arm64":
+				return "aarch64";
+			case "x64":
+				return "x86_64";
+			case "arm":
+				return "armv7l";
+			default:
+				return process.arch;
+		}
+	}
+	return process.arch === "x64" ? "x86_64" : process.arch;
+}
+
+/**
+ * `User-Agent` codex-rs sends on every Codex request
+ * (`get_codex_user_agent`): `<originator>/<version> (<os> <os version>;
+ * <arch>) <terminal>`, e.g.
+ * `codex_cli_rs/0.153.2 (Ubuntu 24.4.0; aarch64) ghostty/1.3.0`.
+ *
+ * The Codex backend pairs this with `originator` to identify the calling
+ * client, so both must agree; sending anything else marks the request as a
+ * third-party client. Memoized per resolved version: the OS/arch/terminal
+ * inputs are process-scoped, but the version can change once discovery lands.
+ */
+export function codexUserAgent(): string {
+	const version = getCodexBuildVersion();
+	if (userAgent?.version === version) return userAgent.value;
+	const os = codexOsInfo();
+	const value = `${OPENAI_HEADER_VALUES.ORIGINATOR_CODEX}/${version} (${os.type} ${os.version}; ${codexArch()}) ${codexTerminalToken()}`;
+	userAgent = { version, value };
+	return value;
 }

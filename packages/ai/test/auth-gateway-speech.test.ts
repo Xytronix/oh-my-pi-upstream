@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { type Gateway, startGateway } from "./helpers/tai7";
+import type { Model } from "@oh-my-pi/pi-catalog/types";
+import { type Gateway, GW_TOKEN, startGateway } from "./helpers/tai7";
 
 const openaiSpeech = getBundledModel("deepinfra", "hexgrad/Kokoro-82M");
 const xaiSpeech = getBundledModel("xai", "grok-tts");
@@ -66,6 +68,111 @@ describe("auth-gateway speech", () => {
 		expect(gw.calls).toHaveLength(1);
 		expect(gw.calls[0]).toMatchObject(upstream);
 		expect(gw.calls[0].json).toEqual(upstream.json);
+	});
+
+	it("preserves proxy speech wire identity and private headers through real HTTP", async () => {
+		const calls: Array<{ path: string; headers: Headers; body: unknown }> = [];
+		const audio = new Uint8Array([0x52, 0x49, 0x46, 0x46, 1, 3, 3, 7]);
+		const upstream = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(req) {
+				const path = new URL(req.url).pathname;
+				calls.push({ path, headers: req.headers, body: await req.json() });
+				if (path !== "/bf/v1/audio/speech") return new Response("wrong speech endpoint", { status: 404 });
+				return new Response(audio, { headers: { "Content-Type": "audio/wav" } });
+			},
+		});
+		let headerResolutions = 0;
+		const nativeModel: Model = {
+			...openaiSpeech,
+			provider: "bifrost",
+			id: "catalog-voice",
+			requestModelId: "deepinfra/hexgrad/Kokoro-82M",
+			baseUrl: `http://127.0.0.1:${upstream.port}/bf/v1/`,
+			headers: { "x-stale-private": "do-not-replay" },
+			resolveHeaders: async signal => {
+				expect(signal).toBeInstanceOf(AbortSignal);
+				headerResolutions++;
+				return {
+					"x-provider-private": "speech-provider-secret",
+					"x-model-private": `speech-secret-${headerResolutions}`,
+					authorization: "Bearer $$BEARERTOKEN_ZZTEWPEVY24C:L$$",
+				};
+			},
+		};
+		const nativeGateway = await startGateway({ keys: { bifrost: "bf-speech-key" }, models: [nativeModel] });
+		try {
+			const response = await nativeGateway.post(
+				"/v1/audio/speech",
+				{
+					model: "bifrost/catalog-voice",
+					input: "Speak warmly",
+					voice: "sky",
+					response_format: "wav",
+					speed: 1.2,
+					instructions: "Sound welcoming",
+				},
+				{ "x-client-private": "caller-only-secret" },
+			);
+			expect(response.status).toBe(200);
+			expect(response.headers.get("content-type")).toBe("audio/wav");
+			expect(new Uint8Array(await response.arrayBuffer())).toEqual(audio);
+			expect(response.headers.get("x-provider-private")).toBeNull();
+			expect(response.headers.get("x-model-private")).toBeNull();
+			const consumer: Model = {
+				...nativeModel,
+				provider: "caller",
+				id: "voice-alias",
+				requestModelId: "bifrost/catalog-voice",
+				baseUrl: `${nativeGateway.url}/v1`,
+				headers: undefined,
+				resolveHeaders: undefined,
+			};
+			const result = await synthesizeSpeech(
+				consumer,
+				{ text: "Speak warmly", format: "wav", voice: "sky", speed: 1.2, instructions: "Sound welcoming" },
+				{ apiKey: GW_TOKEN },
+			);
+			expect(result.audio).toEqual(audio);
+			expect(result.mimeType).toBe("audio/wav");
+			expect(result.usage).toMatchObject({ input: 0, output: 0, totalTokens: 0, cost: { total: 0 } });
+			expect(calls).toHaveLength(2);
+			for (const [index, call] of calls.entries()) {
+				expect(call.path).toBe("/bf/v1/audio/speech");
+				expect(call.body).toEqual({
+					model: "deepinfra/hexgrad/Kokoro-82M",
+					input: "Speak warmly",
+					response_format: "wav",
+					voice: "sky",
+					speed: 1.2,
+					instructions: "Sound welcoming",
+				});
+				expect(call.headers.get("authorization")).toBe("Bearer bf-speech-key");
+				expect(call.headers.get("x-provider-private")).toBe("speech-provider-secret");
+				expect(call.headers.get("x-model-private")).toBe(`speech-secret-${index + 1}`);
+				expect(call.headers.get("x-stale-private")).toBeNull();
+				expect(call.headers.get("x-client-private")).toBeNull();
+			}
+			expect(headerResolutions).toBe(2);
+		} finally {
+			await nativeGateway.close();
+			upstream.stop(true);
+		}
+	});
+
+	it("rejects an unsupported native speech API before dispatch", async () => {
+		await using chatOnly = await startGateway({
+			keys: { deepinfra: "deepinfra-secret" },
+			models: [{ ...openaiSpeech, id: "unsupported-speech", api: "openai-completions", kind: "chat" }],
+			upstream: () => new Response(AUDIO),
+		});
+		const response = await chatOnly.post("/v1/audio/speech", { model: "unsupported-speech", input: "Hello" });
+		expect(response.status).toBe(400);
+		expect(await response.json()).toMatchObject({
+			error: { type: "invalid_request_error", message: expect.stringContaining("does not synthesize speech") },
+		});
+		expect(chatOnly.calls).toHaveLength(0);
 	});
 
 	it.each([

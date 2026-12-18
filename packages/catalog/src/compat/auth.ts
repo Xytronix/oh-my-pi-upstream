@@ -42,6 +42,42 @@ export function scheduledDisablesInEffect(now = Date.now()): number {
 	return count;
 }
 
+/**
+ * `PI_AI_ANTIGRAVITY_REFRESH`: when google-antigravity access tokens refresh.
+ *
+ * - `session` (default): behind a request about to use the account, and while
+ *   an omp session has the provider selected or has used it, that session's one
+ *   account is also kept fresh as Google's agy CLI keeps its own while it runs
+ *   (refresh 5 minutes before Google's expiry, model list every 6 minutes),
+ *   until the session ends. Processes without a session (auth gateway, broker,
+ *   `omp models`, `omp usage`) send nothing on their own.
+ * - `on-use`: only behind a request about to use the account.
+ * - `always`: like every other OAuth provider (background sweep, discovery and
+ *   usage probes may refresh).
+ *
+ * Any other value is `session`.
+ */
+export type AntigravityRefreshMode = "on-use" | "session" | "always";
+
+/** The configured {@link AntigravityRefreshMode}. */
+export function antigravityRefreshMode(): AntigravityRefreshMode {
+	const mode = process.env.PI_AI_ANTIGRAVITY_REFRESH;
+	return mode === "on-use" || mode === "always" ? mode : "session";
+}
+
+/**
+ * Whether `provider` refreshes an OAuth account only when a request is about to
+ * use it (`refresh { on-use-only #true }`): no background sweep, no
+ * discovery-time or usage-probe refresh of the other stored accounts.
+ * google-antigravity keeps its rule unless {@link antigravityRefreshMode} is
+ * `always`.
+ */
+export function providerRefreshesOnUseOnly(provider: string): boolean {
+	if (provider === "google-antigravity" && antigravityRefreshMode() === "always") return false;
+	const refresh = byId[provider]?.refresh;
+	return refresh?.kind === "request" && refresh.onUseOnly === true;
+}
+
 /** When login pickers start offering `provider` (`listed-from "<instant>"`, Unix ms), if declared. */
 export function providerListedFrom(provider: string): number | undefined {
 	return byId[provider]?.listedFrom;
@@ -66,6 +102,11 @@ export function providerDisplayName(provider: string): string {
 /** The provider whose brand logo `provider` shows (`logo "<id>"`), if it borrows one. */
 export function providerLogo(provider: string): string | undefined {
 	return byId[provider]?.logo;
+}
+
+/** Whose logo `provider`'s model rows show instead of its own (`model-logos "maker"|"model-id"`), if declared. */
+export function providerModelLogos(provider: string): "maker" | "model-id" | undefined {
+	return byId[provider]?.modelLogos;
 }
 
 /** The transcript line shown when a session starts using a `provider` model (`active-notice "<text>"`), if declared. */

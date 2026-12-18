@@ -766,6 +766,7 @@ describe("countMessage replayed thinking", () => {
 		["another Gemini model's turn to Gemini", gemini, bundled("google", "gemini-3-flash-preview"), false],
 		["a Claude turn to Factory Gemini", factoryGemini, opus, false],
 		["Factory Gemini's own turn", factoryGemini, { ...factoryGemini, api: "google-generative-ai" }, true],
+		["a Gemini CLI turn to Factory Gemini", factoryGemini, { ...gemini, api: "google-gemini-cli" }, true],
 		["another GLM's turn to a compatible Anthropic endpoint", glm, bundled("zai", "glm-5.2"), true],
 		["a MiniMax turn to a compatible Anthropic endpoint", glm, bundled("minimax", "MiniMax-M3"), true],
 	] as const)("charges the signature of %s only when the request keeps it", (_case, model, from, kept) => {

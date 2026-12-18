@@ -35,12 +35,13 @@ const CLASS_RE = /^export declare class (\w+)/gm;
 const FUNCTION_RE = /^export declare function (\w+)/gm;
 
 /**
- * The release identity export (`__piNativesBuildVersion`, and the legacy
- * per-release `__piNativesV*` names) answers "which build is this addon?", so
- * it must stay a raw passthrough: a stub there would report presence for an
- * addon that has it not, defeating the loader's own staleness diagnosis.
+ * The release identity exports (`__piNativesBuildVersion`, the legacy
+ * per-release `__piNativesV*` names, and the fork capability manifest
+ * `__piNativesCapabilities`) answer "which build is this addon?", so they
+ * must stay raw passthroughs: a stub there would report presence for an
+ * addon that has it not, defeating the loader's own provenance diagnosis.
  */
-const RELEASE_IDENTITY_NAME_RE = /^__piNatives(?:BuildVersion$|V)/;
+const RELEASE_IDENTITY_NAME_RE = /^__piNatives(?:BuildVersion$|Capabilities$|V)/;
 
 interface EnumExport {
 	name: string;

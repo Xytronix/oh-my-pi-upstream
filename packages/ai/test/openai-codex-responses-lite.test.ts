@@ -518,6 +518,7 @@ describe("openai-codex Responses Lite and client metadata wire format", () => {
 		expect(result.stopReason).toBe("stop");
 		const [{ headers, body }] = requests;
 		expect(headers.get("x-openai-internal-codex-responses-lite")).toBe("true");
+		expect(headers.has("version")).toBe(false);
 		expect(body.reasoning).toEqual({ context: "all_turns" });
 		expect(body.instructions).toBeUndefined();
 		expect(body.tools).toBeUndefined();

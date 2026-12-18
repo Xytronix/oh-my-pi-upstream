@@ -6,7 +6,8 @@
  * reviver that pins the disposed session leaks one full session graph per
  * spawned subagent.
  */
-import { expect, it, vi } from "bun:test";
+import { expect, it } from "bun:test";
+import { registerCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -56,10 +57,24 @@ async function runKeptAliveSubagent(opts: { offline?: boolean } = {}): Promise<{
 				? { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] }
 				: { content: ["label"] },
 	});
-	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
-	const availableSpy = vi
-		.spyOn(modelRegistry, "getAvailable")
-		.mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+	registerCustomApi("mock", mock.stream, MOCK_API_SOURCE);
+	modelRegistry.registerProvider("mock", {
+		api: "mock",
+		baseUrl: "http://127.0.0.1:1",
+		apiKey: "test-key",
+		models: [
+			{
+				id: mock.id,
+				name: mock.name,
+				reasoning: mock.reasoning,
+				input: mock.input,
+				supportsTools: true,
+				cost: mock.cost,
+				contextWindow: mock.contextWindow,
+				maxTokens: mock.maxTokens,
+			},
+		],
+	});
 	try {
 		const result = await runSubprocess({
 			cwd,
@@ -90,7 +105,6 @@ async function runKeptAliveSubagent(opts: { offline?: boolean } = {}): Promise<{
 		// Recorded mock calls carry stream options with closures bound to the session.
 		release: () => {
 			mock.reset();
-			availableSpy.mockRestore();
 		},
 		close: () => authStorage.close(),
 	};
@@ -133,6 +147,7 @@ it("parks without retaining the run's settings overlay and revives with the sett
 		expect(await collected(settingsRef, COLLECT_DEADLINE_MS)).toBe(true);
 
 		const revived = localSession(await AgentLifecycleManager.global().ensureLive(AGENT_ID));
+		expect(revived.model).toMatchObject({ provider: "mock", id: "mock-model" });
 		expect(cfgContextPromotionEnabled.get(revived)).toBe(true);
 	} finally {
 		run.close();

@@ -20,15 +20,26 @@ import {
 	getStatsDbPath,
 	getTerminalSessionsDir,
 	hashPath,
+	inflateStreamIfGzip,
 	isPidAlive,
 	normalizePathForComparison,
 	pathExists,
+	peekFileInflated,
 	readLines,
+	tryAcquireFileLock,
 } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
 import type { Setting } from "../config/registry";
 
-import { BLOB_HASH_RE, BLOB_STAGING_RE, blobStagingPath } from "../session/blob-store";
+import {
+	BLOB_HASH_RE,
+	BLOB_PACK_FILE_RE,
+	BLOB_PACK_PREFIX,
+	BLOB_PACK_REF_RE,
+	BLOB_PACKS_DIR,
+	BLOB_STAGING_RE,
+	blobStagingPath,
+} from "../session/blob-store";
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
 import { parseTerminalBreadcrumb } from "../session/session-paths";
 import {
@@ -66,6 +77,7 @@ import {
 	cfgGcWal,
 } from "./gc-settings";
 import { applyStrip, planStrip, type StripPlan } from "./gc-strip";
+import { failScan, reportScanErrors, type ScanErrorHandler, scanTree, type TreeScanOptions } from "./gc-scan";
 import { createProgressTracker, type ProgressOutput, type ProgressTracker } from "./progress-reporter";
 
 const BLOB_FILE_RE = /^([a-f0-9]{64})(?:\.[A-Za-z0-9][A-Za-z0-9._-]{0,31})?$/;
@@ -74,7 +86,9 @@ const JSONL_GLOB = new Bun.Glob("**/*.jsonl");
 /** Top-level transcripts: `<sessionsRoot>/<cwd>/<id>.jsonl`. */
 const TRANSCRIPT_GLOB = new Bun.Glob("*/*.jsonl");
 const JSONL_GZ_GLOB = new Bun.Glob("**/*.jsonl.gz");
-const JSONL_BACKUP_GLOB = new Bun.Glob("**/*.jsonl.*.bak");
+/** Every transcript blob references can live in: live, archived, and backup copies. */
+const ANY_TRANSCRIPT_GLOB = new Bun.Glob("**/*.{jsonl,jsonl.gz,jsonl.*.bak}");
+const ARCHIVED_TRANSCRIPT_GLOB = new Bun.Glob("**/*.{jsonl,jsonl.gz}");
 const SESSION_STAGING_GLOB = new Bun.Glob("**/.*.jsonl.*.tmp");
 const ANY_FILE_GLOB = new Bun.Glob("**/*");
 const ACTIVE_STATUSES: ReadonlySet<SessionStatus> = new Set(["pending", "interrupted", "unknown"]);
@@ -445,7 +459,7 @@ async function scanSessionLinesIfPresent(file: string, onLine: (line: Uint8Array
 				);
 			});
 		} else {
-			await scan(stream);
+			await scan(inflateStreamIfGzip(stream));
 		}
 	} catch (error) {
 		if (codeOf(error) === "ENOENT") return;
@@ -453,31 +467,39 @@ async function scanSessionLinesIfPresent(file: string, onLine: (line: Uint8Array
 	}
 }
 
-/** Sorted absolute paths of the files under `root` that `glob` matches; none when `root` is missing. */
-async function collectGlobFiles(glob: Bun.Glob, root: string): Promise<string[]> {
-	try {
-		const files = await Array.fromAsync(glob.scan(root), name => path.join(root, name));
-		files.sort();
-		return files;
-	} catch (error) {
-		if (codeOf(error) === "ENOENT") return [];
-		throw error;
-	}
+/** Absolute paths under `root` that `glob` matches, sorted; see {@link scanTree}. */
+async function scanFiles(
+	root: string,
+	glob: Bun.Glob,
+	onError: ScanErrorHandler,
+	options?: TreeScanOptions,
+): Promise<string[]> {
+	const files = (await scanTree(root, glob, onError, options)).map(name => path.join(root, name));
+	files.sort();
+	return files;
 }
 
+/**
+ * Transcripts (live, archived, and backups) under `sessionRoots` plus the
+ * exact session files, scanned for blob references. A directory that cannot
+ * be listed is recorded in `errors`: references it may hold are unknown, so
+ * the caller must delete nothing.
+ */
 async function collectReferencedBlobHashes(
 	sessionRoots: string[],
 	exactSessionFiles: string[],
 	track: ProgressTracker,
-): Promise<Set<string>> {
+	errors: string[],
+): Promise<{ hashes: Set<string>; packs: Set<string> }> {
 	const files = new Map<string, string>();
 	const decoder = new TextDecoder();
-	for (const root of sessionRoots) {
-		for (const file of [
-			...(await collectGlobFiles(JSONL_GLOB, root)),
-			...(await collectGlobFiles(JSONL_GZ_GLOB, root)),
-			...(await collectGlobFiles(JSONL_BACKUP_GLOB, root)),
-		]) {
+	const onError = reportScanErrors(errors);
+	// A session outside the scanned roots keeps its subagent transcripts in its artifact directory.
+	const artifactRoots = exactSessionFiles
+		.filter(file => file.endsWith(".jsonl") || file.endsWith(".jsonl.gz"))
+		.map(sessionArtifactsPath);
+	for (const root of [...sessionRoots, ...artifactRoots]) {
+		for (const file of await scanFiles(root, ANY_TRANSCRIPT_GLOB, onError)) {
 			files.set(normalizePathForComparison(file), file);
 		}
 	}
@@ -486,34 +508,42 @@ async function collectReferencedBlobHashes(
 	}
 
 	const hashes = new Set<string>();
+	const packs = new Set<string>();
 	for (const file of track.each("Scanning transcripts for blob refs", [...files.values()])) {
-		// Keep raw-text matching: recoverable malformed records can still own blobs.
-		await scanSessionLinesIfPresent(file, line => {
-			for (const match of decoder.decode(line).matchAll(BLOB_REF_RE)) {
-				const hash = match[1]?.toLowerCase();
-				if (hash && BLOB_HASH_RE.test(hash)) hashes.add(hash);
-			}
-		});
+		try {
+			// Keep raw-text matching: recoverable malformed records can still own blobs.
+			await scanSessionLinesIfPresent(file, line => {
+				const text = decoder.decode(line);
+				for (const match of text.matchAll(BLOB_REF_RE)) {
+					const hash = match[1]?.toLowerCase();
+					if (hash && BLOB_HASH_RE.test(hash)) hashes.add(hash);
+				}
+				if (!text.includes(BLOB_PACK_PREFIX)) return;
+				for (const match of text.matchAll(BLOB_PACK_REF_RE)) packs.add(match[1]!);
+			});
+		} catch (error) {
+			errors.push(`${file}: ${errorMessage(error)}`);
+		}
 	}
-	return hashes;
+	return { hashes, packs };
 }
 
 /**
  * Paths recorded in the persistent registry (`<agentDir>/custom-session-files/*`).
  * A first save may leave only its staging temp, so the target need not exist
- * when reclaiming crash leftovers.
+ * when reclaiming crash leftovers. A marker (or the registry) that cannot be
+ * read is recorded in `errors` and skipped.
  */
-async function collectRegisteredSessionPaths(registryDir: string): Promise<string[]> {
-	let entries: string[];
-	try {
-		entries = await fs.readdir(registryDir);
-	} catch (error) {
-		if (codeOf(error) === "ENOENT") return [];
-		throw error;
-	}
+async function collectRegisteredSessionPaths(registryDir: string, errors: string[]): Promise<string[]> {
 	const files = new Map<string, string>();
-	for (const entry of entries) {
-		const recorded = (await readTextIfPresent(path.join(registryDir, entry))).trim();
+	for (const marker of await listFilesIfPresent(registryDir, errors, true)) {
+		let recorded: string;
+		try {
+			recorded = (await readTextIfPresent(marker)).trim();
+		} catch (error) {
+			errors.push(`${marker}: ${errorMessage(error)}`);
+			continue;
+		}
 		if (!recorded) continue;
 		const sessionFile = path.resolve(recorded);
 		files.set(normalizePathForComparison(sessionFile), sessionFile);
@@ -525,19 +555,19 @@ async function collectRegisteredSessionPaths(registryDir: string): Promise<strin
  * Exact session files recorded in terminal breadcrumbs. Supplements
  * {@link collectRegisteredSessionFiles}: a breadcrumb holds only that
  * terminal's last session, but catches the current transcript even if its
- * persistent marker write failed.
+ * persistent marker write failed. A breadcrumb (or the directory) that cannot
+ * be read is recorded in `errors` and skipped.
  */
-async function collectBreadcrumbSessionFiles(breadcrumbDir: string): Promise<string[]> {
-	let entries: string[];
-	try {
-		entries = await fs.readdir(breadcrumbDir);
-	} catch (error) {
-		if (codeOf(error) === "ENOENT") return [];
-		throw error;
-	}
+async function collectBreadcrumbSessionFiles(breadcrumbDir: string, errors: string[]): Promise<string[]> {
 	const files = new Map<string, string>();
-	for (const entry of entries) {
-		const text = await readTextIfPresent(path.join(breadcrumbDir, entry));
+	for (const breadcrumb of await listFilesIfPresent(breadcrumbDir, errors, true)) {
+		let text: string;
+		try {
+			text = await readTextIfPresent(breadcrumb);
+		} catch (error) {
+			errors.push(`${breadcrumb}: ${errorMessage(error)}`);
+			continue;
+		}
 		const lines = text.split("\n");
 		const breadcrumbCwd = lines[0]?.trim();
 		const recordedSessionFile = lines[1]?.trim();
@@ -548,13 +578,81 @@ async function collectBreadcrumbSessionFiles(breadcrumbDir: string): Promise<str
 	return [...files.values()];
 }
 
-async function collectBlobCandidates(blobDir: string, track: ProgressTracker): Promise<BlobScan> {
+interface PackCandidate {
+	name: string;
+	path: string;
+	bytes: number;
+	mtimeMs: number;
+}
+
+/** Matches the staging name {@link deletePackCandidate} moves a pack to. */
+const PACK_STAGING_RE = /^\.[0-9a-f]{16}\.zpack\.[0-9a-f]{16}\.tmp$/;
+
+/**
+ * Blob packs (`<blobDir>/packs/<name>.zpack`), each referenced as a whole, and staging copies a
+ * killed sweep left behind.
+ */
+async function collectPackCandidates(
+	blobDir: string,
+	errors: string[],
+): Promise<{ packs: PackCandidate[]; staging: BlobStagingFile[] }> {
+	const packsDir = path.join(blobDir, BLOB_PACKS_DIR);
+	let entries: string[];
+	try {
+		entries = await fs.readdir(packsDir);
+	} catch (error) {
+		if (codeOf(error) !== "ENOENT") errors.push(`${packsDir}: ${errorMessage(error)}`);
+		return { packs: [], staging: [] };
+	}
+	const packs: PackCandidate[] = [];
+	const staging: BlobStagingFile[] = [];
+	for (const entry of entries) {
+		const name = entry.match(BLOB_PACK_FILE_RE)?.[1];
+		if (!name && !PACK_STAGING_RE.test(entry)) continue;
+		const file = path.join(packsDir, entry);
+		const stat = await statIfPresent(file).catch((error: unknown) => {
+			errors.push(`${file}: ${errorMessage(error)}`);
+			return null;
+		});
+		if (!stat?.isFile()) continue;
+		if (name) packs.push({ name, path: file, bytes: stat.size, mtimeMs: stat.mtimeMs });
+		else staging.push({ path: file, bytes: stat.size, mtimeMs: stat.mtimeMs });
+	}
+	return { packs, staging };
+}
+
+/**
+ * Delete an unreferenced pack unless a writer used it after the scan ({@link reclaimStaged}: a writer
+ * appends without creating the file, and refreshes the mtime of a pack whose record it reuses). The
+ * sweep holds the pack's lock, the one appends and restores take, so no restore checks or writes the
+ * pack (or its restored-ranges sidecar) meanwhile; a pack whose lock is held is left for a later
+ * sweep. The lock file itself stays, since a waiting process may already hold it open. Returns
+ * whether the pack was deleted.
+ */
+async function deletePackCandidate(
+	pack: PackCandidate,
+	deleteBeforeMs: number,
+	result: BlobGcResult,
+): Promise<boolean> {
+	const lock = tryAcquireFileLock(pack.path);
+	if (!lock) return false;
+	try {
+		if (!(await reclaimStaged(pack.path, deleteBeforeMs, result))) return false;
+		// The restored-ranges sidecar describes this pack only; a restore recreating it starts a new one.
+		await fs.rm(`${pack.path}.restored`, { force: true });
+		return true;
+	} finally {
+		lock.release();
+	}
+}
+
+async function collectBlobCandidates(blobDir: string, track: ProgressTracker, errors: string[]): Promise<BlobScan> {
 	let entries: string[];
 	try {
 		entries = await fs.readdir(blobDir);
 	} catch (error) {
-		if (codeOf(error) === "ENOENT") return { candidates: [], staging: [] };
-		throw error;
+		if (codeOf(error) !== "ENOENT") errors.push(`${blobDir}: ${errorMessage(error)}`);
+		return { candidates: [], staging: [] };
 	}
 
 	const byHash = new Map<string, BlobCandidate>();
@@ -564,7 +662,10 @@ async function collectBlobCandidates(blobDir: string, track: ProgressTracker): P
 		const hash = isStaging ? undefined : entry.match(BLOB_FILE_RE)?.[1];
 		if (!isStaging && !hash) continue;
 		const file = path.join(blobDir, entry);
-		const stat = await statIfPresent(file);
+		const stat = await statIfPresent(file).catch((error: unknown) => {
+			errors.push(`${file}: ${errorMessage(error)}`);
+			return null;
+		});
 		if (!stat) continue;
 		if (!stat.isFile()) continue;
 		if (!hash) {
@@ -591,13 +692,34 @@ async function unlinkBlobFile(file: string, result: BlobGcResult): Promise<void>
 }
 
 /**
- * Delete an unreferenced candidate unless a put reused its blob after the
- * candidate scan. `BlobStore.put` refreshes an old reused blob's mtime before
- * its new reference reaches a session file, and rewrites the blob when that
- * touch finds the path gone. The canonical file is therefore moved to a
- * staging name first: a touch that landed before the move shows on the moved
- * file, which goes back; one that lands after misses the path, so the put
- * writes the blob again. Returns whether the candidate was deleted.
+ * Delete `file` unless a writer used it after the candidate scan. Writers refresh an old reused
+ * file's mtime before their new reference reaches a session file, and write the file again (a blob)
+ * or move on (a pack) when that touch finds the path gone. The file is therefore moved to a staging
+ * name first: a touch that landed before the move shows on the moved file, which goes back; one that
+ * lands after misses the path. Returns false when the file was kept or could not be moved.
+ */
+async function reclaimStaged(file: string, deleteBeforeMs: number, result: BlobGcResult): Promise<boolean> {
+	const moved = blobStagingPath(file);
+	try {
+		await fs.rename(file, moved);
+	} catch (error) {
+		if (codeOf(error) === "ENOENT") return true;
+		result.errors.push(`${file}: ${errorMessage(error)}`);
+		return false;
+	}
+	const stat = await statIfPresent(moved);
+	if (stat && stat.mtimeMs > deleteBeforeMs) {
+		await restoreReusedBlob(moved, file, result);
+		return false;
+	}
+	if (stat) await unlinkBlobFile(moved, result);
+	return true;
+}
+
+/**
+ * Delete an unreferenced candidate unless a put reused its blob after the candidate scan: the
+ * canonical file goes through {@link reclaimStaged}, then its typed sidecars. Returns whether the
+ * candidate was deleted.
  */
 async function deleteBlobCandidate(
 	candidate: BlobCandidate,
@@ -605,25 +727,10 @@ async function deleteBlobCandidate(
 	result: BlobGcResult,
 ): Promise<boolean> {
 	const canonical = candidate.paths.find(file => path.basename(file) === candidate.hash);
-	const files = candidate.paths.filter(file => file !== canonical);
-	if (canonical) {
-		const moved = blobStagingPath(canonical);
-		try {
-			await fs.rename(canonical, moved);
-		} catch (error) {
-			if (codeOf(error) !== "ENOENT") {
-				result.errors.push(`${canonical}: ${errorMessage(error)}`);
-				return false;
-			}
-		}
-		const stat = await statIfPresent(moved);
-		if (stat && stat.mtimeMs > deleteBeforeMs) {
-			await restoreReusedBlob(moved, canonical, result);
-			return false;
-		}
-		if (stat) files.unshift(moved);
+	if (canonical && !(await reclaimStaged(canonical, deleteBeforeMs, result))) return false;
+	for (const file of candidate.paths) {
+		if (file !== canonical) await unlinkBlobFile(file, result);
 	}
-	for (const file of files) await unlinkBlobFile(file, result);
 	return true;
 }
 
@@ -649,36 +756,59 @@ async function runBlobGc(options: ResolvedGcOptions, archiveSessionsRoot: string
 	const blobDir = getBlobsDir(options.agentDir);
 	const sessionsRoot = getSessionsDir(options.agentDir);
 	const defaultRoots = [sessionsRoot, archiveSessionsRoot];
+	// Every failure to enumerate or read a session file leaves its blob references unknown.
+	const scanErrors: string[] = [];
 	const exactSessionFiles = new Map<string, string>();
-	for (const file of await collectRegisteredSessionPaths(getCustomSessionFilesDir(options.agentDir))) {
-		if (!(await statIfPresent(file))?.isFile()) continue;
+	for (const file of await collectRegisteredSessionPaths(getCustomSessionFilesDir(options.agentDir), scanErrors)) {
+		try {
+			if (!(await statIfPresent(file))?.isFile()) continue;
+		} catch (error) {
+			scanErrors.push(`${file}: ${errorMessage(error)}`);
+			continue;
+		}
 		exactSessionFiles.set(normalizePathForComparison(file), file);
 	}
-	for (const file of await collectBreadcrumbSessionFiles(getTerminalSessionsDir(options.agentDir))) {
+	for (const file of await collectBreadcrumbSessionFiles(getTerminalSessionsDir(options.agentDir), scanErrors)) {
 		exactSessionFiles.set(normalizePathForComparison(file), file);
 	}
-	const referenced = await collectReferencedBlobHashes(defaultRoots, [...exactSessionFiles.values()], options.track);
-	const { candidates, staging } = await collectBlobCandidates(blobDir, options.track);
+	const referenced = await collectReferencedBlobHashes(
+		defaultRoots,
+		[...exactSessionFiles.values()],
+		options.track,
+		scanErrors,
+	);
+	const { candidates, staging } = await collectBlobCandidates(blobDir, options.track, scanErrors);
+	const { packs, staging: packStaging } = await collectPackCandidates(blobDir, scanErrors);
 	const result: BlobGcResult = {
-		referenced: referenced.size,
-		candidates: candidates.length,
+		referenced: referenced.hashes.size + referenced.packs.size,
+		candidates: candidates.length + packs.length,
 		wouldDelete: 0,
 		deleted: 0,
 		bytes: 0,
-		errors: [],
+		errors: scanErrors,
 	};
 
 	const deleteBeforeMs = Date.now() - GC_WRITE_GRACE_MS;
+	// An unlisted session directory may reference any candidate, so none is unreferenced for sure.
+	const referencesKnown = scanErrors.length === 0;
 	for (const candidate of options.track.each("Scanning blobs", candidates)) {
-		if (referenced.has(candidate.hash)) continue;
+		if (!referencesKnown || referenced.hashes.has(candidate.hash)) continue;
 		if (candidate.mtimeMs > deleteBeforeMs) continue;
 		if (options.apply && !(await deleteBlobCandidate(candidate, deleteBeforeMs, result))) continue;
 		result.wouldDelete += candidate.paths.length;
 		result.bytes += candidate.bytes;
 	}
-	// A live write renames its staging file away within milliseconds; one past
-	// the grace was left by a killed or crashed writer and nothing will claim it.
-	for (const file of staging) {
+	// A pack is whole-file: any reference keeps every record in it.
+	for (const pack of packs) {
+		if (!referencesKnown || referenced.packs.has(pack.name)) continue;
+		if (pack.mtimeMs > deleteBeforeMs) continue;
+		if (options.apply && !(await deletePackCandidate(pack, deleteBeforeMs, result))) continue;
+		result.wouldDelete += 1;
+		result.bytes += pack.bytes;
+	}
+	// A live write renames its staging file away within milliseconds, and a sweep restores or deletes a
+	// staged pack at once; one past the grace was left by a killed process and nothing will claim it.
+	for (const file of [...staging, ...packStaging]) {
 		if (file.mtimeMs > deleteBeforeMs) continue;
 		result.wouldDelete += 1;
 		result.bytes += file.bytes;
@@ -712,13 +842,20 @@ function resolveConfigRootStores(agentDir: string): { reportsDir: string; collab
 	return { reportsDir: path.join(root, "reports"), collabDir: path.join(root, "collab") };
 }
 
-async function listFilesIfPresent(dir: string): Promise<string[]> {
+/**
+ * Regular files directly in `dir`, plus symlinks when `withLinks` is set (pointer
+ * readers follow them); a missing `dir` has none, one that cannot be listed is
+ * recorded in `errors`.
+ */
+async function listFilesIfPresent(dir: string, errors: string[], withLinks = false): Promise<string[]> {
 	try {
 		const entries = await fs.readdir(dir, { withFileTypes: true });
-		return entries.filter(entry => entry.isFile()).map(entry => path.join(dir, entry.name));
+		return entries
+			.filter(entry => entry.isFile() || (withLinks && entry.isSymbolicLink()))
+			.map(entry => path.join(dir, entry.name));
 	} catch (error) {
-		if (codeOf(error) === "ENOENT") return [];
-		throw error;
+		if (codeOf(error) !== "ENOENT") errors.push(`${dir}: ${errorMessage(error)}`);
+		return [];
 	}
 }
 
@@ -735,39 +872,51 @@ async function sessionFileMissing(sessionFile: string): Promise<boolean> {
 /**
  * Pointer files (custom-session markers, terminal breadcrumbs) past
  * {@link STALE_POINTER_GRACE_MS} whose recorded session file is gone.
- * `resolveTarget` returns undefined for unparsable pointers, which are kept.
+ * `resolveTarget` returns undefined for unparsable pointers, which are kept,
+ * as are pointers that cannot be read (recorded in `errors`).
  */
 async function collectDanglingPointers(
 	dir: string,
 	kind: StaleCandidate["kind"],
 	resolveTarget: (text: string) => string | undefined,
+	errors: string[],
 ): Promise<StaleCandidate[]> {
 	const deleteBeforeMs = Date.now() - STALE_POINTER_GRACE_MS;
 	const candidates: StaleCandidate[] = [];
-	for (const file of await listFilesIfPresent(dir)) {
-		const stat = await statIfPresent(file);
-		if (!stat || stat.mtimeMs > deleteBeforeMs) continue;
-		const target = resolveTarget(await readTextIfPresent(file));
-		if (!target || !(await sessionFileMissing(target))) continue;
-		candidates.push({ kind, paths: [file], bytes: stat.size });
+	for (const file of await listFilesIfPresent(dir, errors)) {
+		try {
+			const stat = await statIfPresent(file);
+			if (!stat || stat.mtimeMs > deleteBeforeMs) continue;
+			const target = resolveTarget(await readTextIfPresent(file));
+			if (!target || !(await sessionFileMissing(target))) continue;
+			candidates.push({ kind, paths: [file], bytes: stat.size });
+		} catch (error) {
+			errors.push(`${file}: ${errorMessage(error)}`);
+		}
 	}
 	return candidates;
 }
 
 /**
  * Files beyond the newest `retainNewest` that are also older than
- * `retainDays` (and never inside the write grace).
+ * `retainDays` (and never inside the write grace). A file that cannot be
+ * stat'ed is recorded in `errors` and kept.
  */
 async function collectExpiredFiles(
 	dir: string,
 	suffix: string,
 	options: ResolvedGcOptions,
+	errors: string[],
 ): Promise<Array<{ file: string; bytes: number }>> {
 	const files: Array<{ file: string; bytes: number; mtimeMs: number }> = [];
-	for (const file of await listFilesIfPresent(dir)) {
+	for (const file of await listFilesIfPresent(dir, errors)) {
 		if (!file.endsWith(suffix)) continue;
-		const stat = await statIfPresent(file);
-		if (stat) files.push({ file, bytes: stat.size, mtimeMs: stat.mtimeMs });
+		try {
+			const stat = await statIfPresent(file);
+			if (stat) files.push({ file, bytes: stat.size, mtimeMs: stat.mtimeMs });
+		} catch (error) {
+			errors.push(`${file}: ${errorMessage(error)}`);
+		}
 	}
 	files.sort((a, b) => b.mtimeMs - a.mtimeMs);
 	const deleteBeforeMs = Date.now() - Math.max(options.staleRetainDays * DAY_MS, GC_WRITE_GRACE_MS);
@@ -777,33 +926,53 @@ async function collectExpiredFiles(
 async function runStaleGc(options: ResolvedGcOptions): Promise<StaleGcResult> {
 	const markersDir = getCustomSessionFilesDir(options.agentDir);
 	const breadcrumbDir = getTerminalSessionsDir(options.agentDir);
+	const errors: string[] = [];
 	const candidates: StaleCandidate[] = [
-		...(await collectDanglingPointers(markersDir, "danglingMarkers", text => {
-			const recorded = text.trim();
-			return recorded ? path.resolve(recorded) : undefined;
-		})),
-		...(await collectDanglingPointers(breadcrumbDir, "staleBreadcrumbs", text => {
-			const crumb = parseTerminalBreadcrumb(text);
-			// A fresh crumb is a lazy `/new` boundary that `--continue` honors
-			// before its transcript exists. It stays until the session materializes
-			// (rewriting it non-fresh) or the terminal's next session replaces it.
-			if (!crumb || crumb.fresh) return undefined;
-			const cwd = crumb.cwd.trim();
-			const sessionFile = crumb.sessionFile.trim();
-			return cwd && sessionFile ? path.resolve(cwd, sessionFile) : undefined;
-		})),
+		...(await collectDanglingPointers(
+			markersDir,
+			"danglingMarkers",
+			text => {
+				const recorded = text.trim();
+				return recorded ? path.resolve(recorded) : undefined;
+			},
+			errors,
+		)),
+		...(await collectDanglingPointers(
+			breadcrumbDir,
+			"staleBreadcrumbs",
+			text => {
+				const crumb = parseTerminalBreadcrumb(text);
+				// A fresh crumb is a lazy `/new` boundary that `--continue` honors
+				// before its transcript exists. It stays until the session materializes
+				// (rewriting it non-fresh) or the terminal's next session replaces it.
+				if (!crumb || crumb.fresh) return undefined;
+				const cwd = crumb.cwd.trim();
+				const sessionFile = crumb.sessionFile.trim();
+				return cwd && sessionFile ? path.resolve(cwd, sessionFile) : undefined;
+			},
+			errors,
+		)),
 	];
 	const stores = resolveConfigRootStores(options.agentDir);
 	if (stores) {
-		for (const { file, bytes } of await collectExpiredFiles(stores.reportsDir, ".tar.gz", options)) {
+		for (const { file, bytes } of await collectExpiredFiles(stores.reportsDir, ".tar.gz", options, errors)) {
 			candidates.push({ kind: "expiredReports", paths: [file], bytes });
 		}
 		// A replica a terminal's breadcrumb points at is what `--continue` resumes
 		// there; one a running guest holds is skipped at removal (ownership lease).
+		// Unless every breadcrumb was read, any replica may be one a terminal resumes.
+		const breadcrumbErrors: string[] = [];
 		const resumable = new Set(
-			(await collectBreadcrumbSessionFiles(breadcrumbDir)).map(file => normalizePathForComparison(file)),
+			(await collectBreadcrumbSessionFiles(breadcrumbDir, breadcrumbErrors)).map(file =>
+				normalizePathForComparison(file),
+			),
 		);
-		for (const { file, bytes } of await collectExpiredFiles(stores.collabDir, SESSION_SUFFIX, options)) {
+		errors.push(...breadcrumbErrors);
+		const replicas =
+			breadcrumbErrors.length === 0
+				? await collectExpiredFiles(stores.collabDir, SESSION_SUFFIX, options, errors)
+				: [];
+		for (const { file, bytes } of replicas) {
 			if (resumable.has(normalizePathForComparison(file))) continue;
 			candidates.push({
 				kind: "expiredReplicas",
@@ -823,7 +992,7 @@ async function runStaleGc(options: ResolvedGcOptions): Promise<StaleGcResult> {
 		wouldDelete: 0,
 		deleted: 0,
 		bytes: 0,
-		errors: [],
+		errors,
 	};
 	for (const candidate of options.track.each("Scanning stale entries", candidates)) {
 		const lease = candidate.ownedSession
@@ -869,13 +1038,23 @@ async function tryAcquireSessionFileLease(
 	}
 }
 
-async function listActiveSessions(sessionsRoot: string, track: ProgressTracker): Promise<SessionInfo[]> {
+/**
+ * Sessions in every project directory of `sessionsRoot`, newest first. The
+ * sessions root, a project directory that cannot be listed, or a transcript
+ * that cannot be read is recorded in `errors` and skipped.
+ */
+async function listActiveSessions(
+	sessionsRoot: string,
+	track: ProgressTracker,
+	errors: string[],
+): Promise<SessionInfo[]> {
+	const onError = reportScanErrors(errors);
 	let entries: Array<{ name: string; isDirectory(): boolean }>;
 	try {
 		entries = await fs.readdir(sessionsRoot, { withFileTypes: true });
 	} catch (error) {
-		if (codeOf(error) === "ENOENT") return [];
-		throw error;
+		if (codeOf(error) !== "ENOENT") onError(sessionsRoot, error);
+		return [];
 	}
 
 	const storage = new FileSessionStorage();
@@ -884,7 +1063,16 @@ async function listActiveSessions(sessionsRoot: string, track: ProgressTracker):
 		"Listing sessions",
 		entries.filter(entry => entry.isDirectory()),
 	)) {
-		sessions.push(...(await listSessionsReadOnly(path.join(sessionsRoot, entry.name), storage)));
+		const dir = path.join(sessionsRoot, entry.name);
+		// listSessionsReadOnly lists a directory it cannot read as empty, which
+		// would pass for a project without sessions.
+		try {
+			await fs.readdir(dir);
+		} catch (error) {
+			if (codeOf(error) !== "ENOENT") onError(dir, error);
+			continue;
+		}
+		sessions.push(...(await listSessionsReadOnly(dir, storage, onError)));
 	}
 	sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
 	return sessions;
@@ -894,14 +1082,10 @@ async function listActiveSessions(sessionsRoot: string, track: ProgressTracker):
  * Top-level transcripts under `sessionsRoot`, found by name alone. Unlike
  * {@link listActiveSessions}, nothing is read, so phases that need only a
  * transcript's path and mtime start work at once; see {@link isIdleTranscript}.
+ * A project directory that cannot be listed is recorded in `errors` and skipped.
  */
-async function collectTranscriptFiles(sessionsRoot: string): Promise<string[]> {
-	try {
-		return await Array.fromAsync(TRANSCRIPT_GLOB.scan(sessionsRoot), name => path.join(sessionsRoot, name));
-	} catch (error) {
-		if (codeOf(error) === "ENOENT") return [];
-		throw error;
-	}
+function collectTranscriptFiles(sessionsRoot: string, errors: string[]): Promise<string[]> {
+	return scanFiles(sessionsRoot, TRANSCRIPT_GLOB, reportScanErrors(errors), { maxDepth: 2 });
 }
 
 /** Whether `transcript` is a session (it has a header) last written before `idleBeforeMs`. */
@@ -911,8 +1095,9 @@ async function isIdleTranscript(transcript: string, idleBeforeMs: number): Promi
 	return (await readSessionHeaderId(transcript)) !== undefined;
 }
 
+/** Sessions nested in `artifactsRoot`; throws when a directory in it cannot be listed. */
 async function listNestedSessionsReadOnly(artifactsRoot: string): Promise<SessionInfo[]> {
-	const files = await collectGlobFiles(JSONL_GLOB, artifactsRoot);
+	const files = await scanFiles(artifactsRoot, JSONL_GLOB, failScan);
 	const dirs = [...new Set(files.map(file => path.dirname(file)))].sort();
 	const storage = new FileSessionStorage();
 	const sessions: SessionInfo[] = [];
@@ -1016,7 +1201,7 @@ class SessionLineageHeaderReader {
 async function readSessionLineageHeader(file: string): Promise<SessionLineageHeader | undefined> {
 	const decoder = new TextDecoder();
 	const reader = new SessionLineageHeaderReader();
-	for await (const line of readLines(Bun.file(file).stream())) {
+	for await (const line of readLines(inflateStreamIfGzip(Bun.file(file).stream()))) {
 		reader.read(decoder.decode(line));
 		if (reader.done) break;
 	}
@@ -1045,7 +1230,8 @@ async function gzipSessionFile(source: string, destination: string): Promise<voi
 	let renamed = false;
 	try {
 		await pipeline(
-			Bun.file(source).stream(),
+			// An archive holds the plain transcript, gzipped once.
+			inflateStreamIfGzip(Bun.file(source).stream()),
 			createGzip({ level: 9 }),
 			(await fs.open(tempPath, "w")).createWriteStream(),
 		);
@@ -1108,14 +1294,20 @@ async function moveSessionWithArtifacts(candidate: ArchiveCandidate): Promise<vo
 	}
 }
 
-async function collectArchivedSessionIds(archiveRoot: string, track: ProgressTracker): Promise<string[]> {
+async function collectArchivedSessionIds(
+	archiveRoot: string,
+	track: ProgressTracker,
+	onError: ScanErrorHandler,
+): Promise<string[]> {
 	const ids = new Set<string>();
-	for (const file of track.each(
-		"Scanning archive for history ids",
-		await collectGlobFiles(JSONL_GZ_GLOB, archiveRoot),
-	)) {
-		const id = (await scanArchivedSession(file))?.id;
-		if (id) ids.add(id);
+	const archives = await scanFiles(archiveRoot, JSONL_GZ_GLOB, onError);
+	for (const file of track.each("Scanning archive for history ids", archives)) {
+		try {
+			const id = (await scanArchivedSession(file))?.id;
+			if (id) ids.add(id);
+		} catch (error) {
+			onError(file, error);
+		}
 	}
 	return [...ids].sort();
 }
@@ -1131,7 +1323,10 @@ async function cleanupHistoryRowsForArchivedSessions(
 
 	const cleanupIds = new Set(archivedSessionIds);
 	try {
-		for (const id of await collectArchivedSessionIds(archiveRoot, options.track)) cleanupIds.add(id);
+		const onError: ScanErrorHandler = (target, error) => {
+			result.errors.push(`history cleanup scan ${target}: ${errorMessage(error)}`);
+		};
+		for (const id of await collectArchivedSessionIds(archiveRoot, options.track, onError)) cleanupIds.add(id);
 	} catch (error) {
 		result.errors.push(`history cleanup scan: ${errorMessage(error)}`);
 	}
@@ -1506,7 +1701,7 @@ async function collectSessionStatsIdentities(
 ): Promise<Record<StatsEntryTable, StatsEntryIdentity[]>> {
 	const identities = createStatsIdentities();
 	const decoder = new TextDecoder();
-	for await (const line of readLines(Bun.file(sessionPath).stream())) {
+	for await (const line of readLines(inflateStreamIfGzip(Bun.file(sessionPath).stream()))) {
 		addSessionStatsIdentity(decoder.decode(line), identities);
 	}
 	return identities;
@@ -1667,7 +1862,8 @@ async function collectArchivedStatsSessions(
 	onError: (file: string, error: unknown) => void,
 ): Promise<StatsSession[]> {
 	const sessions: StatsSession[] = [];
-	for (const file of track.each("Scanning archive for stats", await collectGlobFiles(JSONL_GZ_GLOB, archiveRoot))) {
+	const archives = await scanFiles(archiveRoot, JSONL_GZ_GLOB, onError);
+	for (const file of track.each("Scanning archive for stats", archives)) {
 		const relative = path.relative(archiveRoot, file);
 		if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) continue;
 		const sourcePath = path.join(sessionsRoot, relative.slice(0, -".gz".length));
@@ -1731,10 +1927,16 @@ async function cleanupStatsRowsForArchivedSessions(
 	} catch (error) {
 		result.errors.push(`stats cleanup scan: ${errorMessage(error)}`);
 	}
+	// Reconciliation transfers shared rows to retained sessions, so it needs every one of them.
+	const listErrors: string[] = [];
 	try {
-		retainedSessions = await listActiveSessions(sessionsRoot, options.track);
+		retainedSessions = await listActiveSessions(sessionsRoot, options.track, listErrors);
 	} catch (error) {
-		result.errors.push(`stats cleanup scan: ${errorMessage(error)}`);
+		listErrors.push(errorMessage(error));
+		retainedSessions = [];
+	}
+	if (listErrors.length > 0) {
+		for (const error of listErrors) result.errors.push(`stats cleanup scan: ${error}`);
 		return;
 	}
 
@@ -1767,22 +1969,22 @@ async function cleanupStatsRowsForArchivedSessions(
 /**
  * Staging temps ({@link SESSION_STAGING_RE}) of `.jsonl` transcripts under
  * `sessionsRoot`, plus those beside exact session files recorded elsewhere
- * (`--session` paths, collab replicas).
+ * (`--session` paths, collab replicas). A directory that cannot be listed is
+ * recorded in `errors` and skipped.
  */
-async function collectSessionStagingFiles(sessionsRoot: string, exactSessionFiles: string[]): Promise<string[]> {
+async function collectSessionStagingFiles(
+	sessionsRoot: string,
+	exactSessionFiles: string[],
+	errors: string[],
+): Promise<string[]> {
 	const files = new Map<string, string>();
-	try {
-		for await (const name of SESSION_STAGING_GLOB.scan({ cwd: sessionsRoot, dot: true })) {
-			if (!SESSION_STAGING_RE.exec(path.basename(name))?.[1]?.endsWith(SESSION_SUFFIX)) continue;
-			const file = path.join(sessionsRoot, name);
-			files.set(normalizePathForComparison(file), file);
-		}
-	} catch (error) {
-		if (codeOf(error) !== "ENOENT") throw error;
+	for (const file of await scanFiles(sessionsRoot, SESSION_STAGING_GLOB, reportScanErrors(errors), { dot: true })) {
+		if (!SESSION_STAGING_RE.exec(path.basename(file))?.[1]?.endsWith(SESSION_SUFFIX)) continue;
+		files.set(normalizePathForComparison(file), file);
 	}
 	for (const sessionFile of exactSessionFiles) {
 		const target = path.basename(sessionFile);
-		for (const file of await listFilesIfPresent(path.dirname(sessionFile))) {
+		for (const file of await listFilesIfPresent(path.dirname(sessionFile), errors)) {
 			if (SESSION_STAGING_RE.exec(path.basename(file))?.[1] === target) {
 				files.set(normalizePathForComparison(file), file);
 			}
@@ -1804,11 +2006,14 @@ async function sweepSessionStagingFiles(
 ): Promise<void> {
 	const exactSessionFiles = [
 		...registeredSessionPaths,
-		...(await collectBreadcrumbSessionFiles(getTerminalSessionsDir(options.agentDir))),
+		...(await collectBreadcrumbSessionFiles(getTerminalSessionsDir(options.agentDir), result.errors)),
 	];
 	const deleteBeforeMs = Date.now() - GC_WRITE_GRACE_MS;
-	for (const file of await collectSessionStagingFiles(sessionsRoot, exactSessionFiles)) {
-		const stat = await statIfPresent(file);
+	for (const file of await collectSessionStagingFiles(sessionsRoot, exactSessionFiles, result.errors)) {
+		const stat = await statIfPresent(file).catch((error: unknown) => {
+			result.errors.push(`${file}: ${errorMessage(error)}`);
+			return null;
+		});
 		if (!stat?.isFile() || stat.mtimeMs > deleteBeforeMs) continue;
 		result.wouldDeleteTemps += 1;
 		result.tempBytes += stat.size;
@@ -1825,10 +2030,11 @@ async function sweepSessionStagingFiles(
 async function runArchiveGc(
 	options: ResolvedGcOptions,
 	archiveRoot: string,
-	registeredSessionPaths: string[],
+	registered: { paths: string[]; errors: string[] },
 ): Promise<ArchiveGcResult> {
 	const sessionsRoot = getSessionsDir(options.agentDir);
-	const sessions = await listActiveSessions(sessionsRoot, options.track);
+	const errors = [...registered.errors];
+	const sessions = await listActiveSessions(sessionsRoot, options.track, errors);
 	const cutoffMs = Date.now() - options.coldArchiveAfterDays * DAY_MS;
 	const result: ArchiveGcResult = {
 		scanned: sessions.length,
@@ -1843,7 +2049,7 @@ async function runArchiveGc(
 		wouldDeleteTemps: 0,
 		deletedTemps: 0,
 		tempBytes: 0,
-		errors: [],
+		errors,
 	};
 	const candidates: ArchiveCandidate[] = [];
 	let inactiveSeen = 0;
@@ -1859,7 +2065,15 @@ async function runArchiveGc(
 			result.skippedActive += 1;
 			continue;
 		}
-		if (await hasLiveNestedSessions(session, archiveBeforeMs)) {
+		let nestedLive: boolean;
+		try {
+			nestedLive = await hasLiveNestedSessions(session, archiveBeforeMs);
+		} catch (error) {
+			// A nested session that cannot be read may be live.
+			result.errors.push(`${session.path}: ${errorMessage(error)}`);
+			nestedLive = true;
+		}
+		if (nestedLive) {
 			result.skippedActive += 1;
 			continue;
 		}
@@ -1892,7 +2106,7 @@ async function runArchiveGc(
 
 	result.wouldArchive = candidates.length;
 	// Before archiving moves transcripts away from the temps staged beside them.
-	await sweepSessionStagingFiles(options, sessionsRoot, registeredSessionPaths, result);
+	await sweepSessionStagingFiles(options, sessionsRoot, registered.paths, result);
 	if (!options.apply) return result;
 
 	const archivedSessionIds: string[] = [];
@@ -1922,19 +2136,16 @@ async function runArchiveGc(
 	return result;
 }
 
-/** Every file of a session: its transcript plus its artifact tree (subagent transcripts, tool output). */
+/**
+ * Every file of a session: its transcript plus its artifact tree (subagent
+ * transcripts, tool output). Throws when a directory in the tree cannot be
+ * listed: a transcript it hides could hold a live lease, so the caller skips
+ * the whole session.
+ */
 async function collectSessionFiles(transcript: string): Promise<string[]> {
 	const artifactsDir = sessionArtifactsPath(transcript);
-	const files = [transcript];
-	try {
-		for await (const name of ANY_FILE_GLOB.scan({ cwd: artifactsDir, dot: true, onlyFiles: true })) {
-			if (isCompressScratchPath(name)) continue;
-			files.push(path.join(artifactsDir, name));
-		}
-	} catch (error) {
-		if (codeOf(error) !== "ENOENT") throw error;
-	}
-	return files;
+	const files = await scanFiles(artifactsDir, ANY_FILE_GLOB, failScan, { dot: true });
+	return [transcript, ...files.filter(file => !isCompressScratchPath(path.relative(artifactsDir, file)))];
 }
 
 /**
@@ -1944,7 +2155,10 @@ async function collectSessionFiles(transcript: string): Promise<string[]> {
  * whitespace; other binary and plain-text artifacts cost one small read.
  */
 async function readArtifactSessionId(file: string): Promise<string | undefined> {
-	const prefix = (await Bun.file(file).slice(0, HEADER_SNIFF_BYTES).text()).replace(/^[ \t\r\n]+/, "");
+	const prefix = (await peekFileInflated(file, HEADER_SNIFF_BYTES, bytes => new TextDecoder().decode(bytes))).replace(
+		/^[ \t\r\n]+/,
+		"",
+	);
 	if (prefix !== "" && prefix[0] !== "{") return undefined;
 	return readSessionHeaderId(file);
 }
@@ -2045,7 +2259,7 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 			return result;
 		}
 	}
-	const transcripts = await collectTranscriptFiles(sessionsRoot);
+	const transcripts = await collectTranscriptFiles(sessionsRoot, result.errors);
 	result.scanned = transcripts.length;
 	const cutoffMs = Date.now() - Math.max(options.compressAfterDays * DAY_MS, GC_WRITE_GRACE_MS);
 	for (const transcript of options.track.each("Scanning sessions to compress", transcripts)) {
@@ -2057,10 +2271,10 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 			result.errors.push(`${transcript}: ${errorMessage(error)}`);
 			continue;
 		}
-		const candidates: CompressCandidate[] = [];
+		let candidates: CompressCandidate[] = [];
 		for (const file of files) {
 			try {
-				const candidate = await compressCandidate(file);
+				const candidate = await compressCandidate(file, method);
 				if (candidate && candidate.mtimeMs <= cutoffMs) candidates.push(candidate);
 			} catch (error) {
 				if (codeOf(error) !== "ENOENT") result.errors.push(`${file}: ${errorMessage(error)}`);
@@ -2074,6 +2288,9 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 				result.skippedLive += 1;
 				continue;
 			}
+			// Gzip content changes the bytes a reader opens, and only session readers inflate it.
+			if (method === "gzcontent") candidates = candidates.filter(candidate => tree?.transcripts.has(candidate.path));
+			if (candidates.length === 0) continue;
 			result.sessions += 1;
 			result.wouldCompress += candidates.length;
 			for (const candidate of candidates) {
@@ -2149,8 +2366,9 @@ async function applyStripPlans(
  * at a time.
  */
 async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Promise<StripGcResult> {
+	const errors: string[] = [];
 	const sessionsRoot = getSessionsDir(options.agentDir);
-	const transcripts = await collectTranscriptFiles(sessionsRoot);
+	const transcripts = await collectTranscriptFiles(sessionsRoot, errors);
 	const idleBeforeMs = Date.now() - Math.max(options.stripAfterDays * DAY_MS, GC_WRITE_GRACE_MS);
 	const result: StripGcResult = {
 		scanned: transcripts.length,
@@ -2159,7 +2377,7 @@ async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Prom
 		stripped: 0,
 		records: 0,
 		bytes: 0,
-		errors: [],
+		errors,
 	};
 	const storage = new FileSessionStorage(sessionsRoot);
 	const verb = options.apply ? "Stripping" : "Scanning";
@@ -2188,10 +2406,9 @@ async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Prom
 		}
 	});
 
-	const archived = [
-		...(await collectGlobFiles(JSONL_GZ_GLOB, archiveRoot)),
-		...(await collectGlobFiles(JSONL_GLOB, archiveRoot)),
-	].filter(file => !isCompressScratchPath(path.relative(archiveRoot, file)));
+	const archived = (await scanFiles(archiveRoot, ARCHIVED_TRANSCRIPT_GLOB, reportScanErrors(result.errors))).filter(
+		file => !isCompressScratchPath(path.relative(archiveRoot, file)),
+	);
 	await options.track.pool(`${verb} archive`, archived, pool, async file => {
 		const [plan] = await planStrips(
 			[file],
@@ -2481,7 +2698,7 @@ function renderText(result: GcResult): string {
 	if (result.compress) {
 		const compress = result.compress;
 		if (!compress.supported) {
-			lines.push("compress: unsupported on this filesystem (APFS or NTFS only)");
+			lines.push("compress: unsupported here (APFS, NTFS, or Linux only)");
 		} else {
 			if (compress.probeFailure !== undefined) {
 				lines.push(`compress skipped: ${compress.probeFailure}`);
@@ -2512,15 +2729,19 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 	const result = await withGcLock(options.agentDir, async lockPath => {
 		const next: GcResult = { agentDir: options.agentDir, apply: options.apply, lockPath };
 		// Stale cleanup may prune a missing first-save target's registry marker.
-		const registeredSessionPaths = options.runArchive
-			? await collectRegisteredSessionPaths(getCustomSessionFilesDir(options.agentDir))
-			: [];
+		const registered = { paths: [] as string[], errors: [] as string[] };
+		if (options.runArchive) {
+			registered.paths = await collectRegisteredSessionPaths(
+				getCustomSessionFilesDir(options.agentDir),
+				registered.errors,
+			);
+		}
 		// Pruned collab replicas release their blobs to this run's sweep.
 		if (options.runStale) next.stale = await runStaleGc(options);
 		// Before archiving and compressing, which then store the stripped transcripts.
 		if (options.runStrip) next.strip = await runStripGc(options, archiveRoot);
 		if (options.runBlobs) next.blobs = await runBlobGc(options, archiveRoot);
-		if (options.runArchive) next.archive = await runArchiveGc(options, archiveRoot, registeredSessionPaths);
+		if (options.runArchive) next.archive = await runArchiveGc(options, archiveRoot, registered);
 		if (options.runCompress) next.compress = await runCompressGc(options, archiveRoot);
 		if (options.runWal) next.wal = await runWalGc(options);
 		return next;

@@ -26,6 +26,7 @@ import type {
 	KeysApi,
 	LimitsApi,
 	ListResetCreditsOptions,
+	ModelUsageHealthOptions,
 	OAuthAccountIdentity,
 	OAuthApi,
 	OAuthCredential,
@@ -42,6 +43,7 @@ import type {
 	StoredOAuthRefreshOptions,
 	StoredOAuthRefreshResult,
 	UsageApi,
+	UsageGatewayRouteResolver,
 	UsageProvider,
 	UsageReport,
 } from "@oh-my-pi/pi-ai";
@@ -455,6 +457,16 @@ export class RemoteUsage
 		assertWorkerUsageProvider(provider, usageProvider);
 		this.#remote.notify("usage.setProvider", provider, usageProvider, apiKey);
 	}
+	/**
+	 * Refused: main calls the resolver synchronously at its usage HTTP boundary, where every
+	 * usage request of this worker runs, and a worker's functions answer main only
+	 * asynchronously. The main thread's model registry installs the resolver main uses.
+	 */
+	setGatewayRouteResolver(_resolver: UsageGatewayRouteResolver | undefined): void {
+		throw new Error(
+			"Usage gateway route resolvers run synchronously on the main thread and must be set there, not on a subagent worker",
+		);
+	}
 	replaceConfiguredProviders(providers: ReadonlyMap<Provider, UsageProvider>): void {
 		for (const [provider, usageProvider] of providers) assertWorkerUsageProvider(provider, usageProvider);
 		this.#remote.notify("usage.replaceConfiguredProviders", [...providers]);
@@ -480,6 +492,20 @@ class RemoteHealth extends remoteClass<AuthStorageProtocol>()({ model: "call" },
 		this.#availability = availability;
 	}
 
+	depleted(provider: Provider, options?: Pick<ModelUsageHealthOptions, "modelId" | "baseUrl">): boolean {
+		// Catalog filtering asks once per model; main answers false without a stored OAuth or login key.
+		const source = this.#availability.of(provider).source;
+		if (!source || (source.kind !== "oauth" && source.kind !== "api_key")) return false;
+		return this.#remote.callSync("health.depleted", provider, options);
+	}
+	depletedUntil(
+		provider: Provider,
+		options?: Pick<ModelUsageHealthOptions, "modelId" | "baseUrl">,
+	): number | undefined {
+		const source = this.#availability.of(provider).source;
+		if (!source || (source.kind !== "oauth" && source.kind !== "api_key")) return undefined;
+		return this.#remote.callSync("health.depletedUntil", provider, options);
+	}
 	check(options?: CheckCredentialsOptions): Promise<CredentialHealthResult[]> {
 		if (!options) return this.#remote.call("health.check", undefined);
 		const { baseUrlResolver, ...rest } = options;

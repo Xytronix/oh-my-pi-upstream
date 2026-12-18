@@ -20,6 +20,7 @@ import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspe
 import { toError } from "@oh-my-pi/pi-utils";
 import { type AgentSessionEvent, PromptDroppedError } from "../../session/agent-session";
 import type { CostCapRefusal } from "../../session/cost-gate";
+import { isProviderPolicyDenial } from "../../session/provider-refusal";
 import { isSessionSettled, type SessionSettleState } from "../../session/session-settle";
 import type { RpcScheduledTurnProbe } from "./rpc-session-settle";
 import type { RpcPromptError, RpcPromptResultFrame, RpcPromptStatus } from "./rpc-types";
@@ -320,7 +321,8 @@ function promptError(message: AssistantMessage): RpcPromptError {
 		message: message.errorMessage ? stripRawHttpRequestDiagnostics(message.errorMessage) : "Provider request failed",
 		provider: message.provider,
 		model: message.model,
-		retryable: AIError.is(errorId, AIError.Flag.Transient),
+		// A policy denial often arrives as a 502, yet resubmitting it only asks the provider again.
+		retryable: AIError.is(errorId, AIError.Flag.Transient) && !isProviderPolicyDenial(message),
 	};
 	if (message.errorStatus !== undefined) error.httpStatus = message.errorStatus;
 	return error;

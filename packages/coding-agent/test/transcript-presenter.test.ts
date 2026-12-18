@@ -234,12 +234,55 @@ describe("extension transcript presenters", () => {
 	/** Spy the host's scrollback replays (rebuilding terminal history). */
 	const replays = () => vi.spyOn(mode.shell.host!, "replayHistory");
 
+	it("searches tool output folded out of view, steps to the match and keeps the draft on Esc", async () => {
+		session.sessionManager.appendMessage({ role: "user", content: "run it", timestamp: 1 });
+		// 30 output lines: a collapsed card shows the first few, so the last only exists in the expanded copy.
+		const long = Array.from({ length: 30 }, (_, i) => (i === 29 ? "needle-deep-in-output" : `line ${i}`)).join("\n");
+		session.sessionManager.appendMessage({
+			role: "assistant",
+			content: [{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "seq" } }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			stopReason: "toolUse",
+			usage: USAGE,
+			timestamp: 2,
+		});
+		session.sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "t1",
+			toolName: "bash",
+			content: [{ type: "text", text: long }],
+			isError: false,
+			timestamp: 3,
+		});
+		appendReply("Done, nothing else needle-free here.", 4);
+		await start();
+		expect(chat()).not.toContain("needle-deep-in-output");
+		mode.composer.setText("my draft");
+
+		term.press("alt+s");
+		await term.waitFor(rows => rows.some(row => row.includes("Search transcript")));
+		term.type("NEEDLE-DEEP");
+		await term.waitFor(rows => rows.some(row => row.includes("1/1")));
+		expect(screen()).toContain("needle-deep-in-output");
+
+		term.press("escape");
+		await term.waitFor(rows => !rows.some(row => row.includes("Search transcript")));
+		expect(mode.composer.text()).toBe("my draft");
+		expect(chat()).not.toContain("needle-deep-in-output");
+	});
+
 	it("restores the pending steer ahead of a draft when the native queue pill’s Edit is clicked", async () => {
-		mode.compactionQueuedMessages = [{ text: "Check the release", mode: "steer" }];
+		mode.compactionQueuedMessages = [{ text: "Check the release", mode: "steer", queuedInputId: "queued-steer" }];
 		mode.updatePendingMessagesDisplay();
 		mode.composer.setText("Unfinished draft");
 		await using ui = await nativeShell(mode.shell);
 		ui.click("row", "edit");
+		// Dequeue settles the session's pending-input journal before it restores the draft.
+		await term.waitFor(
+			() => mode.compactionQueuedMessages.length === 0 && mode.composer.text() !== "Unfinished draft",
+		);
 		expect(ui.node("editor").p.text).toBe("Check the release\n\nUnfinished draft");
 		expect(mode.compactionQueuedMessages).toHaveLength(0);
 	});
@@ -268,7 +311,7 @@ describe("extension transcript presenters", () => {
 				10,
 			),
 		);
-		view.turnUsage.set({ elapsedMs: 50, input: 1, output: 2, cost: 0 });
+		view.turnUsage.set({ elapsedMs: 50, input: 1, cacheRead: 0, output: 2, cost: 0 });
 		await using ui = await nativeShell(mode.shell);
 		ui.click("icon", "copy");
 		expect(copied).toHaveBeenCalledWith("Checking the config\n\nThe config is valid.");
@@ -798,7 +841,7 @@ describe("extension transcript presenters", () => {
 		);
 		appendCustom("advisor", { notes: [{ note: "ADVISOR-NOTE" }] }, 10);
 		appendCustom("skill-prompt", { name: "demo-skill", path: "/skills/demo/SKILL.md", lineCount: 1 }, 20);
-		appendCustom("async-result", { jobId: "bg-7", type: "bash", durationMs: 1200 }, 30);
+		appendCustom("async-result", { jobId: "bg-7", type: "bash", status: "completed", durationMs: 1200 }, 30);
 		await startRendered();
 		for (const type of ["advisor", "skill-prompt", "async-result"]) expect(chat()).toContain(`MSG-${type}`);
 		expectText(chat(), [], ["ADVISOR-NOTE", "Background job completed"]);

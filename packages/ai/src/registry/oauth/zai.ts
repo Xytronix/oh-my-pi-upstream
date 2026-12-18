@@ -1,16 +1,21 @@
 /**
  * Z.ai / GLM OAuth flow (GLM Coding Plan · Sign in)
  *
- * Mirrors ZCode's desktop "Individual Plan" browser sign-in: an
- * authorization-code flow (no PKCE) against chat.z.ai, a JSON token exchange
- * that yields a short-lived OAuth access token, and a business login that
- * trades it for the biz token ZCode keeps as its session. The biz token finds
- * or creates OMP's dedicated key and has Z.ai issue a short-lived Project
- * Access Token for it, because Z.ai retired the endpoint that revealed a key's
- * secret. The project token is placed in {@link OAuthCredentials.access}, where
- * `getOAuthApiKey` returns it verbatim as the request bearer for the `zai`
- * provider, so no dialect change is needed. The biz token is kept in
- * {@link OAuthCredentials.refresh} to issue the next one.
+ * Mirrors ZCode 3.7.7 desktop sign-in: authorization-code (no PKCE) against
+ * chat.z.ai, then a JSON token exchange that yields BOTH a ZCode JWT
+ * (`data.token`) and a short-lived Z.ai OAuth access token
+ * (`data.zai.access_token`). Official ZCode keeps the JWT and sends Coding
+ * Plan / Start Plan traffic to `https://zcode.z.ai/api/v1/zcode-plan/anthropic`.
+ *
+ * Only when the exchange omits the JWT does sign-in fall back to the public
+ * endpoint: a business login trades the OAuth token for the biz token ZCode
+ * keeps as its session. The biz token finds or creates OMP's dedicated key and
+ * has Z.ai issue a short-lived Project Access Token for it, because Z.ai
+ * retired the endpoint that revealed a key's secret. The project token is
+ * placed in {@link OAuthCredentials.access}, where `getOAuthApiKey` returns it
+ * verbatim as the request bearer for the `zai` provider, so no dialect change
+ * is needed. The biz token is kept in {@link OAuthCredentials.refresh} to
+ * issue the next one.
  */
 
 import { ptree } from "@oh-my-pi/pi-utils";
@@ -26,6 +31,10 @@ const env = (key: string): string | undefined => {
 const BIZ_BASE = env("ZAI_BIZ_BASE") ?? "https://api.z.ai";
 /** Business-login endpoint: exchanges the OAuth access token for a biz token. */
 const BUSINESS_LOGIN_URL = env("ZAI_BUSINESS_LOGIN_URL") ?? "https://api.z.ai/api/auth/z/login";
+/** Official ZCode Coding Plan / Start Plan Anthropic gateway (ZCode 3.7.7). */
+export const ZAI_ZCODE_PLAN_ANTHROPIC_URL = "https://zcode.z.ai/api/v1/zcode-plan/anthropic";
+/** Public Anthropic-compatible coding endpoint used by pasted API keys and project tokens. */
+export const ZAI_PUBLIC_ANTHROPIC_URL = "https://api.z.ai/api/anthropic";
 /** OMP's own key name so sign-in never mutates ZCode's `zcode-api-key`. */
 const KEY_NAME = "oh-my-pi";
 /** `usageScene` ZCode creates its keys with: `1` is the Coding Plan, `2` pay-as-you-go. */
@@ -47,12 +56,32 @@ function isSuccessCode(code: unknown): boolean {
 }
 
 /**
- * GETs `url`, or POSTs `body` as JSON when given, and returns the payload of
- * Z.ai's `{ code, msg, data, success }` envelope (bodies without one pass
- * through). Success is `code` 0 or 200 (number or string), per ZCode's shared
- * success-code contract. A rejected token arrives either as HTTP 401 or as
- * HTTP 200 with `code: 401`; both are `definitive`, so the stored login is
- * disabled whatever the message says instead of being retried.
+ * Returns the payload of Z.ai's `{ code, msg, data, success }` envelope
+ * (bodies without one pass through). Success is `code` 0 or 200 (number or
+ * string), per ZCode's shared success-code contract. A rejected token arriving
+ * as HTTP 200 with `code: 401` is `definitive`, so the stored login is disabled
+ * whatever the message says instead of being retried.
+ */
+function unwrapEnvelope(parsed: unknown, operation: string, kind: BizContext["kind"]): unknown {
+	if (!parsed || typeof parsed !== "object" || !("code" in parsed || "success" in parsed)) return parsed;
+	const envelope = parsed as { code?: unknown; msg?: string; data?: unknown; success?: unknown };
+	if (envelope.success === false || !isSuccessCode(envelope.code)) {
+		const code = envelope.code == null ? undefined : String(envelope.code);
+		const suffix = code === undefined ? "" : ` (code ${code})`;
+		throw new AIError.OAuthError(`Z.ai ${operation} failed: ${envelope.msg ?? "no message"}${suffix}`, {
+			kind,
+			provider: "zai",
+			code,
+			definitive: code === "401" ? true : undefined,
+		});
+	}
+	return "data" in envelope ? envelope.data : envelope;
+}
+
+/**
+ * GETs `url`, or POSTs `body` as JSON when given, and returns the unwrapped
+ * envelope payload. A rejected token arriving as HTTP 401 is `definitive`, like
+ * the in-envelope `code: 401`.
  */
 async function callBiz(
 	ctx: BizContext,
@@ -76,19 +105,7 @@ async function callBiz(
 		throw new AIError.ProviderHttpError(message, response.status);
 	}
 	const parsed: unknown = text.length > 0 ? JSON.parse(text) : undefined;
-	if (!parsed || typeof parsed !== "object" || !("code" in parsed || "success" in parsed)) return parsed;
-	const envelope = parsed as { code?: unknown; msg?: string; data?: unknown; success?: unknown };
-	if (envelope.success === false || !isSuccessCode(envelope.code)) {
-		const code = envelope.code == null ? undefined : String(envelope.code);
-		const suffix = code === undefined ? "" : ` (code ${code})`;
-		throw new AIError.OAuthError(`Z.ai ${operation} failed: ${envelope.msg ?? "no message"}${suffix}`, {
-			kind: ctx.kind,
-			provider: "zai",
-			code,
-			definitive: code === "401" ? true : undefined,
-		});
-	}
-	return "data" in envelope ? envelope.data : envelope;
+	return unwrapEnvelope(parsed, operation, ctx.kind);
 }
 
 /** Coerce an api_keys list response (bare array or common wrapper shapes) to an array. */
@@ -206,15 +223,43 @@ async function issueProjectToken(bizToken: string, ctx: BizContext): Promise<Pro
 	return { access, expires: requestedAt + expiresIn * 1000 };
 }
 
-/** Replaces the short-lived OAuth token with a project token and keeps the biz token to issue the next one. */
+/**
+ * Prefer the official ZCode JWT + Coding Plan endpoint. Only when the token
+ * exchange omits that subscription bearer, replace the short-lived OAuth token
+ * with a project token for the public endpoint and keep the biz token to issue
+ * the next one.
+ */
 export const zaiProjectTokenHook: AfterExchangeHook = async (credentials, context) => {
+	const data = unwrapEnvelope(context.raw, "token exchange", "token-exchange") as { token?: unknown } | undefined;
+	const zcodeJwt = trimmedString(data?.token);
+	if (zcodeJwt) {
+		return {
+			...credentials,
+			access: zcodeJwt,
+			refresh: credentials.access,
+			apiEndpoint: ZAI_ZCODE_PLAN_ANTHROPIC_URL,
+		};
+	}
 	const ctx: BizContext = { fetch: context.fetch, kind: "token-exchange", signal: context.signal };
 	const bizToken = await businessLogin(credentials.access, ctx);
-	return { ...credentials, ...(await issueProjectToken(bizToken, ctx)), refresh: bizToken };
+	return {
+		...credentials,
+		...(await issueProjectToken(bizToken, ctx)),
+		refresh: bizToken,
+		apiEndpoint: ZAI_PUBLIC_ANTHROPIC_URL,
+	};
 };
 
 /** Issues the next project token from the stored biz token. Z.ai offers no biz-token refresh, so its expiry ends the session. */
 export const refreshZaiProjectTokenHook: RefreshHook = async (credentials, signal) => {
+	// A ZCode JWT login keeps the OAuth token, not a biz token, in `refresh`; nothing can renew the JWT.
+	if (credentials.apiEndpoint === ZAI_ZCODE_PLAN_ANTHROPIC_URL) {
+		throw new AIError.OAuthError("Z.ai ZCode session cannot be renewed; run /login zai-coding-plan again", {
+			kind: "token-refresh",
+			provider: "zai",
+			definitive: true,
+		});
+	}
 	// Logins from before project tokens stored a permanent `id.secret` key and no biz token.
 	if (!credentials.refresh) {
 		throw new AIError.OAuthError("Z.ai credentials predate project tokens; run /login zai-coding-plan again", {

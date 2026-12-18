@@ -36,6 +36,7 @@ type Scenario =
 	| "rpc-resume"
 	| "headless"
 	| "restorable"
+	| "unsupported-effort"
 	| "override"
 	| "unrelated-error"
 	| "expired-deadline";
@@ -43,7 +44,14 @@ interface Observation {
 	error?: { name: string; message: string };
 	providerRequests?: number;
 	agentError?: unknown;
-	session?: { id: string; model?: string; messages: unknown[]; cacheKey?: string };
+	session?: {
+		id: string;
+		model?: string;
+		messages: unknown[];
+		cacheKey?: string;
+		role?: string;
+		thinkingLevel?: string;
+	};
 	/** Protocol frames the launch wrote to stdout, besides the fixture's observation line. */
 	notices: unknown[];
 }
@@ -83,7 +91,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 		});
 		process.env.OMP_TEST_BASE_URL = providerServer.url.origin + "/v1";
 		const readClock = Date.now;
-		const savedModel = scenario === "restorable" ? "resume-fixture/fresh" : "lost/missing";
+		const savedModel = scenario === "restorable" || scenario === "unsupported-effort" ? "resume-fixture/fresh" : "lost/missing";
 		const stamp = "2026-10-22T09:00:00+09:00";
 		const file = SessionManager.getDefaultSessionDir(cwd) + "/saved.jsonl";
 		const rows = [
@@ -92,7 +100,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 			{ type: "model_change", id: "model", parentId: null, timestamp: stamp,
 				model: savedModel, role: "temporary" },
 			{ type: "thinking_level_change", id: "thinking", parentId: "model", timestamp: stamp,
-				thinkingLevel: "high" },
+				thinkingLevel: scenario === "unsupported-effort" ? "high" : "off" },
 			{ type: "message", id: "user", parentId: "thinking", timestamp: stamp,
 				message: { role: "user", content: "OLD_PRIVATE_HISTORY", timestamp: Date.parse(stamp) } },
 			{ type: "message", id: "assistant", parentId: "user", timestamp: stamp,
@@ -148,7 +156,9 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 							id: session.sessionManager.getSessionId(),
 							model: session.model && session.model.provider + "/" + session.model.id,
 							messages: structuredClone(session.agent.state.messages),
-							cacheKey: session.sessionManager.getHeader()?.providerPromptCacheKey
+							cacheKey: session.sessionManager.getHeader()?.providerPromptCacheKey,
+							role: session.sessionManager.getActiveModelRole(),
+							thinkingLevel: session.thinkingLevel
 						};
 					} finally {
 						Date.now = readClock;
@@ -245,8 +255,19 @@ describe("implicit auto-resume model restoration", () => {
 			expect(result.session?.id).toBe("saved-session");
 			expect(result.session?.model).toBe("resume-fixture/fresh");
 			expect(JSON.stringify(result.session?.messages)).toContain("OLD_PRIVATE_HISTORY");
+			expect(result.session?.thinkingLevel).toBe("off");
+			if (scenario === "restorable") expect(result.session?.role).toBe("temporary");
 		},
 	);
+
+	test("rejects an unsupported saved effort instead of clamping it or starting fresh", async () => {
+		const result = await runScenario("unsupported-effort");
+		expect(result.error).toEqual({
+			name: "Error",
+			message: "Could not restore effort high for model resume-fixture/fresh",
+		});
+		expect(result.session).toBeUndefined();
+	}, 30_000);
 
 	test("does not dispatch a model request after the original launch deadline expired during restore", async () => {
 		const result = await runScenario("expired-deadline");

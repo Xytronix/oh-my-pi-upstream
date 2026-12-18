@@ -41,6 +41,7 @@ const MAX_METADATA_LINES = 64;
 const MAX_ADVISOR_HISTORY_LINES = 200_000;
 
 interface PersistedAgentMetadata {
+	sessionTitle?: string;
 	activity?: string;
 	createdAt?: number;
 	lastActivity?: number;
@@ -411,6 +412,7 @@ async function readPersistedAgentMetadata(
 		? [false, false]
 		: Promise.all([Bun.file(outputPath).exists(), Bun.file(patchPath).exists()]);
 	let createdAt: number | undefined;
+	let sessionTitle: string | undefined;
 	let activity: string | undefined;
 	let history: AgentHistorySummary = {};
 	let hasSessionInit = false;
@@ -424,6 +426,7 @@ async function readPersistedAgentMetadata(
 				if (!record) return;
 				if (record.type === "session") {
 					createdAt ??= timestampOf(record.timestamp);
+					if (typeof record.title === "string" && record.title) sessionTitle = record.title;
 					return;
 				}
 				if (record.type === "model_change") {
@@ -481,6 +484,7 @@ async function readPersistedAgentMetadata(
 	const file = statResult.file;
 	return {
 		activity,
+		sessionTitle,
 		createdAt: createdAt ?? file?.birthtimeMs,
 		lastActivity: file?.mtimeMs,
 		incomplete: !hasSessionInit && !hasConversation,
@@ -636,6 +640,7 @@ async function registerPersistedSubagentsFromDir(
 				registry.register({
 					id: advisorId,
 					displayName,
+					sessionTitle: metadata.sessionTitle,
 					kind: "advisor",
 					parentId: owner,
 					session: null,
@@ -751,7 +756,8 @@ async function registerPersistedSubagentsFromDir(
 			if ((stillUnclaimed || stillReplaceable) && !(metadata.incomplete && !tombstoned)) {
 				const input = {
 					id,
-					displayName: id,
+					displayName: metadata.history?.agent ?? id,
+					sessionTitle: metadata.sessionTitle,
 					kind: "sub" as const,
 					parentId: parentId ?? MAIN_AGENT_ID,
 					session: null,

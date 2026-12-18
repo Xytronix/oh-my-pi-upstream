@@ -79,14 +79,39 @@ describe("createMCPToolName", () => {
 		expect(name.length).toBeLessThanOrEqual(64);
 		expect(name).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
 		// A readable prefix survives the cap.
-		expect(name.startsWith("mcp__chrome_devtools_mcp_")).toBe(true);
+		expect(name.startsWith("mcp__chrome_devtools_mcp__")).toBe(true);
 	});
 
-	it("keeps digit-bearing servers distinct while providing their old names as aliases", () => {
-		expect(createMCPToolName("context7", "query-docs")).toBe("mcp__context7_query_docs");
+	it("leaves names within the limit untouched", () => {
+		expect(createMCPToolName("puppeteer", "puppeteer_screenshot")).toBe("mcp__puppeteer__screenshot");
+	});
+
+	it("keeps digits, so servers differing only by a digit stay distinct", () => {
+		// The sanitizer used to strip 0-9, minting mcp__context__query_docs for
+		// server "context7" and collapsing "foo1"/"foo2" onto one name, which
+		// then cost one of them a tool via deduplicateMCPToolsByName().
+		expect(createMCPToolName("context7", "query-docs")).toBe("mcp__context7__query_docs");
+		expect(createMCPToolName("s3-storage", "get_object")).toBe("mcp__s3_storage__get_object");
 		expect(createMCPToolName("foo1", "run")).not.toBe(createMCPToolName("foo2", "run"));
+	});
+
+	it("mints the pre-rename legacy name for approval-policy fallback", () => {
+		// The fork mints Codex-style `mcp__<server>__<tool>`, so the pre-rename
+		// name differs for every tool, not only digit-bearing ones: the old key
+		// also used the single-underscore separator and a digit-stripping,
+		// lowercasing sanitizer.
 		expect(createLegacyMCPToolName("context7", "query-docs")).toBe("mcp__context_query_docs");
-		expect(createLegacyMCPToolName("plain", "tool")).toBeUndefined();
+		expect(createLegacyMCPToolName("s3-storage", "get_object")).toBe("mcp__s_storage_get_object");
+		expect(createLegacyMCPToolName("puppeteer", "puppeteer_screenshot")).toBe("mcp__puppeteer_screenshot");
+		expect(createLegacyMCPToolName("plain", "tool")).toBe("mcp__plain_tool");
+		// Never equal to the current key — approval resolution only consults the
+		// alias when it differs from `tool.name`.
+		for (const [server, tool] of [
+			["context7", "query-docs"],
+			["plain", "tool"],
+		] as const) {
+			expect(createLegacyMCPToolName(server, tool)).not.toBe(createMCPToolName(server, tool));
+		}
 	});
 
 	it("exposes the legacy alias on a server's tool, where approval falls back to it", () => {

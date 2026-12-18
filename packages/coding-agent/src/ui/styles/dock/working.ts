@@ -6,7 +6,7 @@
  *   maintenance run, a spinner frame (accent; warning for a retry) and the
  *   muted line. A trailer docks right when two cells stay free.
  * - `row` `omp.hint.retry`: a blank row, then `F5` (dim) ` to retry`
- *   (muted) where the working row's interrupt key stood.
+ *   (or ` to resume` for a detached worker; muted) where the working row's interrupt key stood.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
@@ -154,11 +154,18 @@ function paintWorking(node: UiNode, cx: PaintContext): Block {
 }
 
 function paintRetryHint(node: UiNode, cx: PaintContext): Block {
-	const key = termOf<{ key: string }>(node).key ?? "f5";
+	const term = termOf<{ key: string; action?: string }>(node);
+	const key = term.key ?? "f5";
 	const theme = cx.theme;
 	const pad = " ".repeat(terminalPaddingX() + 1);
 	return {
-		rows: ["", truncate(`${pad}${theme.fg("dim", keyLabel(theme, key))}${theme.fg("muted", " to retry")}`, cx.width)],
+		rows: [
+			"",
+			truncate(
+				`${pad}${theme.fg("dim", keyLabel(theme, key))}${theme.fg("muted", ` to ${term.action ?? "retry"}`)}`,
+				cx.width,
+			),
+		],
 	};
 }
 

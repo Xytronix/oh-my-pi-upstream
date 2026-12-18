@@ -23,6 +23,7 @@ import {
 import { setNativeRenderingForTest as setNativeRendering } from "@oh-my-pi/pi-tui";
 import { isWsl, logger, setTerminalHeadless } from "@oh-my-pi/pi-utils";
 import { mockWindowsConsoleTitle, type WindowsConsoleTitleMock } from "./terminal-title-test-utils";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 function bundled(provider: GeneratedProvider, id: string): Model<Api> {
 	const model = getBundledModel(provider, id);
@@ -78,6 +79,44 @@ describe("title generator", () => {
 		expect(request.messages.map(message => message.role)).toEqual(["user"]);
 	});
 
+	it("attributes title requests to the real session while retaining side-session affinity", async () => {
+		const model = sonnet();
+		const response = {
+			...createAssistantMessage("<title>Correlate Title Requests</title>"),
+			gatewayRequestId: "title-final",
+			gatewayRequestIds: ["title-first", "title-final"],
+		};
+		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(response);
+		const onUsage = vi.fn();
+		const inferenceSession = { id: "requester", parentId: "parent", projectId: "project", agent: "reviewer" };
+
+		await generateSessionTitle(
+			"Correlate title requests",
+			registry([model]),
+			tinySettings(model),
+			"requester:title:isolated",
+			model,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			inferenceSession,
+			onUsage,
+		);
+
+		const options = complete.mock.calls[0]?.[2];
+		expect(options).toMatchObject({
+			sessionId: "requester:title:isolated",
+			inferenceSession: { ...inferenceSession, purpose: "title" },
+			requestPurpose: "title",
+		});
+		const headers = new Headers(options?.headers);
+		for (const name of ["x-opencode-session-id", "x-opencode-session", "x-session-affinity", "X-Session-Id"]) {
+			expect(headers.get(name)).toBe("requester:title:isolated");
+		}
+		expect(onUsage).toHaveBeenCalledWith(response, expect.stringContaining("Correlate title requests"));
+	});
+
 	it.each([
 		["uses", "Local Title"],
 		["never falls back to a paid model when it fails,", null],
@@ -113,7 +152,10 @@ describe("title generator", () => {
 				undefined,
 				undefined,
 				undefined,
-				(message, prompt) => reports.push({ message, prompt }),
+				undefined,
+				(message, prompt) => {
+					reports.push({ message, prompt });
+				},
 			);
 
 		expect(await run()).toBe("Local Title");

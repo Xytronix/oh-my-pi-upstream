@@ -34,7 +34,10 @@ afterEach(async () => {
 
 /** A context whose transcript rebuild fails like a broken staged replay. */
 function failingResyncContext(): InteractiveModeContext {
-	const ctx = guestContext({ renderInitialMessages: () => Promise.reject(new Error("staged rebuild boom")) });
+	const ctx = guestContext({
+		resetObserverRegistry: () => Promise.resolve(),
+		renderInitialMessages: () => Promise.reject(new Error("staged rebuild boom")),
+	});
 	Object.defineProperty(ctx, "eventController", { value: new EventController(ctx), configurable: true });
 	return ctx;
 }

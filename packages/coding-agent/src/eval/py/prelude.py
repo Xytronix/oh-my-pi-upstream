@@ -890,7 +890,7 @@ if "__omp_prelude_loaded__" not in globals():
         if not isinstance(questions, dict):
             raise TypeError("judge(state, questions) expects questions as a dict keyed by id")
 
-    async def judge(state, questions, *, images=None):
+    async def judge(state, questions, *, images=None, assets=None, headers=None):
         """Answer typed questions over one ``state``; returns ``{id: answer}`` (choice/bool/score/box).
 
         ``images`` is a list of local-path strings or embedded
@@ -900,6 +900,10 @@ if "__omp_prelude_loaded__" not in globals():
         args = {"state": state, "questions": questions}
         if images is not None:
             args["images"] = images
+        if assets is not None:
+            args["assets"] = assets
+        if headers is not None:
+            args["headers"] = headers
         result = await _omp_asyncio.to_thread(_bridge_call, "__judge__", args)
         if not isinstance(result, dict) or not isinstance(result.get("answers"), dict):
             raise RuntimeError("judge() did not return answers")
@@ -1002,6 +1006,8 @@ if "__omp_prelude_loaded__" not in globals():
         retries=None,
         min_ok=None,
         intent=None,
+        assets=None,
+        headers=None,
     ):
         """Judge every state with the same ``questions`` on the host; returns a ``JudgmentBatch`` to drain across cells.
 
@@ -1042,6 +1048,10 @@ if "__omp_prelude_loaded__" not in globals():
             args["minOk"] = int(min_ok)
         if intent is not None:
             args["intent"] = intent
+        if assets is not None:
+            args["assets"] = assets
+        if headers is not None:
+            args["headers"] = headers
         return _judge_batch_from(_bridge_call("__judge_batch__", args))
 
     def _attach_judge_batch(id):
@@ -1054,6 +1064,9 @@ if "__omp_prelude_loaded__" not in globals():
         prompt,
         *,
         agent=None,
+        model=None,
+        fallback=None,
+        effort=None,
         label=None,
         schema=None,
         schema_mode=None,
@@ -1061,12 +1074,17 @@ if "__omp_prelude_loaded__" not in globals():
         apply=None,
         merge=None,
         tools=None,
-        model=None,
     ):
         """Start a background subagent and return its handle."""
         args = {"prompt": prompt}
         if agent is not None:
             args["agent"] = agent
+        if model is not None:
+            args["model"] = model
+        if fallback is not None:
+            args["fallback"] = fallback
+        if effort is not None:
+            args["effort"] = effort
         if label is not None:
             args["label"] = label
         if schema is not None:
@@ -1081,12 +1099,47 @@ if "__omp_prelude_loaded__" not in globals():
             args["merge"] = bool(merge)
         if tools is not None:
             args["tools"] = list(tools)
-        if model is not None:
-            args["model"] = model
         result = _bridge_call("__agent__", args)
         if not isinstance(result, dict) or not isinstance(result.get("id"), str):
             raise RuntimeError("agent() did not return a handle")
         return AgentHandle(result["id"], result.get("agent"), schema)
+    def decide(
+        question,
+        options,
+        *,
+        state,
+        kind,
+        instructions,
+        criteria=None,
+        levels=None,
+        assets=None,
+        headers=None,
+        deadline_ms=None,
+    ):
+        """Evaluate one advisory Choice, Score, Noul, or Box question."""
+        config = {"state": state, "kind": kind, "instructions": instructions}
+        if criteria is not None:
+            config["criteria"] = criteria
+        if levels is not None:
+            config["levels"] = list(levels)
+        if assets is not None:
+            config["assets"] = assets
+        if headers is not None:
+            config["headers"] = headers
+        if deadline_ms is not None:
+            config["deadlineMs"] = deadline_ms
+        return _bridge_call("__decision__", {"question": question, "options": list(options), "config": config})
+
+    def rank(items, *, query, instructions=None, top_k=None, deadline_ms=None):
+        """Score item relevance and contradictions without returning an empty kept set."""
+        config = {"query": query}
+        if instructions is not None:
+            config["instructions"] = instructions
+        if top_k is not None:
+            config["top_k"] = top_k
+        if deadline_ms is not None:
+            config["deadlineMs"] = deadline_ms
+        return _bridge_call("__decision_rank__", {"items": list(items), "config": config})
 
     class WorkPool:
         """Pool of keep-alive subagents fed through the host workpool bridge."""
@@ -1128,7 +1181,7 @@ if "__omp_prelude_loaded__" not in globals():
         def __repr__(self):
             return f"<workpool {self.name} ({self.agent}) {self.limit} agents>"
 
-    def workpool(agent=None, *, name=None, context=None, tools=None, model=None, fresh_agents=None):
+    def workpool(agent=None, *, name=None, context=None, tools=None, model=None, fallback=None, fresh_agents=None):
         """Create a pool of keep-alive subagents."""
         args = {"op": "create"}
         if agent is not None:
@@ -1141,6 +1194,8 @@ if "__omp_prelude_loaded__" not in globals():
             args["tools"] = list(tools)
         if model is not None:
             args["model"] = model
+        if fallback is not None:
+            args["fallback"] = fallback
         if fresh_agents is not None:
             args["freshAgents"] = fresh_agents
         result = _bridge_call("__workpool__", args)

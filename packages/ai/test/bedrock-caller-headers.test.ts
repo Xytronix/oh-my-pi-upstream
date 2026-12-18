@@ -1,7 +1,8 @@
 import { expect, it } from "bun:test";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import { USER_AGENT } from "@oh-my-pi/pi-utils";
+import type { InferenceSessionContext } from "@oh-my-pi/pi-ai/types";
+import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
 import {
 	bedrockTestModel,
 	BEDROCK_TEST_CONTEXT,
@@ -10,11 +11,16 @@ import {
 	withSkippedBedrockAuth,
 } from "./helpers/bedrock-stream";
 
-async function headers(call?: Record<string, string>, configured?: Record<string, string>, simple = false) {
+async function headers(
+	call?: Record<string, string>,
+	configured?: Record<string, string>,
+	simple = false,
+	inferenceSession?: InferenceSessionContext,
+) {
 	const seen: BedrockCapture = {};
 	await withSkippedBedrockAuth(async () => {
 		const model = bedrockTestModel({ headers: configured });
-		const options = { fetch: capturingBedrockFetch(seen), headers: call };
+		const options = { fetch: capturingBedrockFetch(seen), headers: call, inferenceSession };
 		await (
 			simple
 				? streamSimple(model, BEDROCK_TEST_CONTEXT, options)
@@ -32,10 +38,19 @@ it("forwards ordinary caller headers but never lets callers supply SigV4's own",
 		"x-amz-content-sha256": "deadbeef",
 		"x-amz-security-token": "forged",
 	};
-	const sent = await headers({ ...forbidden, "x-trace": "kept" });
+	const sent = await headers({ ...forbidden, "x-trace": "kept" }, undefined, false, {
+		id: "conversation",
+		parentId: "parent",
+		projectId: "project",
+	});
 	expect(sent["x-trace"]).toBe("kept");
+	// Fork: the OpenCode session headers ride along and are signed.
+	expect(sent["x-opencode-session-id"]).toBe("conversation");
+	expect(sent["x-opencode-session"]).toBe("parent");
+	expect(sent["x-opencode-project"]).toBe("project");
 	for (const [key, value] of Object.entries(forbidden)) expect(sent[key]).not.toBe(value);
 	expect(sent.authorization ?? sent.Authorization).toContain("AWS4-HMAC-SHA256");
+	expect(sent.authorization ?? sent.Authorization).toContain("x-opencode-session-id");
 });
 
 it.each(["per-call", "model"] as const)(
@@ -58,8 +73,8 @@ it.each(["per-call", "model"] as const)(
 	},
 );
 
-it("uses the shared UA unless the caller supplies one, including through streamSimple", async () => {
-	expect((await headers())["user-agent"]).toBe(USER_AGENT);
+it("uses the shared CLI identity UA unless the caller supplies one, including through streamSimple", async () => {
+	expect(new Headers(await headers()).get("user-agent")).toBe(CLIENT_IDENTITY);
 	const sent = await headers({ "user-agent": "from-caller" }, { "User-Agent": "from-model", "X-Model": "m" });
 	expect(Object.keys(sent).filter(name => name.toLowerCase() === "user-agent")).toHaveLength(1);
 	expect(sent["user-agent"]).toBe("from-caller");

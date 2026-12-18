@@ -2,11 +2,11 @@
  * OpenAI Codex (ChatGPT OAuth) flow — browser and device-code flows.
  */
 
-import { OPENAI_HEADER_VALUES } from "@oh-my-pi/pi-catalog/wire/codex";
+import { codexUserAgent, OPENAI_HEADER_VALUES, OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
 import * as AIError from "../../error";
 import type { FetchImpl } from "../../types";
 import { isRecord } from "../../utils";
-import type { AfterExchangeHook } from "../hooks/types";
+import type { AfterExchangeHook, HeadersHook } from "../hooks/types";
 import type { OAuthController, OAuthCredentials } from "./types";
 
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -107,6 +107,18 @@ export const openAICodexProfileHook: AfterExchangeHook = async (credentials, con
 		...(context.phase === "refresh" && context.stored?.orgName ? { orgName: context.stored.orgName } : {}),
 	};
 };
+
+/**
+ * Headers codex-rs' default client attaches to the token-refresh POST
+ * (`login/src/auth/default_client.rs` `default_headers`): the process
+ * originator and the matching Codex `User-Agent`. The code exchange and the
+ * device-code endpoints deliberately carry neither — codex builds those
+ * through `create_raw_auth_client`, which sends no default headers.
+ */
+export const openAICodexClientHeaders: HeadersHook = () => ({
+	[OPENAI_HEADERS.ORIGINATOR]: OPENAI_HEADER_VALUES.ORIGINATOR_CODEX,
+	"User-Agent": codexUserAgent(),
+});
 
 /**
  * Formats OpenAI Codex OAuth token endpoint errors for login and refresh failures.

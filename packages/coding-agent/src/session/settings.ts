@@ -26,9 +26,9 @@ import {
 	TINY_MODEL_DTYPE_SETTING_OPTIONS,
 	TINY_MODEL_DTYPE_SETTING_VALUES,
 } from "../tiny/dtype";
+import { validateGatewaySearchEngines } from "../web/search/gateway-engines";
 import { DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS, MAX_WEB_SEARCH_TIMEOUT_SECONDS } from "../web/search/types";
 import { compileModelPatterns } from "../utils/model-patterns";
-import { DEFAULT_USAGE_RESERVE_PCT } from "@oh-my-pi/pi-ai/auth-storage";
 import { configureAgyConversationSweep } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { configureCodexAccessPrograms } from "@oh-my-pi/pi-ai/providers/openai-codex/access-programs";
@@ -40,6 +40,7 @@ import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, getThinkingLevelMeta
 const EMPTY_NUMBER_RECORD: Record<string, number> = {};
 const EMPTY_STRING_ARRAYS_RECORD: Record<string, string[]> = {};
 const EMPTY_STRING_RECORD: Record<string, string> = {};
+const EMPTY_UNKNOWN_RECORD: Readonly<Record<string, unknown>> = {};
 const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["wait", "vibe_wait"];
 
 /** Scope of the resume picker's current-folder list. */
@@ -442,6 +443,57 @@ export const cfgModelToolCallLoopGuardExemptTools = register({
 		label: "Tool-Call Loop Exempt Tools",
 		description:
 			"Tool names, including tools run as commands through bash (for example mcp__peers_wait), that may repeat consecutively without triggering the cross-turn loop guard",
+	},
+});
+
+export const cfgModelStuckTurnGuardEnabled = register({
+	id: "model.stuckTurnGuard.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Stuck-Turn Guard",
+		description:
+			"After each tool-call turn, ask the judge role whether the latest turns re-investigate or retry what the session already established, and nudge the model to act on its findings after consecutive stuck turns",
+	},
+});
+
+export const cfgModelStuckTurnGuardThreshold = register({
+	id: "model.stuckTurnGuard.threshold",
+	type: "number",
+	default: 0.8,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !(raw > 0 && raw <= 1)) {
+			throw new Error("model.stuckTurnGuard.threshold must be a number above 0, up to 1");
+		}
+	},
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Stuck-Turn Threshold",
+		description:
+			"P(re-investigating) + P(retrying), from 0 to 1, at or above which the judge's verdict counts a turn as stuck",
+	},
+});
+
+export const cfgModelStuckTurnGuardStrikes = register({
+	id: "model.stuckTurnGuard.strikes",
+	type: "number",
+	default: 3,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1) {
+			throw new Error("model.stuckTurnGuard.strikes must be a positive integer");
+		}
+	},
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Stuck-Turn Strikes",
+		description:
+			"Consecutive stuck turns required before the nudge is injected; the count starts over after each nudge",
 	},
 });
 
@@ -893,7 +945,7 @@ export const cfgRetryWaitForUsageReset = register({
 		group: "Retry & Fallback",
 		label: "Wait For Usage Reset",
 		get description() {
-			return `Usage-limit waits within retry.maxDelayMs are already allowed. Enable this to also wait past that cap when the provider reports a reset time, such as a 5-hour or weekly quota window. Waits are abortable (${formatKeyHint("escape")}) but also hold subagents, so leave off for unattended runs.`;
+			return `Usage-limit waits within retry.maxDelayMs are already allowed. Enable this to also wait past that cap when the provider reports a reset or retry-after time, such as a 5-hour or weekly quota window or a rate limit's stated delay. With retry.rateLimitWalksChain off the wait runs on the failing model, after same-model credential rotation and bounded retries, before retry.fallbackChains is consulted at all. Waits are abortable (${formatKeyHint("escape")}) and a model switch ends them early, but they also hold subagents, so leave off for unattended runs.`;
 		},
 	},
 });
@@ -966,15 +1018,17 @@ export const cfgRetryUsageAwareFallback = register({
 export const cfgRetryUsageReservePct = register({
 	id: "retry.usageReservePct",
 	type: "number",
-	default: DEFAULT_USAGE_RESERVE_PCT,
+	// Fork: 0 spends all remaining quota; early fallback is opt-in.
+	default: 0,
 	ui: {
 		tab: "model",
 		group: "Retry & Fallback",
 		label: "Reserve Margin",
 		description:
-			"Treat a coding-plan model as near its limit below this remaining percentage. Unknown or unmapped usage keeps the primary model.",
+			"Opt in to early fallback below this remaining percentage. 0 uses all remaining quota and switches only on exhaustion. Unknown or unmapped usage keeps the primary model.",
 		condition: "usageAwareFallbackEnabled",
 		options: [
+			{ value: "0", label: "0% (exhaustion only)", description: "Use all remaining quota" },
 			{ value: "5", label: "5%", description: "Act only when nearly exhausted" },
 			{ value: "10", label: "10%", description: "Balanced safety margin" },
 			{ value: "15", label: "15%", description: "Conservative" },
@@ -1015,6 +1069,32 @@ export const cfgRetryUsageReservePolicy = register({
 	},
 });
 
+export const cfgAuthPaidOverage = register({
+	id: "auth.paidOverage",
+	type: "enum",
+	values: ["last-resort", "never"] as const,
+	default: "last-resort",
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Paid Overage",
+		description:
+			"Whether an account whose free allowance is spent may keep serving on paid overage (Codex credits, Claude extra usage). Unknown usage never blocks.",
+		options: [
+			{
+				value: "last-resort",
+				label: "Last resort",
+				description: "Prefer accounts with allowance left; serve on overage when none has any",
+			},
+			{
+				value: "never",
+				label: "Never",
+				description: "Refuse accounts on overage; fail with a usage limit so model fallback can take over",
+			},
+		],
+	},
+});
+
 export const cfgRetryFallbackChains = register({
 	id: "retry.fallbackChains",
 	type: "record",
@@ -1024,7 +1104,7 @@ export const cfgRetryFallbackChains = register({
 		group: "Retry & Fallback",
 		label: "Retry Fallback Chains",
 		description:
-			'JSON object mapping model roles, model selectors ("provider/model-id"), or provider wildcards ("provider/*") to ordered fallback selectors, e.g. {"default":["openai/gpt-4o-mini"],"google/*":["google-vertex/*"]}. Model-oriented keys apply whenever that model/provider is active, regardless of role; a "provider/*" entry keeps the failing model\'s id and swaps the provider. An id-prefixed wildcard ("openrouter/google/*") re-prefixes the failing model\'s bare id (google/gemini-x -> openrouter/google/gemini-x) and, used as a key, matches only that provider\'s ids under the prefix. A fallback entry may carry an explicit thinking suffix ("provider/model:low", ":high", ":max", ":off"); a bare entry inherits the failing turn\'s effort, and "provider/*" entries always inherit.',
+			'JSON object mapping model roles, model selectors ("provider/model-id"), or provider wildcards ("provider/*") to ordered fallback selectors, e.g. {"default":["openai/gpt-4o-mini"],"google-antigravity/*":["google/*","google-vertex/*"]}. Model-oriented keys apply whenever that model/provider is active, regardless of role; a "provider/*" entry keeps the failing model\'s id and swaps the provider. An id-prefixed wildcard ("openrouter/google/*") re-prefixes the failing model\'s bare id (google-antigravity/gemini-x -> openrouter/google/gemini-x) and, used as a key, matches only that provider\'s ids under the prefix. A fallback entry may carry an explicit thinking suffix ("provider/model:low", ":high", ":max", ":off"); a bare entry inherits the failing turn\'s effort, and "provider/*" entries always inherit.',
 	},
 });
 
@@ -1152,6 +1232,36 @@ export const cfgProvidersWebSearchTimeoutSeconds = register({
 	},
 });
 
+export const cfgProvidersAntigravityEndpoint = register({
+	id: "providers.antigravityEndpoint",
+	type: "enum",
+	values: ["auto", "production", "sandbox"] as const,
+	default: "auto",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Antigravity Endpoint Mode",
+		description: "Endpoint routing strategy for google-antigravity providers (chat, search, image, discovery)",
+		options: [
+			{
+				value: "auto",
+				label: "Auto",
+				description: "Try production endpoint, fail over to sandbox on 5xx/429",
+			},
+			{
+				value: "production",
+				label: "Production Only",
+				description: "Force production endpoint only",
+			},
+			{
+				value: "sandbox",
+				label: "Sandbox Only",
+				description: "Force sandbox endpoint only",
+			},
+		],
+	},
+});
+
 /**
  * Whether OpenAI API web search may fetch live pages. Off sends
  * `external_web_access: false`, so search reads only OpenAI's cached index;
@@ -1252,14 +1362,14 @@ export const cfgProvidersAutoThinkingMaxEffort = register({
 export const cfgFeaturesUnexpectedStopDetection = register({
 	id: "features.unexpectedStopDetection",
 	type: "enum",
-	values: ["none", "mechanical", "smart"] as const,
+	values: ["none", "mechanical", "smart", "evidence"] as const,
 	default: "mechanical",
 	ui: {
 		tab: "interaction",
 		group: "Agent",
 		label: "Unexpected Stops",
 		description:
-			"Automatically recover when the assistant stops without a visible message. Smart also classifies text-only stops with a small model.",
+			"Automatically recover when the assistant stops without a visible message. Smart also classifies text-only stops with a small model. Evidence screens the turn's exact state — todos, tool errors, approvals, credentials, interruption — instead of the text alone.",
 		options: [
 			{ value: "none", label: "None", description: "Disabled" },
 			{
@@ -1271,6 +1381,12 @@ export const cfgFeaturesUnexpectedStopDetection = register({
 				value: "smart",
 				label: "Smart",
 				description: "Mechanical + small-model classification of text-only stops",
+			},
+			{
+				value: "evidence",
+				label: "Evidence",
+				description:
+					"Screen the turn's exact state (todos, tool errors, approvals, credentials, interruption) and show a visible progress card",
 			},
 		],
 	},
@@ -1407,7 +1523,7 @@ export const cfgProvidersCacheRetention = register({
 				value: "auto",
 				label: "Auto",
 				description:
-					"Provider default — Anthropic OAuth subscriber sessions default to 1h, API keys use 5m; PI_CACHE_RETENTION still applies",
+					"Provider default: Anthropic OAuth subscriber sessions default to 1h, API keys use 5m; PI_CACHE_RETENTION still applies",
 			},
 			{
 				value: "short",
@@ -1589,7 +1705,7 @@ export const cfgProvidersOpenrouterVariant = register({
 export const cfgProvidersFetch = register({
 	id: "providers.fetch",
 	type: "enum",
-	values: ["auto", "local", "parallel", "firecrawl", "jina"] as const,
+	values: ["auto", "local", "parallel", "firecrawl", "jina", "steel"] as const,
 	default: "auto",
 	ui: {
 		tab: "providers",
@@ -1606,25 +1722,13 @@ export const cfgProvidersFetch = register({
 			{ value: "parallel", label: "Parallel", description: "Requires PARALLEL_API_KEY" },
 			{ value: "firecrawl", label: "Firecrawl", description: "Requires FIRECRAWL_API_KEY" },
 			{ value: "jina", label: "Jina", description: "Uses r.jina.ai reader (JINA_API_KEY optional)" },
+			{
+				value: "steel",
+				label: "Steel",
+				description:
+					"Auto, plus Steel's hosted browser (STEEL_API_KEY or STEEL_BASE_URL) for pages that block or refuse direct fetches",
+			},
 		],
-	},
-});
-
-/**
- * Whether `web_search` offers the model a per-request `provider` argument. Its
- * choices are the search families of the configured `web` chain; a named family
- * runs only its own chain entries and never falls back to another engine.
- */
-export const cfgProvidersWebSearchProviderChoice = register({
-	id: "providers.webSearchProviderChoice",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "providers",
-		group: "Services",
-		label: "Model Picks Search Engine",
-		description:
-			"Let the model pick one engine from your web search chain per request. A picked engine does not fall back to the rest of the chain.",
 	},
 });
 
@@ -1642,8 +1746,52 @@ export const cfgProvidersWebKeyless = register({
 		group: "Services",
 		label: "Keyless Web Services",
 		description:
-			"Let web search and URL reading use third-party services without your credential: keyless Parallel, Exa, Firecrawl, Keenable, and Perplexity, the Jina reader, and scraped engines (Startpage, DuckDuckGo, Ecosia, Google, Mojeek, Hacker News). Off, only services you configured run.",
+			"Let web search and URL reading use third-party services without your credential: keyless Parallel, Exa, Firecrawl, Keenable, and Perplexity, the Jina reader, and scraped engines (Startpage, DuckDuckGo, Ecosia, Google, Mojeek, Hacker News, SEC EDGAR, GDELT). Off, only services you configured run.",
 	},
+});
+
+/**
+ * Additional `web_search` providers backed by tools on the Bifrost MCP gateway, keyed by provider
+ * id. Config-file only; shape and checks live in `web/search/gateway-engines.ts`.
+ */
+export const cfgProvidersGatewaySearch = register({
+	id: "providers.gatewaySearch",
+	type: "record",
+	default: EMPTY_UNKNOWN_RECORD,
+	validate: validateGatewaySearchEngines,
+});
+
+/** Reranking of merged `web_search` results when a call fans out to two or more providers. */
+export const cfgProvidersSearchRerankEnabled = register({
+	id: "providers.searchRerank.enabled",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Rerank Search Fan-Out",
+		description:
+			"When web_search queries several providers at once, order the merged results by relevance: Jina on the Bifrost gateway or the rerank role (else a keyed Voyage rerank-3-lite) first, the judge role as fallback. A call's `rerank` argument overrides this.",
+	},
+});
+
+/**
+ * Judgment rank endpoint (`POST /internal/judgment/rank` of an auth-gateway) that scores merged fan-out results.
+ * Empty ranks in-process through this host's judge role.
+ */
+export const cfgProvidersSearchRerankUrl = register({
+	id: "providers.searchRerank.url",
+	env: "PI_SEARCH_RERANK_URL",
+	type: "string",
+	default: "",
+});
+
+/** Bearer token file for {@link cfgProvidersSearchRerankUrl}; empty reads the config root's `judgment-rank.token`. */
+export const cfgProvidersSearchRerankTokenFile = register({
+	id: "providers.searchRerank.tokenFile",
+	env: "PI_SEARCH_RERANK_TOKEN_FILE",
+	type: "string",
+	default: "",
 });
 
 /** A saved-reset window with its own auto-redeem consent. */

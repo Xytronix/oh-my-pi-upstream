@@ -57,10 +57,30 @@ on-api "openrouter-decisions" {
 		judgment-questions-max 64
 	}
 }
+
+// ExperientalLabs' System One endpoint rejects more than 32 questions with
+// HTTP 400: `questions must map 1 through 32 ids to typed questions`.
+on-api "typesafe" {
+	// residue: bare and gateway-qualified ids for the verified Clef and Clef Flash
+	// endpoints, and the gateway-qualified JEV alias it serves (33 questions -> 400,
+	// 32 -> 200, checked 2026-11-03). Bare `jev-latest` is TypeSafe's own alias,
+	// capped by the hosted jev rule above.
+	models "clef-flash" "clef" "ExperientalLabs/clef-flash" "ExperientalLabs/clef" "ExperientalLabs/jev-latest" {
+		judgment-questions-max 32
+	}
+}
 // Nace Drex rejects more than 512 questions with `at most 512 questions
 // allowed` (console.nace.ai/docs/drex/guides/questions#batch-questions-into-one-call).
 on-api "nace-systemone" {
 	models "*" {
+		judgment-questions-max 512
+	}
+}
+// Drex relayed by a gateway (a Bifrost custom provider on the TypeSafe or
+// OpenAI Decisions adapter, OpenRouter Decisions' `nace-ai/drex*` rows) keeps
+// the upstream cap.
+on-api "typesafe" "openai-decisions" "openrouter-decisions" {
+	models "drex*" "*/drex*" {
 		judgment-questions-max 512
 	}
 }
@@ -69,5 +89,28 @@ on-api "nace-systemone" {
 on-api "google-decisions" {
 	models "*" {
 		judgment-questions-max 1000
+	}
+}
+
+// State tokens one judgment request may carry (`judgment-state-tokens`) and
+// the items per request at which answers stay sharp (`judgment-batch-sharp`).
+// Callers size candidate pools from them; unassigned judges get 65,536 tokens
+// and 32 items. Hosted jev documents a 64k-token budget
+// (docs.typesafe.ai/models); 48 spotlight lines per request flattened scores
+// toward the prior where 32 stayed sharp (spotlight backup ranker, 2026-11).
+on-api "typesafe" "openrouter-decisions" "openai-decisions" {
+	models "jev*" "*/jev*" {
+		judgment-state-tokens 65536
+		judgment-batch-sharp 32
+	}
+}
+// Perplexity's decider serves a 262,144-token context with no documented
+// question cap; 1,118 independent nouls answered in one request in ~4 s
+// (decision journal, 2026-11). The sharp batch is a starting point to tune by
+// measurement.
+on-api "openai-decisions" {
+	models "*pplx-decider*" {
+		judgment-state-tokens 262144
+		judgment-batch-sharp 128
 	}
 }

@@ -177,7 +177,9 @@ export function mapToolKind(toolName: string, args?: unknown): ToolKind {
 		case "glob":
 		case "ast_grep":
 			return "search";
+		case "lookup":
 		case "web_search":
+		case "deep_research":
 			return "fetch";
 		case "todo":
 			return "think";

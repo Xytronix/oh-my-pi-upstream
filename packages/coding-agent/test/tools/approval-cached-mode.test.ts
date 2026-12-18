@@ -273,7 +273,8 @@ describe("grant choices in the prompt", () => {
 	it("names the pattern and the searched folder for a grep, whose tree target has no folder answer", async () => {
 		const cwd = path.join(freshAgentDir(), "work");
 		fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
-		const grep = new GrepTool({ cwd } as ToolSession);
+		// The fork's grep approval reads `tools.guardRules` from the session settings.
+		const grep = new GrepTool({ cwd, settings: Settings.isolated() } as ToolSession);
 		const { ui, prompts } = recordingUi();
 		for (const args of [{ pattern: "secret", path: "src" }, { pattern: "token" }]) {
 			const { reason } = resolveApproval(grep, args, "always-ask-cached");

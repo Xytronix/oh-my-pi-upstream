@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -47,6 +48,49 @@ it("restores nested-repo patch files beside a persisted transcript in capture or
 			path.join(agentDir, name),
 		),
 	);
+});
+
+function subagentTranscript(): string {
+	return [
+		JSON.stringify({ type: "session", id: "s0", parentId: null, timestamp: "2026-08-07T10:34:37.300Z" }),
+		JSON.stringify({
+			type: "session_init",
+			id: "si",
+			parentId: "s0",
+			timestamp: "2026-08-07T10:34:38.000Z",
+			agent: "task",
+			task: "change the nested repo",
+		}),
+	].join("\n");
+}
+
+it("recovers an observed fixed-slot title separately from the native agent definition and stable id", async () => {
+	using tempDir = TempDir.createSync("@omp-persisted-title-");
+	const dir = tempDir.path();
+	const root = path.join(dir, "main.jsonl");
+	const worker = path.join(dir, "main", "Worker.jsonl");
+	await Bun.write(root, "");
+	await Bun.write(worker, `${subagentTranscript()}\n`);
+	await Bun.write(path.join(dir, "main", "Untitled.jsonl"), `${subagentTranscript()}\n`);
+	const manager = await SessionManager.open(worker, path.join(dir, "main"), undefined, {
+		initialCwd: dir,
+		suppressBreadcrumb: true,
+	});
+	try {
+		await manager.setSessionName("Review the captured patch", "user");
+	} finally {
+		await manager.close();
+	}
+	const registry = new AgentRegistry();
+	await registerPersistedSubagents(registry, root);
+	expect(registry.get("Worker")).toMatchObject({
+		id: "Worker",
+		displayName: "task",
+		sessionTitle: "Review the captured patch",
+		status: "parked",
+	});
+	expect(registry.get("Untitled")?.sessionTitle).toBeUndefined();
+	expect(registry.get("Untitled")?.lifecycle?.startedAt).toBeUndefined();
 });
 
 it("counts a restored subagent in the subagent tree cost of the session whose tree it was restored from", async () => {

@@ -4,7 +4,15 @@ import * as videoServer from "../../providers/video-server";
 import { downloadVideo, pollVideo, submitVideo } from "../../video";
 import type { VideoJob } from "../../video/types";
 import { type AuthGatewayRouteOptions, buildGatewayApiKeyResolver } from "../dispatch";
-import { codedErrorResponse, gatewayResponseHeaders, json, mirrorRequestAbort, resolveClientIdentity } from "../http";
+import {
+	codedErrorResponse,
+	type GatewayInferenceContext,
+	gatewayResponseHeaders,
+	json,
+	mirrorRequestAbort,
+	resolveClientIdentity,
+	resolveGatewayInferenceContext,
+} from "../http";
 import { abortedResponse, gatewayFailureResponse, logGatewayRequest, resolveRouteCredential } from "./gateway-request";
 
 interface ResolvedVideoRequest {
@@ -13,6 +21,7 @@ interface ResolvedVideoRequest {
 	sessionId: string;
 	apiKey: ResolvedApiKey;
 	controller: AbortController;
+	inferenceContext: GatewayInferenceContext;
 }
 
 async function resolveVideoJob(
@@ -43,7 +52,13 @@ async function resolveVideoJob(
 	}
 	const credential = await resolveRouteCredential(bootOpts, model, "video", controller.signal, peer);
 	if (credential instanceof Response) return credential;
-	return { model, upstreamId: identity.upstreamId, ...credential, controller };
+	return {
+		model,
+		upstreamId: identity.upstreamId,
+		...credential,
+		controller,
+		inferenceContext: resolveGatewayInferenceContext(req.headers),
+	};
 }
 
 function videoOptions(bootOpts: AuthGatewayRouteOptions, resolved: ResolvedVideoRequest, peer: string) {
@@ -59,6 +74,7 @@ function videoOptions(bootOpts: AuthGatewayRouteOptions, resolved: ResolvedVideo
 		),
 		fetch: bootOpts.fetch,
 		signal: resolved.controller.signal,
+		...resolved.inferenceContext,
 	};
 }
 
@@ -140,6 +156,7 @@ export async function handleVideoSubmit(
 			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "video", peer),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
+			...resolveGatewayInferenceContext(req.headers),
 		});
 		const gatewayId = videoServer.encodeGatewayJobId({
 			provider: model.provider,

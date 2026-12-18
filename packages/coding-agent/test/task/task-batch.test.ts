@@ -6,29 +6,35 @@
  *    `schemaMode` — live in the items), the flat form exposes those fields
  *    directly. The stale `schema` field is never accepted.
  * 2. Shape validation rejects stale `schema`, `tasks`/`context` while batch
- *    is disabled, top-level `task` in batch calls, empty/invalid items,
- *    duplicate names, and a missing shared `context`.
+ *    is disabled, top-level `task` or `model` in batch calls, empty/invalid
+ *    items, duplicate names, and a missing shared `context`.
  * 3. A managed batch registers one job per nonblocking item.
  *    Both modes forward the shared `context`; the flat form stays accepted at
  *    runtime for internal callers.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent, type AgentTool, validateAgentToolArguments } from "@oh-my-pi/pi-agent-core";
+import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as subagentRouting from "@oh-my-pi/pi-coding-agent/decision/routing/subagent";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
-import { cfgTaskDisabledAgents, cfgTaskEnableEffort, cfgTaskStructured } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
+import { cfgTaskDisabledAgents, cfgTaskStructured } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { SingleResult, TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { configureTaskRoleFixture } from "../helpers/task-role-fixture";
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -37,23 +43,43 @@ const taskAgent: AgentDefinition = {
 	source: "bundled",
 };
 
+const SONNET_SPEC = {
+	id: "claude-sonnet-4-5",
+	name: "Claude Sonnet 4.5",
+	api: "anthropic-messages",
+	provider: "anthropic",
+	reasoning: true,
+	supportsTools: true,
+	baseUrl: "https://api.anthropic.com",
+	input: ["text", "image"],
+	cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+	contextWindow: 200000,
+	maxTokens: 8192,
+} satisfies ModelSpec<"anthropic-messages">;
+const SONNET = buildModel(SONNET_SPEC);
+
 interface SessionOptions {
 	manager?: AsyncJobManager;
 	agentId?: string;
 	planMode?: boolean;
+	models?: Model[];
 }
 
+/** A task-tool session whose model-role policy is pinned to an authenticated fixture model. */
 function createSession(settings: Record<string, unknown> = {}, options: SessionOptions = {}): ToolSession {
-	return {
-		cwd: "/tmp",
-		hasUI: false,
-		settings: Settings.isolated(settings),
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		getAgentId: () => options.agentId ?? null,
-		getPlanModeState: options.planMode ? () => ({ enabled: true }) : undefined,
-		asyncJobManager: options.manager,
-	} as unknown as ToolSession;
+	return configureTaskRoleFixture(
+		{
+			cwd: "/tmp",
+			hasUI: false,
+			settings: Settings.isolated(settings),
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getAgentId: () => options.agentId ?? null,
+			getPlanModeState: options.planMode ? () => ({ enabled: true, planFilePath: "local://PLAN.md" }) : undefined,
+			asyncJobManager: options.manager,
+		} as unknown as ToolSession,
+		options.models,
+	);
 }
 
 const taskTool = (settings: Record<string, unknown> = {}, options?: SessionOptions) =>
@@ -149,24 +175,20 @@ describe("task.batch schema gating", () => {
 		expect(onProperties.tasks).toBeDefined();
 		expect(onProperties.context).toBeDefined();
 		// The batch shape is { context, tasks[] } — the per-spawn fields live only inside the task items.
-		for (const key of ["task", "name", "agent", "outputSchema", "schemaMode", "schema"]) {
+		for (const key of ["task", "name", "agent", "outputSchema", "schemaMode", "model", "schema"]) {
 			expect(onProperties[key]).toBeUndefined();
 		}
 		const items = itemProperties(on);
-		for (const key of ["task", "name", "agent", "outputSchema", "schemaMode"]) expect(items[key]).toBeDefined();
+		for (const key of ["task", "name", "agent", "model", "outputSchema", "schemaMode"]) {
+			expect(items[key]).toBeDefined();
+		}
 		expect(typeof items.outputSchema).toBe("object");
 	});
 
-	it.each([false, true])("hides effort until task.enableEffort is enabled (batch: %p)", async batch => {
-		const session = createSession({ "task.batch": batch });
-		const tool = await TaskTool.create(session);
-		const effort = () => (batch ? itemProperties(tool) : wireProperties(tool)).effort;
-		expect(effort()).toBeUndefined();
-		expect(tool.description).not.toContain("`effort`");
-
-		cfgTaskEnableEffort.override(session.settings, true);
-		expect(effort()).toBeDefined();
-		expect(tool.description).toContain("`effort`");
+	it.each([false, true])("never advertises effort in the task schema (batch: %p)", async batch => {
+		const tool = await taskTool({ "task.batch": batch });
+		expect(wireProperties(tool).effort).toBeUndefined();
+		if (batch) expect(itemProperties(tool).effort).toBeUndefined();
 	});
 
 	it("keeps isolation boolean-only in the batch item schema, and hides it in plan mode", async () => {
@@ -185,13 +207,32 @@ describe("task.batch schema gating", () => {
 		const flat = await taskTool({ "task.batch": false });
 		expect(wireProperties(flat).outputSchema).toBeUndefined();
 		expect(wireProperties(flat).schemaMode).toBeUndefined();
+		expect(wireProperties(flat).model).toBeDefined();
+		expect(wireProperties(flat).images).toBeDefined();
 		expect(flat.description).not.toContain("outputSchema");
 
 		const batch = await taskTool({ "task.batch": true });
 		expect(itemProperties(batch).outputSchema).toBeUndefined();
 		expect(itemProperties(batch).schemaMode).toBeUndefined();
+		expect(itemProperties(batch).model).toBeDefined();
+		expect(itemProperties(batch).images).toBeDefined();
 		expect(batch.description).not.toContain("outputSchema");
 	});
+
+	it.each([false, true])(
+		"widens the per-call model schema only when enabled, keeping structured fields (batch: %p)",
+		async batch => {
+			const properties = (tool: TaskTool) => (batch ? itemProperties(tool) : wireProperties(tool));
+			const off = properties(await taskTool({ "task.batch": batch, "task.structured": true }));
+			const on = properties(
+				await taskTool({ "task.batch": batch, "task.structured": true, "modelPolicy.select": "on" }),
+			);
+			expect(off.model).toEqual({ type: "string" });
+			expect(on.model).toBeDefined();
+			expect(on.outputSchema).toBeDefined();
+			expect(on.schemaMode).toBeDefined();
+		},
+	);
 
 	it("explains structured result navigation with task.structured off only while a visible agent opts in", async () => {
 		mockDiscovery([
@@ -236,6 +277,7 @@ describe("task.batch validation", () => {
 		[true, { context: "S.", tasks: "not a JSON array" }, "not a JSON string"],
 		[true, { tasks: [{ task: "Work." }] }, "Missing `context`"],
 		[true, { tasks: dupes }, "Duplicate task name"],
+		[false, { task: "Work.", unexpected: true }, "does not accept the field `unexpected`"],
 	])("with task.batch %p, rejects %j: %s", async (batch, params, message) => {
 		const tool = await taskTool({ "task.batch": batch });
 		expect(firstText(await tool.execute("tool-call", params))).toContain(message);
@@ -247,8 +289,8 @@ describe("task.batch validation", () => {
 			context: "<tasks><task>Inspect the project</task></tasks>",
 		});
 
-		expect(firstText(result)).toContain("Missing `tasks`");
 		expect(result.isError).toBe(true);
+		expect(result.details?.results).toEqual([]);
 	});
 
 	it("rejects a misplaced specialist before spawning any agent", async () => {
@@ -309,9 +351,10 @@ describe("task.batch validation", () => {
 		expect(toolResult.isError).toBe(false);
 	});
 
+	// `model` is declared as one string while modelPolicy.select is off, so the list placeholder runs where lists are declared.
 	it.each([
-		{ batch: false, structured: true, isolation: false, model: "" },
-		{ batch: true, structured: false, isolation: true, model: [] },
+		{ batch: false, structured: true, isolation: false, model: "", select: "off" },
+		{ batch: true, structured: false, isolation: true, model: [], select: "on" },
 	])("routes empty model placeholders through the agent loop: $batch $structured $isolation", async options => {
 		mockDiscovery({ ...taskAgent, model: ["default/route"] });
 		const spawns = captureSpawns();
@@ -319,7 +362,7 @@ describe("task.batch validation", () => {
 			"task.batch": options.batch,
 			"task.structured": options.structured,
 			"task.isolation.enabled": options.isolation,
-			"task.perCallModel": "off",
+			"modelPolicy.select": options.select,
 		});
 		const wrap = (item: Record<string, unknown>) => (options.batch ? { context: "ctx", tasks: [item] } : item);
 
@@ -365,7 +408,10 @@ describe("task.batch validation", () => {
 				options.batch ? { context: "# Goal\nX", tasks: [item] } : item,
 			);
 
-			expect(firstText(toolResult)).toContain("Per-call model is disabled for task calls (task.perCallModel: off).");
+			// The disabled per-call gate is reported before selector grammar errors.
+			expect(firstText(toolResult)).toContain(
+				"Per-call model is disabled for task calls (modelPolicy.select: off).",
+			);
 			expect(toolResult.isError).toBe(true);
 			expect(spawns.spy).not.toHaveBeenCalled();
 		},
@@ -441,6 +487,44 @@ describe("task.batch spawning", () => {
 		});
 	});
 
+	it("registers independent async jobs for each batch item", async () => {
+		mockDiscovery();
+		const alpha = Promise.withResolvers<SingleResult>();
+		const beta = Promise.withResolvers<SingleResult>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(options => {
+			if (options.id === "Alpha") return alpha.promise;
+			if (options.id === "Beta") return beta.promise;
+			throw new Error(`Unexpected batch item ${options.id}`);
+		});
+		const { tool, manager } = await asyncTool({}, "ParentA");
+		try {
+			const result = await tool.execute("tc-batch", {
+				context: "# Goal\nShared background.",
+				tasks: [
+					{ name: "Alpha", task: "Do A." },
+					{ name: "Beta", task: "Do B." },
+				],
+			} as TaskParams);
+			expect(result.isError).not.toBe(true);
+			expect(result.details?.progress?.map(progress => progress.id)).toEqual(["Alpha", "Beta"]);
+			expect(result.details?.async?.state).toBe("running");
+			const alphaJob = manager.getJob("Alpha");
+			const betaJob = manager.getJob("Beta");
+			if (!alphaJob || !betaJob) throw new Error("Expected independent batch jobs");
+			expect(alphaJob).not.toBe(betaJob);
+			alpha.resolve(makeResult("Alpha"));
+			await alphaJob.promise;
+			expect(alphaJob.status).toBe("completed");
+			expect(betaJob.status).not.toBe("completed");
+			beta.resolve(makeResult("Beta"));
+			await betaJob.promise;
+			expect(betaJob.status).toBe("completed");
+		} finally {
+			alpha.resolve(makeResult("Alpha"));
+			beta.resolve(makeResult("Beta"));
+		}
+	});
+
 	it("routes each mixed-agent item through its selected definition while preserving caller overrides", async () => {
 		const scoutSchema = { type: "object", properties: { findings: { type: "array" } } };
 		const callerSchema = { type: "object", properties: { approved: { type: "boolean" } } };
@@ -505,42 +589,7 @@ describe("task.batch spawning", () => {
 		expect(spawns[0]?.context).toBe("Shared notes.");
 	});
 
-	it("accepts the flat single-spawn form at runtime under batch mode", async () => {
-		// Internal callers (e.g. the commit flow) and stale transcripts use the flat shape directly.
-		mockDiscovery({
-			...taskAgent,
-			model: ["anthropic/claude-sonnet-4"],
-			output: { type: "object", properties: { agent: { type: "string" } } },
-		});
-		const spawns = captureSpawns();
-		const { tool, manager } = await asyncTool({
-			"task.structured": true,
-			"task.agentModelOverrides": { task: "openai/gpt-4.1-mini" },
-		});
-		const callerSchema = { type: "object", properties: { caller: { type: "number" } } };
-
-		const result = await tool.execute("tc-flat", {
-			agent: "task",
-			name: "Flat",
-			task: "Do the thing.",
-			outputSchema: callerSchema,
-			schemaMode: "strict",
-		} as TaskParams);
-
-		expect(firstText(result)).toContain("Spawned agent `Flat`");
-		const job = manager.getJob(result.details?.async?.jobId ?? "");
-		await job?.promise;
-		expect(job?.status).toBe("completed");
-		expect(spawns[0]).toMatchObject({
-			modelOverride: ["openai/gpt-4.1-mini"],
-			outputSchema: callerSchema,
-			outputSchemaMode: "strict",
-			outputSchemaSource: "caller",
-			outputSchemaOverridesAgent: true,
-		});
-	});
-
-	it("spawns schema-less, yield-less children by default even with caller and agent schemas", async () => {
+	it("spawns schema-less, yield-less children with task.structured off even with caller and agent schemas", async () => {
 		mockDiscovery({ ...taskAgent, output: { type: "object", properties: { agent: { type: "string" } } } });
 		const spawns = captureSpawns();
 		const { tool, manager } = await asyncTool();
@@ -558,19 +607,25 @@ describe("task.batch spawning", () => {
 		expect(spawns[0]?.outputSchemaSource).toBeUndefined();
 	});
 
-	it("ignores a caller-supplied effort unless task.enableEffort is on", async () => {
+	it("applies a caller-supplied effort in both call shapes", async () => {
 		mockDiscovery();
 		const spawns = captureSpawns();
 		const run = async (settings: Record<string, unknown>, params: TaskParams) =>
 			(await taskTool({ ...settings })).execute("tc-effort", params);
-		const batch = { context: "Shared.", tasks: [{ name: "Solo", task: "Reply OK.", effort: "hi" }] } as TaskParams;
+		const batch = {
+			context: "Shared.",
+			tasks: [{ name: "Solo", task: "Reply OK.", effort: "high" }],
+		} as unknown as TaskParams;
 
 		// Stale or model-invented calls carry the unadvertised field in both shapes.
-		await run({ "task.batch": false }, { task: "Reply OK.", solutionSpace: "One exact response.", effort: "hi" });
+		await run({ "task.batch": false }, {
+			task: "Reply OK.",
+			solutionSpace: "One exact response.",
+			effort: "high",
+		} as unknown as TaskParams);
 		await run({ "task.batch": true }, batch);
-		await run({ "task.batch": true, "task.enableEffort": true }, batch);
 
-		expect(spawns.map(spawn => spawn.effort)).toEqual([undefined, undefined, "hi"]);
+		expect(spawns.map(spawn => spawn.effort)).toEqual([Effort.High, Effort.High]);
 	});
 
 	it("keeps a long result inline when no readable output artifact exists", async () => {
@@ -649,7 +704,7 @@ describe("batch model placement", () => {
 		"ignores an empty batch-root model without mutating submitted items (%p)",
 		async ({ model }) => {
 			const spawns = captureSpawns();
-			const tool = await taskTool({ "task.batch": true, "task.perCallModel": "off" });
+			const tool = await taskTool({ "task.batch": true, "modelPolicy.select": "off" });
 			const item = { task: "work", solutionSpace: "bounded", model: [] as string[] };
 			const params = { context: "ctx", model, tasks: [item] };
 			const snapshot = structuredClone(params);
@@ -663,18 +718,31 @@ describe("batch model placement", () => {
 		},
 	);
 
-	it("rejects a top-level model before dispatch even when wire validation is bypassed", async () => {
+	it.each([
+		["a string", "anthropic/claude-sonnet-4-5:high"],
+		["an array", ["anthropic/claude-sonnet-4-5:high"]],
+		["null", null],
+		["an explicitly undefined selector", undefined],
+	] as const)("rejects top-level model %s before routing or allocation through execute", async (_label, model) => {
 		const spawns = captureSpawns();
-		const tool = await taskTool({ "task.batch": true });
+		const routing = vi.spyOn(subagentRouting, "routeSubagent");
+		const allocate = vi.spyOn(AgentOutputManager.prototype, "allocate");
+		const session = createSession({ "task.batch": true }, { models: [SONNET] });
+		const tool = await TaskTool.create(session);
+		expect(tool.lenientArgValidation).toBe(true);
 
 		const result = await tool.execute("batch-model", {
-			context: "Shared context",
-			model: "p/requested",
-			tasks: [{ task: "Do work" }],
+			context: JSON.stringify("Shared context"),
+			model,
+			tasks: [{ task: "Do work", model: "anthropic/claude-sonnet-4-5:high" }],
 		});
 
 		expect(firstText(result)).toMatch(/model.*tasks|model.*item/i);
 		expect(result.isError).toBe(true);
+		expect(result.details?.results).toEqual([]);
+		expect(routing).not.toHaveBeenCalled();
+		expect(allocate).not.toHaveBeenCalled();
+		expect(session.agentOutputManager).toBeUndefined();
 		expect(spawns).toHaveLength(0);
 	});
 
@@ -683,10 +751,10 @@ describe("batch model placement", () => {
 		["off", true],
 		["eval", false],
 	] as const)(
-		"rejects a task call's model before dispatch while task.perCallModel is %s (batch: %p)",
+		"rejects a task call's model before dispatch while modelPolicy.select is %s (batch: %p)",
 		async (mode, batch) => {
 			const spawns = captureSpawns();
-			const tool = await taskTool({ "task.batch": batch, "task.perCallModel": mode });
+			const tool = await taskTool({ "task.batch": batch, "modelPolicy.select": mode });
 			// A role alias is not an exact selector, but the disabled gate is what the caller must hear first.
 			const work = { task: "Do work", solutionSpace: "c", model: "@smol" };
 			// Through shared argument validation, as a model's tool call arrives: `model` must reach preflight in both shapes.

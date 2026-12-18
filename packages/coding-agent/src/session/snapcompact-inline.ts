@@ -33,7 +33,7 @@ import {
 	HL_LINE_BODY_SEP,
 } from "../tools/hashline-format";
 import type { ReadToolDetails } from "../tools/details/read";
-import { prompt } from "@oh-my-pi/pi-utils";
+import { logger, prompt } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { SnapcompactFrameSink } from "../blob-broker/service";
 import contextFramesNote from "../prompts/system/snapcompact-context-frames-note.md" with { type: "text" };
@@ -42,8 +42,18 @@ import readNoteTemplate from "../prompts/system/snapcompact-read-note.md" with {
 import systemFramesNote from "../prompts/system/snapcompact-system-frames-note.md" with { type: "text" };
 import systemStub from "../prompts/system/snapcompact-system-stub.md" with { type: "text" };
 import toolResultNote from "../prompts/system/snapcompact-toolresult-note.md" with { type: "text" };
+import frameQuestionTemplate from "../prompts/system/snapcompact-frame-question.md" with { type: "text" };
+import {
+	type CompactionJudgeItem,
+	type CompactionJudgeSource,
+	judgeItemNouls,
+	recentTaskRequests,
+} from "./compaction-judge";
 import { BRACKET_CONTEXT_ELLIPSIS } from "../tools/read-format";
 import { steppedExcess } from "./provider-image-budget";
+
+/** Head of a tool result's text the frame judge sees. */
+const FRAME_JUDGE_RESULT_CHARS = 6_000;
 
 export type SnapcompactSystemPromptMode = "none" | "agents-md" | "all";
 
@@ -284,6 +294,11 @@ export interface InlinePlanInput {
 	hasUserMessage: boolean;
 	/** The reader opted in to `read` results as frames (`snapcompact.readerImagesReadResults`). */
 	imageReadResults: boolean;
+	/**
+	 * `snapcompact.frameJudge` probabilities, by tool-call id, that the task needs a result's exact text. Fixed the
+	 * first time each result ships, so they keep the planner prefix-stable; an absent id plans deterministically.
+	 */
+	relevance?: ReadonlyMap<string, number>;
 }
 
 export interface InlineSwapPlan {
@@ -299,6 +314,22 @@ export interface InlineSwapPlan {
 		toolResults: Array<{ id: string; frames: number }>;
 		systemPrompt: InlineSystemPromptCandidate | undefined;
 	};
+}
+
+/** `snapcompact.frameJudge` probability from which a tool result keeps its text. */
+export const FRAME_KEEP_TEXT_RELEVANCE = 0.7;
+
+/** Whether a tool result may become frames at all, before the frame cap and the judge weigh in. */
+function frameEligible(
+	candidate: InlineToolResultCandidate,
+	input: Pick<InlinePlanInput, "imageReadResults" | "shape">,
+): boolean {
+	if (candidate.isError) return false;
+	// A reader that has not opted in edits from `read` output: frames lose
+	// its exact indentation, so it stays text.
+	if (candidate.toolName === "read" && !input.imageReadResults) return false;
+	if (candidate.textTokens < MIN_TOOL_RESULT_TOKENS || candidate.frames === 0) return false;
+	return passesSavingsGate(candidate.frames, input.shape, candidate.textTokens);
 }
 
 /**
@@ -340,13 +371,10 @@ export function planInlineSwaps(input: InlinePlanInput): InlineSwapPlan {
 		// A candidate too big for the cap at its position is skipped, not a
 		// stop — later smaller ones may fit.
 		for (const candidate of input.toolResults) {
-			if (candidate.isError) continue;
-			// A reader that has not opted in edits from `read` output: frames lose
-			// its exact indentation, so it stays text.
-			if (candidate.toolName === "read" && !input.imageReadResults) continue;
-			if (candidate.textTokens < MIN_TOOL_RESULT_TOKENS) continue;
-			if (candidate.frames === 0 || candidate.imagesThrough + frames + candidate.frames > imageLimit) continue;
-			if (!passesSavingsGate(candidate.frames, input.shape, candidate.textTokens)) continue;
+			if (!frameEligible(candidate, input)) continue;
+			// The judge says the task needs this exact text: leave the frame budget to lower-relevance results.
+			if ((input.relevance?.get(candidate.id) ?? 0) >= FRAME_KEEP_TEXT_RELEVANCE) continue;
+			if (candidate.imagesThrough + frames + candidate.frames > imageLimit) continue;
 			toolResults.push({ id: candidate.id, textTokens: candidate.textTokens, frames: candidate.frames });
 			frames += candidate.frames;
 		}
@@ -645,6 +673,8 @@ export async function estimateInlineSavings(input: {
 	model: Model | undefined;
 	systemPrompt: readonly string[];
 	messages: readonly InlineMessageView[];
+	/** The session transformer's {@link SnapcompactInlineTransformer.relevance}. */
+	relevance?: ReadonlyMap<string, number>;
 }): Promise<SnapcompactSavingsEstimate> {
 	const { options, model } = input;
 	if (!model || !sendsImageInputOnWire(model)) {
@@ -680,6 +710,7 @@ export async function estimateInlineSavings(input: {
 		systemPrompt: systemPromptCandidate,
 		hasUserMessage: true,
 		imageReadResults,
+		relevance: input.relevance,
 	});
 
 	let savedTokens = 0;
@@ -764,14 +795,74 @@ export class SnapcompactInlineTransformer {
 	/** Rendered tool-result frames keyed by toolCallId. */
 	#toolCache = new Map<string, FrameCacheEntry>();
 	#systemCache?: FrameCacheEntry;
+	/** `snapcompact.frameJudge` answers by toolCallId; see {@link InlinePlanInput.relevance}. */
+	readonly #relevance = new Map<string, number>();
+	/** Tool calls whose relevance is settled, answered or not: none is judged twice. */
+	readonly #judged = new Set<string>();
 
 	constructor(
 		private readonly options: SnapcompactInlineOptions,
 		private readonly onToolResultSavings?: SnapcompactSavingsSink,
 		private readonly frameSink?: SnapcompactFrameSink,
+		private readonly frameJudge?: CompactionJudgeSource,
 	) {}
 
-	async transform(context: Context, model: Model): Promise<Context> {
+	/** Live relevance the planner uses, for the `/context` estimate to mirror. */
+	get relevance(): ReadonlyMap<string, number> {
+		return this.#relevance;
+	}
+
+	/**
+	 * Settles relevance for every frame-eligible result not yet judged: one noul each, under one deadline, against
+	 * the user requests before it. A result's state is built from the prefix alone, so the shared judgment cache
+	 * answers it identically on a later run. Any failure leaves the whole batch deterministic for good.
+	 */
+	async #judgeFrames(
+		messages: readonly Message[],
+		scan: InlineContextScan,
+		input: Pick<InlinePlanInput, "imageReadResults" | "shape">,
+		signal: AbortSignal | undefined,
+	): Promise<void> {
+		const judge = this.frameJudge;
+		if (!judge?.enabled()) return;
+		const pending: CompactionJudgeItem[] = [];
+		for (const built of scan.toolResults) {
+			const { candidate } = built;
+			if (this.#judged.has(candidate.id) || !frameEligible(candidate, input)) continue;
+			this.#judged.add(candidate.id);
+			pending.push({
+				key: candidate.id,
+				state: {
+					task: recentTaskRequests(messages, built.index),
+					result: {
+						tool: candidate.toolName ?? "unknown",
+						text: built.frameText.slice(0, FRAME_JUDGE_RESULT_CHARS),
+					},
+				},
+			});
+		}
+		if (pending.length === 0) return;
+		try {
+			const answered = await judgeItemNouls(pending, {
+				judge: judge.judge(),
+				instructions: prompt.render(frameQuestionTemplate, {}).trim(),
+				deadlineMs: judge.deadlineMs(),
+				signal,
+			});
+			for (const [id, relevance] of answered) this.#relevance.set(id, relevance);
+		} catch (error) {
+			if (signal?.aborted) {
+				// The request never shipped: these results are still undecided.
+				for (const item of pending) this.#judged.delete(item.key);
+				throw signal.reason;
+			}
+			logger.debug("Snapcompact frame judge unavailable; keeping the deterministic frame choice", {
+				reason: error instanceof Error ? error.name : "unknown",
+			});
+		}
+	}
+
+	async transform(context: Context, model: Model, signal?: AbortSignal): Promise<Context> {
 		// One consistent snapshot per request, even if settings change mid-transform.
 		const options: SnapcompactInlineOptions = {
 			renderSystemPrompt: this.options.renderSystemPrompt,
@@ -779,7 +870,11 @@ export class SnapcompactInlineTransformer {
 			shape: this.options.shape,
 			evictionStepPercent: this.options.evictionStepPercent,
 		};
-		if (!options.renderToolResults) this.#toolCache.clear();
+		if (!options.renderToolResults) {
+			this.#toolCache.clear();
+			this.#judged.clear();
+			this.#relevance.clear();
+		}
 		if (options.renderSystemPrompt === "none") this.#systemCache = undefined;
 		if (!options.renderToolResults && options.renderSystemPrompt === "none") return context;
 		// Vision gate: images on a text-only model, or on a wire that strips
@@ -812,6 +907,7 @@ export class SnapcompactInlineTransformer {
 		}
 
 		const userIndex = scan.firstUserIndex;
+		if (options.renderToolResults) await this.#judgeFrames(messages, scan, { shape, imageReadResults }, signal);
 		const plan = planInlineSwaps({
 			options,
 			shape,
@@ -821,6 +917,7 @@ export class SnapcompactInlineTransformer {
 			systemPrompt: systemPromptCandidate,
 			hasUserMessage: userIndex >= 0,
 			imageReadResults,
+			relevance: this.#relevance,
 		});
 
 		let changed = false;
@@ -857,6 +954,12 @@ export class SnapcompactInlineTransformer {
 			// (compacted away) so the cache stays bounded by live history.
 			for (const key of this.#toolCache.keys()) {
 				if (!targets.has(key)) this.#toolCache.delete(key);
+			}
+			for (const key of this.#judged) {
+				if (!targets.has(key)) {
+					this.#judged.delete(key);
+					this.#relevance.delete(key);
+				}
 			}
 		}
 

@@ -23,6 +23,8 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import {
 	type ChoiceQuestion,
 	idMap,
+	type JudgmentContent,
+	type JsonValue,
 	type NoulQuestion,
 	type Question,
 	type Questions,
@@ -31,8 +33,8 @@ import {
 
 /** One question as a JSON question file writes it; {@link QuestionFor} gives its kind. */
 export interface QuestionSpec {
-	instructions: string;
-	criteria?: string[] | { readonly [label: string]: string | null };
+	instructions: JudgmentContent;
+	criteria?: readonly JudgmentContent[] | { readonly [label: string]: JudgmentContent };
 }
 
 /** A JSON question file: {@link QuestionSpec}s keyed by question id. */
@@ -41,7 +43,7 @@ export interface QuestionFile {
 }
 
 /** The question a {@link QuestionSpec} declares, with choice labels taken from its criteria keys. */
-export type QuestionFor<S extends QuestionSpec> = S extends { criteria: string[] }
+export type QuestionFor<S extends QuestionSpec> = (S extends { criteria: readonly JudgmentContent[] }
 	? ScoreQuestion
 	: S extends { criteria: infer C extends object }
 		? [keyof C] extends [never]
@@ -49,7 +51,7 @@ export type QuestionFor<S extends QuestionSpec> = S extends { criteria: string[]
 			: [keyof C] extends ["true" | "false"]
 				? NoulQuestion
 				: ChoiceQuestion<Extract<keyof C, string>>
-		: NoulQuestion;
+		: NoulQuestion) & { instructions: S["instructions"] };
 
 /** Every question a {@link QuestionFile} declares, keyed as in the file. */
 export type QuestionsFor<F extends QuestionFile> = { [K in keyof F]: QuestionFor<F[K]> };
@@ -68,16 +70,29 @@ export function judgeQuestions(file: QuestionFile): Questions {
 
 /** `question` with its instructions rendered as a template over `context`. */
 export function renderQuestion<Q extends Question>(question: Q, context: prompt.TemplateContext): Q {
-	return { ...question, instructions: prompt.render(question.instructions, context) };
+	const render = (value: JsonValue): JsonValue => {
+		if (typeof value === "string") return prompt.render(value, context);
+		if (Array.isArray(value)) return value.map(render);
+		if (value !== null && typeof value === "object") {
+			return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, render(entry)]));
+		}
+		return value;
+	};
+	return { ...question, instructions: render(question.instructions) as JudgmentContent };
+}
+
+function isLevels(criteria: QuestionSpec["criteria"]): criteria is readonly JudgmentContent[] {
+	return Array.isArray(criteria);
 }
 
 function toQuestion(id: string, { instructions, criteria }: QuestionSpec): Question {
 	if (criteria === undefined) return { type: "noul", instructions };
-	if (Array.isArray(criteria)) {
+	if (isLevels(criteria)) {
 		const [lowest, second, ...rest] = criteria;
 		if (lowest === undefined || second === undefined) {
 			throw new Error(`score question "${id}" needs at least two levels`);
 		}
+		if (criteria.length > 10) throw new Error(`score question "${id}" accepts at most ten levels`);
 		return { type: "score", instructions, criteria: [lowest, second, ...rest] };
 	}
 	const rubric = noulRubric(criteria);
@@ -85,13 +100,12 @@ function toQuestion(id: string, { instructions, criteria }: QuestionSpec): Quest
 }
 
 /** `criteria` as a yes/no rubric when its only labels are `true` and `false`; else `undefined`. */
-function noulRubric(criteria: { readonly [label: string]: string | null }): NoulQuestion["criteria"] {
-	let rubric: { true?: string; false?: string } | undefined;
+function noulRubric(criteria: { readonly [label: string]: JudgmentContent }): NoulQuestion["criteria"] {
+	let rubric: NoulQuestion["criteria"];
 	for (const label in criteria) {
 		if (label !== "true" && label !== "false") return undefined;
 		rubric ??= {};
-		const text = criteria[label];
-		if (text !== null) rubric[label] = text;
+		rubric[label] = criteria[label];
 	}
 	return rubric;
 }

@@ -73,12 +73,15 @@ it("rekeys old find answers to current lookups, keeping an already billed curren
 		question.run(1, "e000", oldFile("parser.ts"));
 		question.run(2, "e000", oldFile("index.ts"));
 		question.run(3, "p00", oldPassage);
-		question.run(4, "e000", file.questions.e000!.instructions);
+		// Fork: `instructions` may be structured content; a find question's is text.
+		question.run(4, "e000", file.questions.e000!.instructions as string);
 		const answer = db.query("INSERT INTO judgment_answer VALUES(?,?,1,?,?,1)");
 		answer.run(10, 1, 4, '{"type":"noul","noul":0.9}');
 		answer.run(20, 1, 1, '{"type":"noul","noul":0.1}');
 		answer.run(30, 2, 2, '{"type":"noul","noul":0.2}');
 		answer.run(40, 3, 3, '{"type":"noul","noul":0.3}');
+		// Fork: the cache serves only answers whose producer and route identity it recorded.
+		db.run("INSERT INTO judgment_answer_provenance VALUES(10,'jev',''),(20,'jev',''),(30,'jev',''),(40,'jev','')");
 		db.run("INSERT INTO judgment_usage VALUES(1,1,'[20]','p','model',1,1,1,1)");
 		expect(cache.lookup("model", other).answers).toEqual({});
 
@@ -152,13 +155,12 @@ it("migrates and compacts old judgments without losing billed references or hidi
 			Bun.zstdCompressSync(JSON.stringify(first.state)),
 		);
 		db.run(`INSERT INTO judgment_model VALUES(8,'model'); INSERT INTO judgment_question VALUES(9,'a','noul','A?','null');
-INSERT INTO judgment_answer VALUES(12,7,8,9,'{"type":"noul","noul":0.9}',10)`);
+INSERT INTO judgment_answer VALUES(12,7,8,9,'{"type":"noul","noul":0.9}',10);
+INSERT INTO judgment_answer_provenance VALUES(12,'jev','')`);
 		expect(cache.lookup("model", first).answers).toEqual({ a: { type: "noul", noul: 0.9 } });
 		await migrateJudgmentCache(path);
-		expect(cache.lookup("model", first).answers).toEqual({
-			a: { type: "noul", noul: 0.9 },
-			b: { type: "noul", noul: 0.4 },
-		});
+		// Fork: legacy answers keep their billed references but carry no producer, so they are never served.
+		expect(cache.lookup("model", first).answers).toEqual({ a: { type: "noul", noul: 0.9 } });
 		const billed = db.query<
 			{ name: string; answer: string; price: number },
 			[]
@@ -176,10 +178,7 @@ JOIN judgment_answer a ON a.id=r.value JOIN judgment_question q ON q.id=a.questi
 		// Old builds recreate v1 with reused primary keys; their billed results still refer to the new state.
 		const late = seed(db, "another state");
 		await migrateJudgmentCache(path);
-		expect(cache.lookup("model", late).answers).toEqual({
-			a: { type: "noul", noul: 0.6 },
-			b: { type: "noul", noul: 0.4 },
-		});
+		expect(cache.lookup("model", late).answers).toEqual({});
 		expect(billed.all().slice(2)).toEqual([
 			{ name: "b", answer: '{"type":"noul","noul":0.4}', price: 1.25 },
 			{ name: "a", answer: '{"type":"noul","noul":0.6}', price: 1.25 },

@@ -85,8 +85,9 @@ it("dispatches the computer worker from a single npm-style host bundle", async (
 		throw: false,
 	});
 	expect(output.logs).toEqual([]);
-	expect(output.outputs.map(file => path.basename(file.path))).toEqual(["cli.js"]);
-	const response = await pingComputerWorker(output.outputs[0]!.path, "computer-npm-bundle");
+	const code = output.outputs;
+	expect(code.map(file => path.basename(file.path))).toEqual(["cli.js"]);
+	const response = await pingComputerWorker(code[0]!.path, "computer-npm-bundle");
 	expect(response).toEqual({ type: "pong", id: "computer-npm-bundle" });
 });
 

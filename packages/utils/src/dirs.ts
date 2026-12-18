@@ -32,8 +32,12 @@ export const CONFIG_DIR_NAME: string = ".omp";
 /** Ordered main settings filenames: canonical write target first, legacy-compatible YAML fallback second. */
 export const MAIN_CONFIG_FILENAMES = ["config.yml", "config.yaml"] as const;
 
-/** Version (e.g. "1.0.0") */
-export const VERSION: string = packageJson.version;
+/** Upstream release that publishes shared assets such as the HTML viewer. */
+export const PACKAGE_VERSION: string = packageJson.version;
+
+declare const __OMP_BUILD_VERSION__: string;
+/** Standalone builds bake this value in; runtime environment variables cannot override it. */
+export const VERSION: string = typeof __OMP_BUILD_VERSION__ === "string" ? __OMP_BUILD_VERSION__ : PACKAGE_VERSION;
 
 /** Default User-Agent header string (e.g. "omp/17.2.12") */
 export const USER_AGENT = `omp/${VERSION}`;

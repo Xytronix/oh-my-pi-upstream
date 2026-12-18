@@ -1,9 +1,11 @@
+import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { base64ImageDataFailureReason, isRecord, parseImageMetadata, USER_AGENT } from "@oh-my-pi/pi-utils";
 import type { ApiKey } from "../auth-retry";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import type { ImageContent } from "../types";
+import type { MediaGatewayRequest } from "./gateway-request";
 import type { GeneratedImage, ImageInput } from "./types";
 
 export class ImageApiError extends AIError.ProviderHttpError {
@@ -21,15 +23,19 @@ export function emptyUsage(input = 0, output = 0, cost = 0): Usage {
 	};
 }
 
-export function usageFromWire(value: unknown): Usage {
-	if (value === null || typeof value !== "object") return emptyUsage();
-	const usage = value as Record<string, unknown>;
+/** Decode wire usage; an upstream-reported `cost` (including 0) is authoritative, otherwise price with `model.cost`. */
+export function usageFromWire(model: Model, value: unknown): Usage {
+	const usage = value !== null && typeof value === "object" ? (value as Record<string, unknown>) : {};
 	const number = (key: string): number => (typeof usage[key] === "number" ? usage[key] : 0);
-	return emptyUsage(
+	const reportedCost = usage.cost;
+	const hasReportedCost = typeof reportedCost === "number" && Number.isFinite(reportedCost) && reportedCost >= 0;
+	const decoded = emptyUsage(
 		number("input_tokens") || number("prompt_tokens"),
 		number("output_tokens") || number("completion_tokens"),
-		number("cost"),
+		hasReportedCost ? reportedCost : 0,
 	);
+	if (!hasReportedCost) calculateCost(model, decoded);
+	return decoded;
 }
 
 export function imageBaseUrl(model: Model): string {
@@ -38,7 +44,7 @@ export function imageBaseUrl(model: Model): string {
 }
 
 export async function modelHeaders(model: Model, signal?: AbortSignal): Promise<Record<string, string>> {
-	return { ...model.headers, ...(await model.resolveHeaders?.(signal)) };
+	return (model.resolveHeaders ? await model.resolveHeaders(signal) : model.headers) ?? {};
 }
 
 export function errorMessage(rawText: string): string {
@@ -78,21 +84,23 @@ export async function postJson(options: {
 	url: ImageRequestUrl;
 	body: unknown;
 	apiKey: ApiKey;
-	fetch: FetchImpl;
+	gatewayRequest: MediaGatewayRequest;
 	signal?: AbortSignal;
+	/** Request-specific headers, applied over the model's own. */
+	headers?: Record<string, string>;
 }): Promise<unknown> {
 	return withAuth(
 		options.apiKey,
 		async key => {
 			const url = typeof options.url === "string" ? options.url : options.url(key);
-			const response = await options.fetch(url, {
+			const headers = new Headers(await modelHeaders(options.model, options.signal));
+			for (const [name, value] of Object.entries(options.headers ?? {})) headers.set(name, value);
+			headers.set("Authorization", `Bearer ${key}`);
+			headers.set("Content-Type", "application/json");
+			headers.set("User-Agent", USER_AGENT);
+			const response = await options.gatewayRequest.fetch(url, {
 				method: "POST",
-				headers: {
-					...(await modelHeaders(options.model, options.signal)),
-					Authorization: `Bearer ${key}`,
-					"Content-Type": "application/json",
-					"User-Agent": USER_AGENT,
-				},
+				headers,
 				body: JSON.stringify(options.body),
 				signal: options.signal,
 			});
@@ -107,20 +115,20 @@ export async function postMultipart(options: {
 	url: ImageRequestUrl;
 	body: FormData;
 	apiKey: ApiKey;
-	fetch: FetchImpl;
+	gatewayRequest: MediaGatewayRequest;
 	signal?: AbortSignal;
 }): Promise<unknown> {
 	return withAuth(
 		options.apiKey,
 		async key => {
 			const url = typeof options.url === "string" ? options.url : options.url(key);
-			const response = await options.fetch(url, {
+			const headers = new Headers(await modelHeaders(options.model, options.signal));
+			headers.set("Authorization", `Bearer ${key}`);
+			headers.set("User-Agent", USER_AGENT);
+			headers.delete("Content-Type");
+			const response = await options.gatewayRequest.fetch(url, {
 				method: "POST",
-				headers: {
-					...(await modelHeaders(options.model, options.signal)),
-					Authorization: `Bearer ${key}`,
-					"User-Agent": USER_AGENT,
-				},
+				headers,
 				body: options.body,
 				signal: options.signal,
 			});
@@ -149,6 +157,7 @@ async function imageFromUrl(url: string, fetch: FetchImpl, signal?: AbortSignal)
 }
 
 export async function decodeImageResponse(
+	model: Model,
 	value: unknown,
 	fetch: FetchImpl,
 	signal?: AbortSignal,
@@ -174,7 +183,7 @@ export async function decodeImageResponse(
 			images.push(await imageFromUrl(image.url, fetch, signal));
 		}
 	}
-	return { images, usage: usageFromWire(root.usage) };
+	return { images, usage: usageFromWire(model, root.usage) };
 }
 
 /**

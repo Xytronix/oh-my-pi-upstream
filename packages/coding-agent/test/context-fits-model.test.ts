@@ -55,19 +55,24 @@ function maintenance(
 	options: {
 		usageTokens?: number;
 		providerSessionState?: Map<string, ProviderSessionState>;
+		activeRole?: string;
 		sessionManager?: SessionManager;
 	} = {},
 ): SessionMaintenance {
 	const agent = new Agent({ initialState: { model: active, systemPrompt: [], tools: [], messages } });
 	const sessionManager = options.sessionManager ?? SessionManager.inMemory();
+	if (!options.sessionManager) {
+		sessionManager.appendModelChange(`${active.provider}/${active.id}`, options.activeRole);
+	}
 	const host = {
 		agent,
+		sessionManager,
+		getInferenceSessionContext: () => sessionManager.getInferenceSessionContext(),
 		settings: Settings.isolated({ "compaction.reserveTokens": 200 }),
 		model: () => active,
 		messages: () => agent.state.messages,
 		nonMessageTokenSource: () => ({}),
 		providerSessionState: options.providerSessionState,
-		sessionManager,
 		buildDisplaySessionContext: (model: Model = active) => sessionManager.buildSessionContext({ model }),
 		getContextUsage: ({ contextWindow }: { contextWindow: number }) =>
 			options.usageTokens === undefined

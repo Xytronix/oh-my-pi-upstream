@@ -2616,6 +2616,8 @@ message RequestContext {
    repeated CustomSubagent custom_subagents = 22;
    // MCP file system options for agent MCP tool descriptor access
    optional McpFileSystemOptions mcp_file_system_options = 23;
+   // Client can answer `conversation_search_args` (tool `search_conversations`).
+   optional bool search_conversations_enabled = 50;
 }
 
 message SandboxPolicy {
@@ -2962,6 +2964,7 @@ message ShellCommandParsingResult_ExecutableCommand {
 message ShellArgs {
    string command = 1;
    string working_directory = 2;
+   // Milliseconds; the legacy shell and shell-stream executors use this directly as a timer delay.
    int32 timeout = 3;
    string tool_call_id = 4;
    repeated string simple_commands = 5;
@@ -3727,6 +3730,7 @@ message PiReadExecResult {
 
 message PiBashExecArgs {
    string command = 1;
+   // Seconds; the official Pi executor multiplies by 1000 when constructing ShellArgs.
    optional double timeout = 2;
 }
 
@@ -4049,15 +4053,18 @@ enum ForceBackgroundSubagentStatus {
    FORCE_BACKGROUND_SUBAGENT_STATUS_NOT_FOUND = 2;
 }
 
-// Subset: only the fields this client reads. Upstream also defines model_id=3, readonly=5,
-// resume_agent_id=6, run_in_background=7, continuation_config=8, parent_conversation_id=9,
+// Subset: only the fields this client reads. Upstream also defines model_id=3,
+// resume_agent_id=6, continuation_config=8, parent_conversation_id=9,
 // credentials 10-12, interrupt=13, mode=14, fork_agent_id=15, root_parent_conversation_id=16,
 // selected_context=17, direct_meta_parent_child_subagent=18, environment=19, cloud_base_branch=20.
-// Those decode into unknown fields; do not reuse these numbers.
+// readonly=5 and run_in_background=7 are modeled. The other numbers decode into unknown fields;
+// do not reuse them.
 message SubagentArgs {
    string tool_call_id = 1;
    string subagent_type = 2;
    string prompt = 4;
+   bool readonly = 5;
+   optional bool run_in_background = 7;
 }
 
 message SubagentSuccess {
@@ -4376,6 +4383,10 @@ message AgentStoreConflictEvent {
    optional string original_abs_path = 10;
    optional string conflict_abs_path = 11;
    optional uint64 preserved_bytes = 12;
+   // quota_exceeded: which quota filled ("user", "team", "service_account").
+   optional string scope_kind = 13;
+   optional uint64 limit_bytes = 14;
+   optional uint64 usage_bytes = 15;
 }
 
 message AgentStoreConflictSuccess {
@@ -4391,6 +4402,8 @@ message AgentStoreConflictError {
 message AgentStoreConflictArgs {
    optional AgentStoreConflictCursor cursor = 1;
    optional bool advance = 2;
+   // Sticky: whether this session wants quota_exceeded notices replayed.
+   optional bool include_quota_notices = 3;
 }
 
 message AgentStoreConflictResult {

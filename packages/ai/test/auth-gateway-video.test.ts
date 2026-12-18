@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import type { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { decodeGatewayJobId, encodeGatewayJobId } from "@oh-my-pi/pi-ai/providers/video-server";
+import { downloadVideo, pollVideo, submitVideo } from "@oh-my-pi/pi-ai/video";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
-import { type Gateway, startGateway, type UpstreamCall } from "./helpers/tai7";
+import { type Gateway, GW_TOKEN, startGateway, type UpstreamCall } from "./helpers/tai7";
 
 const VIDEO_BYTES = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]);
 const UPSTREAM_JOB = "https://openrouter.ai/api/v1/videos/job-upstream-123";
@@ -134,6 +136,143 @@ describe("auth-gateway asynchronous video generation", () => {
 		expect(response.headers.get("content-length")).toBe(String(VIDEO_BYTES.byteLength));
 		expect(new Uint8Array(await response.arrayBuffer())).toEqual(VIDEO_BYTES);
 		expect(harness.calls.at(-1)).toMatchObject({ url: `${UPSTREAM_JOB}/content`, auth: "Bearer openrouter-secret" });
+	});
+
+	it("preserves native proxy identity and private headers across real HTTP video submit, poll, and content", async () => {
+		const calls: Array<{ path: string; method: string; headers: Headers; body?: unknown }> = [];
+		const upstream = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(req) {
+				const path = new URL(req.url).pathname;
+				calls.push({
+					path,
+					method: req.method,
+					headers: req.headers,
+					...(req.method === "POST" ? { body: await req.json() } : {}),
+				});
+				if (path === "/bf/v1/videos" && req.method === "POST") {
+					return Response.json({ id: "job-private-123", status: "pending" }, { status: 202 });
+				}
+				if (path === "/bf/v1/videos/job-private-123") {
+					return Response.json({
+						id: "job-private-123",
+						status: "completed",
+						polling_url: new URL("/bf/v1/videos/job-private-123", req.url).href,
+						unsigned_urls: [new URL("/bf/v1/videos/job-private-123/content", req.url).href],
+						usage: { cost: 0.4 },
+					});
+				}
+				if (path === "/bf/v1/videos/job-private-123/content") {
+					return new Response(VIDEO_BYTES, {
+						headers: { "Content-Type": "video/mp4", "Content-Length": String(VIDEO_BYTES.byteLength) },
+					});
+				}
+				return new Response("wrong video endpoint", { status: 404 });
+			},
+		});
+		let headerResolutions = 0;
+		const nativeModel: Model<Api> = {
+			...videoModel("catalog-video", "openrouter-video", "video"),
+			provider: "bifrost",
+			requestModelId: "google/veo-3.1",
+			baseUrl: `http://127.0.0.1:${upstream.port}/bf/v1/`,
+			headers: { "x-stale-private": "do-not-replay" },
+			resolveHeaders: async signal => {
+				expect(signal).toBeInstanceOf(AbortSignal);
+				headerResolutions++;
+				return {
+					"x-provider-private": "video-provider-secret",
+					"x-model-private": `video-secret-${headerResolutions}`,
+					authorization: "Bearer $$BEARERTOKEN_PPQJ60PFVFW3:L$$",
+				};
+			},
+		};
+		await using gateway = await startGateway({ keys: { bifrost: "bf-video-key" }, models: [nativeModel] });
+		const { storage } = gateway;
+		const observed: Parameters<AuthStorage["usage"]["observe"]>[0][] = [];
+		const observe = vi.spyOn(storage.usage, "observe").mockImplementation(entry => observed.push(entry));
+		try {
+			const consumer: Model<Api> = {
+				...nativeModel,
+				provider: "caller",
+				id: "video-alias",
+				requestModelId: "bifrost/catalog-video",
+				baseUrl: `${gateway.url}/v1`,
+				headers: {
+					"x-omp-app": "bf-video-client",
+					"x-client-private": "caller-only-secret",
+					"x-opencode-session-id": "video-child",
+					"x-opencode-parent-session-id": "video-parent",
+					"x-opencode-project": "video-project",
+					"x-session-affinity": "video-parent",
+					"X-Session-Id": "video-parent",
+				},
+				resolveHeaders: undefined,
+			};
+			const options = { apiKey: GW_TOKEN };
+			const submitted = await submitVideo(
+				consumer,
+				{ prompt: "A lighthouse in a storm", duration: 8, aspectRatio: "16:9", generateAudio: true },
+				options,
+			);
+			expect(submitted.status).toBe("pending");
+			expect(decodeGatewayJobId(submitted.id)).toEqual({
+				provider: "bifrost",
+				modelId: "catalog-video",
+				upstreamId: "job-private-123",
+			});
+			expect(submitted.pollingUrl).toBe(`${gateway.url}/v1/videos/${submitted.id}`);
+			const completed = await pollVideo(consumer, submitted.id, options);
+			expect(completed).toMatchObject({
+				id: submitted.id,
+				status: "completed",
+				pollingUrl: `${gateway.url}/v1/videos/${submitted.id}`,
+				contentUrls: [`${gateway.url}/v1/videos/${submitted.id}/content`],
+				usage: { cost: { total: 0.4 } },
+			});
+			const content = await downloadVideo(consumer, submitted.id, options);
+			expect(content.contentType).toBe("video/mp4");
+			expect(content.contentLength).toBe(VIDEO_BYTES.byteLength);
+			expect(new Uint8Array(await new Response(content.body).arrayBuffer())).toEqual(VIDEO_BYTES);
+			expect(calls.map(call => ({ path: call.path, method: call.method }))).toEqual([
+				{ path: "/bf/v1/videos", method: "POST" },
+				{ path: "/bf/v1/videos/job-private-123", method: "GET" },
+				{ path: "/bf/v1/videos/job-private-123/content", method: "GET" },
+			]);
+			expect(calls[0]?.body).toEqual({
+				model: "google/veo-3.1",
+				prompt: "A lighthouse in a storm",
+				duration: 8,
+				aspect_ratio: "16:9",
+				generate_audio: true,
+			});
+			for (const [index, call] of calls.entries()) {
+				expect(call.headers.get("authorization")).toBe("Bearer bf-video-key");
+				expect(call.headers.get("x-provider-private")).toBe("video-provider-secret");
+				expect(call.headers.get("x-model-private")).toBe(`video-secret-${index + 1}`);
+				expect(call.headers.get("x-stale-private")).toBeNull();
+				expect(call.headers.get("x-client-private")).toBeNull();
+				expect(call.headers.get("x-bf-session-id")).toBe("video-child");
+				expect(call.headers.get("x-bf-lh-parent-session")).toBe("video-parent");
+				expect(call.headers.get("x-bf-lh-project")).toBe("video-project");
+				expect(call.headers.get("x-bf-lh-purpose")).toBe("main");
+				expect(call.headers.get("x-request-id")).toMatch(/^[0-9a-f-]{36}$/);
+			}
+			expect(new Set(calls.map(call => call.headers.get("x-request-id"))).size).toBe(3);
+			expect(calls[2]?.headers.get("accept")).toBe("video/*");
+			expect(headerResolutions).toBe(3);
+			expect(observed).toHaveLength(1);
+			expect(observed[0]).toMatchObject({
+				provider: "bifrost",
+				model: "catalog-video",
+				costUsd: 0.4,
+				client: { app: "bf-video-client" },
+			});
+		} finally {
+			observe.mockRestore();
+			upstream.stop(true);
+		}
 	});
 
 	it("rejects garbage ids, unknown encoded models, and models on the wrong API before upstream dispatch", async () => {

@@ -1,4 +1,5 @@
 class "cohere" {
+	logo "cohere"
 	bounded "command"
 	namespace "cohere"
 

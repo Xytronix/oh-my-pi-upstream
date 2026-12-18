@@ -35,6 +35,7 @@ import {
 	type BoxQuestion,
 	idMap,
 	type JsonValue,
+	type JudgmentImageAsset,
 	type JudgmentRequest,
 	type Question,
 	type Questions,
@@ -45,12 +46,47 @@ import { type DecodedJudgment, finiteNumber, type JudgmentImageAssets, type Judg
 function decodeSystemOne(payload: unknown): DecodedJudgment | undefined {
 	if (!isRecord(payload) || !isRecord(payload.answers)) return undefined;
 	const usage = isRecord(payload.usage) ? payload.usage : {};
+	const billedCostUsd = finiteNumber(usage.cost);
 	return {
 		model: typeof payload.model === "string" ? payload.model : undefined,
 		answers: payload.answers,
 		refused: [],
-		usage: tokenUsage(finiteNumber(usage.input_tokens), finiteNumber(usage.output_tokens), finiteNumber(usage.cost)),
+		usage: tokenUsage(finiteNumber(usage.input_tokens), finiteNumber(usage.output_tokens), billedCostUsd),
+		confidenceKind: "distribution",
+		...(billedCostUsd === undefined ? {} : { billedCostUsd }),
 	};
+}
+
+/** Binary assets use multipart; the JSON request always precedes uniquely named file parts. */
+function encodeSystemOne(request: JudgmentRequest, model: string): unknown {
+	const body = {
+		state: request.state,
+		model,
+		questions: wireQuestions(request.questions),
+		...(request.assets ? { assets: request.assets } : {}),
+		...(request.images?.length ? { images: request.images.map(embeddedImageDataUrl) } : {}),
+	};
+	if (!request.assets || !Object.values(request.assets).some(asset => "data" in asset)) return body;
+	const parts: { name: string; data: Blob; format?: string }[] = [];
+	const assets = Object.fromEntries(
+		Object.entries(request.assets).map(([reference, asset]) => {
+			if (!("data" in asset)) return [reference, asset];
+			const part = `image_${parts.length}`;
+			parts.push({ name: part, data: asset.data, format: asset.format });
+			return [
+				reference,
+				{ ...(asset.type ? { type: asset.type } : {}), part, ...(asset.format ? { format: asset.format } : {}) },
+			];
+		}),
+	);
+	const form = new FormData();
+	form.append(
+		"request",
+		new Blob([JSON.stringify({ ...body, assets })], { type: "application/json" }),
+		"request.json",
+	);
+	for (const part of parts) form.append(part.name, part.data, `${part.name}.${part.format ?? "bin"}`);
+	return form;
 }
 
 /**
@@ -123,17 +159,19 @@ function wireQuestions(questions: Questions): Record<string, WireQuestion> {
 }
 
 /** A System One dialect posting the verbatim request to `path` under the base URL with the key as bearer. */
-function systemOneWire(path: string): JudgmentWire {
+function systemOneWire(label: string, path: string): JudgmentWire {
 	return {
+		label,
+		path,
 		target: (baseUrl, _model, key) => ({ url: `${baseUrl}${path}`, token: key }),
-		encode: (request, model) => ({ state: request.state, model, questions: wireQuestions(request.questions) }),
+		encode: encodeSystemOne,
 		decode: decodeSystemOne,
 	};
 }
 
 /** TypeSafe's own route, shared by every System One server. */
 export const typesafeWire: JudgmentWire = {
-	...systemOneWire("/v1/systemone"),
+	...systemOneWire("TypeSafe SystemOne", "/v1/systemone"),
 	images: { mimeTypes: ["image/png", "image/jpeg"] },
 	supportsImageAssets: true,
 	imagesRequireOptIn: true,
@@ -143,13 +181,12 @@ export const typesafeWire: JudgmentWire = {
 	encode(request, model, imageAssets) {
 		const suppliedAssets = Object.entries(imageAssets ?? {});
 		const images = request.images ?? [];
-		if (suppliedAssets.length === 0 && images.length === 0) {
-			return { state: request.state, model, questions: wireQuestions(request.questions) };
-		}
+		if (suppliedAssets.length === 0 && images.length === 0) return encodeSystemOne(request, model);
 
-		const assets: Record<string, SystemOneImageAsset> = Object.fromEntries(
-			suppliedAssets.map(([reference, image]) => [reference, encodeSystemOneImage(image)]),
-		);
+		const assets: Record<string, JudgmentImageAsset> = {
+			...request.assets,
+			...Object.fromEntries(suppliedAssets.map(([reference, image]) => [reference, encodeSystemOneImage(image)])),
+		};
 		const references: string[] = [];
 		for (const image of images) {
 			let reference = crypto.randomUUID();
@@ -158,22 +195,36 @@ export const typesafeWire: JudgmentWire = {
 			references.push(reference);
 		}
 
-		return {
-			state: references.length ? stateWithImages(request.state, references) : request.state,
+		return encodeSystemOne(
+			{
+				...request,
+				state: references.length ? stateWithImages(request.state, references) : request.state,
+				assets,
+				images: undefined,
+			},
 			model,
-			questions: wireQuestions(request.questions),
-			assets,
-		};
+		);
 	},
 };
 
 /** OpenRouter Decisions: System One body under `/api/alpha`, with image parts preserved in state. */
 export const openrouterDecisionsWire: JudgmentWire = {
-	...systemOneWire("/decisions"),
+	...systemOneWire("OpenRouter Decisions", "/decisions"),
+	rootHelp: "OpenRouter's native root is https://openrouter.ai/api/alpha.",
 	images: {},
+	supportsImageAssets: true,
 	imagesRequireOptIn: true,
 	boxes: true,
-	encode(request, model) {
+	encode(request, model, imageAssets) {
+		const assets =
+			imageAssets === undefined
+				? request.assets
+				: {
+						...request.assets,
+						...Object.fromEntries(
+							Object.entries(imageAssets).map(([reference, image]) => [reference, encodeSystemOneImage(image)]),
+						),
+					};
 		const imageParts: JsonValue[] = (request.images ?? []).map(image => ({
 			type: "image_url",
 			image_url: {
@@ -181,16 +232,24 @@ export const openrouterDecisionsWire: JudgmentWire = {
 				...(image.detail !== undefined ? { detail: image.detail === "original" ? "auto" : image.detail } : {}),
 			},
 		}));
-		return {
-			state: imageParts.length ? stateWithImages(request.state, imageParts) : request.state,
+		return encodeSystemOne(
+			{
+				...request,
+				assets,
+				state: imageParts.length ? stateWithImages(request.state, imageParts) : request.state,
+				images: undefined,
+			},
 			model,
-			questions: wireQuestions(request.questions),
-		};
+		);
 	},
 };
 
 /** Cloudflare Workers AI decision models (Clef) through the account-scoped `ai/run` route or a proxy. */
 export const workersAiWire: JudgmentWire = {
+	label: "Workers AI SystemOne",
+	path: "/{model}",
+	rootHelp:
+		"Cloudflare uses https://api.cloudflare.com/client/v4/accounts/<account>/ai/run; <account> is filled from a structured token/account-ID credential or CLOUDFLARE_ACCOUNT_ID. An account ID is required even for a concrete account root.",
 	// Clef's `images` extension: https://developers.cloudflare.com/workers-ai/models/clef/
 	images: {
 		mimeTypes: ["image/png", "image/jpeg", "image/webp"],
@@ -213,12 +272,7 @@ export const workersAiWire: JudgmentWire = {
 		}
 		return { url: `${baseUrl.replace("<account>", accountId)}/${model}`, token };
 	},
-	encode: (request, model) => ({
-		state: request.state,
-		model: model.slice(model.lastIndexOf("/") + 1),
-		questions: request.questions,
-		...(request.images?.length ? { images: request.images.map(embeddedImageDataUrl) } : {}),
-	}),
+	encode: (request, model) => encodeSystemOne(request, model.slice(model.lastIndexOf("/") + 1)),
 	decode: payload => (isRecord(payload) ? (decodeSystemOne(payload.result) ?? decodeSystemOne(payload)) : undefined),
 };
 
@@ -234,7 +288,7 @@ function encodeWithImageDataUrls(request: JudgmentRequest, model: string): Recor
 
 /** Liquid AI decision models (`d1.2`, `d1.2-ultra`, and the deprecated `d1.1` and `d1-ultra`). */
 export const liquidWire: JudgmentWire = {
-	...systemOneWire("/decisions/v1/systemone"),
+	...systemOneWire("Liquid AI d1", "/decisions/v1/systemone"),
 	// https://docs.liquid.ai/lfm/models/d1.md#image-requirements: JPEG, PNG and WebP only (the API answers
 	// a GIF with 422). The documented 4.5 MB cap covers the whole JSON body; 3 MB of images is 4 MB as
 	// base64, leaving room for state and questions.
@@ -266,7 +320,7 @@ function describeMediaDataUrls(value: unknown): unknown {
 
 /** Nace Drex decision models (`drex-max-v1.1`, `drex-max-finance`, `drex-v2.0`). */
 export const naceWire: JudgmentWire = {
-	...systemOneWire("/v1/systemone"),
+	...systemOneWire("Nace Drex", "/v1/systemone"),
 	// https://console.nace.ai/docs/drex/api-reference/systemone: at most 8 images of at most 40 megapixels,
 	// with state, questions and images serialized together at most 4 MiB; 3 MB of images is 4 MB as base64,
 	// leaving room for state and questions.

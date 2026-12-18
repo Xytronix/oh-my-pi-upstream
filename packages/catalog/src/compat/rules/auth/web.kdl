@@ -1,4 +1,5 @@
 auth "web" {
 	name "Web search engines"
+	model-logos "model-id"
 	allows-missing-api-key #true
 }

@@ -539,9 +539,37 @@
 			"types": "./src/web/*.ts",
 			"import": "./src/web/*.ts"
 		},
+		"./web/gateway/*": {
+			"types": "./src/web/gateway/*.ts",
+			"import": "./src/web/gateway/*.ts"
+		},
+		"./web/research": {
+			"types": "./src/web/research/index.ts",
+			"import": "./src/web/research/index.ts"
+		},
+		"./web/research/*": {
+			"types": "./src/web/research/*.ts",
+			"import": "./src/web/research/*.ts"
+		},
+		"./web/lookup": {
+			"types": "./src/web/lookup/index.ts",
+			"import": "./src/web/lookup/index.ts"
+		},
+		"./web/lookup/*": {
+			"types": "./src/web/lookup/*.ts",
+			"import": "./src/web/lookup/*.ts"
+		},
 		"./web/scrapers/*": {
 			"types": "./src/web/scrapers/*.ts",
 			"import": "./src/web/scrapers/*.ts"
+		},
+		"./web/monitor": {
+			"types": "./src/web/monitor/index.ts",
+			"import": "./src/web/monitor/index.ts"
+		},
+		"./web/monitor/*": {
+			"types": "./src/web/monitor/*.ts",
+			"import": "./src/web/monitor/*.ts"
 		},
 		"./web/search": {
 			"types": "./src/web/search/index.ts",

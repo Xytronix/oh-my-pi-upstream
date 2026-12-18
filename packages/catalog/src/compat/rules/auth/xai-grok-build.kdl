@@ -1,0 +1,8 @@
+// Fork-only: xAI Grok Build browser OAuth. Upstream closed #5198 unmerged.
+auth "xai-grok-build" {
+	name "xAI Grok Build"
+	login "custom" hook="xai-grok-build"
+	refresh hook="xai-grok-build"
+	callback-port 8086
+	paste-code #true
+}

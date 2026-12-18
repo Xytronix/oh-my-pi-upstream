@@ -23,6 +23,7 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { SecretPasteAnswer, SecretPasteQuestion } from "../src/ui/overlays/panels/secret-paste-prompt";
 import { $which, TempDir } from "@oh-my-pi/pi-utils";
@@ -49,8 +50,25 @@ const PNG_CLIPBOARD = {
 };
 const hasFfmpeg = Boolean($which("ffmpeg") && $which("ffprobe"));
 
+const artifactDirs: TempDir[] = [];
+
+/** A session manager backed by a real artifact directory and blob store, as pasted images persist through both. */
+function createSessionManager() {
+	const artifacts = TempDir.createSync("@omp-smart-paste-");
+	artifactDirs.push(artifacts);
+	const blobs = new BlobStore(path.join(artifacts.path(), "blobs"));
+	return {
+		getCwd: () => process.cwd(),
+		getArtifactsDir: () => artifacts.path(),
+		getSessionId: () => "smart-paste-test",
+		getLeafId: () => null,
+		putBlob: blobs.put.bind(blobs),
+	};
+}
+
 function createContext(clipboard?: Clipboard) {
-	const t = createInputContext();
+	const sessionManager = createSessionManager();
+	const t = createInputContext({ ctx: { sessionManager }, session: { sessionManager } });
 	const controller = new InputController(t.ctx, clipboard);
 	return {
 		...t,
@@ -68,6 +86,7 @@ async function withImageSettings() {
 afterEach(() => {
 	Object.defineProperty(process, "platform", PLATFORM_DESCRIPTOR);
 	vi.restoreAllMocks();
+	for (const dir of artifactDirs.splice(0)) dir.removeSync();
 	resetSettingsForTest();
 });
 
@@ -238,7 +257,7 @@ describe("InputController.handleImagePaste after a sent draft", () => {
 		t.editor.insertText("sent");
 		await t.controller.handleFollowUp();
 		expect(t.session.prompt).toHaveBeenCalledWith(
-			'<IMG id="1" size="2x2" path="/tmp/h.png"/> sent',
+			expect.stringMatching(/^<IMG id="1" size="2x2" path="[^"]+\/blobs\/[0-9a-f]+\.png"\/> sent$/),
 			expect.anything(),
 		);
 
@@ -248,7 +267,7 @@ describe("InputController.handleImagePaste after a sent draft", () => {
 			expect.objectContaining({ type: "image", n: 1, dims: { w: 1, h: 1 } }),
 			" ",
 		]);
-		expect(t.editor.expandedText()).toBe('<IMG id="1" size="1x1" path="/tmp/h.png"/> ');
+		expect(t.editor.expandedText()).toMatch(/^<IMG id="1" size="1x1" path="[^"]+\/blobs\/[0-9a-f]+\.png"\/> $/);
 	});
 });
 

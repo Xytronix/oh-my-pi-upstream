@@ -30,6 +30,7 @@ function mcpTool(server: string, tool: string, description = `${tool} on ${serve
 	return entry;
 }
 
+// Fork: MCP tools are named `mcp__<server>__<tool>`.
 describe("groupMCPNamespaces", () => {
 	it("names namespaces after the minted server half, avoiding globals either kernel already binds", () => {
 		const namespaces = groupMCPNamespaces(
@@ -52,12 +53,16 @@ describe("groupMCPNamespaces", () => {
 				methods: namespace.methods.map(method => `${method.name}→${method.tool.name}`),
 			})),
 		).toEqual([
-			{ name: "mcp_123", servers: ["123"], methods: ["ping→mcp__123_ping"] },
-			{ name: "browser_mcp", servers: ["browser"], methods: ["open→mcp__browser_open"] },
-			{ name: "fetch_mcp", servers: ["fetch"], methods: ["get→mcp__fetch_get"] },
-			{ name: "foo_bar", servers: ["foo.bar", "foo_bar"], methods: ["a→mcp__foo_bar_a", "b→mcp__foo_bar_b"] },
-			{ name: "github", servers: ["github"], methods: ["import_→mcp__github_import", "search→mcp__github_search"] },
-			{ name: "linear_mcp", servers: ["linear"], methods: ["list→mcp__linear_list"] },
+			{ name: "mcp_123", servers: ["123"], methods: ["ping→mcp__123__ping"] },
+			{ name: "browser_mcp", servers: ["browser"], methods: ["open→mcp__browser__open"] },
+			{ name: "fetch_mcp", servers: ["fetch"], methods: ["get→mcp__fetch__get"] },
+			{ name: "foo_bar", servers: ["foo.bar", "foo_bar"], methods: ["a→mcp__foo_bar__a", "b→mcp__foo_bar__b"] },
+			{
+				name: "github",
+				servers: ["github"],
+				methods: ["import_→mcp__github__import", "search→mcp__github__search"],
+			},
+			{ name: "linear_mcp", servers: ["linear"], methods: ["list→mcp__linear__list"] },
 		]);
 	});
 });
@@ -130,7 +135,7 @@ describe("MCPEvalNamespaceCatalog", () => {
 		expect(calls).toEqual([
 			[
 				EVAL_MCP_BRIDGE_NAME,
-				{ tool: "mcp__github_search_issues", label: "github.search_issues", args: { query: "x" } },
+				{ tool: "mcp__github__search_issues", label: "github.search_issues", args: { query: "x" } },
 			],
 		]);
 	});

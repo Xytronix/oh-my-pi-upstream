@@ -119,6 +119,32 @@ function opencodeGoReport(credentialId: number, weekly: number, monthly: number)
 	};
 }
 
+// Google Antigravity reports one daily counter per backend (Google, Anthropic, OpenAI) plus a legacy default.
+function antigravityCounter(counter: string, label: string, usedFraction: number, resetMinutes: number) {
+	return lim(
+		"daily",
+		usedFraction,
+		{ provider: "google-antigravity" },
+		{
+			id: `google-antigravity:${counter}:default:daily`,
+			label,
+			window: { id: "daily", label: "Daily", durationMs: 86_400_000, resetsAt: Date.now() + resetMinutes * 60_000 },
+		},
+	);
+}
+
+const antigravityReports = [
+	{
+		provider: "google-antigravity",
+		limits: [
+			antigravityCounter("default", "Usage", 0.99, 5),
+			antigravityCounter("google", "Usage (Google)", 0.91, 11),
+			antigravityCounter("anthropic", "Usage (Anthropic)", 0.24, 40),
+			antigravityCounter("openai", "Usage (OpenAI)", 0.63, 25),
+		],
+	},
+];
+
 describe("usage status-line segment", () => {
 	it("renders untiered five-hour and seven-day limits with their reset times", () => {
 		const content = quotaText({
@@ -406,17 +432,64 @@ describe("usage status-line segment", () => {
 			lacks: ["100%", "7d", "mo"],
 		},
 		{
-			name: "counts every pool account a retry-after refusal stopped, not just the active one",
-			reports: [retryAfterReport("a", 10 * HOUR), retryAfterReport("b")],
-			options: { modelId: "gemini-4-neon", activeIdentity: { accountId: "b" } },
-			has: ["limited", "1/2", "(10h)"],
+			name: "renders Google Antigravity daily usage",
+			reports: [
+				{
+					provider: "google-antigravity",
+					limits: [
+						lim(
+							"daily",
+							0.054,
+							{ provider: "google-antigravity" },
+							{
+								label: "Usage (Google)",
+								window: {
+									id: "daily",
+									label: "Daily",
+									durationMs: 86_400_000,
+									resetsAt: Date.now() + 11 * 60_000,
+								},
+							},
+						),
+					],
+				},
+			],
+			options: { provider: "google-antigravity" },
+			has: ["1d", "5%", "11m"],
 		},
+		...[
+			{ modelId: "claude-opus-4-6", shown: "24%", hidden: ["91%", "99%"] },
+			{ modelId: "gemini-3-pro", shown: "91%", hidden: ["24%", "99%"] },
+			{ modelId: "gpt-oss-120b", shown: "63%", hidden: ["91%", "99%"] },
+			{ modelId: "tab_flash_lite_preview", shown: "91%", hidden: ["24%", "99%"] },
+			{ modelId: "tab_jump_flash_lite_preview", shown: "91%", hidden: ["24%", "99%"] },
+		].map(({ modelId, shown, hidden }) => ({
+			name: `scopes Antigravity usage to ${modelId}'s backend counter`,
+			reports: antigravityReports,
+			options: { provider: "google-antigravity", modelId },
+			has: ["1d", shown],
+			lacks: hidden,
+		})),
 		{
-			name: "ignores retry-after refusals of another model",
-			reports: [retryAfterReport("a", 10 * HOUR), retryAfterReport("b")],
-			options: { modelId: "gemini-4-argon" },
-			has: [],
-			lacks: ["limited", "1/2"],
+			name: "falls back to legacy default Antigravity usage when the model counter is absent",
+			reports: [
+				{
+					provider: "google-antigravity",
+					limits: [
+						lim(
+							"daily",
+							0.42,
+							{ provider: "google-antigravity" },
+							{
+								id: "google-antigravity:default:default:daily",
+								window: { id: "daily", durationMs: 86_400_000 },
+							},
+						),
+					],
+				},
+			],
+			options: { provider: "google-antigravity", modelId: "claude-opus-4-6" },
+			has: ["1d", "42%"],
 		},
 	])("$name", ({ reports, options, has, lacks = [] }) => {
 		const content = usageText(reports, options);

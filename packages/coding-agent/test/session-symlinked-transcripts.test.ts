@@ -1,5 +1,6 @@
 /** Regression for #15878: a symlinked transcript in a session dir must list, resume, and write like any other. */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -20,6 +21,16 @@ const SESSION_ID = "0198aaaa-0000-7000-8000-000000000001";
 const SESSION_NAME = `2026-10-15T00-00-00-000Z_${SESSION_ID}.jsonl`;
 const PREFIX = SESSION_ID.slice(0, 8);
 const storage = new FileSessionStorage();
+const TRANSCRIPT = [
+	{ type: "session", version: CURRENT_SESSION_VERSION, id: SESSION_ID, timestamp: "2026-10-15", cwd: "/tmp" },
+	{
+		type: "message",
+		id: "u0",
+		parentId: null,
+		timestamp: "2026-10-15",
+		message: { role: "user", content: "ping", timestamp: 0 },
+	},
+];
 
 describe.skipIf(!SYMLINKS_USABLE)("a transcript that is a symlink", () => {
 	let root: TempDir;
@@ -30,16 +41,7 @@ describe.skipIf(!SYMLINKS_USABLE)("a transcript that is a symlink", () => {
 		root = TempDir.createSync("omp-session-symlink-");
 		sessionsDir = root.join("sessions");
 		await fs.mkdir(sessionsDir);
-		real = await writeJsonl(root.join("src", "transcript.jsonl"), [
-			{ type: "session", version: CURRENT_SESSION_VERSION, id: SESSION_ID, timestamp: "2026-10-15", cwd: "/tmp" },
-			{
-				type: "message",
-				id: "u0",
-				parentId: null,
-				timestamp: "2026-10-15",
-				message: { role: "user", content: "ping", timestamp: 0 },
-			},
-		]);
+		real = await writeJsonl(root.join("src", "transcript.jsonl"), TRANSCRIPT);
 	});
 
 	afterEach(() => root.removeSync());
@@ -107,5 +109,94 @@ describe.skipIf(!SYMLINKS_USABLE)("a transcript that is a symlink", () => {
 
 		expect((await fs.lstat(link)).isSymbolicLink()).toBe(true);
 		expect(await fs.readFile(real, "utf8")).toMatch(/"id":"a1".*\n.*"id":"a2"/);
+	});
+});
+
+describe("session bucket scan failures", () => {
+	let root: TempDir;
+	let sessionsDir = "";
+	let real = "";
+
+	beforeEach(async () => {
+		root = TempDir.createSync("@omp-session-bucket-scan-");
+		sessionsDir = root.join("sessions");
+		await fs.mkdir(sessionsDir);
+		real = await writeJsonl(root.join("src", "transcript.jsonl"), TRANSCRIPT);
+	});
+
+	afterEach(() => root.removeSync());
+
+	it.each(["EACCES", "EPERM", "ENOENT", "ENOTDIR"])(
+		"discards partial matches while keeping readable buckets before and after a %s scan failure",
+		async code => {
+			const buckets = ["a-readable", "b-unavailable", "c-readable"].map(name => path.join(sessionsDir, name));
+			for (const bucket of buckets) await fs.mkdir(bucket);
+			const laterId = "0198bbbb-0000-7000-8000-000000000002";
+			const earlierFile = path.join(buckets[0]!, SESSION_NAME);
+			const laterFile = path.join(buckets[2]!, SESSION_NAME.replace(SESSION_ID, laterId));
+			await fs.copyFile(real, earlierFile);
+			await fs.copyFile(real, path.join(buckets[1]!, SESSION_NAME));
+			await fs.writeFile(laterFile, (await fs.readFile(real, "utf8")).replace(SESSION_ID, laterId));
+
+			// Permissions cannot be tested with chmod when the runner is root.
+			// Order the real buckets so the failed scan sits between two successes.
+			const readdir = nodeFs.promises.readdir;
+			const readdirSpy = spyOn(nodeFs.promises, "readdir").mockImplementation((async (
+				target: nodeFs.PathLike,
+				options: { withFileTypes: true },
+			) => {
+				const entries = await readdir(target, options);
+				return String(target) === sessionsDir ? entries.sort((a, b) => a.name.localeCompare(b.name)) : entries;
+			}) as typeof nodeFs.promises.readdir);
+			const scan = Bun.Glob.prototype.scan;
+			const visited: string[] = [];
+			const failure = Object.assign(new Error("bucket unavailable"), { code });
+			const scanSpy = spyOn(Bun.Glob.prototype, "scan").mockImplementation(async function* (
+				this: Bun.Glob,
+				options,
+			) {
+				const cwd = typeof options === "string" ? options : options?.cwd;
+				if (typeof cwd === "string") visited.push(cwd);
+				if (cwd === buckets[1]) {
+					yield SESSION_NAME;
+					throw failure;
+				}
+				yield* scan.call(this, options);
+			});
+
+			try {
+				expect(await findSessionFiles("0198", sessionsDir)).toEqual([earlierFile, laterFile]);
+				expect(visited).toEqual(buckets);
+				expect(await findSessionFiles(PREFIX, sessionsDir)).toEqual([earlierFile]);
+				expect(await findSessionFiles(laterId.slice(0, 8), sessionsDir)).toEqual([laterFile]);
+				expect((await listAllSessions(storage, sessionsDir)).map(session => session.path).sort()).toEqual([
+					earlierFile,
+					laterFile,
+				]);
+				expect(
+					(await listRecentSessions({ limit: 10, sessionsRoot: sessionsDir })).map(session => session.path).sort(),
+				).toEqual([earlierFile, laterFile]);
+			} finally {
+				scanSpy.mockRestore();
+				readdirSpy.mockRestore();
+			}
+		},
+	);
+
+	it("propagates unexpected bucket scan errors instead of reporting no sessions", async () => {
+		const bucket = path.join(sessionsDir, "project");
+		await fs.mkdir(bucket);
+		await fs.copyFile(real, path.join(bucket, SESSION_NAME));
+		const failure = Object.assign(new Error("bucket scan failed"), { code: "EIO" });
+		const scanSpy = spyOn(Bun.Glob.prototype, "scan").mockImplementation(() => {
+			throw failure;
+		});
+		try {
+			await expect(findSessionFiles(PREFIX, sessionsDir)).rejects.toBe(failure);
+			await expect(listAllSessions(storage, sessionsDir)).rejects.toBe(failure);
+			await expect(listRecentSessions({ limit: 10, sessionsRoot: sessionsDir })).rejects.toBe(failure);
+		} finally {
+			scanSpy.mockRestore();
+		}
 	});
 });

@@ -94,7 +94,6 @@ import { MODEL_ROLES } from "../config/model-roles";
 import { serviceTierForAllFamilies, serviceTierSettingToTier } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
-import { estimateContextToolSchemaTokens } from "./context-usage";
 import type { PlanModeState } from "../plan-mode/state";
 import advisorBoundaryGuidance from "../prompts/advisor/boundary-guidance.md" with { type: "text" };
 import advisorSystemPrompt from "../prompts/advisor/system.md" with { type: "text" };
@@ -111,6 +110,7 @@ import {
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ClientBridge } from "./client-bridge";
 import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction";
+import { countContextTokens } from "./context-token-counts";
 import {
 	type CustomMessage,
 	type CustomMessagePayload,
@@ -119,6 +119,7 @@ import {
 	replaceLiveMessages,
 } from "./messages";
 import { journalCompletion } from "./model-usage-journal";
+import { isProviderPolicyDenial } from "./provider-refusal";
 import { isAdvisorCard, isTerminalTextAssistantAnswer } from "./queued-messages";
 import {
 	calculateRetryBackoffDelayMs,
@@ -145,7 +146,8 @@ import {
 	cfgAdvisorReviewMode,
 	cfgAdvisorSyncBacklog,
 } from "../advisor/settings";
-import { cfgCompaction, cfgContextPromotionEnabled } from "./context-settings";
+import { cfgContextPromotionEnabled } from "./context-settings";
+import { watchCredentialRecovery } from "./credential-recovery";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity, cfgTierAdvisor } from "./settings";
 
@@ -157,8 +159,6 @@ const ADVISOR_CODEX_SSE_MAX_ATTEMPTS = 1;
  * Mirrors turn-recovery's `SIBLING_UNBLOCK_BUFFER_MS`.
  */
 const ADVISOR_SIBLING_UNBLOCK_BUFFER_MS = 1_000;
-/** Long quota windows can exceed the platform's single-timer limit. */
-const MAX_ADVISOR_QUOTA_TIMER_MS = 2_147_483_647;
 
 export interface AdvisorUsageLimitWaitArgs {
 	retryAtMs?: number;
@@ -698,7 +698,7 @@ export class SessionAdvisors {
 
 	constructor(host: SessionAdvisorsHost, options: SessionAdvisorsOptions) {
 		this.#host = host;
-		this.#advisorEnabled = options.enabled;
+		this.#advisorEnabled = options.enabled && !host.settings.isAdvisorDisabled();
 		this.#advisorTools = options.tools;
 		this.#advisorGetToolContext = options.getToolContext;
 		this.#advisorMcpResources = options.mcpResources;
@@ -721,6 +721,10 @@ export class SessionAdvisors {
 		willContinue: boolean | undefined,
 		signal?: AbortSignal,
 	): Promise<void> {
+		if (this.#host.settings.isAdvisorDisabled()) {
+			this.setAdvisorEnabled(false);
+			return;
+		}
 		const terminalBoundary = willContinue !== true;
 		if (terminalBoundary) this.#terminalUnwindActive = true;
 		// Delivery state follows primary boundaries even when review cadence skips a callback.
@@ -1394,6 +1398,12 @@ export class SessionAdvisors {
 		emitWarnings = true,
 		carried?: ReadonlyMap<string, AdvisorCarry>,
 	): boolean {
+		if (this.#host.settings.isAdvisorDisabled()) {
+			this.#advisorEnabled = false;
+			this.#stopAdvisorRuntime();
+			return false;
+		}
+
 		if (this.#host.isDisposed()) return false;
 		if (this.#advisors.length > 0) return true;
 		if (!this.#advisorEnabled) return false;
@@ -1574,7 +1584,11 @@ export class SessionAdvisors {
 						codexSseMaxAttempts: ADVISOR_CODEX_SSE_MAX_ATTEMPTS,
 					});
 				}
-				if (requestModel.api === "google-generative-ai" || requestModel.api === "google-vertex") {
+				if (
+					requestModel.api === "google-generative-ai" ||
+					requestModel.api === "google-gemini-cli" ||
+					requestModel.api === "google-vertex"
+				) {
 					return baseAdvisorStreamFn(requestModel, context, { ...options, acceptEmptyResponse: true });
 				}
 				return baseAdvisorStreamFn(requestModel, context, options);
@@ -2232,7 +2246,7 @@ export class SessionAdvisors {
 	/** Restore an advisor's configured primary once its fallback cooldown expires. */
 	async #maybeRestoreAdvisorRetryFallbackPrimary(advisor: ActiveAdvisor, signal: AbortSignal): Promise<void> {
 		const fallback = advisor.retryFallback;
-		if (!fallback || fallback.pinned || getRetryFallbackRevertPolicy(this.#host.settings) !== "cooldown-expiry") {
+		if (!fallback || fallback.pinned || getRetryFallbackRevertPolicy(this.#host.settings) === "never") {
 			return;
 		}
 
@@ -2297,6 +2311,10 @@ export class SessionAdvisors {
 
 		const currentModel = advisor.agent.state.model;
 		const message = assistantFailure?.errorMessage ?? (error instanceof Error ? error.message : String(error));
+		// A provider prompt-policy denial is final: no credential rotation, wait or fallback model resends it.
+		if (assistantFailure ? isProviderPolicyDenial(assistantFailure) : AIError.isPromptPolicyRefusalError(error)) {
+			return false;
+		}
 		const errorId = assistantFailure
 			? AIError.classifyMessage({
 					api: currentModel.api,
@@ -2483,62 +2501,15 @@ export class SessionAdvisors {
 
 	/** Resume only on a newly unblocked or newly added candidate for the paused request. */
 	#watchAdvisorQuotaRecovery(advisor: ActiveAdvisor, resume: () => void): () => void {
-		const auth = this.#host.modelRegistry.authStorage;
 		const { provider, id: modelId } = advisor.agent.state.model;
-		const sessionId = advisor.providerSessionId;
-		let previous = new Map(
-			auth.limits.credentialBlocks(provider, sessionId, modelId).map(block => [block.credentialId, block]),
+		return watchCredentialRecovery(
+			this.#host.modelRegistry.authStorage,
+			{ provider, modelId, sessionId: advisor.providerSessionId },
+			() => {
+				this.#resetRecoveryBudgets(advisor);
+				resume();
+			},
 		);
-		let timer: NodeJS.Timeout | undefined;
-		let queued = false;
-		let stopped = false;
-		const check = (): void => {
-			queued = false;
-			if (stopped) return;
-			clearTimeout(timer);
-			try {
-				const current = auth.limits.credentialBlocks(provider, sessionId, modelId);
-				const now = Date.now();
-				let nextDeadline = Infinity;
-				for (const block of current) {
-					if (block.blockedUntilMs === undefined) {
-						const prior = previous.get(block.credentialId);
-						// A guessed backoff expiring is not evidence of restored quota,
-						// even if an unrelated auth change happens to arrive afterward.
-						if (
-							prior === undefined ||
-							(prior.blockedUntilMs !== undefined && (prior.providerTimed || prior.blockedUntilMs > now))
-						) {
-							this.#resetRecoveryBudgets(advisor);
-							resume();
-							return;
-						}
-					} else if (block.providerTimed) {
-						nextDeadline = Math.min(nextDeadline, block.blockedUntilMs);
-					}
-				}
-				previous = new Map(current.map(block => [block.credentialId, block]));
-				if (Number.isFinite(nextDeadline)) {
-					timer = setTimeout(check, Math.min(MAX_ADVISOR_QUOTA_TIMER_MS, Math.max(1, nextDeadline - now))).unref();
-				}
-			} catch (err) {
-				logger.debug("advisor credential recovery check failed", { err: String(err) });
-			}
-		};
-		const scheduleCheck = (): void => {
-			// Pool notifications precede some local mutations' final bookkeeping.
-			// Defer the read and coalesce changes to credentials and their blocks.
-			if (queued || stopped) return;
-			queued = true;
-			queueMicrotask(check);
-		};
-		const unsubscribe = auth.credentials.onGeneration(scheduleCheck);
-		scheduleCheck();
-		return () => {
-			stopped = true;
-			unsubscribe();
-			clearTimeout(timer);
-		};
 	}
 
 	/**
@@ -2725,22 +2696,18 @@ export class SessionAdvisors {
 		signal: AbortSignal,
 	): Promise<boolean> {
 		const agent = advisor.agent;
-		const configuredCompaction = cfgCompaction.get(this.#host.settings);
+		let advisorModel = agent.state.model;
+		const configuredCompaction = resolveModelCompactionSettings(this.#host.settings, advisorModel);
 		const methods = resolveCompactionMethodOrder(configuredCompaction.methodOrder);
 		if (!configuredCompaction.enabled || methods.length === 0) {
 			return false;
 		}
 		const compactionMethod = methods.includes("remote") ? "remote" : "soft";
-		let advisorModel = agent.state.model;
-		let compactionSettings = resolveMethodSettings(
-			resolveModelCompactionSettings(this.#host.settings, advisorModel),
-			compactionMethod,
-		);
+		let compactionSettings = resolveMethodSettings(configuredCompaction, compactionMethod);
 		const contextWindow = advisorModel.contextWindow ?? 0;
 		if (contextWindow <= 0) return false;
 
 		const messages = agent.state.messages;
-		const storedConversationTokens = agent.tokenizer.countMessages(messages, { excludeEncryptedReasoning: true });
 		// Provider usage (including cache reads and generated output) is the
 		// trustworthy anchor for accumulated context. Add only the trailing incoming
 		// delta to that arm. Floor it by a full local estimate — fixed advisor system
@@ -2749,21 +2716,21 @@ export class SessionAdvisors {
 		// Schema overhead depends on the model, so promotion re-evaluates the
 		// local arm against the promoted model's schema policy.
 		const providerContextTokens = this.#estimateAdvisorContextTokens(advisor) + incomingTokens;
-		const fixedPromptTokens = agent.tokenizer.countTokens(agent.state.systemPrompt);
 		const contextTokensFor = (model: Model): number =>
 			compactionContextTokens(
 				providerContextTokens,
-				fixedPromptTokens +
-					estimateContextToolSchemaTokens(agent.state.tools, agent.tokenizer, model, {
-						sourceRevision: this.#host.settings.revision,
-						pruneDescriptions: agent.prunesToolDescriptions(model),
-					}) +
-					storedConversationTokens +
-					incomingTokens,
+				countContextTokens(
+					{ model, systemPrompt: agent.state.systemPrompt, agent },
+					messages,
+					[],
+					agent.tokenizer,
+					this.#host.settings.revision,
+					{ excludeEncryptedReasoning: true },
+				) + incomingTokens,
 			);
 		const contextTokens = contextTokensFor(advisorModel);
 
-		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
+		if (!shouldCompact(contextTokens, contextWindow, compactionSettings, advisorModel.maxInputTokens)) {
 			return false;
 		}
 
@@ -2777,7 +2744,12 @@ export class SessionAdvisors {
 			);
 			const newWindow = newModel.contextWindow ?? 0;
 			if (newWindow > 0) {
-				const stillNeedsCompaction = shouldCompact(contextTokensFor(newModel), newWindow, compactionSettings);
+				const stillNeedsCompaction = shouldCompact(
+					contextTokensFor(newModel),
+					newWindow,
+					compactionSettings,
+					newModel.maxInputTokens,
+				);
 				if (!stillNeedsCompaction) return false;
 			}
 		}
@@ -2899,7 +2871,10 @@ export class SessionAdvisors {
 			const candidatePreparation =
 				candidate.provider === advisorModel.provider && isOpenAiRemoteCompactionApi(advisorModel.api)
 					? preparation
-					: { ...preparation, settings: { ...compactionSettings, remoteEnabled: false } };
+					: {
+							...preparation,
+							settings: { ...compactionSettings, remoteEnabled: false, remoteEndpoint: undefined },
+						};
 
 			// The advisor overflow-compaction one-shot bypasses the advisor `Agent`,
 			// so its installed metadata resolver never runs. Emit the same
@@ -2934,8 +2909,13 @@ export class SessionAdvisors {
 						textVerbosity: cfgTextVerbosity.get(this.#host.settings),
 						codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 						codexCompaction,
-						// The default transport, wrapped so every provider attempt is journaled.
-						completeImpl: async (requestModel, requestContext, requestOptions) => {
+						// The default transport, wrapped so
+						// every provider attempt is journaled.
+						completeImpl: async (
+							requestModel: Model,
+							requestContext: Context,
+							requestOptions: SimpleStreamOptions,
+						) => {
 							const message = await completeSimple(requestModel, requestContext, requestOptions);
 							journal?.(message);
 							return message;
@@ -3115,8 +3095,8 @@ export class SessionAdvisors {
 	 * @returns true when the advisor is actively running after the call.
 	 */
 	setAdvisorEnabled(enabled: boolean): boolean {
-		this.#advisorEnabled = enabled;
-		if (enabled) {
+		this.#advisorEnabled = enabled && !this.#host.settings.isAdvisorDisabled();
+		if (this.#advisorEnabled) {
 			if (this.#advisors.length > 0 && !this.#advisorRuntimeMatchesCurrentConfig()) {
 				return this.#rebuildAdvisorRuntime();
 			}
@@ -3205,7 +3185,7 @@ export class SessionAdvisors {
 	 * Whether the advisor setting is enabled for this session.
 	 */
 	isAdvisorEnabled(): boolean {
-		return this.#advisorEnabled;
+		return this.#advisorEnabled && !this.#host.settings.isAdvisorDisabled();
 	}
 
 	/**

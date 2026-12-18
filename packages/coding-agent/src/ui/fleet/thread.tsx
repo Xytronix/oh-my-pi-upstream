@@ -10,10 +10,13 @@
  * Buttons carry `<act>=<ref>`; nothing under them handles the act, so it reaches the
  * transcript's action handler, which routes it to the tray feed or the composer.
  */
-import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { formatDuration } from "@oh-my-pi/pi-utils";
+import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
+import { formatElapsed, sanitizeText } from "@oh-my-pi/pi-utils";
 import { formatCost } from "../../modes/view-model/overlays/agent-hub-renderer";
 import { TRAY_GLYPHS } from "../dock/tray";
+import { RunOutput } from "../tools/run";
+import { cardExpansion } from "../transcript/expansion";
+import { ResultCard, type ResultStatus } from "../transcript/messages/result-card";
 import type { AgentThread, FleetSentDetails, Receipt } from "./types";
 
 /** A fleet row's button: `act` is `<act>=<ref>`. */
@@ -25,21 +28,26 @@ export interface FleetButton {
 	readonly keys?: readonly string[];
 }
 
+/** `button` as a small button. */
+function fleetButton(button: FleetButton): JSXNode {
+	return (
+		<button
+			key={button.key}
+			text={button.text}
+			size="sm"
+			variant={button.variant}
+			keys={button.keys}
+			actions={{ click: button.act }}
+		/>
+	);
+}
+
 /** `buttons` as one `row` of small buttons with role `role`; nothing when there are none. */
 export function FleetButtons(props: { readonly buttons: readonly FleetButton[]; readonly role: string }): JSXNode {
 	return (
 		props.buttons.length > 0 && (
 			<row key={props.role} role={props.role} gap="xs" align="center">
-				{props.buttons.map(button => (
-					<button
-						key={button.key}
-						text={button.text}
-						size="sm"
-						variant={button.variant}
-						keys={button.keys}
-						actions={{ click: button.act }}
-					/>
-				))}
+				{props.buttons.map(fleetButton)}
 			</row>
 		)
 	);
@@ -106,15 +114,29 @@ export function receiptLine(text: string): string {
 	return line.length > RECEIPT_LINE_MAX ? `${line.slice(0, RECEIPT_LINE_MAX - 1)}…` : line;
 }
 
-/** `+184 −41 · 12m · exit 1 · $0.58`: what a receipt's head adds after the verb; empty when nothing is known. */
-export function receiptMeta(details: Receipt): string {
+/** What a receipt's head adds after the verb (`+184 −41`, `12m 05s`, `exit 1`, `$0.58`); none when nothing is known. */
+function receiptFacts(details: Receipt): string[] {
 	const parts: string[] = [];
 	if (details.added || details.removed) parts.push(`+${details.added ?? 0} −${details.removed ?? 0}`);
-	if (details.durationMs !== undefined && details.durationMs > 0) parts.push(formatDuration(details.durationMs));
+	if (details.durationMs !== undefined && details.durationMs > 0) parts.push(formatElapsed(details.durationMs));
 	if (details.exitCode) parts.push(`exit ${details.exitCode}`);
 	if (details.cost !== undefined && details.cost > 0) parts.push(formatCost(details.cost));
-	return parts.join(" · ");
+	return parts;
 }
+
+/** `+184 −41 · 12m 05s · exit 1 · $0.58`: what a receipt's head adds after the verb; empty when nothing is known. */
+export function receiptMeta(details: Receipt): string {
+	return receiptFacts(details).join(" · ");
+}
+
+const RESULT_STATUS: Readonly<Record<Receipt["status"], ResultStatus>> = {
+	done: "done",
+	failed: "failed",
+	stopped: "stopped",
+};
+
+/** Lines of a job's output a receipt discloses before the rest folds behind its "more lines". */
+const OUTPUT_PREVIEW_LINES = 10;
 
 /** The receipt's one-line text: what the terminal and a copy read. */
 export function receiptText(details: Receipt): string {
@@ -123,20 +145,56 @@ export function receiptText(details: Receipt): string {
 	return details.summary ? `${head}\n${details.summary}` : head;
 }
 
-/**
- * A finished background agent's or job's receipt: Show (an agent's chat, a job's tool card) and,
- * once it failed, Retry (Re-run for a job).
- */
-export function FleetReceipt(props: { readonly details: Receipt }): JSXNode {
+/** The heading discloses the recorded result. Only navigation and retry need separate buttons. */
+export function FleetReceipt(props: {
+	readonly details: Receipt;
+	/** The transcript-wide expansion an agent's result card or a job's output follows (default folded). */
+	readonly expanded?: Reactive<boolean>;
+	readonly onToggle?: (expanded: boolean) => void;
+	/** Recorded job output. An empty string means the job printed nothing; absent means not captured. */
+	readonly output?: string;
+	/** Whether the agent's chat can be opened through the tray. */
+	readonly opens?: Reactive<boolean>;
+}): JSXNode {
 	const details = props.details;
-	const meta = receiptMeta(details);
 	const job = details.kind === "job";
-	const buttons: FleetButton[] = [
-		{ key: "show", text: "Show", act: `${job ? "tray.thread" : "tray.open"}=${details.ref}` },
-	];
-	if (details.status === "failed") {
-		const text = job ? "Re-run" : "Retry";
-		buttons.push({ key: "retry", text, act: `tray.retry=${details.ref}`, variant: "primary" });
+	const retry: FleetButton | undefined =
+		details.status === "failed"
+			? { key: "retry", text: job ? "Re-run" : "Retry", act: `tray.retry=${details.ref}`, variant: "primary" }
+			: undefined;
+	if (job) {
+		const output = props.output;
+		const fold = output ? cardExpansion(props.expanded ?? false, props.onToggle) : undefined;
+		// Tern promotes a fleet receipt to its own work step. A job already has a disclosure:
+		// give it one full-width heading rather than a second status glyph and nested toggle.
+		return (
+			<row role="omp.job.receipt" propRef={details.ref} gap="xs" align="start">
+				<card
+					role="omp.job.result"
+					variant="bare"
+					grow={1}
+					shrink={1}
+					icon={details.status === "done" ? "check" : "x-circle"}
+					tone={details.status === "failed" ? "error" : undefined}
+					head={[
+						{ t: details.name, s: "strong" },
+						{ t: ` ${RECEIPT_VERBS[details.status]}`, s: details.status === "failed" ? "error" : "muted" },
+						...(output === "" ? [{ t: " · no output", s: "muted" }] : []),
+						...(details.summary ? [{ t: `  ${details.summary}`, s: "dim" }] : []),
+					]}
+					meta={receiptMeta(details)}
+					collapsible={!!fold}
+					collapsed={fold ? () => !fold.expanded() : undefined}
+					onToggle={fold?.toggle}
+				>
+					{() =>
+						fold?.expanded() &&
+						output && <RunOutput output={output} role="omp.wait.output" previewLines={OUTPUT_PREVIEW_LINES} />
+					}
+				</card>
+				{retry && fleetButton(retry)}
+			</row>
+		);
 	}
 	return (
 		<col
@@ -146,18 +204,24 @@ export function FleetReceipt(props: { readonly details: Receipt }): JSXNode {
 			gap="xs"
 			aria={receiptText(details).replace("\n", ", ")}
 		>
-			<row key="head" role="omp.fleet.receipt.head" gap="xs" align="baseline">
-				<text key="glyph" role="omp.fleet.receipt.glyph" text={TRAY_GLYPHS[details.status]} wrap="none" />
-				<text key="name" role="omp.fleet.receipt.name" text={details.name} wrap="none" />
-				<text key="verb" role="omp.fleet.receipt.verb" text={RECEIPT_VERBS[details.status]} wrap="none" />
-				{meta !== "" && (
-					<text key="meta" role="omp.fleet.receipt.meta" spans={[{ s: "dim", t: meta }]} wrap="none" />
-				)}
-			</row>
-			{details.summary !== "" && (
-				<text key="line" role="omp.fleet.receipt.line" text={details.summary} wrap="none" />
-			)}
-			<FleetButtons buttons={buttons} role="omp.fleet.receipt.acts" />
+			<ResultCard
+				name={details.name}
+				status={RESULT_STATUS[details.status]}
+				facts={details.model ? [sanitizeText(details.model), ...receiptFacts(details)] : receiptFacts(details)}
+				report={details.report ?? details.summary}
+				expanded={props.expanded ?? false}
+				onToggle={props.onToggle}
+			/>
+			{() => {
+				const chat = read(props.opens ?? false);
+				if (!chat && !retry) return undefined;
+				return (
+					<row key="omp.fleet.receipt.acts" role="omp.fleet.receipt.acts" gap="xs" align="center">
+						{chat && fleetButton({ key: "chat", text: "Open chat", act: `tray.open=${details.ref}` })}
+						{retry && fleetButton(retry)}
+					</row>
+				);
+			}}
 		</col>
 	);
 }

@@ -1,3 +1,5 @@
+> **这是非官方的 Xytronix 分支。** 请从[本分支的发布页面](https://github.com/Xytronix/oh-my-pi-upstream/releases)下载。上游安装脚本、npm 软件包和徽章均属于原项目。
+
 <p align="center">
   <img src="https://github.com/can1357/oh-my-pi/blob/main/assets/hero.png?raw=true" alt="omp">
 </p>
@@ -35,95 +37,7 @@
 
 ## 安装
 
-**macOS · Linux**
-
-```sh
-curl -fsSL https://omp.sh/install | sh
-```
-
-安装脚本会从 `build.stencil.so` 下载预编译二进制，并在安装前校验其 SHA-256；如需改用 bun 安装软件包，请传入 `--source`（PowerShell：`-Source`）。可通过 `curl -fsSL https://omp.sh/install | sh -s -- --binary --ref v<version>` 固定某个版本（PowerShell：`-Binary -Ref v<version>`）。
-
-> **Alpine / musl：** 预编译的 musl 二进制动态链接 `libstdc++`/`libgcc`，而原生 Alpine 并不自带。请先安装：`apk add libstdc++ libgcc`。
-
-**Homebrew**
-
-```sh
-brew install can1357/tap/omp
-```
-
-**Bun（推荐）**
-
-```sh
-bun install -g @oh-my-pi/pi-coding-agent
-```
-
-**Nix**
-
-```sh
-# Run without installing
-nix run github:can1357/oh-my-pi
-
-# Or install into the active profile (Nix < 2.30: `nix profile install`)
-nix profile add github:can1357/oh-my-pi
-```
-
-Flake 使用者可以使用 `packages.<system>.omp`、`overlays.default`、`nixosModules.default` 或 `homeManagerModules.default`。Home Manager 配置可以安装 OMP 并以声明式方式管理其设置：
-
-```nix
-{
-  inputs.omp.url = "github:can1357/oh-my-pi";
-
-  # In your Home Manager module:
-  imports = [ inputs.omp.homeManagerModules.default ];
-  programs.omp = {
-    enable = true;
-    settings.startup.quiet = true;
-  };
-}
-```
-
-**Windows（PowerShell）**
-
-```powershell
-irm https://omp.sh/install.ps1 | iex
-```
-
-**固定版本（mise）**
-
-```sh
-mise use -g github:can1357/oh-my-pi
-```
-
-macOS · Linux · Windows · bun ≥ 1.4.4
-
-### 卸载
-
-```sh
-curl -fsSL https://omp.sh/install | sh -s -- --uninstall
-```
-
-```powershell
-& ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Uninstall
-```
-
-安装脚本当初装了什么，卸载程序就清什么：独立二进制（`~/.local/bin/omp`，或 `$PI_INSTALL_DIR/omp`；Windows 上是 `%LOCALAPPDATA%\omp\omp.exe`，以及安装程序加进用户 `PATH` 的条目），或者 bun 全局包。npm 全局安装的 `@oh-my-pi/pi-coding-agent` 也会一并移除。Homebrew 安装的，卸载程序会打印 `brew uninstall omp`，由你自己执行。
-
-omp 的状态都放在 `~/.omp`（如果设置了 `$HOME/$PI_CONFIG_DIR`，就是那个目录；如果运行过 `omp config init-xdg`，还会用到 `$XDG_*_HOME/omp`）：会话、设置、凭据、缓存，还有 omp 创建的 git worktree。这些状态默认保留，只有你在提示里确认，才会删除；提示只在交互式运行时出现（PowerShell，或 `sh install.sh --uninstall`）。`curl … | sh` 这类运行从不弹提示，因此不会自行删掉状态。想卸载时把状态一并删掉、又不想被问，就加上 `--purge`（PowerShell：`-Purge`）。你自己添加的 shell 补全文件和 `PATH` 条目会原样保留。
-
-### Shell 补全
-
-`omp` 会根据实时的命令/参数元数据，为 **bash**、**zsh** 和 **fish** 生成自己的补全脚本，因此永远不会与实际 CLI 脱节。子命令、参数和枚举值是静态补全的；模型名（`--model`、`--smol`、`--slow`、`--plan`）会根据内置模型目录解析，`--resume` 则根据磁盘上的会话解析。
-
-```sh
-# zsh — add to ~/.zshrc (or write the output into a file on your $fpath)
-eval "$(omp completions zsh)"
-
-# bash — add to ~/.bashrc
-eval "$(omp completions bash)"
-
-# fish
-omp completions fish > ~/.config/fish/completions/omp.fish
-```
+请从[本分支的发布页面](https://github.com/Xytronix/oh-my-pi-upstream/releases)下载适合操作系统和处理器架构的文件。重命名为 `omp`（Windows 上为 `omp.exe`），在 Unix 上执行 `chmod +x omp`，然后放到 `PATH` 中。运行 `omp --version` 检查版本。
 
 ## 每个工具，都 _调校到极致_。
 
@@ -205,7 +119,7 @@ _[观看录屏 ↗](https://cdn.stencil.so/omp/clips/collab.mp4)_
 
 ### 08 · 读一篇 arXiv 上的 PDF？有何不可。
 
-web_search 串联了二十五个按优先级排列的搜索提供商，并把找到的 URL 直接交给 read。arXiv PDF、GitHub 页面、Stack Overflow 帖子都会以结构化 Markdown 返回，锚点完整保留——与处理本地文件使用同一套工具。引用、跟进、摘录，永远不会丢失出处。
+web_search 串联了二十六个按优先级排列的搜索提供商，并把找到的 URL 直接交给 read。arXiv PDF、GitHub 页面、Stack Overflow 帖子都会以结构化 Markdown 返回，锚点完整保留——与处理本地文件使用同一套工具。引用、跟进、摘录，永远不会丢失出处。
 
 ![omp TUI：web_search 针对推理时计算扩展返回 10 个按排名排列的 Perplexity 来源，智能体挑选了一篇 arXiv 论文，调用 read https://arxiv.org/pdf/2604.10739v1，并用真实数据总结论文的核心结论。](https://cdn.stencil.so/omp/clips/web-poster.webp)
 
@@ -357,7 +271,7 @@ Eval 的 `computer` 辅助方法——`computer.window(...)`、`win.screenshot()
 
 直连 API 和网关。可按角色混用不同提供商。
 
-Anthropic `oauth` · OpenAI · OpenAI Codex `oauth` · Google Gemini · Google Vertex · xAI · SuperGrok `oauth` · DeepSeek · Mistral · Groq · Cerebras · SambaNova · Fireworks · Together · Modular · Baseten · Chutes · DeepInfra · ArkaneCloud · Hugging Face · NVIDIA · Meta · Inception · Amazon Bedrock · Azure OpenAI · SiliconFlow · GMI Cloud · CoreWeave · Sakana AI · Command Code · Charm Hyper · StepFun · Helmcode · OpenRouter · Synthetic · Vercel AI Gateway · Cloudflare AI Gateway · Wafer Serverless · Scaleway · Otari · Refuseless · Verda
+Anthropic `oauth` · OpenAI · OpenAI Codex `oauth` · Google Gemini · Google Vertex · Google Antigravity `oauth` · xAI · SuperGrok `oauth` · DeepSeek · Mistral · Groq · Cerebras · SambaNova · Fireworks · Together · Modular · Baseten · Chutes · DeepInfra · ArkaneCloud · Hugging Face · NVIDIA · Meta · Inception · Amazon Bedrock · Azure OpenAI · SiliconFlow · GMI Cloud · CoreWeave · Sakana AI · Command Code · Charm Hyper · StepFun · Helmcode · OpenRouter · Synthetic · Vercel AI Gateway · Cloudflare AI Gateway · Wafer Serverless · Scaleway · Otari · Refuseless · Verda
 
 ### 编程套餐
 
@@ -399,20 +313,20 @@ modelRoles:
 
 ### 让路由真正好用的四个开关
 
-- **自定义提供商** — 在 `~/.omp/agent/models.yml` 中声明任何支持以下协议的服务：`openai-completions`、`openai-responses`、`openai-codex-responses`、`azure-openai-responses`、`anthropic-messages`、`bedrock-converse-stream`、`google-generative-ai`、`google-vertex`、`typesafe`、`openrouter-decisions`、`openai-decisions` 或 `workers-ai-systemone`（后几个为评判类 API）。
+- **自定义提供商** — 在 `~/.omp/agent/models.yml` 中声明任何支持以下协议的服务：`openai-completions`、`openai-responses`、`openai-codex-responses`、`azure-openai-responses`、`anthropic-messages`、`bedrock-converse-stream`、`google-generative-ai`、`google-gemini-cli`、`google-vertex`、`typesafe`、`openrouter-decisions`、`openai-decisions` 或 `workers-ai-systemone`（后几个为评判类 API）。
 - **回退链** — 在 `retry.fallbackChains` 下按角色或按模型配置回退链。当主模型返回 429 或触及配额上限时，链中下一项接管本轮剩余部分——冷却后自动恢复。
 - **按路径限定模型** — 给 `enabledModels` 和 `disabledProviders` 条目加上 `path:` 前缀，即可在某个仓库固定一组不同的模型，而无需改动全局配置。限定条目覆盖该路径及其下所有内容。
 - **轮换凭据** — 为每个提供商叠加多个 API 密钥，运行时会按会话亲和性轮换，并对每个凭据单独退避。适合一个密钥中午前就会把配额烧光的情况。
 
 完整的提供商与路由参考见 [omp.sh/docs/providers](https://omp.sh/docs/providers)。
 
-## 二十五个后端。_智能体早已用惯的一个工具_。
+## 二十六个后端。_智能体早已用惯的一个工具_。
 
-`web_search` 是内置的，而不是外挂的。`auto` 会依次尝试二十五个提供商；如果你已经付费订阅了某一个，也可以按名称固定使用。每个搜索结果背后，站点感知的提取器会把 GitHub、包注册表、arXiv、Stack Overflow 和文档站点转换为结构化 Markdown——锚点和链接目标都会保留。
+`web_search` 是内置的，而不是外挂的。`auto` 会依次尝试二十六个提供商；如果你已经付费订阅了某一个，也可以按名称固定使用。每个搜索结果背后，站点感知的提取器会把 GitHub、包注册表、arXiv、Stack Overflow 和文档站点转换为结构化 Markdown——锚点和链接目标都会保留。
 
 ### 搜索提供商
 
-二十五个后端。固定使用其中之一，或让 `auto` 按顺序依次尝试。
+二十六个后端。固定使用其中之一，或让 `auto` 按顺序依次尝试。
 
 | 提供商       | 认证方式                                  |
 | ------------ | ----------------------------------------- |
@@ -430,6 +344,7 @@ modelRoles:
 | `jina`       | `JINA_API_KEY`                            |
 | `kagi`       | `KAGI_API_KEY`                            |
 | `tavily`     | `TAVILY_API_KEY`                          |
+| `serpapi`    | `SERPAPI_API_KEY`                         |
 | `firecrawl`  | `FIRECRAWL_API_KEY`（可无密钥回退）       |
 | `brave`      | `BRAVE_API_KEY`                           |
 | `kimi`       | `/login kimi-code` 或搜索密钥             |

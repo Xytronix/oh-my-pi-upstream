@@ -1,3 +1,4 @@
+import type { ExternalAgentExecution } from "../registry/agent-hub-types";
 import type { AgentProgress, AgentSource } from "./task-details";
 
 /** EventBus channel for aggregated subagent progress */
@@ -16,6 +17,7 @@ export interface SubagentProgressPayload {
 	assignment?: string;
 	progress: AgentProgress;
 	sessionFile?: string;
+	execution?: ExternalAgentExecution;
 	/** See {@link SubagentLifecyclePayload.detached}. */
 	detached?: boolean;
 }
@@ -31,6 +33,7 @@ export interface SubagentLifecyclePayload {
 	description?: string;
 	status: "started" | SubagentRunEnd;
 	sessionFile?: string;
+	execution?: ExternalAgentExecution;
 	parentToolCallId?: string;
 	index: number;
 	/**
@@ -55,6 +58,7 @@ export interface ObservableSession {
 	description?: string;
 	status: "active" | "completed" | "failed" | "aborted";
 	sessionFile?: string;
+	execution?: ExternalAgentExecution;
 	parentToolCallId?: string;
 	/**
 	 * Spawn runs as a detached background job (parent turn not blocked on it).
@@ -73,7 +77,6 @@ export interface ObservableSession {
 
 /** Coarse source of an observer change; callers use it to separate lifecycle work from high-frequency progress. */
 export type SessionObserverChangeKind = "main" | "reset" | "lifecycle" | "progress";
-
 const STATUS_MAP: Record<string, ObservableSession["status"]> = {
 	started: "active",
 	completed: "completed",
@@ -248,6 +251,7 @@ export class SessionObserverRegistry {
 							existing.index = payload.index;
 							existing.parentToolCallId = payload.parentToolCallId ?? existing.parentToolCallId;
 							existing.detached = payload.detached ?? existing.detached;
+							existing.execution = payload.execution ?? existing.execution;
 							if (payload.description) existing.description = payload.description;
 							if (payload.sessionFile) existing.sessionFile = payload.sessionFile;
 							// A kept-alive or parked agent's next turn restarts its clock; the prior turn's
@@ -266,6 +270,7 @@ export class SessionObserverRegistry {
 								sessionFile: payload.sessionFile,
 								parentToolCallId: payload.parentToolCallId,
 								detached: payload.detached,
+								execution: payload.execution,
 								index: payload.index,
 								lastUpdate: Date.now(),
 							});
@@ -299,6 +304,7 @@ export class SessionObserverRegistry {
 							existing.index = payload.index;
 							existing.parentToolCallId = payload.parentToolCallId ?? existing.parentToolCallId;
 							existing.detached = payload.detached ?? existing.detached;
+							existing.execution = payload.execution ?? existing.execution;
 							existing.progress = existing.status === "active" ? progress : endedProgress(progress);
 							existing.progressAt = now;
 							if (progress.description) existing.description = progress.description;
@@ -317,6 +323,7 @@ export class SessionObserverRegistry {
 								sessionFile: payload.sessionFile,
 								parentToolCallId: payload.parentToolCallId,
 								detached: payload.detached,
+								execution: payload.execution,
 								index: payload.index,
 								lastUpdate: now,
 								progress: progressActive ? progress : endedProgress(progress),

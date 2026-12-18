@@ -101,6 +101,11 @@
       "types": "./native/sqlite-locks.d.ts",
       "import": "./native/sqlite-locks.js",
       "default": "./native/sqlite-locks.js"
+    },
+    "./provenance": {
+      "types": "./native/provenance.d.ts",
+      "import": "./native/provenance.js",
+      "default": "./native/provenance.js"
     }
   }
 }

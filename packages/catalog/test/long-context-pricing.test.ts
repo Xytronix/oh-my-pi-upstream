@@ -8,7 +8,7 @@ it.each([
 	["openai-codex", 1],
 ] as const)("bills the entire %s request at the correct tier %d tokens over the boundary", (provider, extra) => {
 	const model = getBundledModel(provider, "gpt-5.6-sol");
-	const tier = model.cost.longContext;
+	const tier = model.cost.longContext?.[0];
 	if (!tier) throw new Error(`${provider}/gpt-5.6-sol lost long-context pricing`);
 	const cacheRead = 200_000;
 	const output = 10_000;

@@ -1,4 +1,5 @@
 class "xai" {
+	logo "xai"
 	// Cursor serves per-tier Grok siblings under a `cursor-` wrapper.
 	prefix "cursor-grok-"
 	bounded "grok"

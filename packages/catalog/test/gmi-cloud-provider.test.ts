@@ -34,7 +34,8 @@ describe("GMI Cloud provider", () => {
 			contextWindow: resolveModelReference(resold.id, index)?.contextWindow ?? null,
 			reasoning: true,
 			thinking: { mode: "effort" },
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			// Pricing is never borrowed across providers: the row stays unpriced, not free.
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true },
 		});
 		const unknown = models.get("gmi-only/nonexistent-model");
 		expect(unknown?.contextWindow).toBeNull();

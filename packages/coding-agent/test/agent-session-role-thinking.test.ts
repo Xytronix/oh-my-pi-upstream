@@ -6,9 +6,11 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -21,6 +23,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { createTaskModelFixture } from "./helpers/model-fixtures";
 
 describe("AgentSession role model thinking behavior", () => {
 	let tempDir: TempDir;
@@ -148,7 +151,8 @@ describe("AgentSession role model thinking behavior", () => {
 	}
 
 	async function resume(): Promise<void> {
-		session.sessionManager.appendMessage(createAssistantMessage("done"));
+		// Resume keeps the last-served model, so the reply must come from the session's model.
+		session.sessionManager.appendMessage({ ...createAssistantMessage("done"), model: session.model!.id });
 		const sessionFile = session.sessionFile;
 		if (!sessionFile) throw new Error("Expected a persisted session file");
 		await session.sessionManager.flush();
@@ -205,6 +209,142 @@ describe("AgentSession role model thinking behavior", () => {
 			thinkingLevel: Effort.High,
 		});
 		expect(session.thinkingLevel).toBe(Effort.High);
+	});
+
+	it.each([undefined, Effort.High])(
+		"keeps semantic roles distinct on one model with auto or exact effort (%s)",
+		async requiredThinkingLevel => {
+			const requests: Array<{
+				model: string;
+				reasoning_effort?: string;
+				messages: Array<{ role: string; content: string }>;
+			}> = [];
+			let judgments = 0;
+			const server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				async fetch(request) {
+					const body = (await request.json()) as (typeof requests)[number];
+					if (new URL(request.url).pathname === "/v1/systemone") {
+						judgments++;
+						return Response.json({
+							model: "jev-1.14.0",
+							answers: {
+								level: {
+									type: "choice",
+									choice: "medium",
+									confidence: 1,
+									probabilities: { low: 0, medium: 1, high: 0 },
+								},
+							},
+							usage: { input_tokens: 17, output_tokens: 1 },
+						});
+					}
+					requests.push(body);
+					return new Response(
+						'data: {"id":"role","object":"chat.completion.chunk","created":0,"choices":[{"index":0,"delta":{"role":"assistant","content":"Role work complete."}}]}\n\n' +
+							'data: {"id":"role","object":"chat.completion.chunk","created":0,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+							"data: [DONE]\n\n",
+						{ headers: { "Content-Type": "text/event-stream" } },
+					);
+				},
+			});
+			const routed = "routing-test/primary";
+			const thinking = requiredThinkingLevel ?? AUTO_THINKING;
+			const settings = Settings.isolated({
+				modelRoles: {
+					customrole: `${routed}:${thinking}`,
+					slow: `${routed}:${thinking}`,
+					judge: "role-judge/jev-latest",
+				},
+				enabledModels: ["routing-test/*", "role-judge/jev-latest"],
+				"compaction.enabled": false,
+			});
+			const fixture = createTaskModelFixture(settings, { baseUrl: `${server.url}v1` });
+			let target: AgentSession | undefined;
+			try {
+				const judge = getBundledModel("typesafe", "jev-latest");
+				if (!judge) throw new Error("Expected bundled native judge model");
+				fixture.authStorage.keys.setRuntime("role-judge", "test-only-key");
+				fixture.modelRegistry.registerProvider("role-judge", {
+					api: "typesafe",
+					baseUrl: server.url.origin,
+					apiKey: "test-only-key",
+					models: [
+						{
+							...toModelSpec(judge),
+							contextWindow: 128_000,
+							maxTokens: 8192,
+							api: "typesafe",
+							kind: "judge",
+							baseUrl: server.url.origin,
+						},
+					],
+				});
+				({ session: target } = await createAgentSession({
+					cwd: tempDir.path(),
+					agentDir: tempDir.path(),
+					model: fixture.models.primary,
+					customSystemPrompt: "Test",
+					toolNames: [],
+					sessionManager: SessionManager.inMemory(),
+					authStorage: fixture.authStorage,
+					settings,
+					modelRegistry: fixture.modelRegistry,
+					thinkingLevel: Effort.High,
+					requiredThinkingLevel,
+					disableExtensionDiscovery: true,
+					skills: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					enableMCP: false,
+					enableLsp: false,
+					skipPythonPreflight: true,
+					cacheWarming: "off",
+					taskDepth: 1,
+				}));
+				const customroleRole = {
+					role: "customrole",
+					model: fixture.models.primary,
+					thinkingLevel: thinking,
+					explicitThinkingLevel: true,
+				};
+				await target.applyRoleModel(customroleRole);
+				await target.applyRoleModel(customroleRole);
+				expect(target.sessionManager.getActiveModelRole()).toBe("customrole");
+				expect(target.configuredThinkingLevel()).toBe(thinking);
+				await target.prompt("Inspect customrole role selection.");
+				await target.waitForIdle();
+				await target.applyRoleModel({ ...customroleRole, role: "slow" });
+				expect(target.model?.id).toBe(fixture.models.primary.id);
+				expect(target.sessionManager.getActiveModelRole()).toBe("slow");
+				await target.prompt("Inspect slow role selection.");
+				await target.waitForIdle();
+				expect(requests).toHaveLength(2);
+				for (const request of requests) {
+					expect(request.model).toBe(fixture.models.primary.id);
+					expect(request.reasoning_effort).toBe(requiredThinkingLevel ?? Effort.Medium);
+				}
+				expect(judgments).toBe(requiredThinkingLevel === undefined ? 2 : 0);
+				expect(target.configuredThinkingLevel()).toBe(thinking);
+				expect(JSON.stringify(requests[0].messages)).toContain("Inspect customrole role selection.");
+				expect(JSON.stringify(requests[1].messages)).toContain("Inspect slow role selection.");
+			} finally {
+				await target?.dispose();
+				server.stop(true);
+				fixture.close();
+			}
+		},
+	);
+
+	it("preserves an explicit AUTO role selector when saving a model change", async () => {
+		createSession({ thinking: Effort.High, roles: { default: `${selector(sonnet45())}:auto` } });
+		session.setThinkingLevel(AUTO_THINKING, true);
+		await session.setModel(sonnet46(), "default", { persist: true });
+		expect(sessionSettings.getModelRole("default")).toBe(`${selector(sonnet46())}:auto`);
+		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
+		expect(cfgDefaultThinkingLevel.get(sessionSettings)).toBe(AUTO_THINKING);
 	});
 
 	it.each([
@@ -395,7 +535,11 @@ describe("AgentSession role model thinking behavior", () => {
 		});
 
 		expect(classifierSpy).toHaveBeenCalledTimes(resolved ? 1 : 0);
-		if (resolved) expect(classifierSpy.mock.calls[0]?.[0]?.request).toContain("implement the focused parser fix");
+		const classifierInput = classifierSpy.mock.calls[0]?.[0];
+		if (resolved)
+			expect(typeof classifierInput === "string" ? classifierInput : classifierInput?.request).toContain(
+				"implement the focused parser fix",
+			);
 		expectAuto(resolved ?? resolveProvisionalAutoLevel(sonnet45()), resolved);
 	});
 

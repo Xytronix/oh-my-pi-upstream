@@ -214,6 +214,34 @@ describe("wrapSteeringForModel", () => {
 		expect(textOf(messages[0])).toBe("old steer");
 	});
 
+	it("keeps peer presentation out of steering model text while retaining the stored snapshot", () => {
+		const message: AgentMessage = {
+			role: "user",
+			content: '<irc from="parent" agent="Main">\nKeep the protocol.\n</irc>',
+			attribution: "agent",
+			steering: true,
+			agentCommunication: {
+				kind: "irc",
+				from: "Main",
+				fromPeer: { name: "Coordinator", title: "Private display title", route: "supervisor" },
+				body: "Keep the protocol.",
+			},
+			timestamp: 1,
+		};
+		const wrapped = wrapSteeringForModel([message]);
+		const baseline = wrapSteeringForModel([{ ...message, agentCommunication: undefined }]);
+		expect(textOf(wrapped[0])).toEqual(textOf(baseline[0]));
+		expect(textOf(wrapped[0])).not.toContain("Private display title");
+		expect(convertToLlm([message])[0]?.content).toEqual(
+			convertToLlm([{ ...message, agentCommunication: undefined }])[0]?.content,
+		);
+		expect(message.agentCommunication?.fromPeer).toEqual({
+			name: "Coordinator",
+			title: "Private display title",
+			route: "supervisor",
+		});
+	});
+
 	it("reuses one wrapper per steering message until the owner invalidates it", () => {
 		const text: TextContent = { type: "text", text: "first draft" };
 		const message: AgentMessage = { role: "user", content: [text], steering: true, timestamp: 1 };

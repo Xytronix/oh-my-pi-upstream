@@ -2,6 +2,11 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import {
+	createMediaGatewayRequest,
+	type MediaGatewayContext,
+	type MediaGatewayRequest,
+} from "../images/gateway-request";
 import { readOpenAIErrorEnvelope } from "../utils/openai-http";
 import type {
 	VideoAudioReference,
@@ -14,7 +19,7 @@ import type {
 	VideoVideoReference,
 } from "./types";
 
-export interface VideoOptions {
+export interface VideoOptions extends MediaGatewayContext {
 	apiKey: ApiKey;
 	fetch?: FetchImpl;
 	signal?: AbortSignal;
@@ -132,14 +137,20 @@ async function authenticatedFetch(
 	path: string,
 	options: VideoOptions,
 	init?: Omit<RequestInit, "signal">,
-): Promise<Response> {
-	const fetchImpl = options.fetch ?? fetch;
-	return withAuth(
+): Promise<{ response: Response; gateway: MediaGatewayRequest }> {
+	const gateway = createMediaGatewayRequest(model, options, "video");
+	const fetchImpl = gateway.fetch;
+	const response = await withAuth(
 		options.apiKey,
 		async key => {
+			const configuredHeaders = model.resolveHeaders ? await model.resolveHeaders(options.signal) : model.headers;
+			const headers = new Headers(configuredHeaders);
+			headers.set("Accept", "application/json");
+			new Headers(init?.headers).forEach((value, name) => headers.set(name, value));
+			headers.set("Authorization", `Bearer ${key}`);
 			const response = await fetchImpl(`${videoBaseUrl(model)}${path}`, {
 				...init,
-				headers: { Authorization: `Bearer ${key}`, Accept: "application/json", ...init?.headers },
+				headers,
 				signal: options.signal,
 			});
 			if (!response.ok) throw await responseError(response, model);
@@ -147,6 +158,7 @@ async function authenticatedFetch(
 		},
 		{ signal: options.signal },
 	);
+	return { response, gateway };
 }
 
 /** Submit an asynchronous OpenRouter video generation job. */
@@ -155,18 +167,18 @@ export async function submitOpenRouterVideo(
 	request: VideoGenerationRequest,
 	options: VideoOptions,
 ): Promise<VideoJob> {
-	const response = await authenticatedFetch(model, "/videos", options, {
+	const { response, gateway } = await authenticatedFetch(model, "/videos", options, {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify(encodeRequest(model, request)),
 	});
-	return decodeJob(response, model);
+	return gateway.result(await decodeJob(response, model));
 }
 
 /** Poll an asynchronous OpenRouter video generation job. */
 export async function pollOpenRouterVideo(model: Model<Api>, jobId: string, options: VideoOptions): Promise<VideoJob> {
-	const response = await authenticatedFetch(model, `/videos/${encodeURIComponent(jobId)}`, options);
-	return decodeJob(response, model);
+	const { response, gateway } = await authenticatedFetch(model, `/videos/${encodeURIComponent(jobId)}`, options);
+	return gateway.result(await decodeJob(response, model));
 }
 
 /** Stream generated video bytes from OpenRouter without buffering them in memory. */
@@ -175,9 +187,14 @@ export async function downloadOpenRouterVideo(
 	jobId: string,
 	options: VideoOptions,
 ): Promise<VideoContent> {
-	const response = await authenticatedFetch(model, `/videos/${encodeURIComponent(jobId)}/content`, options, {
-		headers: { Accept: "video/*" },
-	});
+	const { response, gateway } = await authenticatedFetch(
+		model,
+		`/videos/${encodeURIComponent(jobId)}/content`,
+		options,
+		{
+			headers: { Accept: "video/*" },
+		},
+	);
 	if (!response.body) {
 		throw new AIError.ProviderResponseError(`${model.provider}/${model.id} video content response has no body`, {
 			provider: model.provider,
@@ -186,11 +203,11 @@ export async function downloadOpenRouterVideo(
 	}
 	const contentLengthHeader = response.headers.get("content-length");
 	const contentLength = contentLengthHeader === null ? undefined : Number(contentLengthHeader);
-	return {
+	return gateway.result({
 		body: response.body,
 		contentType: response.headers.get("content-type") ?? "application/octet-stream",
 		...(contentLength !== undefined && Number.isSafeInteger(contentLength) && contentLength >= 0
 			? { contentLength }
 			: {}),
-	};
+	});
 }

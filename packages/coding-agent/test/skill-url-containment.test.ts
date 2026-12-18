@@ -1,8 +1,12 @@
-import { afterAll, beforeAll, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import {
+	buildSkillPromptMessage,
+	loadSkillPromptBody,
+	type Skill,
+} from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { SkillProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/skill-protocol";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
@@ -110,4 +114,38 @@ it("never creates files through dangling symlinks or directories in uncontained 
 	});
 	expect(create.error?.code).toBe("EROFS");
 	await expect(fs.stat(path.join(skillDir, "new-dir"))).rejects.toThrow();
+});
+
+describe("skill prompt containment", () => {
+	it("reads in-root symlinked instructions", async () => {
+		const skill = { ...pluginSkill(), filePath: path.join(skillDir, "references", "ok.md") };
+		expect(await loadSkillPromptBody(skill)).toBe("inside contents");
+	});
+
+	it("rejects lexical and symlink escapes before reading instructions", async () => {
+		for (const filePath of [outsideFile, path.join(skillDir, "references", "leak.md")]) {
+			await expect(loadSkillPromptBody({ ...pluginSkill(), filePath })).rejects.toThrow(
+				"resolves outside the plugin root",
+			);
+		}
+	});
+
+	it("reports a missing instruction file as ENOENT so its holder can rediscover it", async () => {
+		await expect(
+			loadSkillPromptBody({ ...pluginSkill(), filePath: path.join(skillDir, "missing.md") }),
+		).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	it("checks the rediscovered replacement's own root before reading its instructions", async () => {
+		const stale = { ...pluginSkill(), filePath: path.join(skillDir, "old.md") };
+		const replacement = { ...pluginSkill(), filePath: path.join(skillDir, "references", "leak.md") };
+		await expect(
+			buildSkillPromptMessage(stale, { args: "" }, "autoload", {
+				skillRediscoveryHost: () => ({
+					skills: [stale],
+					refreshSkills: async () => [replacement],
+				}),
+			}),
+		).rejects.toThrow("resolves outside the plugin root");
+	});
 });

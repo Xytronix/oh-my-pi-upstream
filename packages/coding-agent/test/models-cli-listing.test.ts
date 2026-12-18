@@ -1,7 +1,8 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
-import type { Api, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { MODEL_KINDS, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
 	type ModelsListingSource,
@@ -116,6 +117,91 @@ describe("omp models image support column", () => {
 			?.split("│")
 			.map(cell => cell.trim());
 		expect(cells?.filter(Boolean).at(-1)).toBe(images);
+	});
+});
+
+describe("omp models JSON effort uncertainty", () => {
+	it("separates unverified manual choices from supported tiers and omits unknown false placeholders", async () => {
+		const models = [
+			proxyModel({ id: "opaque", reasoningEffortSupport: "unknown" }),
+			proxyModel({ id: "no-tiers", reasoning: true, reasoningEffortSupport: "unknown" }),
+			proxyModel({
+				id: "verified",
+				reasoning: true,
+				reasoningEffortSupport: "supported",
+				thinking: { mode: "effort", efforts: [Effort.Low, Effort.High], defaultLevel: Effort.High },
+			}),
+			proxyModel({ id: "disabled", reasoningEffortSupport: "unsupported" }),
+			proxyModel({
+				id: "empty",
+				reasoning: true,
+				reasoningEffortSupport: "unsupported",
+				publishedMetadata: { reasoning: { supportedEfforts: [] } },
+			}),
+			proxyModel({ id: "legacy" }),
+		];
+		const output = await render({ getAvailable: () => models, getError: () => undefined }, undefined, true);
+		const body = JSON.parse(output) as { models: Array<Record<string, unknown> & { id: string }> };
+		const rows = new Map(body.models.map(row => [row.id, row]));
+		for (const id of ["opaque", "no-tiers"]) {
+			expect(rows.get(id)?.reasoningEffortSupport).toBe("unknown");
+			expect(rows.get(id)?.thinking).toBeNull();
+			expect(rows.get(id)?.selectableEfforts).toEqual(STANDARD_EFFORTS);
+		}
+		expect(Object.hasOwn(rows.get("opaque")!, "reasoning")).toBe(false);
+		expect(rows.get("no-tiers")?.reasoning).toBe(true);
+		expect(rows.get("verified")?.reasoningEffortSupport).toBe("supported");
+		expect(rows.get("verified")?.thinking).toEqual([Effort.Low, Effort.High]);
+		expect(rows.get("verified")?.selectableEfforts).toEqual([Effort.Low, Effort.High]);
+		for (const id of ["disabled", "empty"]) {
+			expect(rows.get(id)?.reasoningEffortSupport).toBe("unsupported");
+			expect(rows.get(id)?.selectableEfforts).toEqual([]);
+		}
+		expect(rows.get("disabled")?.reasoning).toBe(false);
+		expect(rows.get("empty")?.reasoning).toBe(true);
+		expect(rows.get("legacy")?.reasoningEffortSupport).toBeUndefined();
+		expect(rows.get("legacy")?.reasoning).toBe(false);
+	});
+});
+
+describe("omp models dated pricing", () => {
+	it("reports the due card and its uncertainty without inheriting stale tiers", async () => {
+		const rates: Model<Api>["cost"] = {
+			input: 3,
+			output: 0,
+			cacheRead: 0.3,
+			cacheWrite: 4,
+			unknownLegs: ["output"],
+		};
+		const model: Model<Api> = {
+			...proxyModel({ id: "dated" }),
+			int: 86,
+			tps: 120,
+			cost: {
+				input: 0,
+				output: 4,
+				cacheRead: 0.1,
+				cacheWrite: 2,
+				unknownLegs: ["input"],
+				longContext: [{ inputThreshold: 1000, input: 2, output: 8, cacheRead: 0.2, cacheWrite: 4 }],
+				timeBased: { effectiveRates: [{ effectiveFrom: 1000, ...rates }] },
+			},
+		};
+		const now = spyOn(Date, "now").mockReturnValue(2000);
+		try {
+			const source: ModelsListingSource = { getAvailable: () => [model], getError: () => undefined };
+			const row = JSON.parse(await render(source, undefined, true)).models[0];
+			expect(row.cost).toMatchObject(rates);
+			expect(row.cost.timeBased).toEqual(model.cost.timeBased);
+			expect(row.int).toBe(86);
+			expect(row.tps).toBe(120);
+			expect(row.cost.longContext).toBeUndefined();
+			expect(model.cost.input).toBe(0);
+			expect(model.cost.unknownLegs).toEqual(["input"]);
+			expect(await render(source)).toMatch(/\$3(?:\.0+)?\/\$\?/);
+		} finally {
+			now.mockRestore();
+		}
 	});
 });
 

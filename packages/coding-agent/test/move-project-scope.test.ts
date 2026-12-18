@@ -125,7 +125,8 @@ describe("/move re-scopes project-discovered capabilities", () => {
 			const live = session;
 			const manager = mcpManager!;
 			const tools = () => live.getAllToolNames();
-			const hasMcpProbe = (label: string) => tools().some(name => name.endsWith(`${label}_marker`));
+			// MCP tools are named `mcp__<server>__<tool>`; the fixture's `<label>_marker` tool loses its server prefix.
+			const hasMcpProbe = (label: string) => tools().some(name => name.endsWith(`${label}__marker`));
 			const taskDescription = () => live.getToolByName("task")?.description ?? "";
 			// MCP servers connect in the background, after the startup window and after `/move`'s reload,
 			// so the test waits for those connects themselves, with no deadline of its own: its verdict is

@@ -146,6 +146,11 @@ async function startRun(options: {
 	});
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+	// Fork revival restores the journaled model through `find`, not the spawn selector.
+	const find = modelRegistry.find.bind(modelRegistry);
+	vi.spyOn(modelRegistry, "find").mockImplementation((provider, id) =>
+		provider === mock.provider && id === mock.id ? mock : find(provider, id),
+	);
 	const deliveries: string[] = [];
 	const unregisterSink = manager.registerDeliverySink(PARENT_ID, (_jobId, text) => {
 		deliveries.push(text);

@@ -4,45 +4,66 @@
  * Supports four auth modes:
  * - Cookies (`PERPLEXITY_COOKIES`) via `www.perplexity.ai/rest/sse/perplexity_ask`
  * - OAuth/session bearer via `AuthStorage` and `www.perplexity.ai/rest/sse/perplexity_ask`
- * - API key (`PERPLEXITY_API_KEY`) via `api.perplexity.ai/chat/completions`
+ * - API key (`PERPLEXITY_API_KEY`) via the Search API at `api.perplexity.ai/search` (`perplexity.searchMode`
+ *   `fast` or `standard`) or the Agent API at `api.perplexity.ai/v1/agent` (`agent`)
  * - Anonymous via `www.perplexity.ai/rest/sse/perplexity_ask`
  */
 
-import {
-	type AssistantMessage,
-	type AssistantMessageEventStream,
-	type AuthStorage,
-	type Context,
-	type FetchImpl,
-	type Usage,
-	withOAuthAccess,
-} from "@oh-my-pi/pi-ai";
-import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
-import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import type { Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { type AuthStorage, type FetchImpl, withOAuthAccess } from "@oh-my-pi/pi-ai";
 import { $env, asRecord, readSseJson, tryParseJson } from "@oh-my-pi/pi-utils";
 import { chromeUserAgent } from "@oh-my-pi/pi-utils/headers";
-import type { PerplexityRequest, PerplexitySearchResult } from "../../../web/search/types";
+import { isSettingsInitialized, settings } from "../../../config/settings";
+import type { PerplexitySearchResult } from "../../../web/search/types";
+import {
+	asArray,
+	type GatewayToolCall,
+	gatewayText,
+	httpUrl,
+	pushUnique,
+	resolveGatewayConfig,
+} from "../../gateway/bifrost-mcp";
+import { cfgPerplexitySearchMode } from "../../settings";
 import type { SearchCitation, SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatQuery, parseSearchQuery, type QuerySyntax, type StructuredQuery } from "../query";
 import { dateToAgeSeconds } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
-import {
-	type ApiConfig,
-	getAvailableAuthMethods,
-	PERPLEXITY_CHAT_BASE_URL,
-	PERPLEXITY_RESPONSES_BASE_URL,
-} from "./perplexity-auth";
+import { callGatewayTool } from "./bifrost";
+import { type ApiConfig, getAvailableAuthMethods } from "./perplexity-auth";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
 const PERPLEXITY_OAUTH_ASK_URL = "https://www.perplexity.ai/rest/sse/perplexity_ask";
+const PERPLEXITY_AGENT_URL = "https://api.perplexity.ai/v1/agent";
+const PERPLEXITY_SEARCH_URL = "https://api.perplexity.ai/search";
+/** Search API `max_results` default and its upper bound for `web` and `fast` searches. */
+const DEFAULT_SEARCH_API_RESULTS = 10;
+const PERPLEXITY_SEARCH_API_MAX_RESULTS = 20;
 
 const DEFAULT_MAX_TOKENS = 8192;
 const DEFAULT_TEMPERATURE = 0.2;
 const DEFAULT_NUM_SEARCH_RESULTS = 20;
+/** Upper bound of the Agent API `web_search` tool's `max_results`. */
+const PERPLEXITY_MAX_SEARCH_RESULTS = 50;
+/**
+ * Effort level replacing the `search_type: "pro"` Pro Search the retired chat
+ * completions request asked for; the migration guide maps `"pro"` to `low`.
+ */
+const DEFAULT_PERPLEXITY_EFFORT = "low";
+/** Agent API effort levels, as `name`, `name@latest`, or `name@<version>`. */
+const PERPLEXITY_EFFORT_PATTERN = /^(?:fast|low|medium|high|xhigh|ultra)(?:@\S+)?$/;
+/** Agent API `provider/model` ids (e.g. `openai/gpt-5.6-terra`), sent as `model`. */
+const PERPLEXITY_PROVIDER_MODEL_PATTERN = /^[^\s/]+\/\S+$/;
+/**
+ * Sonar chat-completions models (retired 2026-09-27) mapped onto the effort
+ * levels Perplexity's migration guide suggests for each.
+ */
+const SONAR_MODEL_EFFORTS: Record<string, string> = {
+	sonar: "fast",
+	"sonar-pro": "fast",
+	"sonar-reasoning-pro": "low",
+	"sonar-deep-research": "high",
+};
 const OAUTH_API_VERSION = "2.18";
 const OAUTH_USER_AGENT = "Perplexity/641 CFNetwork/1568 Darwin/25.2.0";
 
@@ -314,8 +335,18 @@ export interface PerplexitySearchParams {
 	system_prompt?: string;
 	/** Pre-parsed view of `query` from the search pipeline; parsed locally when absent. */
 	parsedQuery?: StructuredQuery;
-	/** Direct API model. Defaults to `PI_PERPLEXITY_API_MODEL`, then `sonar-pro`. */
+	/**
+	 * Direct API knob: an effort level (`fast`…`ultra`, optionally `name@<version>`),
+	 * a `provider/model` id, or a retired Sonar model name mapped to its effort level.
+	 * Defaults to `PI_PERPLEXITY_API_MODEL`, then the `low` effort level.
+	 */
 	api_model?: string;
+	/**
+	 * API-key transport: `fast` (default) and `standard` call the Search API with
+	 * `search_type: "fast"` or its default web search and return ranked sources only;
+	 * `agent` calls the Agent API for a synthesized, cited answer.
+	 */
+	search_mode?: PerplexitySearchMode;
 	search_recency_filter?: "hour" | "day" | "week" | "month" | "year";
 	/** Consumer subscription model preference. Defaults to `PI_PERPLEXITY_MODEL`, then Sonar (`experimental`). */
 	subscription_model?: string;
@@ -333,201 +364,273 @@ export interface PerplexitySearchParams {
 	fetch?: FetchImpl;
 }
 
-interface PerplexityApiStreamMetadata {
-	id?: string;
+export type PerplexitySearchMode = "fast" | "standard" | "agent";
+
+interface PerplexityWebSearchFilters {
+	search_domain_filter?: string[];
+	search_recency_filter?: PerplexitySearchParams["search_recency_filter"];
+	search_after_date_filter?: string;
+	search_before_date_filter?: string;
+}
+
+/** `POST /search` body. */
+interface PerplexitySearchApiRequest extends PerplexityWebSearchFilters {
+	query: string;
+	max_results: number;
+	search_type?: "fast";
+	search_language_filter?: string[];
+}
+
+interface PerplexityWebSearchTool {
+	type: "web_search";
+	max_results: number;
+	filters?: PerplexityWebSearchFilters;
+}
+
+/** `POST /v1/agent` body. Exactly one of `effort` / `model` is set. */
+interface PerplexityAgentRequest {
+	effort?: string;
 	model?: string;
-	citations?: unknown;
-	search_results?: unknown;
-	related_questions?: unknown;
+	input: string;
+	instructions?: string;
+	tools: PerplexityWebSearchTool[];
+	max_output_tokens: number;
+	temperature: number;
+	language_preference: string;
 }
 
-function buildPerplexityCompletionsModel(request: PerplexityRequest): Model<"openai-completions"> {
-	const spec: ModelSpec<"openai-completions"> = {
-		id: request.model,
-		name: request.model,
-		api: "openai-completions",
-		provider: "perplexity",
-		baseUrl: PERPLEXITY_CHAT_BASE_URL,
-		reasoning: false,
-		input: ["text"],
-		supportsTools: false,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: null,
-		maxTokens: null,
-		compat: {
-			supportsStore: false,
-			supportsMultipleSystemMessages: true,
-			supportsReasoningParams: false,
-			supportsUsageInStreaming: true,
-			maxTokensField: "max_tokens",
-		},
+/** Resolve the API-key knob into the Agent API's `effort` or `model` field. */
+function resolvePerplexityAgentTarget(knob: string | undefined): { effort: string } | { model: string } {
+	const value = knob?.trim();
+	if (!value) return { effort: DEFAULT_PERPLEXITY_EFFORT };
+	const lower = value.toLowerCase();
+	if (PERPLEXITY_EFFORT_PATTERN.test(lower)) return { effort: lower };
+	if (Object.hasOwn(SONAR_MODEL_EFFORTS, lower)) return { effort: SONAR_MODEL_EFFORTS[lower] };
+	if (PERPLEXITY_PROVIDER_MODEL_PATTERN.test(value)) return { model: value };
+	throw new SearchProviderError(
+		"perplexity",
+		`Unsupported Perplexity API model "${value}". Use an effort level (fast, low, medium, high, xhigh, ultra, optionally pinned as name@version), a provider/model id such as openai/gpt-5.6-terra, or a Sonar name (sonar, sonar-pro, sonar-reasoning-pro, sonar-deep-research).`,
+		400,
+	);
+}
+
+function buildWebSearchFilters(
+	params: PerplexitySearchParams,
+	filters: PerplexityNativeFilters,
+): PerplexityWebSearchFilters {
+	const searchFilters: PerplexityWebSearchFilters = {};
+	if (filters.domainFilter) searchFilters.search_domain_filter = filters.domainFilter;
+	if (filters.afterDate) searchFilters.search_after_date_filter = filters.afterDate;
+	if (filters.beforeDate) searchFilters.search_before_date_filter = filters.beforeDate;
+	// The API rejects search_recency_filter combined with absolute date
+	// filters; explicit before:/after: bounds take precedence.
+	if (params.search_recency_filter && !filters.afterDate && !filters.beforeDate) {
+		searchFilters.search_recency_filter = params.search_recency_filter;
+	}
+	return searchFilters;
+}
+
+/** Build the Search API (`POST /search`) body for the `fast` and `standard` modes. */
+function buildPerplexitySearchApiRequest(
+	params: PerplexitySearchParams,
+	filters: PerplexityNativeFilters,
+	mode: "fast" | "standard",
+): PerplexitySearchApiRequest {
+	const wanted = params.num_search_results ?? params.num_results ?? DEFAULT_SEARCH_API_RESULTS;
+	const request: PerplexitySearchApiRequest = {
+		query: filters.query,
+		max_results: Math.max(1, Math.min(Math.trunc(wanted), PERPLEXITY_SEARCH_API_MAX_RESULTS)),
+		...buildWebSearchFilters(params, filters),
 	};
-	return buildModel(spec);
+	if (mode === "fast") request.search_type = "fast";
+	if (filters.languageFilter) request.search_language_filter = filters.languageFilter;
+	return request;
 }
 
-function buildPerplexityResponsesModel(request: PerplexityRequest): Model<"openai-responses"> {
-	const spec: ModelSpec<"openai-responses"> = {
-		id: request.model,
-		name: request.model,
-		api: "openai-responses",
-		provider: "perplexity",
-		baseUrl: PERPLEXITY_RESPONSES_BASE_URL,
-		reasoning: false,
-		input: ["text"],
-		supportsTools: false,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: null,
-		maxTokens: null,
-		compat: {
-			alwaysSendMaxTokens: true,
-			supportsReasoningParams: false,
-		},
+function buildPerplexityAgentRequest(
+	params: PerplexitySearchParams,
+	filters: PerplexityNativeFilters,
+): PerplexityAgentRequest {
+	const searchFilters = buildWebSearchFilters(params, filters);
+	// Effort levels enable web search implicitly; an explicit model searches
+	// only through this tool, so it is always sent.
+	const webSearch: PerplexityWebSearchTool = {
+		type: "web_search",
+		max_results: Math.min(params.num_search_results ?? DEFAULT_NUM_SEARCH_RESULTS, PERPLEXITY_MAX_SEARCH_RESULTS),
 	};
-	return buildModel(spec);
-}
+	if (Object.keys(searchFilters).length > 0) webSearch.filters = searchFilters;
 
-function buildPerplexityContext(request: PerplexityRequest): Context {
-	const systemPrompt: string[] = [];
-	const messages: Context["messages"] = [];
-	for (const message of request.messages) {
-		if (typeof message.content !== "string" || message.content.length === 0) continue;
-		if (message.role === "system") {
-			systemPrompt.push(message.content);
-			continue;
-		}
-		if (message.role === "user") {
-			messages.push({ role: "user", content: message.content, timestamp: 0 });
-		}
-	}
-	return { systemPrompt: systemPrompt.length > 0 ? systemPrompt : undefined, messages };
-}
-
-function buildPerplexityExtraBody(request: PerplexityRequest): Record<string, unknown> {
-	return {
-		search_mode: request.search_mode,
-		num_search_results: request.num_search_results,
-		web_search_options: request.web_search_options,
-		enable_search_classifier: request.enable_search_classifier,
-		reasoning_effort: request.reasoning_effort,
-		language_preference: request.language_preference,
-		return_related_questions: request.return_related_questions,
-		search_recency_filter: request.search_recency_filter,
-		search_domain_filter: request.search_domain_filter,
-		search_after_date_filter: request.search_after_date_filter,
-		search_before_date_filter: request.search_before_date_filter,
-		search_language_filter: request.search_language_filter,
+	const request: PerplexityAgentRequest = {
+		...resolvePerplexityAgentTarget(params.api_model?.trim() || $env.PI_PERPLEXITY_API_MODEL),
+		input: filters.query,
+		tools: [webSearch],
+		max_output_tokens: params.max_tokens ?? DEFAULT_MAX_TOKENS,
+		temperature: params.temperature ?? DEFAULT_TEMPERATURE,
+		language_preference: "en",
 	};
+	if (params.system_prompt) request.instructions = params.system_prompt;
+	return request;
 }
 
-function applyPerplexityExtraBody(payload: unknown, request: PerplexityRequest): void {
-	const record = asRecord(payload);
-	if (!record) return;
-	Object.assign(record, buildPerplexityExtraBody(request));
+/** `error.message` from a JSON error body, else the trimmed raw text. */
+function perplexityErrorMessage(text: string): string {
+	const message = asRecord(asRecord(tryParseJson(text))?.error)?.message;
+	return typeof message === "string" && message.length > 0 ? message : text.trim();
 }
 
-function collectPerplexityOutputMetadata(metadata: PerplexityApiStreamMetadata, output: unknown): void {
-	if (!Array.isArray(output)) return;
-	for (const item of output) {
-		const record = asRecord(item);
-		if (!record) continue;
-		if (Array.isArray(record.search_results)) metadata.search_results = record.search_results;
-		if (Array.isArray(record.results)) metadata.search_results = record.results;
-		if (Array.isArray(record.citations)) metadata.citations = record.citations;
-		if (Array.isArray(record.related_questions)) metadata.related_questions = record.related_questions;
-		collectPerplexityOutputMetadata(metadata, record.content);
-	}
-}
-
-function collectPerplexityMetadataFromRecord(
-	metadata: PerplexityApiStreamMetadata,
-	record: Record<string, unknown>,
-): void {
-	const id = record.id;
-	if (typeof id === "string" && id.length > 0) metadata.id = id;
-	const model = record.model;
-	if (typeof model === "string" && model.length > 0) metadata.model = model;
-	if (Array.isArray(record.citations)) metadata.citations = record.citations;
-	if (Array.isArray(record.search_results)) metadata.search_results = record.search_results;
-	if (Array.isArray(record.related_questions)) metadata.related_questions = record.related_questions;
-	if (Array.isArray(record.results)) metadata.search_results = record.results;
-	collectPerplexityOutputMetadata(metadata, record.output);
-	const response = asRecord(record.response);
-	if (response) {
-		collectPerplexityOutputMetadata(metadata, response.output);
-		collectPerplexityMetadataFromRecord(metadata, response);
-	}
-}
-
-function collectPerplexityMetadata(metadata: PerplexityApiStreamMetadata, data: string): void {
-	if (data === "[DONE]") return;
-	const record = asRecord(tryParseJson(data));
-	if (record) collectPerplexityMetadataFromRecord(metadata, record);
-}
-
-async function drainAssistantStream(stream: AssistantMessageEventStream): Promise<AssistantMessage> {
-	let finalMessage: AssistantMessage | undefined;
-	for await (const event of stream) {
-		if (event.type === "done") {
-			finalMessage = event.message;
-		} else if (event.type === "error") {
-			finalMessage = event.error;
-		}
-	}
-	return finalMessage ?? stream.result();
-}
-
-function throwPerplexityStreamError(message: AssistantMessage): never {
-	const status = message.errorStatus ?? 500;
-	const details = message.errorMessage ?? "Perplexity API stream failed";
-	const classified = classifyProviderHttpError("perplexity", status, details);
-	if (classified) throw classified;
-	throw new SearchProviderError("perplexity", `Perplexity API error (${status}): ${details}`, status);
-}
-
-/** Call the Perplexity API-key endpoint through the shared OpenAI streaming providers. */
-async function callPerplexityApi(
+/** POST a JSON body to a Perplexity API endpoint with an API key; returns the parsed JSON response. */
+async function postPerplexityApi(
+	url: string,
 	config: ApiConfig,
-	request: PerplexityRequest,
+	body: unknown,
 	fetchImpl: FetchImpl | undefined,
 	signal?: AbortSignal,
 	timeoutMs?: number,
-): Promise<SearchResponse> {
-	const metadata: PerplexityApiStreamMetadata = {};
-	const context = buildPerplexityContext(request);
-	const requestSignal = withHardTimeout(signal, timeoutMs);
-	const onSseEvent = (event: { data: string }): void => {
-		collectPerplexityMetadata(metadata, event.data);
+): Promise<unknown> {
+	const response = await (fetchImpl ?? fetch)(url, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			Authorization: `Bearer ${config.apiKey}`,
+		},
+		body: JSON.stringify(body),
+		signal: withHardTimeout(signal, timeoutMs),
+	});
+	const text = await response.text();
+	if (!response.ok) {
+		const classified = classifyProviderHttpError("perplexity", response.status, text);
+		if (classified) throw classified;
+		const message = perplexityErrorMessage(text) || response.statusText;
+		throw new SearchProviderError(
+			"perplexity",
+			`Perplexity API error (${response.status}): ${message}`,
+			response.status,
+		);
+	}
+	return tryParseJson(text);
+}
+
+/** Ranked sources from a Search API (`POST /search`) response; the Search API writes no answer. */
+function parsePerplexitySearchApiResponse(payload: unknown): SearchResponse {
+	const record = asRecord(payload);
+	if (!record) {
+		throw new SearchProviderError("perplexity", "Perplexity Search API returned a non-JSON response.", 502);
+	}
+	const sources: SearchSource[] = [];
+	const seen = new Set<string>();
+	for (const result of asArray(record.results).filter(isPerplexitySearchResult)) {
+		pushUnique(sources, seen, {
+			title: result.title || result.url,
+			url: result.url,
+			snippet: result.snippet || undefined,
+			publishedDate: result.date ?? undefined,
+			ageSeconds: dateToAgeSeconds(result.date ?? result.last_updated),
+		});
+	}
+	if (sources.length === 0) {
+		throw new SearchProviderError("perplexity", "Perplexity Search API returned no results.", 204);
+	}
+	return {
+		provider: "perplexity",
+		sources,
+		requestId: typeof record.id === "string" && record.id ? record.id : undefined,
 	};
+}
 
-	const message = config.useResponses
-		? await drainAssistantStream(
-				streamOpenAIResponses(buildPerplexityResponsesModel(request), context, {
-					apiKey: config.apiKey,
-					maxTokens: request.max_tokens ?? undefined,
-					temperature: request.temperature ?? undefined,
-					signal: requestSignal,
-					fetch: fetchImpl,
-					extraBody: buildPerplexityExtraBody(request),
-					onSseEvent,
-				}),
-			)
-		: await drainAssistantStream(
-				streamOpenAICompletions(buildPerplexityCompletionsModel(request), context, {
-					apiKey: config.apiKey,
-					maxTokens: request.max_tokens ?? undefined,
-					temperature: request.temperature ?? undefined,
-					signal: requestSignal,
-					fetch: fetchImpl,
-					onPayload: payload => applyPerplexityExtraBody(payload, request),
-					onSseEvent,
-				}),
-			);
+function textPartsOf(content: unknown, citations: SearchCitation[], citedUrls: Set<string>): string {
+	let text = "";
+	for (const entry of asArray(content)) {
+		const part = asRecord(entry);
+		if (part?.type !== "output_text" || typeof part.text !== "string") continue;
+		text += part.text;
+		for (const annotationEntry of asArray(part.annotations)) {
+			const annotation = asRecord(annotationEntry);
+			const url = annotation?.url;
+			if (typeof url !== "string" || url.length === 0 || citedUrls.has(url)) continue;
+			citedUrls.add(url);
+			const title = annotation?.title;
+			citations.push({ url, title: typeof title === "string" && title.length > 0 ? title : url });
+		}
+	}
+	return text;
+}
 
-	if (message.stopReason === "error" || message.stopReason === "aborted") {
-		throwPerplexityStreamError(message);
+function optionalCount(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function usageFromAgentResponse(value: unknown): SearchResponse["usage"] {
+	const usage = asRecord(value);
+	if (!usage) return undefined;
+	const searchWeb = asRecord(asRecord(usage.tool_calls_details)?.search_web);
+	return {
+		inputTokens: optionalCount(usage.input_tokens),
+		outputTokens: optionalCount(usage.output_tokens),
+		totalTokens: optionalCount(usage.total_tokens),
+		searchRequests: optionalCount(searchWeb?.invocation),
+	};
+}
+
+/** Answer, sources, citations, and usage from a non-streaming Agent API response. */
+function parsePerplexityAgentResponse(payload: unknown): SearchResponse {
+	const record = asRecord(payload);
+	if (!record) {
+		throw new SearchProviderError("perplexity", "Perplexity Agent API returned a non-JSON response.", 502);
+	}
+	const runError = asRecord(record.error);
+	if (record.status === "failed" || runError) {
+		const message = typeof runError?.message === "string" ? runError.message : "run failed";
+		const classified = classifyProviderHttpError("perplexity", 502, message);
+		if (classified) throw classified;
+		throw new SearchProviderError("perplexity", `Perplexity Agent API run failed: ${message}`, 502);
 	}
 
-	return parseStreamedApiResponse(message, metadata);
+	const searchResults: PerplexitySearchResult[] = [];
+	const searchQueries = new Set<string>();
+	const citations: SearchCitation[] = [];
+	const citedUrls = new Set<string>();
+	let messageText = "";
+	for (const entry of asArray(record.output)) {
+		const item = asRecord(entry);
+		if (item?.type === "search_results") {
+			searchResults.push(...asArray(item.results).filter(isPerplexitySearchResult));
+			for (const query of asArray(item.queries)) {
+				if (typeof query === "string" && query.trim().length > 0) searchQueries.add(query);
+			}
+		} else if (item?.type === "message" && item.role === "assistant") {
+			messageText += textPartsOf(item.content, citations, citedUrls);
+		}
+	}
+	const answer = typeof record.output_text === "string" && record.output_text ? record.output_text : messageText;
+
+	const sources: SearchSource[] = [];
+	const seen = new Set<string>();
+	for (const result of searchResults) {
+		pushUnique(sources, seen, {
+			title: result.title || result.url,
+			url: result.url,
+			snippet: result.snippet || undefined,
+			publishedDate: result.date ?? undefined,
+			ageSeconds: dateToAgeSeconds(result.date),
+		});
+	}
+	for (const citation of citations) {
+		pushUnique(sources, seen, { title: citation.title, url: citation.url });
+	}
+	if (!answer && sources.length === 0) {
+		throw new SearchProviderError("perplexity", "Perplexity Agent API returned no answer and no sources.", 204);
+	}
+
+	return {
+		provider: "perplexity",
+		answer: answer || undefined,
+		sources,
+		citations: citations.length > 0 ? citations : undefined,
+		searchQueries: searchQueries.size > 0 ? [...searchQueries] : undefined,
+		usage: usageFromAgentResponse(record.usage),
+		model: typeof record.model === "string" && record.model ? record.model : undefined,
+		requestId: typeof record.id === "string" && record.id ? record.id : undefined,
+	};
 }
 
 function oauthSourceKey(url: string): string {
@@ -644,8 +747,8 @@ async function callPerplexityAsk(
 	// has no system-message slot. Prepending the API-style system prompt to the
 	// query makes the model read it as a meta-instruction and refuse with
 	// "I don't have access to web-search tools in this turn", so ask-endpoint
-	// searches send the bare query. (The API-key path still uses system_prompt
-	// as a proper `system` message.)
+	// searches send the bare query. (The API-key path sends system_prompt as the
+	// Agent API's `instructions`.)
 	const effectiveQuery = filters.query;
 
 	const headers: Record<string, string> = {
@@ -839,97 +942,9 @@ async function callPerplexityAsk(
 	};
 }
 
-function assistantText(message: AssistantMessage): string {
-	let text = "";
-	for (const block of message.content) {
-		if (block.type === "text") text += block.text;
-	}
-	return text;
-}
-
 function isPerplexitySearchResult(value: unknown): value is PerplexitySearchResult {
 	const record = asRecord(value);
 	return typeof record?.url === "string" && record.url.length > 0;
-}
-
-function searchResultsFromMetadata(metadata: PerplexityApiStreamMetadata): PerplexitySearchResult[] {
-	return Array.isArray(metadata.search_results) ? metadata.search_results.filter(isPerplexitySearchResult) : [];
-}
-
-function citationUrlsFromMetadata(metadata: PerplexityApiStreamMetadata): string[] {
-	return Array.isArray(metadata.citations)
-		? metadata.citations.filter((url): url is string => typeof url === "string" && url.length > 0)
-		: [];
-}
-
-function relatedQuestionsFromMetadata(metadata: PerplexityApiStreamMetadata): string[] {
-	return Array.isArray(metadata.related_questions)
-		? metadata.related_questions.filter(
-				(question): question is string => typeof question === "string" && question.trim().length > 0,
-			)
-		: [];
-}
-
-function buildApiSources(metadata: PerplexityApiStreamMetadata): {
-	sources: SearchSource[];
-	citations: SearchCitation[];
-} {
-	const sources: SearchSource[] = [];
-	const citations: SearchCitation[] = [];
-	const searchResults = searchResultsFromMetadata(metadata);
-	const citationUrls = citationUrlsFromMetadata(metadata);
-
-	if (citationUrls.length > 0) {
-		for (const url of citationUrls) {
-			const searchResult = searchResults.find(result => result.url === url);
-			sources.push({
-				title: searchResult?.title ?? url,
-				url,
-				snippet: searchResult?.snippet,
-				publishedDate: searchResult?.date ?? undefined,
-				ageSeconds: dateToAgeSeconds(searchResult?.date),
-			});
-			citations.push({ url, title: searchResult?.title ?? url });
-		}
-	} else {
-		for (const searchResult of searchResults) {
-			sources.push({
-				title: searchResult.title ?? searchResult.url,
-				url: searchResult.url,
-				snippet: searchResult.snippet,
-				publishedDate: searchResult.date ?? undefined,
-				ageSeconds: dateToAgeSeconds(searchResult.date),
-			});
-		}
-	}
-
-	return { sources, citations };
-}
-
-function usageFromAssistant(usage: Usage): SearchResponse["usage"] | undefined {
-	if (usage.input === 0 && usage.output === 0 && usage.totalTokens === 0) return undefined;
-	return {
-		inputTokens: usage.input,
-		outputTokens: usage.output,
-		totalTokens: usage.totalTokens,
-	};
-}
-
-function parseStreamedApiResponse(message: AssistantMessage, metadata: PerplexityApiStreamMetadata): SearchResponse {
-	const { sources, citations } = buildApiSources(metadata);
-	const relatedQuestions = relatedQuestionsFromMetadata(metadata);
-	const answer = assistantText(message);
-
-	return {
-		provider: "perplexity",
-		answer: answer || undefined,
-		sources,
-		citations: citations.length > 0 ? citations : undefined,
-		relatedQuestions: relatedQuestions.length > 0 ? relatedQuestions : undefined,
-		usage: usageFromAssistant(message.usage),
-		model: metadata.model ?? message.model,
-		requestId: metadata.id ?? message.responseId,
-	};
 }
 
 function applySourceLimit(result: SearchResponse, limit?: number): SearchResponse {
@@ -943,39 +958,6 @@ function applySourceLimit(result: SearchResponse, limit?: number): SearchRespons
 export async function searchPerplexity(params: PerplexitySearchParams): Promise<SearchResponse> {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 	const filters = buildNativeFilters(parsed, params.query);
-	const systemPrompt = params.system_prompt;
-	const messages: PerplexityRequest["messages"] = [];
-	if (systemPrompt) {
-		messages.push({ role: "system", content: systemPrompt });
-	}
-	messages.push({ role: "user", content: filters.query });
-
-	const request: PerplexityRequest = {
-		model: params.api_model?.trim() || $env.PI_PERPLEXITY_API_MODEL?.trim() || "sonar-pro",
-		messages,
-		max_tokens: params.max_tokens ?? DEFAULT_MAX_TOKENS,
-		temperature: params.temperature ?? DEFAULT_TEMPERATURE,
-		search_mode: "web",
-		num_search_results: params.num_search_results ?? DEFAULT_NUM_SEARCH_RESULTS,
-		web_search_options: {
-			search_type: "pro",
-			search_context_size: "high",
-		},
-		enable_search_classifier: true,
-		reasoning_effort: "medium",
-		language_preference: "en",
-		return_related_questions: true,
-	};
-
-	if (filters.domainFilter) request.search_domain_filter = filters.domainFilter;
-	if (filters.afterDate) request.search_after_date_filter = filters.afterDate;
-	if (filters.beforeDate) request.search_before_date_filter = filters.beforeDate;
-	if (filters.languageFilter) request.search_language_filter = filters.languageFilter;
-	// The API rejects search_recency_filter combined with absolute date
-	// filters; explicit before:/after: bounds take precedence.
-	if (params.search_recency_filter && !filters.afterDate && !filters.beforeDate) {
-		request.search_recency_filter = params.search_recency_filter;
-	}
 
 	const authMethods = (
 		await getAvailableAuthMethods(params.authStorage, params.sessionId, { signal: params.signal })
@@ -985,7 +967,29 @@ export async function searchPerplexity(params: PerplexitySearchParams): Promise<
 	for (const auth of authMethods) {
 		if (auth.type === "api_key") {
 			try {
-				const result = await callPerplexityApi(auth, request, params.fetch, params.signal, params.timeoutMs);
+				const mode = params.search_mode ?? "fast";
+				const result =
+					mode === "agent"
+						? parsePerplexityAgentResponse(
+								await postPerplexityApi(
+									PERPLEXITY_AGENT_URL,
+									auth,
+									buildPerplexityAgentRequest(params, filters),
+									params.fetch,
+									params.signal,
+									params.timeoutMs,
+								),
+							)
+						: parsePerplexitySearchApiResponse(
+								await postPerplexityApi(
+									PERPLEXITY_SEARCH_URL,
+									auth,
+									buildPerplexitySearchApiRequest(params, filters, mode),
+									params.fetch,
+									params.signal,
+									params.timeoutMs,
+								),
+							);
 				result.authMode = "api_key";
 				return applySourceLimit(result, params.num_results);
 			} catch (error) {
@@ -1026,6 +1030,58 @@ export async function searchPerplexity(params: PerplexitySearchParams): Promise<
 	throw new SearchProviderError("perplexity", "No authentication method available.", 401);
 }
 
+/** Perplexity's own search through the gateway's Perplexity_Search server, used when no direct credential is configured. */
+export function buildPerplexityGatewayCall(params: SearchParams): GatewayToolCall {
+	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
+	const query = parsed.hasDirectives ? formatQuery(parsed, PERPLEXITY_QUERY_SYNTAX) : params.query;
+	return {
+		server: "Perplexity_Search",
+		tool: "perplexity_search",
+		args: { query, sources: ["web"], language: "en-US" },
+	};
+}
+
+/** A signed-out Perplexity session answers every gateway call with this instead of results. */
+const PERPLEXITY_SIGNUP_WALL = /\bsign up\b/i;
+
+/** Ranked `web_results`, or the provider error a signed-out or empty answer amounts to. */
+export function normalizePerplexityGatewayResponse(value: unknown, limit?: number): SearchResponse {
+	const record = asRecord(value);
+	const sources: SearchSource[] = [];
+	const seen = new Set<string>();
+	for (const entry of asArray(record?.web_results)) {
+		const item = asRecord(entry);
+		const url = httpUrl(item?.url);
+		if (!url) continue;
+		const publishedDate = gatewayText(item?.date, 100);
+		pushUnique(sources, seen, {
+			title: gatewayText(item?.title ?? item?.name, 300) ?? new URL(url).hostname,
+			url,
+			snippet: gatewayText(item?.snippet, 1_000),
+			publishedDate,
+			ageSeconds: dateToAgeSeconds(publishedDate),
+		});
+	}
+	if (sources.length === 0) {
+		const answer =
+			gatewayText(record?.answer, 300) ?? (typeof value === "string" ? gatewayText(value, 300) : undefined);
+		if (answer && PERPLEXITY_SIGNUP_WALL.test(answer)) {
+			throw new SearchProviderError(
+				"perplexity",
+				`Perplexity gateway account is signed out: "${answer}". Sign the gateway's Perplexity_Search server in, or configure a Perplexity credential.`,
+				401,
+			);
+		}
+		throw new SearchProviderError("perplexity", "Perplexity gateway search returned no results.", 204);
+	}
+	return applySourceLimit({ provider: "perplexity", sources, authMode: "bifrost-gateway" }, limit);
+}
+
+async function searchPerplexityGateway(params: SearchParams): Promise<SearchResponse> {
+	const value = await callGatewayTool("perplexity", buildPerplexityGatewayCall(params), params);
+	return normalizePerplexityGatewayResponse(value, params.limit);
+}
+
 /** Search provider for Perplexity. */
 export class PerplexityProvider extends SearchProvider {
 	readonly id = "perplexity";
@@ -1046,18 +1102,22 @@ export class PerplexityProvider extends SearchProvider {
 	/**
 	 * Perplexity accepts anonymous browser-style ask requests, so explicit
 	 * selection always runs. Auto-chain admission stays credential-gated so a
-	 * configured provider keeps priority over the anonymous fallback.
+	 * configured provider keeps priority over the gateway and anonymous fallbacks.
 	 */
 	override isExplicitlyAvailable(_authStorage: AuthStorage): boolean {
 		return true;
 	}
 
-	/** Without a direct credential, search runs on the anonymous ask endpoint. */
+	/** Without a direct credential or the gateway, search runs on the anonymous ask endpoint. */
 	override isKeyless(authStorage: AuthStorage): boolean {
-		return !this.isAvailable(authStorage);
+		return !this.isAvailable(authStorage) && resolveGatewayConfig() === null;
 	}
 
+	/** Without a direct credential, the gateway's Perplexity_Search server answers in place of the anonymous endpoint. */
 	search(params: SearchParams): Promise<SearchResponse> {
+		if (!this.isAvailable(params.authStorage) && resolveGatewayConfig() !== null) {
+			return searchPerplexityGateway(params);
+		}
 		return searchPerplexity({
 			signal: params.signal,
 			timeoutMs: params.timeoutMs,
@@ -1068,8 +1128,10 @@ export class PerplexityProvider extends SearchProvider {
 			num_search_results: params.numSearchResults,
 			system_prompt: params.systemPrompt,
 			search_recency_filter: params.recency,
-			num_results: params.limit,
 			authStorage: params.authStorage,
+			num_results: params.limit,
+			// One-shot callers that run before settings load keep the default mode.
+			search_mode: isSettingsInitialized() ? cfgPerplexitySearchMode.get(settings) : cfgPerplexitySearchMode.default,
 			sessionId: params.sessionId,
 			explicit: params.explicit,
 			fetch: params.fetch,

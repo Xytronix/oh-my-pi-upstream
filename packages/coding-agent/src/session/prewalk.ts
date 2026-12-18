@@ -6,7 +6,8 @@ import {
 	ThinkingLevel,
 } from "@oh-my-pi/pi-agent-core";
 import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
-import type { Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { Effort, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { getUpstreamPin, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { AutoPrewalkDecision } from "../auto-prewalk/classifier";
@@ -96,6 +97,7 @@ export interface PrewalkCoordinatorHost {
 	settings: Settings;
 	model(): Model | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
+	requiredThinkingLevel(): Effort | undefined;
 	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
 	resolveDefaultPrewalk(): Prewalk | undefined;
 	/** Resolves `selector` (default `prewalk.autoTarget`); warns and returns undefined when it cannot be used. */
@@ -603,6 +605,16 @@ export class PrewalkCoordinator {
 		}
 		const source = this.#host.model();
 		const sourceThinkingLevel = this.#host.configuredThinkingLevel();
+		const requiredThinkingLevel = this.#host.requiredThinkingLevel();
+		if (requiredThinkingLevel !== undefined && !getSupportedEfforts(target).includes(requiredThinkingLevel)) {
+			this.#clearPrewalkState();
+			this.#host.emitNotice(
+				"warning",
+				`Prewalk: skipped switch to ${target.provider}/${target.id}; it does not support thinking effort ${requiredThinkingLevel}.`,
+				"prewalk",
+			);
+			return;
+		}
 		const auto = this.#autoArm === prewalk;
 		// The handoff of a task `escalate` moved to its planner keeps that move's receipt, so the next task returns to
 		// where the task started.
@@ -897,12 +909,24 @@ export class PrewalkCoordinator {
 		this.#host.setPlanProposalHandler(null);
 		this.#planYolo = undefined;
 		this.#planYoloPreviousNonMCPPresentation = undefined;
-		await this.#host.setModelTemporary(planYolo.target, planYolo.thinkingLevel);
-		this.#host.emitNotice(
-			"info",
-			`Plan-yolo: plan approved, switched to ${planYolo.target.provider}/${planYolo.target.id} to implement "${resolvedTitle}".`,
-			"plan-yolo",
-		);
+		const requiredThinkingLevel = this.#host.requiredThinkingLevel();
+		if (
+			requiredThinkingLevel !== undefined &&
+			!getSupportedEfforts(planYolo.target).includes(requiredThinkingLevel)
+		) {
+			this.#host.emitNotice(
+				"warning",
+				`Plan-yolo: skipped switch to ${planYolo.target.provider}/${planYolo.target.id}; it does not support thinking effort ${requiredThinkingLevel}.`,
+				"plan-yolo",
+			);
+		} else {
+			await this.#host.setModelTemporary(planYolo.target, planYolo.thinkingLevel);
+			this.#host.emitNotice(
+				"info",
+				`Plan-yolo: plan approved, switched to ${planYolo.target.provider}/${planYolo.target.id} to implement "${resolvedTitle}".`,
+				"plan-yolo",
+			);
+		}
 		this.#host.agent.steer({
 			role: "custom",
 			customType: PLAN_YOLO_HANDOFF_MESSAGE_TYPE,

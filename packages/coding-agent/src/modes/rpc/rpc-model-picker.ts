@@ -76,7 +76,9 @@ export class RpcModelPicker {
 
 	constructor(session: AgentSession) {
 		this.#session = session;
-		this.#source = createModelBrowserSource(session.settings, model => session.effectiveServiceTier(model));
+		this.#source = createModelBrowserSource(session.settings, undefined, model =>
+			session.effectiveServiceTier(model),
+		);
 	}
 
 	/**

@@ -1,7 +1,13 @@
 import { Buffer } from "node:buffer";
 import { planRequirementFor, quotaTierFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { toNumber } from "@oh-my-pi/pi-catalog/utils";
-import { slugify, USER_AGENT } from "@oh-my-pi/pi-utils";
+import {
+	codexUserAgent,
+	isCodexFedrampAccount,
+	OPENAI_HEADER_VALUES,
+	OPENAI_HEADERS,
+} from "@oh-my-pi/pi-catalog/wire/codex";
+import { slugify } from "@oh-my-pi/pi-utils";
 import { ProviderHttpError } from "../error";
 import type {
 	CredentialRankingContext,
@@ -634,10 +640,17 @@ export const openaiCodexUsageProvider: UsageProvider = {
 
 		const headers: Record<string, string> = {
 			Authorization: `Bearer ${accessToken}`,
-			"User-Agent": USER_AGENT,
+			[OPENAI_HEADERS.ORIGINATOR]: OPENAI_HEADER_VALUES.ORIGINATOR_CODEX,
+			"User-Agent": codexUserAgent(),
 		};
 		if (accountId) {
 			headers["ChatGPT-Account-Id"] = accountId;
+		}
+		// Luna Reserve opt-in: tells the backend to report reserve capacity as an
+		// extra `additional_rate_limits` pool. codex sends it only for ChatGPT
+		// accounts outside FedRAMP, and this reader parses those pools already.
+		if (!isCodexFedrampAccount(accessToken)) {
+			headers[OPENAI_HEADERS.LUNA_RESERVE] = OPENAI_HEADER_VALUES.LUNA_RESERVE;
 		}
 
 		// Runs in parallel with the usage request; never rejects, so a failing

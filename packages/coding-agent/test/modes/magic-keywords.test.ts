@@ -107,7 +107,7 @@ describe("workflow notice", () => {
 		expect(both).toContain("raiseErrors");
 	});
 
-	it("lists the per-call model option only when task.perCallModel admits it for eval", () => {
+	it("lists the per-call model option only when modelPolicy.select admits it for eval", () => {
 		const off = renderWorkflowNotice(base);
 		const on = renderWorkflowNotice({ ...base, perCallModel: true });
 

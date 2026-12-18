@@ -9,7 +9,7 @@ import type { AuthApiKeyOptions, AuthStorage } from "@oh-my-pi/pi-ai/auth-storag
 import type { Api, Model } from "@oh-my-pi/pi-ai/types";
 
 /** Model slice accepted by the model-form `resolver(model, sessionId)` overload. */
-export type ApiKeyResolverModel = Pick<Model<Api>, "provider" | "baseUrl" | "id">;
+export type ApiKeyResolverModel = Pick<Model<Api>, "provider" | "baseUrl" | "id" | "api">;
 
 export interface ApiKeyResolverOptions {
 	/** Session id for credential stickiness; read at resolve time by the caller. */
@@ -74,7 +74,7 @@ export function createApiKeyResolver(
 	return async ({ lastChance, error, signal, previousKey, serviceTier }) => {
 		const rejectedAccessToken = provenance.accessFor(previousKey);
 		if (error === undefined) {
-			return resolveKey({ serviceTier });
+			return resolveKey({ signal, serviceTier });
 		}
 		if (lastChance) {
 			// Account constraint (401 / usage / account-rate-limit): rotate to a
@@ -90,7 +90,7 @@ export function createApiKeyResolver(
 				signal,
 				apiKey: previousKey,
 			});
-			return resolveAfterRotation(rotation, error, () => resolveKey({ serviceTier }));
+			return resolveAfterRotation(rotation, error, () => resolveKey({ signal, serviceTier }));
 		}
 		return resolveKey({
 			forceRefresh: true,

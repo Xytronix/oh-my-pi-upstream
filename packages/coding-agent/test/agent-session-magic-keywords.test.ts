@@ -76,7 +76,8 @@ describe("AgentSession magic keyword settings", () => {
 
 	it("tailors notice content to the session's tools and settings and queues it before the user message", async () => {
 		const jevify = await promptMessages("jevify this commit", ["eval"]);
-		expect(noticeText(jevify, "jevify-notice")).toContain("judge(state, questions)");
+		// Fork jevify notice routes bulk classification through `judge_batch()`, not upstream's `judge(state, questions)`.
+		expect(noticeText(jevify, "jevify-notice")).toContain("judge_batch()");
 
 		// Scout disabled during the session.
 		const workflow = await promptMessages("please workflowz this", undefined, s =>

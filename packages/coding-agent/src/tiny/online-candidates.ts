@@ -1,6 +1,12 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai";
-import { formatModelStringWithRouting, resolveModelOverride, resolveRoleSelection } from "../config/model-resolver";
+import {
+	filterAvailableModelsByEnabledPatterns,
+	formatModelStringWithRouting,
+	resolveModelOverride,
+	resolveRoleSelection,
+} from "../config/model-resolver";
 import type { Settings } from "../config/settings";
+import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings";
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
@@ -31,9 +37,18 @@ function createFallbackContext(
 	settings: Settings,
 	availableModels: Model<Api>[],
 ): RetryFallbackResolutionContext {
+	const disabledProviders = new Set(cfgDisabledProviders.get(settings));
+	const scopedCounterparts = filterAvailableModelsByEnabledPatterns(
+		disabledProviders.size === 0
+			? availableModels
+			: availableModels.filter(model => !disabledProviders.has(model.provider)),
+		cfgEnabledModels.get(settings),
+		settings,
+	);
 	return {
 		chains,
 		getModelRole: role => settings.getModelRole(role),
+		getAvailableModels: () => scopedCounterparts,
 		modelLookup: {
 			find: (provider, id) => availableModels.find(model => model.provider === provider && model.id === id),
 			hasProvider: provider => availableModels.some(model => model.provider === provider),

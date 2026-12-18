@@ -52,6 +52,148 @@ func (v *StopReason) UnmarshalJSON(data []byte) error {
 	return unknownValue("StopReason", s)
 }
 
+type AgentPeerMetadata struct {
+	Name  *string                 `json:"name,omitempty"`
+	Title *string                 `json:"title,omitempty"`
+	Route *AgentPeerMetadataRoute `json:"route,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *AgentPeerMetadata) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AgentPeerMetadata", v.decodeFrom)
+}
+
+func (v *AgentPeerMetadata) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AgentPeerMetadata
+	d := fieldDecoder{raw: raw, owner: "AgentPeerMetadata", open: true}
+	d.optional("name", &out.Name)
+	d.optional("title", &out.Title)
+	d.optional("route", &out.Route)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AgentPeerMetadata) MarshalJSON() ([]byte, error) {
+	type plain AgentPeerMetadata
+	return encodeObject(plain(v), "", v.Extra)
+}
+
+type AgentPeerMetadataRoute string
+
+const (
+	AgentPeerMetadataRouteOmp         AgentPeerMetadataRoute = "omp"
+	AgentPeerMetadataRouteSupervisor  AgentPeerMetadataRoute = "supervisor"
+	AgentPeerMetadataRouteGrokWebhook AgentPeerMetadataRoute = "grok-webhook"
+)
+
+func (v *AgentPeerMetadataRoute) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "AgentPeerMetadataRoute")
+	if err != nil {
+		return err
+	}
+	switch value := AgentPeerMetadataRoute(s); value {
+	case AgentPeerMetadataRouteOmp, AgentPeerMetadataRouteSupervisor, AgentPeerMetadataRouteGrokWebhook:
+		*v = value
+		return nil
+	}
+	return unknownValue("AgentPeerMetadataRoute", s)
+}
+
+type AgentCommunication struct {
+	From     string             `json:"from"`
+	Body     string             `json:"body"`
+	FromPeer *AgentPeerMetadata `json:"fromPeer,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *AgentCommunication) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AgentCommunication", v.decodeFrom)
+}
+
+func (v *AgentCommunication) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AgentCommunication
+	d := fieldDecoder{raw: raw, owner: "AgentCommunication", open: true}
+	d.constant("kind", "irc")
+	d.required("from", &out.From)
+	d.required("body", &out.Body)
+	d.optional("fromPeer", &out.FromPeer)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AgentCommunication) MarshalJSON() ([]byte, error) {
+	type plain AgentCommunication
+	return encodeObject(plain(v), `"kind":"irc"`, v.Extra)
+}
+
+type PromptSource struct {
+	From  string             `json:"from"`
+	Name  *string            `json:"name,omitempty"`
+	Title *string            `json:"title,omitempty"`
+	Route *PromptSourceRoute `json:"route,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *PromptSource) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "PromptSource", v.decodeFrom)
+}
+
+func (v *PromptSource) decodeFrom(raw map[string]json.RawMessage) error {
+	var out PromptSource
+	d := fieldDecoder{raw: raw, owner: "PromptSource", open: true}
+	d.constant("kind", "agent")
+	d.required("from", &out.From)
+	d.optional("name", &out.Name)
+	d.optional("title", &out.Title)
+	d.optional("route", &out.Route)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v PromptSource) MarshalJSON() ([]byte, error) {
+	type plain PromptSource
+	return encodeObject(plain(v), `"kind":"agent"`, v.Extra)
+}
+
+type PromptSourceRoute string
+
+const (
+	PromptSourceRouteOmp         PromptSourceRoute = "omp"
+	PromptSourceRouteSupervisor  PromptSourceRoute = "supervisor"
+	PromptSourceRouteGrokWebhook PromptSourceRoute = "grok-webhook"
+)
+
+func (v *PromptSourceRoute) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "PromptSourceRoute")
+	if err != nil {
+		return err
+	}
+	switch value := PromptSourceRoute(s); value {
+	case PromptSourceRouteOmp, PromptSourceRouteSupervisor, PromptSourceRouteGrokWebhook:
+		*v = value
+		return nil
+	}
+	return unknownValue("PromptSourceRoute", s)
+}
+
 type TextContent struct {
 	Text          string  `json:"text"`
 	TextSignature *string `json:"textSignature,omitempty"`
@@ -291,6 +433,41 @@ func (v *ToolCall) decodeFrom(raw map[string]json.RawMessage) error {
 func (v ToolCall) MarshalJSON() ([]byte, error) {
 	type plain ToolCall
 	return encodeObject(plain(v), `"type":"toolCall"`, v.Extra)
+}
+
+// Tool-call identity on a delta toolcall_start or toolcall_delta, so a card can render without the accumulated partial snapshot.
+type ToolCallMetadata struct {
+	ID             string  `json:"id"`
+	Name           string  `json:"name"`
+	Intent         *string `json:"intent,omitempty"`
+	CustomWireName *string `json:"customWireName,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *ToolCallMetadata) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ToolCallMetadata", v.decodeFrom)
+}
+
+func (v *ToolCallMetadata) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ToolCallMetadata
+	d := fieldDecoder{raw: raw, owner: "ToolCallMetadata", open: true}
+	d.required("id", &out.ID)
+	d.required("name", &out.Name)
+	d.optional("intent", &out.Intent)
+	d.optional("customWireName", &out.CustomWireName)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v ToolCallMetadata) MarshalJSON() ([]byte, error) {
+	type plain ToolCallMetadata
+	return encodeObject(plain(v), "", v.Extra)
 }
 
 // Anthropic server-side fallback boundary marker; consumers other than Anthropic ignore it.
@@ -621,15 +798,16 @@ func (v ParentIrc) MarshalJSON() ([]byte, error) {
 }
 
 type UserMessage struct {
-	Content          MessageContent             `json:"content"`
-	Timestamp        float64                    `json:"timestamp"`
-	ParentIrc        *ParentIrc                 `json:"parentIrc,omitempty"`
-	Synthetic        *bool                      `json:"synthetic,omitempty"`
-	Steering         *bool                      `json:"steering,omitempty"`
-	LiveSteered      *bool                      `json:"liveSteered,omitempty"`
-	HistoryRewriteAt *float64                   `json:"historyRewriteAt,omitempty"`
-	Attribution      *Attribution               `json:"attribution,omitempty"`
-	ProviderPayload  map[string]json.RawMessage `json:"providerPayload,omitempty"`
+	Content            MessageContent             `json:"content"`
+	Timestamp          float64                    `json:"timestamp"`
+	ParentIrc          *ParentIrc                 `json:"parentIrc,omitempty"`
+	Synthetic          *bool                      `json:"synthetic,omitempty"`
+	Steering           *bool                      `json:"steering,omitempty"`
+	LiveSteered        *bool                      `json:"liveSteered,omitempty"`
+	HistoryRewriteAt   *float64                   `json:"historyRewriteAt,omitempty"`
+	Attribution        *Attribution               `json:"attribution,omitempty"`
+	AgentCommunication *AgentCommunication        `json:"agentCommunication,omitempty"`
+	ProviderPayload    map[string]json.RawMessage `json:"providerPayload,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -651,6 +829,7 @@ func (v *UserMessage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("liveSteered", &out.LiveSteered)
 	d.optional("historyRewriteAt", &out.HistoryRewriteAt)
 	d.optional("attribution", &out.Attribution)
+	d.optional("agentCommunication", &out.AgentCommunication)
 	d.optional("providerPayload", &out.ProviderPayload)
 	out.Extra = d.rest()
 	if d.err != nil {
@@ -1470,8 +1649,9 @@ func (v AssistantImageEndEvent) MarshalJSON() ([]byte, error) {
 }
 
 type AssistantToolCallStartEvent struct {
-	ContentIndex int64            `json:"contentIndex"`
-	Partial      AssistantMessage `json:"partial"`
+	ContentIndex     int64             `json:"contentIndex"`
+	Partial          AssistantMessage  `json:"partial"`
+	ToolCallMetadata *ToolCallMetadata `json:"toolCallMetadata,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -1487,6 +1667,7 @@ func (v *AssistantToolCallStartEvent) decodeFrom(raw map[string]json.RawMessage)
 	d.constant("type", "toolcall_start")
 	d.required("contentIndex", &out.ContentIndex)
 	d.required("partial", &out.Partial)
+	d.optional("toolCallMetadata", &out.ToolCallMetadata)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
@@ -1501,9 +1682,10 @@ func (v AssistantToolCallStartEvent) MarshalJSON() ([]byte, error) {
 }
 
 type AssistantToolCallDeltaEvent struct {
-	ContentIndex int64            `json:"contentIndex"`
-	Delta        string           `json:"delta"`
-	Partial      AssistantMessage `json:"partial"`
+	ContentIndex     int64             `json:"contentIndex"`
+	Delta            string            `json:"delta"`
+	Partial          AssistantMessage  `json:"partial"`
+	ToolCallMetadata *ToolCallMetadata `json:"toolCallMetadata,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -1520,6 +1702,7 @@ func (v *AssistantToolCallDeltaEvent) decodeFrom(raw map[string]json.RawMessage)
 	d.required("contentIndex", &out.ContentIndex)
 	d.required("delta", &out.Delta)
 	d.required("partial", &out.Partial)
+	d.optional("toolCallMetadata", &out.ToolCallMetadata)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
@@ -2005,6 +2188,27 @@ func (v *StreamingBehavior) UnmarshalJSON(data []byte) error {
 	return unknownValue("StreamingBehavior", s)
 }
 
+type PromptStreamingBehavior string
+
+const (
+	PromptStreamingBehaviorSteer    PromptStreamingBehavior = "steer"
+	PromptStreamingBehaviorFollowUp PromptStreamingBehavior = "followUp"
+	PromptStreamingBehaviorAside    PromptStreamingBehavior = "aside"
+)
+
+func (v *PromptStreamingBehavior) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "PromptStreamingBehavior")
+	if err != nil {
+		return err
+	}
+	switch value := PromptStreamingBehavior(s); value {
+	case PromptStreamingBehaviorSteer, PromptStreamingBehaviorFollowUp, PromptStreamingBehaviorAside:
+		*v = value
+		return nil
+	}
+	return unknownValue("PromptStreamingBehavior", s)
+}
+
 type QueuedMessageQueue string
 
 const (
@@ -2319,6 +2523,86 @@ func (v *QueuedMessagesState) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// Durable human input awaiting explicit confirmation. In-flight input may already have reached the provider; confirming it can duplicate delivery.
+type PendingInputRecovery struct {
+	// Unique submission id; identical text submissions have distinct ids.
+	ID     string                     `json:"id"`
+	Order  int64                      `json:"order"`
+	Mode   StreamingBehavior          `json:"mode"`
+	State  PendingInputRecoveryState  `json:"state"`
+	Source PendingInputRecoverySource `json:"source"`
+	// Only unprepared raw host input requires command dispatch; prepared groups and saved custom snapshots are false.
+	RequiresDispatch bool           `json:"requiresDispatch"`
+	Text             string         `json:"text"`
+	RawText          string         `json:"rawText"`
+	SubmittedAt      int64          `json:"submittedAt"`
+	Images           []ImageContent `json:"images,omitempty"`
+}
+
+func (v *PendingInputRecovery) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "PendingInputRecovery", v.decodeFrom)
+}
+
+func (v *PendingInputRecovery) decodeFrom(raw map[string]json.RawMessage) error {
+	var out PendingInputRecovery
+	d := fieldDecoder{raw: raw, owner: "PendingInputRecovery"}
+	d.required("id", &out.ID)
+	d.required("order", &out.Order)
+	d.required("mode", &out.Mode)
+	d.required("state", &out.State)
+	d.required("source", &out.Source)
+	d.required("requiresDispatch", &out.RequiresDispatch)
+	d.required("text", &out.Text)
+	d.required("rawText", &out.RawText)
+	d.required("submittedAt", &out.SubmittedAt)
+	d.optional("images", &out.Images)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type PendingInputRecoveryState string
+
+const (
+	PendingInputRecoveryStatePending  PendingInputRecoveryState = "pending"
+	PendingInputRecoveryStateInFlight PendingInputRecoveryState = "in-flight"
+)
+
+func (v *PendingInputRecoveryState) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "PendingInputRecoveryState")
+	if err != nil {
+		return err
+	}
+	switch value := PendingInputRecoveryState(s); value {
+	case PendingInputRecoveryStatePending, PendingInputRecoveryStateInFlight:
+		*v = value
+		return nil
+	}
+	return unknownValue("PendingInputRecoveryState", s)
+}
+
+type PendingInputRecoverySource string
+
+const (
+	PendingInputRecoverySourceQueue      PendingInputRecoverySource = "queue"
+	PendingInputRecoverySourceCompaction PendingInputRecoverySource = "compaction"
+)
+
+func (v *PendingInputRecoverySource) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "PendingInputRecoverySource")
+	if err != nil {
+		return err
+	}
+	switch value := PendingInputRecoverySource(s); value {
+	case PendingInputRecoverySourceQueue, PendingInputRecoverySourceCompaction:
+		*v = value
+		return nil
+	}
+	return unknownValue("PendingInputRecoverySource", s)
+}
+
 type ToolDescriptor struct {
 	Name        string            `json:"name"`
 	Description string            `json:"description"`
@@ -2589,6 +2873,127 @@ func (v *UsageLimitState) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// Cause of a model hop: usage preflight, missing credentials, retry fallback chain, or a gateway reroute.
+type ModelSwitchKind string
+
+const (
+	ModelSwitchKindUsage   ModelSwitchKind = "usage"
+	ModelSwitchKindAuth    ModelSwitchKind = "auth"
+	ModelSwitchKindRetry   ModelSwitchKind = "retry"
+	ModelSwitchKindGateway ModelSwitchKind = "gateway"
+)
+
+func (v *ModelSwitchKind) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ModelSwitchKind")
+	if err != nil {
+		return err
+	}
+	switch value := ModelSwitchKind(s); value {
+	case ModelSwitchKindUsage, ModelSwitchKindAuth, ModelSwitchKindRetry, ModelSwitchKindGateway:
+		*v = value
+		return nil
+	}
+	return unknownValue("ModelSwitchKind", s)
+}
+
+// One hop away from the model that was running.
+type ModelSwitch struct {
+	// Selector (provider/id) the session left.
+	From string `json:"from"`
+	// Selector (provider/id) the session moved to.
+	To string `json:"to"`
+	// Human-readable cause of the hop.
+	Reason string          `json:"reason"`
+	Kind   ModelSwitchKind `json:"kind"`
+	// Effective effort before the hop.
+	EffortFrom *string `json:"effortFrom,omitempty"`
+	// Effective effort after the hop.
+	EffortTo *string `json:"effortTo,omitempty"`
+}
+
+func (v *ModelSwitch) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ModelSwitch", v.decodeFrom)
+}
+
+func (v *ModelSwitch) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ModelSwitch
+	d := fieldDecoder{raw: raw, owner: "ModelSwitch"}
+	d.required("from", &out.From)
+	d.required("to", &out.To)
+	d.required("reason", &out.Reason)
+	d.required("kind", &out.Kind)
+	d.optional("effortFrom", &out.EffortFrom)
+	d.optional("effortTo", &out.EffortTo)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// Requested versus served model and effort for one session.
+type ModelReport struct {
+	// Every hop, in order.
+	Switches []ModelSwitch `json:"switches"`
+	// Selector as asked, e.g. `@smol:low` or `anthropic/claude-opus-5-5`.
+	Requested *string `json:"requested,omitempty"`
+	// Model (provider/id) that served the session last.
+	Ran *string `json:"ran,omitempty"`
+	// Effective effort of `ran`.
+	Effort *string `json:"effort,omitempty"`
+	// Effort the caller asked for explicitly.
+	EffortRequested *string `json:"effortRequested,omitempty"`
+	// Model-policy findings for the request.
+	PolicyViolations []string `json:"policyViolations,omitempty"`
+}
+
+func (v *ModelReport) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ModelReport", v.decodeFrom)
+}
+
+func (v *ModelReport) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ModelReport
+	d := fieldDecoder{raw: raw, owner: "ModelReport"}
+	d.required("switches", &out.Switches)
+	d.optional("requested", &out.Requested)
+	d.optional("ran", &out.Ran)
+	d.optional("effort", &out.Effort)
+	d.optional("effortRequested", &out.EffortRequested)
+	d.optional("policyViolations", &out.PolicyViolations)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// The configured model a retry fallback replaced.
+type RetryFallbackState struct {
+	// Fallback chain role that owns the switch.
+	Role string `json:"role"`
+	// Selector the fallback replaced, with its thinking level.
+	OriginalSelector string `json:"originalSelector"`
+	// Why startup could not use the configured primary, e.g. `Model "x/y" not found`; absent for runtime fallbacks.
+	Reason *string `json:"reason,omitempty"`
+}
+
+func (v *RetryFallbackState) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "RetryFallbackState", v.decodeFrom)
+}
+
+func (v *RetryFallbackState) decodeFrom(raw map[string]json.RawMessage) error {
+	var out RetryFallbackState
+	d := fieldDecoder{raw: raw, owner: "RetryFallbackState"}
+	d.required("role", &out.Role)
+	d.required("originalSelector", &out.OriginalSelector)
+	d.optional("reason", &out.Reason)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type SessionState struct {
 	SessionID     string         `json:"sessionId"`
 	Model         *ModelInfo     `json:"model,omitempty"`
@@ -2616,10 +3021,16 @@ type SessionState struct {
 	// Where the active model's `/slow` lives; absent when unsupported.
 	SlowModeScope *SlowModeScope `json:"slowModeScope,omitempty"`
 	// Usage-limit stage of the active model's account; absent outside wrap-up and low priority.
-	UsageLimit         *UsageLimitState `json:"usageLimit,omitempty"`
-	TokensPerSecond    *float64         `json:"tokensPerSecond"`
-	MessageCount       int64            `json:"messageCount"`
-	QueuedMessageCount int64            `json:"queuedMessageCount"`
+	UsageLimit *UsageLimitState `json:"usageLimit,omitempty"`
+	// Set while a retry fallback (including one chosen at startup) owns the session model.
+	RetryFallback *RetryFallbackState `json:"retryFallback,omitempty"`
+	// Requested versus served model and effort, with every hop; absent from servers that predate it.
+	ModelReport        *ModelReport `json:"modelReport,omitempty"`
+	TokensPerSecond    *float64     `json:"tokensPerSecond"`
+	MessageCount       int64        `json:"messageCount"`
+	QueuedMessageCount int64        `json:"queuedMessageCount"`
+	// Durable inputs awaiting explicit confirmation, excluding active runtime queues.
+	PendingInputRecoveryCount int64 `json:"pendingInputRecoveryCount"`
 	// Background jobs, their deliveries, child agents or queued peer messages can still wake the session.
 	HasPendingAsyncWork bool `json:"hasPendingAsyncWork"`
 	// Idle with nothing queued or pending; same predicate as `session_settled`.
@@ -2661,9 +3072,12 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("slowModeEnabled", &out.SlowModeEnabled, `false`)
 	d.optional("slowModeScope", &out.SlowModeScope)
 	d.optional("usageLimit", &out.UsageLimit)
+	d.optional("retryFallback", &out.RetryFallback)
+	d.optional("modelReport", &out.ModelReport)
 	d.defaulted("tokensPerSecond", &out.TokensPerSecond, `null`)
 	d.defaulted("messageCount", &out.MessageCount, `0`)
 	d.defaulted("queuedMessageCount", &out.QueuedMessageCount, `0`)
+	d.defaulted("pendingInputRecoveryCount", &out.PendingInputRecoveryCount, `0`)
 	d.defaulted("hasPendingAsyncWork", &out.HasPendingAsyncWork, `false`)
 	d.defaulted("isSettled", &out.IsSettled, `false`)
 	d.defaulted("queuedMessages", &out.QueuedMessages, `{"steering":[],"followUp":[],"liveSteered":0}`)
@@ -3504,6 +3918,99 @@ func (v *SessionTree) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// Confirmed execution metadata for an externally owned subagent.
+type ExternalAgentExecution struct {
+	Backend      string   `json:"backend"`
+	JobID        string   `json:"jobId"`
+	Machine      *string  `json:"machine,omitempty"`
+	SessionID    *string  `json:"sessionId,omitempty"`
+	SessionTitle *string  `json:"sessionTitle,omitempty"`
+	StartedAt    *float64 `json:"startedAt,omitempty"`
+	EndedAt      *float64 `json:"endedAt,omitempty"`
+	Model        *string  `json:"model,omitempty"`
+	Thinking     *string  `json:"thinking,omitempty"`
+	// Some turn ran on a model other than the one requested.
+	Fallback *bool `json:"fallback,omitempty"`
+	// Selector, with its thinking level, that a retry fallback replaced.
+	FallbackFrom *string                           `json:"fallbackFrom,omitempty"`
+	Connection   *ExternalAgentExecutionConnection `json:"connection,omitempty"`
+	Status       *ExternalAgentExecutionStatus     `json:"status,omitempty"`
+	DurationMs   *float64                          `json:"durationMs,omitempty"`
+	Name         *string                           `json:"name,omitempty"`
+}
+
+func (v *ExternalAgentExecution) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ExternalAgentExecution", v.decodeFrom)
+}
+
+func (v *ExternalAgentExecution) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ExternalAgentExecution
+	d := fieldDecoder{raw: raw, owner: "ExternalAgentExecution"}
+	d.required("backend", &out.Backend)
+	d.required("jobId", &out.JobID)
+	d.optional("machine", &out.Machine)
+	d.optional("sessionId", &out.SessionID)
+	d.optional("sessionTitle", &out.SessionTitle)
+	d.optional("startedAt", &out.StartedAt)
+	d.optional("endedAt", &out.EndedAt)
+	d.optional("model", &out.Model)
+	d.optional("thinking", &out.Thinking)
+	d.optional("fallback", &out.Fallback)
+	d.optional("fallbackFrom", &out.FallbackFrom)
+	d.optional("connection", &out.Connection)
+	d.optional("status", &out.Status)
+	d.optional("durationMs", &out.DurationMs)
+	d.optional("name", &out.Name)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type ExternalAgentExecutionConnection string
+
+const (
+	ExternalAgentExecutionConnectionConnected    ExternalAgentExecutionConnection = "connected"
+	ExternalAgentExecutionConnectionDisconnected ExternalAgentExecutionConnection = "disconnected"
+)
+
+func (v *ExternalAgentExecutionConnection) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ExternalAgentExecutionConnection")
+	if err != nil {
+		return err
+	}
+	switch value := ExternalAgentExecutionConnection(s); value {
+	case ExternalAgentExecutionConnectionConnected, ExternalAgentExecutionConnectionDisconnected:
+		*v = value
+		return nil
+	}
+	return unknownValue("ExternalAgentExecutionConnection", s)
+}
+
+type ExternalAgentExecutionStatus string
+
+const (
+	ExternalAgentExecutionStatusRunning  ExternalAgentExecutionStatus = "running"
+	ExternalAgentExecutionStatusDone     ExternalAgentExecutionStatus = "done"
+	ExternalAgentExecutionStatusError    ExternalAgentExecutionStatus = "error"
+	ExternalAgentExecutionStatusCanceled ExternalAgentExecutionStatus = "canceled"
+	ExternalAgentExecutionStatusTimedOut ExternalAgentExecutionStatus = "timed_out"
+)
+
+func (v *ExternalAgentExecutionStatus) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ExternalAgentExecutionStatus")
+	if err != nil {
+		return err
+	}
+	switch value := ExternalAgentExecutionStatus(s); value {
+	case ExternalAgentExecutionStatusRunning, ExternalAgentExecutionStatusDone, ExternalAgentExecutionStatusError, ExternalAgentExecutionStatusCanceled, ExternalAgentExecutionStatusTimedOut:
+		*v = value
+		return nil
+	}
+	return unknownValue("ExternalAgentExecutionStatus", s)
+}
+
 type SubagentSnapshot struct {
 	ID          string         `json:"id"`
 	Index       int64          `json:"index"`
@@ -3518,6 +4025,7 @@ type SubagentSnapshot struct {
 	// Raw `AgentProgress` record.
 	Progress         map[string]json.RawMessage `json:"progress,omitempty"`
 	ParentToolCallID *string                    `json:"parentToolCallId,omitempty"`
+	Execution        *ExternalAgentExecution    `json:"execution,omitempty"`
 }
 
 func (v *SubagentSnapshot) UnmarshalJSON(data []byte) error {
@@ -3539,6 +4047,7 @@ func (v *SubagentSnapshot) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("progress", &out.Progress)
 	d.optional("parentToolCallId", &out.ParentToolCallID)
+	d.optional("execution", &out.Execution)
 	if d.err != nil {
 		return d.err
 	}
@@ -3546,16 +4055,20 @@ func (v *SubagentSnapshot) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
-// Incremental subagent transcript read.
+// Incremental subagent transcript read; external transcripts use the owning session's backend capability.
 type SubagentMessages struct {
-	SessionFile string `json:"sessionFile"`
-	FromByte    int64  `json:"fromByte"`
+	FromByte int64 `json:"fromByte"`
 	// Pass as the next `fromByte` to read incrementally.
 	NextByte int64 `json:"nextByte"`
 	// `fromByte` exceeded the file size and reading restarted at zero.
 	Reset    bool                         `json:"reset"`
 	Entries  []map[string]json.RawMessage `json:"entries"`
 	Messages []AgentMessage               `json:"messages"`
+	// Local transcript path; absent for externally owned subagents.
+	SessionFile *string `json:"sessionFile,omitempty"`
+	// Address of an externally owned subagent in this session.
+	SubagentID *string                 `json:"subagentId,omitempty"`
+	Execution  *ExternalAgentExecution `json:"execution,omitempty"`
 }
 
 func (v *SubagentMessages) UnmarshalJSON(data []byte) error {
@@ -3565,12 +4078,14 @@ func (v *SubagentMessages) UnmarshalJSON(data []byte) error {
 func (v *SubagentMessages) decodeFrom(raw map[string]json.RawMessage) error {
 	var out SubagentMessages
 	d := fieldDecoder{raw: raw, owner: "SubagentMessages"}
-	d.required("sessionFile", &out.SessionFile)
 	d.required("fromByte", &out.FromByte)
 	d.required("nextByte", &out.NextByte)
 	d.required("reset", &out.Reset)
 	d.required("entries", &out.Entries)
 	d.required("messages", &out.Messages)
+	d.optional("sessionFile", &out.SessionFile)
+	d.optional("subagentId", &out.SubagentID)
+	d.optional("execution", &out.Execution)
 	if d.err != nil {
 		return d.err
 	}
@@ -4421,6 +4936,8 @@ type AutoRetryStartEvent struct {
 	DelayMs      int64  `json:"delayMs"`
 	ErrorMessage string `json:"errorMessage"`
 	ErrorID      *int64 `json:"errorId,omitempty"`
+	// Provider quota reset in epoch milliseconds, or zero when not recoverable.
+	QuotaResetAtMs *int64 `json:"quotaResetAtMs,omitempty"`
 }
 
 func (v *AutoRetryStartEvent) UnmarshalJSON(data []byte) error {
@@ -4436,6 +4953,7 @@ func (v *AutoRetryStartEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("delayMs", &out.DelayMs)
 	d.required("errorMessage", &out.ErrorMessage)
 	d.optional("errorId", &out.ErrorID)
+	d.optional("quotaResetAtMs", &out.QuotaResetAtMs)
 	if d.err != nil {
 		return d.err
 	}
@@ -4452,6 +4970,8 @@ type AutoRetryEndEvent struct {
 	Success    bool    `json:"success"`
 	Attempt    int64   `json:"attempt"`
 	FinalError *string `json:"finalError,omitempty"`
+	// Provider quota reset in epoch milliseconds, or zero when not recoverable.
+	QuotaResetAtMs *int64 `json:"quotaResetAtMs,omitempty"`
 	// Persisted retry errors whose presentation changed when the retry settled.
 	RetryErrors []map[string]json.RawMessage `json:"retryErrors"`
 }
@@ -4467,6 +4987,7 @@ func (v *AutoRetryEndEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("success", &out.Success)
 	d.required("attempt", &out.Attempt)
 	d.optional("finalError", &out.FinalError)
+	d.optional("quotaResetAtMs", &out.QuotaResetAtMs)
 	d.defaulted("retryErrors", &out.RetryErrors, `[]`)
 	if d.err != nil {
 		return d.err
@@ -4610,7 +5131,13 @@ func (v RetryFallbackSucceededEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"retry_fallback_succeeded"`, nil)
 }
 
-type ModelChangedEvent struct{}
+// The active model changed.
+type ModelChangedEvent struct {
+	// Active model selector (provider/id with routing) after the change.
+	Model *string `json:"model,omitempty"`
+	// Effective thinking level applied with it.
+	ThinkingLevel *ThinkingLevel `json:"thinkingLevel,omitempty"`
+}
 
 func (v *ModelChangedEvent) UnmarshalJSON(data []byte) error {
 	return decodeWith(data, "ModelChangedEvent", v.decodeFrom)
@@ -4620,6 +5147,8 @@ func (v *ModelChangedEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	var out ModelChangedEvent
 	d := fieldDecoder{raw: raw, owner: "ModelChangedEvent"}
 	d.constant("type", "model_changed")
+	d.optional("model", &out.Model)
+	d.optional("thinkingLevel", &out.ThinkingLevel)
 	if d.err != nil {
 		return d.err
 	}
@@ -4630,6 +5159,47 @@ func (v *ModelChangedEvent) decodeFrom(raw map[string]json.RawMessage) error {
 func (v ModelChangedEvent) MarshalJSON() ([]byte, error) {
 	type plain ModelChangedEvent
 	return encodeObject(plain(v), `"type":"model_changed"`, nil)
+}
+
+// One hop away from the running model (fallback, auth, usage or gateway); also persisted as a `model_switch` entry.
+type ModelSwitchEvent struct {
+	// Selector (provider/id) the session left.
+	From string `json:"from"`
+	// Selector (provider/id) the session moved to.
+	To string `json:"to"`
+	// Human-readable cause of the hop.
+	Reason string          `json:"reason"`
+	Kind   ModelSwitchKind `json:"kind"`
+	// Effective effort before the hop.
+	EffortFrom *string `json:"effortFrom,omitempty"`
+	// Effective effort after the hop.
+	EffortTo *string `json:"effortTo,omitempty"`
+}
+
+func (v *ModelSwitchEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ModelSwitchEvent", v.decodeFrom)
+}
+
+func (v *ModelSwitchEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ModelSwitchEvent
+	d := fieldDecoder{raw: raw, owner: "ModelSwitchEvent"}
+	d.constant("type", "model_switch")
+	d.required("from", &out.From)
+	d.required("to", &out.To)
+	d.required("reason", &out.Reason)
+	d.required("kind", &out.Kind)
+	d.optional("effortFrom", &out.EffortFrom)
+	d.optional("effortTo", &out.EffortTo)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v ModelSwitchEvent) MarshalJSON() ([]byte, error) {
+	type plain ModelSwitchEvent
+	return encodeObject(plain(v), `"type":"model_switch"`, nil)
 }
 
 type ConfigWarningsChangedEvent struct{}
@@ -4748,9 +5318,10 @@ func (v AdvisorCatchupEndEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"advisor_catchup_end"`, nil)
 }
 
-// Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`.
+// Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`. With `overridden`, the rules matched while a `/ttsr` command suspended them: nothing was injected.
 type TtsrTriggeredEvent struct {
-	Rules []map[string]json.RawMessage `json:"rules"`
+	Rules      []map[string]json.RawMessage `json:"rules"`
+	Overridden *bool                        `json:"overridden,omitempty"`
 }
 
 func (v *TtsrTriggeredEvent) UnmarshalJSON(data []byte) error {
@@ -4762,6 +5333,7 @@ func (v *TtsrTriggeredEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d := fieldDecoder{raw: raw, owner: "TtsrTriggeredEvent"}
 	d.constant("type", "ttsr_triggered")
 	d.required("rules", &out.Rules)
+	d.optional("overridden", &out.Overridden)
 	if d.err != nil {
 		return d.err
 	}
@@ -5004,6 +5576,7 @@ func (CacheWarmingEndEvent) isRpcAgentEvent()        {}
 func (RetryFallbackAppliedEvent) isRpcAgentEvent()   {}
 func (RetryFallbackSucceededEvent) isRpcAgentEvent() {}
 func (ModelChangedEvent) isRpcAgentEvent()           {}
+func (ModelSwitchEvent) isRpcAgentEvent()            {}
 func (ConfigWarningsChangedEvent) isRpcAgentEvent()  {}
 func (AdvisorCostChangedEvent) isRpcAgentEvent()     {}
 func (AdvisorYieldedEvent) isRpcAgentEvent()         {}
@@ -5082,6 +5655,8 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[RetryFallbackSucceededEvent](raw)
 	case "model_changed":
 		value, err = decodeVariant[ModelChangedEvent](raw)
+	case "model_switch":
+		value, err = decodeVariant[ModelSwitchEvent](raw)
 	case "config_warnings_changed":
 		value, err = decodeVariant[ConfigWarningsChangedEvent](raw)
 	case "advisor_cost_changed":
@@ -5368,6 +5943,7 @@ type SubagentLifecyclePayload struct {
 	Index            int64                   `json:"index"`
 	Description      *string                 `json:"description,omitempty"`
 	SessionFile      *string                 `json:"sessionFile,omitempty"`
+	Execution        *ExternalAgentExecution `json:"execution,omitempty"`
 	ParentToolCallID *string                 `json:"parentToolCallId,omitempty"`
 	// The subagent runs as a detached background job.
 	Detached *bool `json:"detached,omitempty"`
@@ -5387,6 +5963,7 @@ func (v *SubagentLifecyclePayload) decodeFrom(raw map[string]json.RawMessage) er
 	d.required("index", &out.Index)
 	d.optional("description", &out.Description)
 	d.optional("sessionFile", &out.SessionFile)
+	d.optional("execution", &out.Execution)
 	d.optional("parentToolCallId", &out.ParentToolCallID)
 	d.optional("detached", &out.Detached)
 	if d.err != nil {
@@ -5406,6 +5983,7 @@ type SubagentProgressPayload struct {
 	ParentToolCallID *string                    `json:"parentToolCallId,omitempty"`
 	Assignment       *string                    `json:"assignment,omitempty"`
 	SessionFile      *string                    `json:"sessionFile,omitempty"`
+	Execution        *ExternalAgentExecution    `json:"execution,omitempty"`
 	Detached         *bool                      `json:"detached,omitempty"`
 }
 
@@ -5424,6 +6002,7 @@ func (v *SubagentProgressPayload) decodeFrom(raw map[string]json.RawMessage) err
 	d.optional("parentToolCallId", &out.ParentToolCallID)
 	d.optional("assignment", &out.Assignment)
 	d.optional("sessionFile", &out.SessionFile)
+	d.optional("execution", &out.Execution)
 	d.optional("detached", &out.Detached)
 	if d.err != nil {
 		return d.err
@@ -7300,6 +7879,7 @@ func (CacheWarmingEndEvent) isRpcNotification()         {}
 func (RetryFallbackAppliedEvent) isRpcNotification()    {}
 func (RetryFallbackSucceededEvent) isRpcNotification()  {}
 func (ModelChangedEvent) isRpcNotification()            {}
+func (ModelSwitchEvent) isRpcNotification()             {}
 func (ConfigWarningsChangedEvent) isRpcNotification()   {}
 func (AdvisorCostChangedEvent) isRpcNotification()      {}
 func (AdvisorYieldedEvent) isRpcNotification()          {}
@@ -7415,6 +7995,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[RetryFallbackSucceededEvent](raw)
 	case "model_changed":
 		value, err = decodeVariant[ModelChangedEvent](raw)
+	case "model_switch":
+		value, err = decodeVariant[ModelSwitchEvent](raw)
 	case "config_warnings_changed":
 		value, err = decodeVariant[ConfigWarningsChangedEvent](raw)
 	case "advisor_cost_changed":
@@ -7511,6 +8093,7 @@ func (CacheWarmingEndEvent) isRpcServerFrame()         {}
 func (RetryFallbackAppliedEvent) isRpcServerFrame()    {}
 func (RetryFallbackSucceededEvent) isRpcServerFrame()  {}
 func (ModelChangedEvent) isRpcServerFrame()            {}
+func (ModelSwitchEvent) isRpcServerFrame()             {}
 func (ConfigWarningsChangedEvent) isRpcServerFrame()   {}
 func (AdvisorCostChangedEvent) isRpcServerFrame()      {}
 func (AdvisorYieldedEvent) isRpcServerFrame()          {}
@@ -7636,6 +8219,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[RetryFallbackSucceededEvent](raw)
 	case "model_changed":
 		value, err = decodeVariant[ModelChangedEvent](raw)
+	case "model_switch":
+		value, err = decodeVariant[ModelSwitchEvent](raw)
 	case "config_warnings_changed":
 		value, err = decodeVariant[ConfigWarningsChangedEvent](raw)
 	case "advisor_cost_changed":
@@ -7684,6 +8269,63 @@ func (v *NegotiateProtocolResult) decodeFrom(raw map[string]json.RawMessage) err
 	var out NegotiateProtocolResult
 	d := fieldDecoder{raw: raw, owner: "NegotiateProtocolResult"}
 	d.required("protocolVersion", &out.ProtocolVersion)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type GetPendingInputRecoveryResult struct {
+	Inputs []PendingInputRecovery `json:"inputs"`
+}
+
+func (v *GetPendingInputRecoveryResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GetPendingInputRecoveryResult", v.decodeFrom)
+}
+
+func (v *GetPendingInputRecoveryResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GetPendingInputRecoveryResult
+	d := fieldDecoder{raw: raw, owner: "GetPendingInputRecoveryResult"}
+	d.required("inputs", &out.Inputs)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type ConfirmPendingInputsResult struct {
+	Confirmed []string `json:"confirmed"`
+}
+
+func (v *ConfirmPendingInputsResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ConfirmPendingInputsResult", v.decodeFrom)
+}
+
+func (v *ConfirmPendingInputsResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ConfirmPendingInputsResult
+	d := fieldDecoder{raw: raw, owner: "ConfirmPendingInputsResult"}
+	d.required("confirmed", &out.Confirmed)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type DiscardPendingInputsResult struct {
+	Discarded []string `json:"discarded"`
+}
+
+func (v *DiscardPendingInputsResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "DiscardPendingInputsResult", v.decodeFrom)
+}
+
+func (v *DiscardPendingInputsResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out DiscardPendingInputsResult
+	d := fieldDecoder{raw: raw, owner: "DiscardPendingInputsResult"}
+	d.required("discarded", &out.Discarded)
 	if d.err != nil {
 		return d.err
 	}
@@ -8323,8 +8965,9 @@ func (c Commands) NegotiateProtocol(ctx context.Context, p NegotiateProtocolComm
 type PromptCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
-	Images            []ImageContent     `json:"images,omitempty"`
-	StreamingBehavior *StreamingBehavior `json:"streamingBehavior,omitempty"`
+	Images            []ImageContent           `json:"images,omitempty"`
+	StreamingBehavior *PromptStreamingBehavior `json:"streamingBehavior,omitempty"`
+	Source            *PromptSource            `json:"source,omitempty"`
 }
 
 // Prompt sends "prompt": Submit a prompt; acknowledged once admitted, completed by its `prompt_result`.
@@ -8381,6 +9024,37 @@ type PromoteQueuedMessageCommand struct {
 func (c Commands) PromoteQueuedMessage(ctx context.Context, p PromoteQueuedMessageCommand) (PromoteQueuedMessageResult, error) {
 	var out PromoteQueuedMessageResult
 	err := c.call(ctx, "promote_queued_message", p, 0, &out)
+	return out, err
+}
+
+// GetPendingInputRecovery sends "get_pending_input_recovery": List durable human input awaiting explicit confirmation, without replaying it.
+func (c Commands) GetPendingInputRecovery(ctx context.Context) ([]PendingInputRecovery, error) {
+	var out GetPendingInputRecoveryResult
+	err := c.call(ctx, "get_pending_input_recovery", nil, 0, &out)
+	return out.Inputs, err
+}
+
+// ConfirmPendingInputsCommand holds the parameters of "confirm_pending_inputs".
+type ConfirmPendingInputsCommand struct {
+	Ids []string `json:"ids"`
+}
+
+// ConfirmPendingInputs sends "confirm_pending_inputs": Explicitly admit selected recovered inputs; in-flight input may already have reached the provider.
+func (c Commands) ConfirmPendingInputs(ctx context.Context, p ConfirmPendingInputsCommand) (ConfirmPendingInputsResult, error) {
+	var out ConfirmPendingInputsResult
+	err := c.call(ctx, "confirm_pending_inputs", p, 0, &out)
+	return out, err
+}
+
+// DiscardPendingInputsCommand holds the parameters of "discard_pending_inputs".
+type DiscardPendingInputsCommand struct {
+	Ids []string `json:"ids"`
+}
+
+// DiscardPendingInputs sends "discard_pending_inputs": Durably discard selected recovered inputs without delivering them.
+func (c Commands) DiscardPendingInputs(ctx context.Context, p DiscardPendingInputsCommand) (DiscardPendingInputsResult, error) {
+	var out DiscardPendingInputsResult
+	err := c.call(ctx, "discard_pending_inputs", p, 0, &out)
 	return out, err
 }
 

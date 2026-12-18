@@ -11,6 +11,7 @@ export interface GoalRuntimeHost {
 	getCurrentUsage(): GoalTokenUsage;
 	emit(event: GoalRuntimeEvent): void | Promise<void>;
 	persist(mode: "goal" | "goal_paused" | "none", state?: GoalModeState): void;
+	isActivationPending?(goalId: string): boolean;
 	sendHiddenMessage(message: {
 		customType: string;
 		content: string;
@@ -271,7 +272,12 @@ export class GoalRuntime {
 	async onThreadResumed(options?: { preserveActiveGoal?: boolean }): Promise<GoalModeState | undefined> {
 		const state = this.#getStateClone();
 		if (!state) return undefined;
-		if (options?.preserveActiveGoal && state.enabled && state.goal.status === "active") {
+		if (
+			options?.preserveActiveGoal &&
+			state.enabled &&
+			state.goal.status === "active" &&
+			!this.#host.isActivationPending?.(state.goal.id)
+		) {
 			this.#markActiveAccounting(state.goal, true);
 			await this.#commitState(state, { emit: true });
 			return state;
@@ -376,7 +382,7 @@ export class GoalRuntime {
 		await this.#withAccounting(() => this.#flushUsageLocked(steering, currentUsage));
 	}
 
-	#createGoalState(objective: string, tokenBudget: number | undefined): GoalModeState {
+	#createGoalState(objective: string, tokenBudget: number | undefined, queuedInputId?: string): GoalModeState {
 		const now = this.#now();
 		const goal: Goal = {
 			id: String(Snowflake.next()),
@@ -388,19 +394,30 @@ export class GoalRuntime {
 			createdAt: now,
 			updatedAt: now,
 		};
-		return { enabled: true, mode: "active", goal };
+		return queuedInputId
+			? { enabled: true, mode: "active", goal, pendingInputId: queuedInputId }
+			: { enabled: true, mode: "active", goal };
 	}
 
-	async createGoal(input: { objective: string; tokenBudget?: number }): Promise<GoalModeState> {
+	async createGoal(input: {
+		objective: string;
+		tokenBudget?: number;
+		queuedInputId?: string;
+	}): Promise<GoalModeState> {
 		const objective = input.objective.trim();
 		if (!objective) throw new Error("objective is required when op=create");
 		validateTokenBudget(input.tokenBudget);
 		return await this.#withAccounting(async () => {
 			const existing = this.#host.getState();
 			if (existing?.goal && existing.goal.status !== "dropped" && existing.goal.status !== "complete") {
+				if (input.queuedInputId && existing.pendingInputId === input.queuedInputId) {
+					const resumed = cloneState(existing);
+					resumed.goal.objective = objective;
+					return this.#reactivateGoal(resumed, { queuedInputId: input.queuedInputId });
+				}
 				throw new Error("cannot create a new goal because this session already has a goal");
 			}
-			const state = this.#createGoalState(objective, input.tokenBudget);
+			const state = this.#createGoalState(objective, input.tokenBudget, input.queuedInputId);
 			this.#budgetReportedFor = undefined;
 			this.#markActiveAccounting(state.goal);
 			await this.#commitState(state, { persist: "goal" });
@@ -408,17 +425,26 @@ export class GoalRuntime {
 		});
 	}
 
-	async replaceGoal(input: { objective: string; tokenBudget?: number }): Promise<GoalModeState> {
+	async replaceGoal(input: {
+		objective: string;
+		tokenBudget?: number;
+		queuedInputId?: string;
+	}): Promise<GoalModeState> {
 		const objective = input.objective.trim();
 		if (!objective) throw new Error("objective is required when op=replace");
 		validateTokenBudget(input.tokenBudget);
 		return await this.#withAccounting(async () => {
 			const existing = this.#host.getState();
+			if (input.queuedInputId && existing?.pendingInputId === input.queuedInputId) {
+				const resumed = cloneState(existing);
+				resumed.goal.objective = objective;
+				return this.#reactivateGoal(resumed, { queuedInputId: input.queuedInputId });
+			}
 			if (!existing?.enabled || !isAccountingStatus(existing.goal)) {
 				throw new Error("cannot replace goal because no goal is active");
 			}
 			await this.#flushUsageLocked("suppressed");
-			const state = this.#createGoalState(objective, input.tokenBudget);
+			const state = this.#createGoalState(objective, input.tokenBudget, input.queuedInputId);
 			this.#budgetReportedFor = undefined;
 			this.#markActiveAccounting(state.goal);
 			await this.#commitState(state, { persist: "goal" });
@@ -426,22 +452,31 @@ export class GoalRuntime {
 		});
 	}
 
-	async resumeGoal(): Promise<GoalModeState> {
+	async resumeGoal(options?: { queuedInputId?: string; userInitiated?: boolean }): Promise<GoalModeState> {
 		return await this.#withAccounting(async () => {
 			const state = this.#getStateClone();
 			if (!state?.goal) throw new Error("No paused goal.");
 			if (state.goal.status === "complete") throw new Error("Goal is already complete.");
-			state.enabled = true;
-			state.mode = "active";
-			state.reason = undefined;
-			// A spent budget stays spent across pause/resume: only raising it (`onBudgetMutated`) reactivates.
-			state.goal.status = isBudgetExhausted(state.goal) ? "budget-limited" : "active";
-			state.goal.updatedAt = this.#now();
-			this.#budgetReportedFor = undefined;
-			this.#markActiveAccounting(state.goal);
-			await this.#commitState(state, { persist: "goal" });
-			return state;
+			return this.#reactivateGoal(state, options);
 		});
+	}
+
+	async #reactivateGoal(
+		state: GoalModeState,
+		options?: { queuedInputId?: string; userInitiated?: boolean },
+	): Promise<GoalModeState> {
+		state.enabled = true;
+		state.mode = "active";
+		state.reason = undefined;
+		if (options?.queuedInputId) state.pendingInputId = options.queuedInputId;
+		else if (options?.userInitiated) delete state.pendingInputId;
+		// A spent budget stays spent across pause/resume: only raising it (`onBudgetMutated`) reactivates.
+		state.goal.status = isBudgetExhausted(state.goal) ? "budget-limited" : "active";
+		state.goal.updatedAt = this.#now();
+		this.#budgetReportedFor = undefined;
+		this.#markActiveAccounting(state.goal);
+		await this.#commitState(state, { persist: "goal" });
+		return state;
 	}
 
 	async pauseGoal(): Promise<GoalModeState | undefined> {
@@ -506,16 +541,16 @@ export class GoalRuntime {
 		});
 	}
 
-	buildActivePrompt(): string | undefined {
+	buildActivePrompt(queuedInputId?: string): string | undefined {
 		const state = this.#host.getState();
-		return state?.enabled && state.goal && state.goal.status === "active"
-			? renderGoalPrompt("active", state.goal)
-			: undefined;
+		if (!state?.enabled || state.goal.status !== "active") return undefined;
+		if (this.#host.isActivationPending?.(state.goal.id) && state.pendingInputId !== queuedInputId) return undefined;
+		return renderGoalPrompt("active", state.goal);
 	}
 
 	buildContinuationPrompt(): string | undefined {
 		const state = this.#host.getState();
-		return state?.enabled && state.goal.status === "active"
+		return state?.enabled && state.goal.status === "active" && !this.#host.isActivationPending?.(state.goal.id)
 			? renderGoalPrompt("continuation", state.goal)
 			: undefined;
 	}

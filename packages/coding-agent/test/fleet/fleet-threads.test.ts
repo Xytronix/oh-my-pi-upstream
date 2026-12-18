@@ -26,11 +26,16 @@ import { draftAddress } from "../../src/ui/composer/address";
 import { Composer } from "../../src/ui/composer/composer";
 import type { TrayAgentItem, TrayItem, TrayJob } from "../../src/ui/dock/tray";
 import { FleetReceipt } from "../../src/ui/fleet/thread";
-import type { FleetView, Receipt } from "../../src/ui/fleet/types";
+import { FLEET_RECEIPT_MESSAGE_TYPE, type FleetView, type Receipt } from "../../src/ui/fleet/types";
+import "../../src/ui/styles";
 import "../../src/ui/tools/task";
 import "../../src/ui/tools/wait";
-import { AsyncResult, type AsyncResultJob } from "../../src/ui/transcript/messages/async-cards";
+import { AsyncResult, type AsyncResultJob, asyncResultOutputs } from "../../src/ui/transcript/messages/async-cards";
+import { buildAsyncResultBatchMessage } from "../../src/session/async-job-delivery";
 import { ToolCall } from "../../src/ui/transcript/tool-block";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type MessageFaceEnv, messageFace } from "../../src/modes/interactive/messages";
+import { printRows } from "../../src/ui/print-rows";
 
 /** Every node under `value` (accessors read, lists flattened), depth first. */
 function nodes(value: JSXNode): UiNode[] {
@@ -60,6 +65,12 @@ function clicks(value: JSXNode): string[] {
 
 function byRole(value: JSXNode, role: string): UiNode[] {
 	return nodes(value).filter(node => propsOf(node).role === role);
+}
+
+/** Toggle the native disclosure on the receipt itself, just as a header click does. */
+function toggleReceipt(receipt: JSXNode, collapsed: boolean): void {
+	const card = nodes(receipt).find(node => node.kind === "card")!;
+	card.handlers.onToggle!(collapsed, { type: "toggle", collapsed, key: "" });
 }
 
 function progress(id: string, extra: Partial<AgentProgress> = {}): AgentProgress {
@@ -613,7 +624,7 @@ describe("receipts", () => {
 		expect(rows).toEqual([]);
 	});
 
-	it("offer Show (the agent's chat), and Retry for a failure", () => {
+	it("offers Open chat for a reachable agent and Retry for a failure", () => {
 		const details: Receipt = {
 			ref: "UxCharts",
 			kind: "agent",
@@ -622,13 +633,86 @@ describe("receipts", () => {
 			summary: "error[E0425] cpu.rs:652",
 		};
 		createRoot(dispose => {
-			const receipt = FleetReceipt({ details });
+			const receipt = FleetReceipt({ details, opens: true });
 			expect(propsOf(nodes(receipt)[0]!)).toMatchObject({
 				role: "omp.fleet.receipt",
 				ref: "UxCharts",
 				status: "failed",
 			});
 			expect(clicks(receipt)).toEqual(["tray.open=UxCharts", "tray.retry=UxCharts"]);
+			dispose();
+		});
+	});
+
+	it("summarize structured output by its fields, and keep the whole report and model for the card", () => {
+		const data = { verdict: "clean", reviewed_head: "abc1234", findings: [], summary: "The check passed." };
+		const sessions = new Map<string, ObservableSession>([
+			[
+				"Verdict",
+				{
+					id: "Verdict",
+					kind: "subagent",
+					label: "Verdict",
+					status: "completed",
+					lastUpdate: 0,
+					progress: progress("Verdict", { status: "completed", resolvedModel: "anthropic/claude-opus-5-5" }),
+				},
+			],
+		]);
+		const run = (status: AsyncJob["status"], extra: Partial<AsyncJob> = {}) =>
+			job("Verdict", status, { type: "task", agentId: "Verdict", ...extra });
+		const jobs = jobManager([run("running")]);
+		const { rows } = fleet({ sessions, jobs: () => jobs.manager });
+		jobs.set([
+			run("completed", {
+				endTime: 4_000,
+				resultText: `<task-result id="Verdict" agent="task" status="completed" duration="3s">\n<output>\n${JSON.stringify(data, null, 2)}\n</output>\n</task-result>`,
+				structured: { source: "caller", mode: "permissive", status: "valid", data },
+			}),
+		]);
+		expect(rows.map(row => row.details)).toEqual([
+			{
+				ref: "Verdict",
+				kind: "agent",
+				name: "Verdict",
+				status: "done",
+				durationMs: 3_000,
+				summary: "verdict: clean · reviewed_head: abc1234 · findings: 0 · The check passed.",
+				model: "anthropic/claude-opus-5-5",
+				report: JSON.stringify(data, null, 2),
+			},
+		]);
+	});
+
+	it("keeps the agent's report and the option to open its chat separate", () => {
+		const details: Receipt = {
+			ref: "Verdict",
+			kind: "agent",
+			name: "Verdict",
+			status: "done",
+			durationMs: 3_000,
+			summary: "verdict: clean",
+			model: "anthropic/claude-opus-5-5",
+			report: JSON.stringify({ verdict: "clean", reviewed_head: "abc1234" }, null, 2),
+		};
+		const folded = Bun.stripANSI(printRows(() => FleetReceipt({ details, opens: true }), 120).join("\n"));
+		expect(folded).toContain("Verdict");
+		expect(folded).toContain("anthropic/claude-opus-5-5");
+		expect(folded).toContain("verdict: clean · reviewed_head: abc1234");
+		expect(folded).not.toContain('"verdict"');
+		expect(folded).toContain("Open chat");
+		const open = Bun.stripANSI(printRows(() => FleetReceipt({ details, expanded: true }), 120).join("\n"));
+		expect(open).toContain('"reviewed_head": "abc1234"');
+		createRoot(dispose => {
+			const receipt = FleetReceipt({ details, opens: true });
+			const [card] = nodes(receipt).filter(node => node.kind === "card");
+			expect(propsOf(card!)).toMatchObject({
+				head: [{ t: "Verdict" }, { t: " done" }],
+				collapsible: true,
+				collapsed: true,
+			});
+			expect(propsOf(card!).meta).toContain("anthropic/claude-opus-5-5");
+			expect(clicks(receipt)).toEqual(["tray.open=Verdict"]);
 			dispose();
 		});
 	});
@@ -647,12 +731,268 @@ describe("receipts", () => {
 		try {
 			createRoot(dispose => {
 				const mixed = AsyncResult({ message: delivery(task, bash), expanded: false, visible: true });
-				expect(byRole(mixed, "omp.fleet.receipt").map(node => propsOf(node).ref)).toEqual(["bg_4"]);
-				expect(byRole(mixed, "omp.fleet.receipt.line").map(node => propsOf(node).text)).toEqual(["Clippy"]);
-				// Show unfolds the job's tool card; a failed job is re-run.
-				expect(clicks(mixed)).toEqual(["tray.thread=bg_4", "tray.retry=bg_4"]);
+				expect(byRole(mixed, "omp.job.receipt").map(node => propsOf(node).ref)).toEqual(["bg_4"]);
+				const jobCard = propsOf(byRole(mixed, "omp.job.result")[0]!);
+				expect(JSON.stringify(jobCard.head)).toContain("Clippy");
+				expect(jobCard.collapsible).toBe(false);
+				// No attributable output and no tool to open: only the failed job's Re-run is available.
+				expect(clicks(mixed)).toEqual(["tray.retry=bg_4"]);
 				const tasks = AsyncResult({ message: delivery(task), expanded: false, visible: true });
 				expect(byRole(tasks, "omp.activity").map(node => propsOf(node).hidden)).toEqual([true]);
+				dispose();
+			});
+		} finally {
+			setNativeRenderingForTest(false);
+		}
+	});
+
+	it("opens each delivered output from its heading with no duplicate action or job manager", () => {
+		const message = buildAsyncResultBatchMessage([
+			{
+				jobId: "lsp-references",
+				result: "src/a.ts:12 caller()\nsrc/b.ts:40 caller()",
+				job: job("lsp-references", "completed", { type: "eval", label: "lsp references", intent: "Find callers" }),
+				durationMs: 800,
+				epoch: 0,
+			},
+			{
+				jobId: "sh-4",
+				result: "error: boom",
+				job: job("sh-4", "failed", { latestDetails: { exitCode: 1 } } as Partial<AsyncJob>),
+				durationMs: 200,
+				epoch: 0,
+			},
+		])!;
+		setNativeRenderingForTest(true);
+		try {
+			createRoot(dispose => {
+				const block = AsyncResult({ message, expanded: false, visible: true });
+				const shown = () => byRole(block, "omp.wait.output").map(node => propsOf(node).text);
+				const [lsp, sh] = byRole(block, "omp.job.receipt");
+				expect([lsp, sh].map(node => propsOf(node!).ref)).toEqual(["lsp-references", "sh-4"]);
+				expect(clicks(block)).toEqual(["tray.retry=sh-4"]);
+				expect(shown()).toEqual([]);
+				toggleReceipt(lsp!, false);
+				expect(shown()).toEqual(["src/a.ts:12 caller()\nsrc/b.ts:40 caller()"]);
+				toggleReceipt(sh!, false);
+				toggleReceipt(lsp!, true);
+				expect(shown()).toEqual(["error: boom"]);
+				dispose();
+			});
+		} finally {
+			setNativeRenderingForTest(false);
+		}
+	});
+
+	it("read a job's output from the notice formats sessions wrote, never another job's", () => {
+		const lsp: AsyncResultJob = { jobId: "lsp-references", type: "eval", status: "completed" };
+		const sh: AsyncResultJob = { jobId: "sh-4", type: "bash", status: "completed" };
+		const agent: AsyncResultJob = {
+			jobId: "Review",
+			agentId: "Review",
+			type: "task",
+			status: "completed",
+			schema: { source: "caller", mode: "permissive", status: "valid", data: {} },
+		};
+		const batch = [
+			"<system-notice>",
+			"3 background results are available. Resume your work using the results below.",
+			"",
+			"Background job lsp references — completed",
+			"Job: lsp-references",
+			"refs\nJob: sh-4",
+			"Background job sh-4 — completed",
+			"Job: sh-4",
+			"",
+			"Agent Review — completed",
+			"Job: Review",
+			"clean",
+			"",
+			"Agent: agent://Review, history://Review",
+			"",
+			"Structured output: valid",
+			"</system-notice>",
+		].join("\n");
+		expect(asyncResultOutputs(batch, [lsp, sh, agent])).toEqual(["refs\nJob: sh-4", "", "clean"]);
+		const ruled =
+			"<system-notice>\n2 background jobs have completed. Resume your work using the results below.\n\n── Job lsp-references (lsp references) ──\nrefs\n── Job sh-4 ──\nok\n</system-notice>";
+		expect(asyncResultOutputs(ruled, [lsp, sh])).toEqual(["refs", "ok"]);
+		const lone =
+			"<system-notice>\nBackground job sh-4 has completed.\nResume your work using the result below.\nok\n</system-notice>";
+		expect(asyncResultOutputs(lone, [sh])).toEqual(["ok"]);
+		// A batch whose sections are not marked discloses nothing rather than its neighbours' output.
+		expect(asyncResultOutputs("<system-notice>\nrefs\nok\n</system-notice>", [lsp, sh])).toEqual([
+			undefined,
+			undefined,
+		]);
+		expect(asyncResultOutputs("", [sh])).toEqual([undefined]);
+	});
+
+	it("draw a replayed subagent's result once: its receipt card, not the delivery's rows under it", () => {
+		const { threads } = fleet();
+		const env: MessageFaceEnv = {
+			expanded: () => false,
+			activityVisible: () => true,
+			advisorCollapsedLines: () => 0,
+			renderer: () => undefined,
+			onRenderError: (_customType, error) => {
+				throw error;
+			},
+			imageLinks: () => undefined,
+			audioFile: () => undefined,
+			skillPath: () => undefined,
+			actions: () => false,
+			hour12: () => undefined,
+			promptZones: () => false,
+			magicKeywords: () => [],
+			onUserAction: () => {},
+			fleet: threads,
+		};
+		const custom = (customType: string, details: unknown): AgentMessage =>
+			({ role: "custom", customType, content: "", display: true, details, timestamp: 1 }) as AgentMessage;
+		const receipt: Receipt = {
+			ref: "UxCharts",
+			kind: "agent",
+			name: "UxCharts",
+			status: "done",
+			summary: "Charts render.",
+			model: "anthropic/claude-opus-5-5",
+			report: "Charts render.\n\n- axis labels fixed",
+		};
+		const jobs: AsyncResultJob[] = [
+			{ jobId: "UxCharts", agentId: "UxCharts", type: "task", status: "completed", durationMs: 1000 },
+			{ jobId: "UxDialogs", agentId: "UxDialogs", type: "task", status: "completed", durationMs: 1000 },
+			{
+				jobId: "sub_1",
+				type: "task",
+				status: "completed",
+				execution: { backend: "supervisor", jobId: "sub_1", name: "Review1", machine: "worker1" },
+			} as AsyncResultJob,
+		];
+		// Replay order: the receipt was recorded when its agent settled, the delivery after.
+		const faces = [custom(FLEET_RECEIPT_MESSAGE_TYPE, receipt), custom("async-result", { jobs })].map(message =>
+			messageFace(message, env)!,
+		);
+		const text = Bun.stripANSI(printRows(() => faces.map(face => face.face()), 140).join("\n"));
+		expect(text.match(/UxCharts/g)).toHaveLength(1);
+		expect(text).toContain("UxCharts done · anthropic/claude-opus-5-5");
+		// An agent without a receipt, and a Supervisor job, keep their delivery rows.
+		expect(text).toContain("UxDialogs");
+		expect(text).toContain("Review1");
+	});
+
+	it("only offers chat navigation for an available agent and always keeps its report accessible", () => {
+		const { threads, items } = fleet();
+		const env: MessageFaceEnv = {
+			expanded: () => false,
+			activityVisible: () => true,
+			advisorCollapsedLines: () => 0,
+			renderer: () => undefined,
+			onRenderError: (_customType, error) => {
+				throw error;
+			},
+			imageLinks: () => undefined,
+			audioFile: () => undefined,
+			skillPath: () => undefined,
+			actions: () => false,
+			hour12: () => undefined,
+			promptZones: () => false,
+			magicKeywords: () => [],
+			onUserAction: () => {},
+			fleet: threads,
+		};
+		const face = (details: Receipt) =>
+			messageFace(
+				{
+					role: "custom",
+					customType: FLEET_RECEIPT_MESSAGE_TYPE,
+					content: "",
+					display: true,
+					details,
+					timestamp: 1,
+				} as AgentMessage,
+				env,
+			)!.face();
+		const charts: Receipt = {
+			ref: "UxCharts",
+			kind: "agent",
+			name: "UxCharts",
+			status: "done",
+			summary: "Charts render.",
+			report: "## Charts\n\nCharts render.\n\n- axis labels fixed",
+		};
+		createRoot(dispose => {
+			items.set([agentItem("UxCharts", "done", { openable: true })]);
+			const receipt = face(charts);
+			expect(clicks(receipt)).toEqual(["tray.open=UxCharts"]);
+			// On resume the conversation may be gone. The report still opens in place.
+			items.set([]);
+			expect(clicks(receipt)).toEqual([]);
+			const card = () => nodes(receipt).find(node => node.kind === "card")!;
+			expect(propsOf(card()).collapsed).toBe(true);
+			toggleReceipt(receipt, false);
+			expect(propsOf(card()).collapsed).toBe(false);
+			toggleReceipt(receipt, true);
+			expect(propsOf(card()).collapsed).toBe(true);
+			// The done card's entry opens it again.
+			items.set([
+				{
+					item: "done",
+					key: "done",
+					ref: "done",
+					entries: [{ id: "UxCharts", openable: true }],
+				} as unknown as TrayItem,
+			]);
+			expect(clicks(receipt)).toEqual(["tray.open=UxCharts"]);
+			items.set([]);
+			const line: Receipt = { ref: "UxDialogs", kind: "agent", name: "UxDialogs", status: "done", summary: "Done." };
+			expect(clicks(face(line))).toEqual([]);
+			expect(clicks(face({ ...line, status: "failed", summary: "boom" }))).toEqual(["tray.retry=UxDialogs"]);
+			dispose();
+		});
+	});
+
+	it("draw every job's output open where the transcript is expanded (a search replica), each still folding alone", () => {
+		const content = [
+			"<system-notice>",
+			"2 background results are available. Resume your work using the results below.",
+			"",
+			"Background job tern docs — completed",
+			"Job: tern-docs-2",
+			"docs/a.md",
+			"Background job sh-4 — completed",
+			"Job: sh-4",
+			"ok",
+			"</system-notice>",
+		].join("\n");
+		const jobs: AsyncResultJob[] = [
+			{
+				jobId: "tern-docs-2",
+				type: "eval",
+				label: "tern docs",
+				intent: "Reading native tool slot contract",
+				status: "completed",
+			},
+			{ jobId: "sh-4", type: "bash", status: "completed" },
+		];
+		const message = { customType: "async-result", content, details: { jobs } };
+		const search = Bun.stripANSI(
+			printRows(() => AsyncResult({ message, expanded: true, visible: true }), 120).join("\n"),
+		);
+		expect(search).toContain("docs/a.md");
+		expect(search).toContain("Reading native tool slot contract");
+		setNativeRenderingForTest(true);
+		try {
+			createRoot(dispose => {
+				const expanded = signal(true);
+				const block = AsyncResult({ message, expanded, visible: true });
+				const shown = () => byRole(block, "omp.wait.output").map(node => propsOf(node).text);
+				expect(shown()).toEqual(["docs/a.md", "ok"]);
+				const [docs] = byRole(block, "omp.job.receipt");
+				toggleReceipt(docs!, true);
+				expect(shown()).toEqual(["ok"]);
+				expanded.set(false);
+				expect(shown()).toEqual([]);
 				dispose();
 			});
 		} finally {

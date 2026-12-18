@@ -2,9 +2,39 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
+import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import { register, type ScopeLike } from "../config/registry";
+import {
+	DEFAULT_LIVE_MODEL,
+	type LiveModelSelection,
+	type LiveVoiceFamily,
+	liveVoiceFamily,
+	OPERA_LIVE_VOICE,
+	parseLiveModel,
+} from "./models";
 import type { HostDeviceChoice } from "./routes";
-import { LIVE_VOICE_OPTIONS } from "./voices";
+import {
+	DEFAULT_OPENAI_LIVE_VOICE,
+	DEFAULT_XAI_LIVE_VOICE,
+	LIVE_VOICE_OPTIONS,
+	OPENAI_LIVE_VOICE_OPTIONS,
+	OPENAI_LIVE_VOICE_VALUES,
+	XAI_LIVE_VOICE_OPTIONS,
+	XAI_LIVE_VOICE_VALUES,
+} from "./voices";
+
+export const cfgLiveModel = register({
+	id: "live.model",
+	type: "string",
+	default: DEFAULT_LIVE_MODEL,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Model",
+		description:
+			"Realtime voice model for /live when the live role in /models is unassigned (the role takes precedence): openai-codex/live (Codex sign-in), xai-grok-build/grok-voice-latest, openai/gpt-realtime, opera-neon/opera-live (Opera voice through the local opera-shim), or a gateway provider/model such as bifrost/xai/grok-voice-latest",
+	},
+});
 
 export const cfgLiveVoice = register({
 	id: "live.voice",
@@ -17,6 +47,34 @@ export const cfgLiveVoice = register({
 		description:
 			"Voice of realtime voice sessions, by id or name; empty uses the voice selected in your ChatGPT account. A custom live endpoint may take other names (set in config)",
 		options: LIVE_VOICE_OPTIONS,
+	},
+});
+
+export const cfgLiveXaiVoice = register({
+	id: "live.xaiVoice",
+	type: "enum",
+	values: XAI_LIVE_VOICE_VALUES,
+	default: DEFAULT_XAI_LIVE_VOICE,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Grok Voice",
+		description: "Voice used by Grok Voice live sessions (xAI providers and gateway xai/* models)",
+		options: XAI_LIVE_VOICE_OPTIONS,
+	},
+});
+
+export const cfgLiveOpenAIVoice = register({
+	id: "live.openaiVoice",
+	type: "enum",
+	values: OPENAI_LIVE_VOICE_VALUES,
+	default: DEFAULT_OPENAI_LIVE_VOICE,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Realtime Voice",
+		description: "Voice used by OpenAI Realtime live sessions (API key or gateway)",
+		options: OPENAI_LIVE_VOICE_OPTIONS,
 	},
 });
 
@@ -145,6 +203,64 @@ export const cfgLiveSleepPrevention = register({
 	},
 });
 
+/** Voices of the backends that publish a fixed list; Codex checks against the account's own list at start. */
+const LIVE_VOICES: Record<Exclude<LiveVoiceFamily, "codex">, readonly string[]> = {
+	xai: XAI_LIVE_VOICE_VALUES,
+	openai: OPENAI_LIVE_VOICE_VALUES,
+	opera: [OPERA_LIVE_VOICE],
+};
+
+/** The realtime model and voice one live session uses. */
+export interface LiveTarget {
+	/** `<provider>/<model>` selector, e.g. `openai-codex/live`. */
+	model: string;
+	/** Voice to ask for; unset on a Codex call uses the voice selected in the ChatGPT account. */
+	voice: string | undefined;
+}
+
+/**
+ * The live backend selection: the `live` model role (any `:effort` suffix dropped; realtime
+ * sessions take none), else `live.model`, else {@link DEFAULT_LIVE_MODEL}. An invalid role value
+ * throws like an invalid `live.model`.
+ */
+function resolveLiveSelection(scope: ScopeLike): LiveModelSelection {
+	const settings = "settings" in scope ? scope.settings : scope;
+	const role = settings.getModelRole("live")?.trim();
+	if (role) return parseLiveModel(splitThinkingSuffix(role, -1, MAX_THINKING_SUFFIX_OPTIONS).base, "live role");
+	return parseLiveModel(cfgLiveModel.get(scope) ?? DEFAULT_LIVE_MODEL);
+}
+
+/**
+ * Resolves the live model (the `live` role, else `live.model`) and the voice for its backend: an
+ * explicit choice (validated against that backend's voices), else the backend's voice setting
+ * (`live.voice`, `live.xaiVoice`, `live.openaiVoice`). A Codex voice (an id or display name) is
+ * matched against the account's voice list when the call starts, and a custom `live.endpoint`
+ * replacing Codex names its own voices, so neither is checked here; an unset `live.voice` leaves
+ * the Codex call on the account's voice.
+ */
+export function resolveLiveTarget(scope: ScopeLike, voice?: string): LiveTarget {
+	const selection = resolveLiveSelection(scope);
+	const family = liveVoiceFamily(selection);
+	const explicit = voice?.trim();
+	if (explicit) {
+		if (family !== "codex" && !LIVE_VOICES[family].includes(explicit)) {
+			throw new Error(
+				`Voice "${explicit}" is not available for live model ${selection.id}; choose one of ${LIVE_VOICES[family].join(", ")}`,
+			);
+		}
+		return { model: selection.id, voice: explicit };
+	}
+	const configured =
+		family === "codex"
+			? cfgLiveVoice.get(scope).trim() || undefined
+			: family === "xai"
+				? cfgLiveXaiVoice.get(scope) || DEFAULT_XAI_LIVE_VOICE
+				: family === "opera"
+					? OPERA_LIVE_VOICE
+					: cfgLiveOpenAIVoice.get(scope) || DEFAULT_OPENAI_LIVE_VOICE;
+	return { model: selection.id, voice: configured };
+}
+
 /** The host devices the live settings name; unset fields are the system defaults. */
 export function liveHostDeviceChoice(scope: ScopeLike): HostDeviceChoice {
 	const inputDevice = cfgLiveInputDevice.get(scope)?.trim();
@@ -165,9 +281,4 @@ export function liveAudioProcessing(scope: ScopeLike): LiveAudioProcessing {
 		noiseSuppression: cfgLiveNoiseSuppression.get(scope),
 		autoGain: cfgLiveAutoGain.get(scope),
 	};
-}
-
-/** The voice a live session asks for: an explicit choice, else the `live.voice` setting; unset uses the account's voice. */
-export function resolveLiveVoice(scope: ScopeLike, voice?: string): string | undefined {
-	return voice?.trim() || cfgLiveVoice.get(scope).trim() || undefined;
 }

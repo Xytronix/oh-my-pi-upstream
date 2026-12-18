@@ -7,6 +7,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
+import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { type Args, parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -42,7 +43,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { extractSessionInit, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
@@ -53,6 +54,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createTaskModelFixture } from "./helpers/model-fixtures";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 const RUNTIME = "runtime-provider/runtime-model";
@@ -302,12 +304,19 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		"providers:\n  openai-codex:\n    modelOverrides:\n      gpt-5.6-sol:\n        contextWindow: 123456\n";
 	test.each([
 		{ name: "resolves an explicit deferred pattern after extensions register", pattern: RUNTIME, model: RUNTIME },
-		{ name: "resolves a deferred role alias", pattern: "@smol", roles: { smol: RUNTIME }, model: RUNTIME },
+		{
+			name: "resolves a deferred role alias",
+			pattern: "@smol",
+			roles: { smol: RUNTIME },
+			model: RUNTIME,
+			activeRole: "smol",
+		},
 		{
 			name: "resolves a deferred bare configured role name",
 			pattern: "task",
 			roles: { task: RUNTIME },
 			model: RUNTIME,
+			activeRole: "task",
 		},
 		{
 			name: "reports an unresolved explicit pattern instead of falling back",
@@ -327,14 +336,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			parent: RUNTIME_FALLBACK,
 			values: { disabledProviders: ["runtime-provider"] },
 			message: `Model "${RUNTIME}" not found`,
-		},
-		{
-			name: "uses the configured default fallback before an arbitrary authenticated model",
-			keyed: ["runtime-provider"],
-			roles: { default: `${MISSING}:low` },
-			values: { "retry.modelFallback": true, "retry.fallbackChains": { default: [RUNTIME_FALLBACK] } },
-			model: RUNTIME_FALLBACK,
-			thinking: Effort.Low,
 		},
 		{
 			name: "does not apply default role thinking override when modelPattern is explicit",
@@ -385,10 +386,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			contextWindow: 123_456,
 		},
 		{
-			name: "restores role model max selector from extension provider after startup resume",
+			name: "restores a supported role effort selector from an extension provider after startup resume",
 			keyed: ["anthropic"],
 			saved: SONNET,
-			smol: `${RUNTIME_FALLBACK}:max`,
+			smol: `${RUNTIME_FALLBACK}:xhigh`,
 			model: RUNTIME_FALLBACK,
 			thinking: Effort.XHigh,
 		},
@@ -436,6 +437,153 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		else expect(modelFallbackMessage).toBe(message);
 		if ("thinking" in row) expect(session.thinkingLevel).toBe(row.thinking);
 		if (row.contextWindow) expect(session.model?.contextWindow).toBe(row.contextWindow);
+		if (row.activeRole) expect(session.sessionManager.getActiveModelRole()).toBe(row.activeRole);
+	});
+
+	test("persists a custom role through deferred startup model resolution", async () => {
+		const { session } = await deferred(RUNTIME, { modelRole: "customrole" });
+		expect(modelKey(session.model)).toBe(RUNTIME);
+		expect(session.sessionManager.getActiveModelRole()).toBe("customrole");
+	});
+
+	test.each([
+		{ selection: "saved role", modelPattern: undefined, expectedRole: "customrole" },
+		{ selection: "explicit concrete model", modelPattern: RUNTIME, expectedRole: "default" },
+		{ selection: "explicit role", modelPattern: "@customrole", expectedRole: "customrole" },
+	])("keeps role identity independent of the same concrete model on startup: $selection", async options => {
+		const sessionManager = SessionManager.inMemory(tempDir);
+		sessionManager.appendModelChange(RUNTIME, "customrole");
+		const { session } = await deferred(RUNTIME, {
+			modelPattern: options.modelPattern,
+			sessionManager,
+			settings: Settings.isolated({
+				modelRoles: { default: RUNTIME, customrole: RUNTIME },
+				"compaction.enabled": false,
+			}),
+		});
+		expect(modelKey(session.model)).toBe(RUNTIME);
+		expect(session.sessionManager.getActiveModelRole()).toBe(options.expectedRole);
+	});
+
+	test("does not select an out-of-scope subagent model registered after preflight", async () => {
+		// Separate provider so the forbidden selector is a distinct exact model:
+		// with `runtime-provider` alone the fuzzy matcher would rebind the
+		// forbidden `runtime-model` selector onto the allowed
+		// `runtime-fallback-model` and the fixture would prove nothing.
+		const outOfScopeExtension: ExtensionFactory = pi => {
+			pi.registerProvider("runtime-blocked-provider", {
+				baseUrl: "https://runtime.example.com/v1",
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				models: [inlineModel("runtime-model")],
+			});
+		};
+		const { session, modelFallbackMessage } = await deferred("runtime-blocked-provider/runtime-model", {
+			extensions: [outOfScopeExtension],
+			taskDepth: 1,
+			settings: Settings.isolated({ enabledModels: [RUNTIME_FALLBACK] }),
+			modelPatternParentFallback: "runtime-blocked-provider/runtime-model",
+		});
+		expect(session.model).toBeUndefined();
+		expect(modelFallbackMessage).toContain("not found");
+	});
+
+	test.each([
+		{
+			name: "deferred subagent candidates skip a forbidden model and select an allowed extension model",
+			pattern: [RUNTIME, RUNTIME_FALLBACK],
+			taskDepth: 1,
+			model: RUNTIME_FALLBACK,
+		},
+		{
+			name: "keeps explicit top-level deferred selectors independent of the model cycling scope",
+			pattern: [RUNTIME],
+			model: RUNTIME,
+		},
+	])("$name", async ({ pattern, taskDepth, model }) => {
+		const { session } = await deferred([...pattern], {
+			taskDepth,
+			settings: Settings.isolated({ enabledModels: [RUNTIME_FALLBACK] }),
+		});
+		expect(modelKey(session.model)).toBe(model);
+	});
+
+	test("does not select an out-of-scope subagent model registered after preflight", async () => {
+		// Separate provider so the forbidden selector is a distinct exact model: with `runtime-provider`
+		// alone the fuzzy matcher would rebind it onto the allowed fallback and prove nothing.
+		const outOfScopeExtension: ExtensionFactory = pi => {
+			pi.registerProvider("runtime-blocked-provider", {
+				baseUrl: "https://runtime.example.com/v1",
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				models: [inlineModel("runtime-model")],
+			});
+		};
+		const { session, modelFallbackMessage } = await deferred("runtime-blocked-provider/runtime-model", {
+			extensions: [outOfScopeExtension],
+			taskDepth: 1,
+			settings: Settings.isolated({ enabledModels: [RUNTIME_FALLBACK] }),
+			modelPatternParentFallback: "runtime-blocked-provider/runtime-model",
+		});
+		expect(session.model).toBeUndefined();
+		expect(modelFallbackMessage).toContain("not found");
+	});
+
+	test.each([
+		{ name: "deferred subagent candidates skip a forbidden model", taskDepth: 1, model: RUNTIME_FALLBACK },
+		{ name: "explicit top-level deferred selectors ignore the model cycling scope", taskDepth: 0, model: RUNTIME },
+	])("$name", async ({ taskDepth, model }) => {
+		const { session } = await deferred([RUNTIME, RUNTIME_FALLBACK], {
+			taskDepth,
+			settings: Settings.isolated({ enabledModels: [RUNTIME_FALLBACK] }),
+		});
+		expect(modelKey(session.model)).toBe(model);
+	});
+
+	test("does not restore a child's saved model that enabledModels no longer allows", async () => {
+		const reopen = async (enabledModels: string[]) =>
+			start({
+				authStorage: fixtureAuthStorage,
+				modelRegistry: fixtureModelRegistry,
+				extensions: [providerExtension],
+				sessionManager: await openSaved([RUNTIME]),
+				taskDepth: 1,
+				settings: Settings.isolated({ enabledModels }),
+			});
+		expect(modelKey((await reopen([RUNTIME])).session.model)).toBe(RUNTIME);
+		await expect(reopen([RUNTIME_FALLBACK])).rejects.toThrow(`Could not restore model ${RUNTIME}`);
+	});
+
+	test("does not revive a child on an explicit model that enabledModels no longer allows", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled anthropic model");
+		const revive = (enabledModels: string[]) =>
+			start({ ...authed(["anthropic"]), model, taskDepth: 1, settings: Settings.isolated({ enabledModels }) });
+		expect(modelKey((await revive([SONNET])).session.model)).toBe(SONNET);
+		await expect(revive(["openai/gpt-4o-mini"])).rejects.toThrow(`Could not restore model ${SONNET}`);
+	});
+
+	test("does not restore a child's saved model that only contains a bare enabledModels id", async () => {
+		// The bare `runtime-model` scope is its exact-id hit; the saved sibling merely contains that id.
+		const siblingExtension: ExtensionFactory = pi => {
+			pi.registerProvider("runtime-provider", {
+				baseUrl: "https://runtime.example.com/v1",
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				models: [inlineModel("runtime-model"), inlineModel("runtime-model-codex")],
+			});
+		};
+		const reopen = async (saved: string) =>
+			start({
+				...authed(),
+				extensions: [siblingExtension],
+				sessionManager: await openSaved([saved]),
+				taskDepth: 1,
+				settings: Settings.isolated({ enabledModels: ["runtime-model"] }),
+			});
+		expect(modelKey((await reopen(RUNTIME)).session.model)).toBe(RUNTIME);
+		const sibling = "runtime-provider/runtime-model-codex";
+		await expect(reopen(sibling)).rejects.toThrow(`Could not restore model ${sibling}`);
 	});
 
 	test("lets a child task spawn a model agent inherited from its parent", async () => {
@@ -671,19 +819,392 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
-	test("advances past a disabled first selector to an enabled discovery-backed model", async () => {
-		// The disabled model sits in the static catalog; matching it must not short-circuit the
-		// deferred discovery refresh that makes the second selector reachable.
-		const { fetch, calls } = await discoveryProviders({ gateway: ["http://127.0.0.1:9995", "dynamic-model"] });
-		const { session, modelFallbackMessage } = await start({
-			...authed([], { fetch }),
-			settings: Settings.isolated({ disabledProviders: ["anthropic"] }),
-			modelPattern: [SONNET, "gateway/dynamic-model"],
+	test("reports unsupported required effort for a deferred modelPattern instead of Model not found", async () => {
+		await expect(deferred(RUNTIME, { requiredThinkingLevel: Effort.High })).rejects.toThrow(RangeError);
+	});
+
+	test("runs the dispatch guard before first-dispatch notification for every main-loop model", async () => {
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"retry.modelFallback": false,
 		});
-		expect(calls.gateway).toBeGreaterThan(0);
-		expect(modelKey(session.model)).toBe("gateway/dynamic-model");
+		const fixture = createTaskModelFixture(settings);
+		const dispatched: string[] = [];
+		const firstDispatch = vi.fn();
+		const sessionManager = SessionManager.inMemory(tempDir);
+		sessionManager.appendSessionInit({
+			perCallModel: true,
+			systemPrompt: ["Original prompt"],
+			task: "Check model dispatch.",
+			tools: [],
+		});
+		let session: AgentSession | undefined;
+		try {
+			({ session } = await createAgentSession({
+				...bareSessionOptions(),
+				cwd: tempDir,
+				agentDir: tempDir,
+				rules: [],
+				preloadedCustomToolPaths: [],
+				toolNames: ["read"],
+				model: fixture.models.primary,
+				sessionManager,
+				extensions: [],
+				authStorage: fixture.authStorage,
+				modelRegistry: fixture.modelRegistry,
+				settings,
+				cacheWarming: "off",
+				onFirstChatDispatch: firstDispatch,
+				assertDispatchModel: model => {
+					dispatched.push(model.id);
+					throw new Error(`Refused dispatch to ${model.id}`);
+				},
+			}));
+			await session.prompt("Check the primary model.");
+			await session.waitForIdle();
+			await session.setModelTemporary(fixture.models.fallback);
+			await session.prompt("Check the switched model.");
+			await session.waitForIdle();
+			expect(dispatched).toEqual([fixture.models.primary.id, fixture.models.fallback.id]);
+			expect(firstDispatch).not.toHaveBeenCalled();
+			expect(session.getLastAssistantMessage()?.errorMessage).toContain("Refused dispatch");
+			expect(extractSessionInit(sessionManager.getBranch())?.perCallModel).toBe(true);
+		} finally {
+			await session?.dispose();
+			fixture.close();
+		}
+	});
+
+	test.each(["omitted", "sdk-pattern"] as const)(
+		"external thinking remains active for %s model selection",
+		async selectionKind => {
+			const requests: Array<{
+				model: string;
+				reasoning?: { effort?: string };
+				tools?: Array<{ type: string; name?: string }>;
+				input?: Array<{ type?: string; call_id?: string }>;
+			}> = [];
+			const server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				async fetch(request) {
+					requests.push((await request.json()) as (typeof requests)[number]);
+					let events: unknown[];
+					if (requests.length === 1) {
+						const argumentsJson = JSON.stringify({ thoughts: "Check the request before answering." });
+						const item = { type: "function_call", id: "fc_think", call_id: "call_think", name: "think" };
+						events = [
+							{ type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } },
+							{
+								type: "response.function_call_arguments.done",
+								output_index: 0,
+								item_id: item.id,
+								arguments: argumentsJson,
+							},
+							{
+								type: "response.output_item.done",
+								output_index: 0,
+								item: { ...item, arguments: argumentsJson },
+							},
+							{
+								type: "response.completed",
+								response: {
+									id: "resp_external_think",
+									status: "completed",
+									usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+								},
+							},
+						];
+					} else {
+						events = [
+							{ type: "response.created", response: { id: "resp_external", status: "in_progress" } },
+							{
+								type: "response.output_item.added",
+								output_index: 0,
+								item: {
+									type: "message",
+									id: "msg_external",
+									role: "assistant",
+									status: "in_progress",
+									content: [],
+								},
+							},
+							{ type: "response.output_text.delta", output_index: 0, item_id: "msg_external", delta: "Done." },
+							{
+								type: "response.output_item.done",
+								output_index: 0,
+								item: {
+									type: "message",
+									id: "msg_external",
+									role: "assistant",
+									status: "completed",
+									content: [{ type: "output_text", text: "Done." }],
+								},
+							},
+							{
+								type: "response.completed",
+								response: {
+									id: "resp_external",
+									status: "completed",
+									usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+								},
+							},
+						];
+					}
+					return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+						headers: { "content-type": "text/event-stream" },
+					});
+				},
+			});
+			let session: AgentSession | undefined;
+			try {
+				const selector = "external-thinking-local/worker";
+				const settings = Settings.isolated({
+					modelRoles: { default: selector, worker: selector },
+					externalThinking: true,
+					"compaction.enabled": false,
+					"todo.enabled": false,
+				});
+				const authStorage = createInMemoryAuthStorage();
+				authStoragesToClose.push(authStorage);
+				const modelPath = path.join(tempDir, "external-thinking-models.yml");
+				await Bun.write(
+					modelPath,
+					JSON.stringify({
+						providers: {
+							"external-thinking-local": {
+								baseUrl: `${server.url.origin}/v1`,
+								api: "openai-responses",
+								apiKey: "test-only-key",
+								models: [
+									{
+										id: "worker",
+										name: "External thinking worker",
+										reasoning: true,
+										thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High] },
+										input: ["text"],
+										supportsTools: true,
+										cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+										contextWindow: 32768,
+										maxTokens: 1024,
+									},
+								],
+							},
+						},
+					}),
+				);
+				const modelRegistry = new ModelRegistry(authStorage, modelPath, { settings });
+				({ session } = await createAgentSession({
+					cwd: tempDir,
+					agentDir: tempDir,
+					authStorage,
+					modelRegistry,
+					settings,
+					modelPattern: selectionKind === "sdk-pattern" ? selector : undefined,
+					thinkingLevel: Effort.High,
+					sessionManager: SessionManager.inMemory(tempDir),
+					cacheWarming: "off",
+					disableExtensionDiscovery: true,
+					skills: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					rules: [],
+					preloadedCustomToolPaths: [],
+					toolNames: ["think"],
+					restrictToolNames: true,
+					enableMCP: false,
+					enableLsp: false,
+					skipPythonPreflight: true,
+					taskDepth: 1,
+				}));
+				await session.sendUserMessage("Answer briefly.");
+				expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+				expect(requests).toHaveLength(2);
+				for (const request of requests) {
+					expect(request.model).toBe("worker");
+					expect(request.reasoning?.effort).toBe("none");
+					expect(request.tools).toContainEqual(expect.objectContaining({ type: "function", name: "think" }));
+				}
+				expect(session.agent.state.messages).toContainEqual(
+					expect.objectContaining({
+						role: "toolResult",
+						toolName: "think",
+						details: { recorded: true },
+					}),
+				);
+				expect(requests[1]?.input).toContainEqual(
+					expect.objectContaining({
+						type: "function_call_output",
+						call_id: "call_think",
+					}),
+				);
+			} finally {
+				await session?.dispose();
+				server.stop(true);
+			}
+		},
+	);
+
+	test("cold startup retains the originating role and retry ownership of a deferred fallback", async () => {
+		const primary = "missing-runtime-provider/primary";
+		const fallback = "runtime-provider/runtime-model";
+		const settings = Settings.isolated({
+			modelRoles: { customrole: primary },
+			"retry.fallbackChains": { customrole: [fallback] },
+			"retry.usageAwareFallback": false,
+			"compaction.enabled": false,
+		});
+		const sessionsDir = path.join(tempDir, "role-fallback-sessions");
+		const first = await deferred("@customrole", {
+			sessionManager: SessionManager.create(tempDir, sessionsDir),
+			settings,
+		});
+		const file = first.session.sessionFile;
+		expect(modelKey(first.session.model)).toBe(fallback);
+		expect(first.session.sessionManager.getActiveModelRole()).toBe("customrole");
+		expect(first.session.sessionManager.buildSessionContext().retryFallback).toMatchObject({
+			role: "customrole",
+			originalSelector: primary,
+			pinned: false,
+		});
+		await first.session.sessionManager.ensureOnDisk();
+		await first.session.sessionManager.flush();
+		sessions.splice(sessions.indexOf(first.session), 1);
+		await first.session.dispose();
+		if (!file) throw new Error("Expected a persisted fallback session");
+		const { session } = await deferred("@customrole", {
+			modelPattern: undefined,
+			sessionManager: await SessionManager.open(file, sessionsDir),
+			settings,
+		});
+		expect(modelKey(session.model)).toBe(fallback);
+		expect(session.sessionManager.getActiveModelRole()).toBe("customrole");
+		expect(session.sessionManager.buildSessionContext().retryFallback).toMatchObject({
+			role: "customrole",
+			originalSelector: primary,
+		});
+	});
+
+	test.each([
+		["a direct selector", "missing-provider/missing-model:low", undefined],
+		["a suffixed role alias", "@slow:low", "missing-provider/missing-model"],
+		["inherited role effort", "@slow", "missing-provider/missing-model:low"],
+	] as const)(
+		"uses the configured default fallback before an arbitrary authenticated model with %s",
+		async (_label, originalSelector, slowSelector) => {
+			const { session, modelFallbackMessage } = await start({
+				...authed(["runtime-provider"]),
+				extensions: [providerExtension],
+				settings: withRoles(
+					{ default: originalSelector, slow: slowSelector },
+					{ "retry.modelFallback": true, "retry.fallbackChains": { default: [RUNTIME_FALLBACK] } },
+				),
+			});
+			expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
+			expect(session.thinkingLevel).toBe(Effort.Low);
+			expect(session.configuredThinkingLevel()).toBe(Effort.Low);
+			expect(modelFallbackMessage).toBeUndefined();
+		},
+	);
+
+	test.each([
+		["judge", "typesafe"],
+		["embedding", "openai-embeddings"],
+	] as const)(
+		"skips an authenticated %s default fallback and preserves the next chat model's effort",
+		async (kind, api) => {
+			const { session, modelFallbackMessage } = await start({
+				...authed(["nonchat-provider", "runtime-provider"]),
+				settings: Settings.isolated({
+					modelRoles: { default: `${MISSING}:high` },
+					"retry.modelFallback": true,
+					"retry.fallbackChains": { default: ["nonchat-provider/nonchat-model", `${RUNTIME_FALLBACK}:low`] },
+				}),
+				extensions: [
+					providerExtension,
+					pi => {
+						pi.registerProvider("nonchat-provider", {
+							baseUrl: "https://nonchat.example.com/v1",
+							api,
+							apiKey: "test-key",
+							models: [{ ...inlineModel("nonchat-model"), kind }],
+						});
+					},
+				],
+			});
+			expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
+			expect(session.thinkingLevel).toBe(Effort.Low);
+			expect(session.configuredThinkingLevel()).toBe(Effort.Low);
+			expect(modelFallbackMessage).toBeUndefined();
+		},
+	);
+
+	test("skips configured default fallbacks that cannot honor the required effort before selecting a model", async () => {
+		const fallbackModel = getBundledModel("anthropic", "claude-opus-4-5");
+		if (!fallbackModel || fallbackModel.contextWindow === null || fallbackModel.maxTokens === null)
+			throw new Error("Expected a bundled reasoning model with published limits");
+		const fallbackConfig = {
+			...toModelSpec(fallbackModel),
+			contextWindow: fallbackModel.contextWindow,
+			maxTokens: fallbackModel.maxTokens,
+		};
+		const { session, modelFallbackMessage } = await deferred("", {
+			settings: Settings.isolated({
+				modelRoles: { default: MISSING },
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { default: ["required-effort/low-only:low", "required-effort/high-capable"] },
+			}),
+			requiredThinkingLevel: Effort.High,
+			extensions: [
+				pi => {
+					pi.registerProvider("required-effort", {
+						baseUrl: "https://required-effort.test/v1",
+						api: fallbackModel.api,
+						apiKey: "test-key",
+						models: [
+							{
+								...fallbackConfig,
+								id: "low-only",
+								thinking: { mode: "effort", efforts: [Effort.Low], defaultLevel: Effort.Low },
+							},
+							{ ...fallbackConfig, id: "high-capable" },
+						],
+					});
+				},
+			],
+		});
+		expect(modelKey(session.model)).toBe("required-effort/high-capable");
+		expect(session.thinkingLevel).toBe(Effort.High);
+		expect(session.configuredThinkingLevel()).toBe(Effort.High);
 		expect(modelFallbackMessage).toBeUndefined();
 	});
+
+	test.each([
+		{ exclusion: "a disabled provider", values: { disabledProviders: ["anthropic"] } },
+		{
+			exclusion: "the subagent enabledModels scope",
+			values: { enabledModels: ["gateway/dynamic-model"] },
+			taskDepth: 1,
+		},
+	])(
+		"advances past a first selector excluded by $exclusion to an enabled discovery-backed model",
+		async ({ values, taskDepth }) => {
+			// The excluded model sits in the static catalog; matching it must not short-circuit the
+			// deferred discovery refresh that makes the second selector reachable.
+			const { fetch, calls } = await discoveryProviders({ gateway: ["http://127.0.0.1:9995", "dynamic-model"] });
+			const { session, modelFallbackMessage } = await start({
+				...authed([], { fetch }),
+				settings: Settings.isolated(values),
+				taskDepth,
+				modelPattern: [SONNET, "gateway/dynamic-model"],
+			});
+			expect(calls.gateway).toBeGreaterThan(0);
+			expect(modelKey(session.model)).toBe("gateway/dynamic-model");
+			expect(modelFallbackMessage).toBeUndefined();
+		},
+	);
 
 	test.each([
 		{
@@ -717,10 +1238,12 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			keyed: "runtime-provider",
 			model: RUNTIME_FALLBACK,
 			thinking: Effort.Low,
+			// get_state reports why the primary was skipped, without its effort suffix.
+			origin: `Model "${MISSING}" not found`,
 		},
 	])(
 		"defers CLI --model resolution for $name",
-		async ({ arg, roles, values, keyed, noExtension, model, thinking }) => {
+		async ({ arg, roles, values, keyed, noExtension, model, thinking, origin }) => {
 			const env = authed(keyed ? [keyed] : []);
 			const settings = withRoles(roles, values);
 			const cli = await cliOptions(["--model", arg], env.modelRegistry, settings);
@@ -732,6 +1255,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			);
 			expect(modelKey(session.model)).toBe(model);
 			if (thinking) expect(session.thinkingLevel).toBe(thinking);
+			if (origin) expect(session.retryFallbackOrigin).toMatchObject({ reason: origin });
 			expect(modelFallbackMessage).toBeUndefined();
 		},
 	);
@@ -784,6 +1308,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(session.settings.getModelRole(role)).toBe(RUNTIME);
 		expect(cfgRetryFallbackChains.get(session.settings)[role]).toEqual([RUNTIME_FALLBACK]);
 		expect(modelFallbackMessage).toBeUndefined();
+		// Live retry lookup reads the recorded role: the pinned chain, not a deferred role alias's own.
+		expect(session.sessionManager.getLastModelChangeRole()).toBe(role);
 	});
 
 	function mockUsage(primary: UsageState, others: UsageState = "healthy") {
@@ -808,6 +1334,39 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelFallbackMessage).toContain(`${RUNTIME} -> ${RUNTIME_FALLBACK}`);
 		expect(modelFallbackMessage).toMatch(/preflight/i);
 		expect(modelFallbackMessage).toMatch(/no request.*source model/i);
+	});
+
+	test("moves a subagent off a model cached usage already marks depleted", async () => {
+		vi.spyOn(fixtureAuthStorage.health, "depleted").mockImplementation(
+			(_provider, usage) => usage?.modelId === "runtime-model",
+		);
+		const usageHealth = vi.spyOn(fixtureAuthStorage.health, "model").mockResolvedValue(usage("healthy", 2));
+		const { session, modelFallbackMessage } = await deferred("task", {
+			settings: withRoles({ task: `${RUNTIME},${RUNTIME_FALLBACK}` }),
+			modelPatternFallbackRole: "subagent:known-depleted",
+			hasUI: false,
+			parentAgentId: "parent-agent",
+		});
+		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
+		expect(modelFallbackMessage).toBe(
+			`Usage depleted for ${RUNTIME}. Using ${RUNTIME_FALLBACK}; saved default unchanged.`,
+		);
+		// Only the fallback candidate, about which nothing was known, is fetched.
+		expect(usageHealth.mock.calls.map(([, healthOptions]) => healthOptions.modelId)).toEqual([
+			"runtime-fallback-model",
+		]);
+	});
+
+	test("spawns a subagent without a usage fetch when nothing is known against its model", async () => {
+		const usageHealth = vi.spyOn(fixtureAuthStorage.health, "model");
+		const { session } = await deferred("task", {
+			settings: withRoles({ task: `${RUNTIME},${RUNTIME_FALLBACK}` }),
+			modelPatternFallbackRole: "subagent:nothing-known",
+			hasUI: false,
+			parentAgentId: "parent-agent",
+		});
+		expect(modelKey(session.model)).toBe(RUNTIME);
+		expect(usageHealth).not.toHaveBeenCalled();
 	});
 
 	test("rejects a depleted terminal fallback after startup skips the primary", async () => {
@@ -887,7 +1446,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			timestamp: Date.now(),
 		});
 		const context = sessionManager.buildSessionContext();
-		expect(getRestorableSessionModels(context.models, sessionManager.getLastModelChangeRole())).toEqual([RUNTIME]);
+		expect(
+			getRestorableSessionModels(
+				context.models,
+				sessionManager.getLastModelChangeRole(),
+				sessionManager.getActiveModelRole(),
+				context.retryFallback,
+			),
+		).toEqual([RUNTIME]);
 
 		// Switching back to the primary is temporary too; the role's empty chain must still own it.
 		sessionManager.appendModelChange(RUNTIME, EPHEMERAL_MODEL_CHANGE_ROLE);
@@ -900,7 +1466,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		// Cold revival reopens the transcript and reinstalls the persisted role before resuming.
 		const reviveSettings = ownerSettings();
 		installRetryFallbackRole(reviveSettings, role, retryFallback);
-		const { session: revived } = await deferred(RUNTIME, {
+		const { session: revived } = await deferred("", {
 			settings: reviveSettings,
 			sessionManager: await SessionManager.open(sessionFile, undefined, undefined, { throwIfMissing: true }),
 		});
@@ -1178,6 +1744,29 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(getApiKey).not.toHaveBeenCalled();
 	});
 
+	test("restores a deferred session's exact effort without validating an unrelated default model first", async () => {
+		const env = authed(["anthropic"]);
+		env.modelRegistry.registerProvider("unrelated-default", {
+			api: "openai-completions",
+			baseUrl: "https://unrelated.example.invalid/v1",
+			apiKey: "test-only-key",
+			models: [{ ...inlineModel("no-effort"), name: "Unrelated default", contextWindow: 8192, maxTokens: 1024 }],
+		});
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendModelChange(RUNTIME_FALLBACK, "investigation");
+		sessionManager.appendThinkingLevelChange(Effort.High, Effort.High);
+		const { session } = await start({
+			...env,
+			sessionManager,
+			settings: Settings.isolated({ modelRoles: { default: "unrelated-default/no-effort" } }),
+			requiredThinkingLevel: Effort.High,
+			extensions: [providerExtension],
+		});
+		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
+		expect(session.configuredThinkingLevel()).toBe(Effort.High);
+		expect(session.sessionManager.getActiveModelRole()).toBe("investigation");
+	});
+
 	test.each(["resume", "provider default", "raw default selector"] as const)(
 		"hydrates a cached-only model for %s",
 		async selection => {
@@ -1220,11 +1809,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	/** Hosts that must not silently replace an unavailable saved model. */
 	const strictHosts: Array<[string, () => CreateAgentSessionOptions]> = [
 		["headless", () => ({})],
+		// Interactive hosts substitute only after an explicit opt-in.
+		["interactive", () => ({ hasUI: true })],
 		["tool-UI-only", () => ({ hasUI: true, allowSessionModelFallback: false })],
 		[
 			"retry-fallback-disabled UI",
 			() => ({
 				hasUI: true,
+				allowSessionModelFallback: true,
 				settings: Settings.isolated({ modelRoles: { default: SONNET }, retry: { modelFallback: false } }),
 			}),
 		],
@@ -1236,24 +1828,68 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		await expect(start({ ...resumeOptions(), ...host() })).rejects.toThrow(RESTORE_FAILED);
 	});
 
+	test.each([false, true])(
+		"rejects an unavailable saved role before trying the default fallback chain (hasUI=%s)",
+		async hasUI => {
+			const options = resumeOptions();
+			options.authStorage.keys.setRuntime("runtime-provider", "test-key");
+			options.sessionManager.appendModelChange("missing-provider/saved-role-model:high", "investigation");
+			await expect(
+				start({
+					...options,
+					hasUI,
+					settings: Settings.isolated({
+						modelRoles: { default: "missing-default/default-model:low" },
+						"retry.modelFallback": true,
+						"retry.fallbackChains": { default: [RUNTIME_FALLBACK] },
+					}),
+					extensions: [providerExtension],
+				}),
+			).rejects.toThrow("Could not restore model missing-provider/saved-role-model:high");
+		},
+	);
+
+	test("keeps the opt-in resume warning when the configured default fallback serves", async () => {
+		const options = resumeOptions();
+		options.authStorage.keys.setRuntime("runtime-provider", "test-key");
+		const { session, modelFallbackMessage } = await start({
+			...options,
+			hasUI: true,
+			allowSessionModelFallback: true,
+			settings: Settings.isolated({
+				modelRoles: { default: "missing-default/default-model:low" },
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { default: [RUNTIME_FALLBACK] },
+			}),
+			extensions: [providerExtension],
+		});
+		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
+		expect(session.thinkingLevel).toBe(Effort.Low);
+		expect(modelFallbackMessage).toContain(RESTORE_FAILED);
+		expect(modelFallbackMessage).toContain(`Using ${RUNTIME_FALLBACK}`);
+	});
+
 	test.each([
 		{
-			name: "keeps the fallback warning and settings default for interactive resume",
+			name: "retains an explicitly enabled resume fallback and its warning",
 			hasUI: true,
+			allow: true,
 			parts: [RESTORE_FAILED],
 		},
 		{
 			name: "keeps the restore failure when the settings default is also stale on interactive resume",
 			hasUI: true,
+			allow: true,
 			staleDefault: true,
 			parts: [RESTORE_FAILED, "Default model anthropic/claude-sonnet-9-9 not found"],
 		},
 		{ name: "honors an explicit model instead of the unavailable saved model", explicitModel: true },
 		{ name: "honors an explicit modelPattern instead of the unavailable saved model", modelPattern: SONNET },
-	])("$name", async ({ hasUI, staleDefault, parts, explicitModel, modelPattern }) => {
+	])("$name", async ({ hasUI, allow, staleDefault, parts, explicitModel, modelPattern }) => {
 		const { session, modelFallbackMessage } = await start({
 			...resumeOptions(),
 			hasUI,
+			allowSessionModelFallback: allow,
 			modelPattern,
 			...(explicitModel ? { model: sonnet() } : {}),
 			...(staleDefault
@@ -1338,8 +1974,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		},
 	);
 
-	test("switches a UI session to an unavailable saved model with a restore warning", async () => {
-		const { session } = await start({ ...switchOptions(), hasUI: true });
+	test("uses an explicitly enabled switch fallback and reports its warning", async () => {
+		const { session } = await start({ ...switchOptions(), hasUI: true, allowSessionModelFallback: true });
 		const notices: string[] = [];
 		session.subscribe(event => {
 			if (event.type === "notice") notices.push(`${event.level}: ${event.message}`);

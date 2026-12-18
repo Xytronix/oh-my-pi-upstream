@@ -68,6 +68,8 @@ export async function resolveValue(value: CompiledAuthValue, signal?: AbortSigna
 		if (fromEnv) return fromEnv;
 	}
 	if (value.hook) return (await loadValueHook(value.hook))(signal);
+	if (value.value === undefined && value.env?.length)
+		throw new Error(`Set ${value.env.join(" or ")} to use this login.`);
 	const literal = value.value ?? "";
 	return value.encoding === "base64" ? atob(literal) : literal;
 }

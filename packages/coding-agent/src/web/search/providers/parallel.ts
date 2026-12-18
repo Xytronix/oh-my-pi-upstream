@@ -4,7 +4,6 @@ import { callMCP } from "../../../mcp/json-rpc";
 import type { SearchResponse } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import {
-	PARALLEL_SEARCH_URL,
 	ParallelApiError,
 	type ParallelSearchResult,
 	parseParallelErrorResponse,
@@ -19,16 +18,21 @@ import { classifyProviderHttpError, siteHosts, toSearchSources, withHardTimeout 
 
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 40;
-/** GA caps excerpts across all results; the beta cap was 10k chars per result, so keep that for the default count. */
-const MAX_EXCERPT_CHARS_TOTAL = DEFAULT_NUM_RESULTS * 10_000;
 const PARALLEL_MCP_URL = "https://mcp.parallel.ai/mcp";
+const PARALLEL_SEARCH_URL = "https://api.parallel.ai/v1/search";
+/**
+ * Excerpt characters requested per result. `max_chars_total` is shared across results and Parallel
+ * returns fewer results when it is too small, so the total scales with the requested count. The
+ * search tool shows ~240 chars per snippet; the rest feeds evidence digests.
+ */
+const PARALLEL_EXCERPT_CHARS_PER_RESULT = 1_000;
 
 /** Query-string caps for Parallel: natural-language objective, no field operators. */
 const PARALLEL_QUERY_SYNTAX = { phrases: true, negation: true, or: true } as const;
 /** Public MCP accepts search operators in search_queries instead of REST source_policy. */
 const PARALLEL_MCP_QUERY_SYNTAX = { ...PARALLEL_QUERY_SYNTAX, site: true, dateRange: true } as const;
 
-/** Parallel `source_policy`: bare-host allow/deny lists + freshness floor. */
+/** Parallel `advanced_settings.source_policy` (v1 Search API): bare-host allow/deny lists + freshness floor. */
 interface ParallelSourcePolicy {
 	include_domains?: string[];
 	exclude_domains?: string[];
@@ -123,7 +127,7 @@ async function searchWithPublicMcp(
 		throw new SearchProviderError("parallel", message || "Parallel MCP returned an error");
 	}
 	if (result?.structuredContent !== undefined) {
-		return parseParallelSearchPayload(result.structuredContent, { parseMetadata: false });
+		return parseParallelSearchPayload(result.structuredContent);
 	}
 	for (const item of result?.content ?? []) {
 		if (item.type !== "text" || typeof item.text !== "string") continue;
@@ -133,11 +137,11 @@ async function searchWithPublicMcp(
 		} catch {
 			continue;
 		}
-		return parseParallelSearchPayload(payload, { parseMetadata: false });
+		return parseParallelSearchPayload(payload);
 	}
 
 	if (result) {
-		return parseParallelSearchPayload({ results: [] }, { parseMetadata: false });
+		return parseParallelSearchPayload({ results: [] });
 	}
 
 	throw new SearchProviderError("parallel", "Parallel MCP search returned an unexpected response shape.");
@@ -151,6 +155,7 @@ async function searchWithAuthStorage(
 		timeoutMs?: number;
 		fetch?: FetchImpl;
 		mcpQuery: string;
+		numResults: number;
 	},
 	authStorage: AuthStorage,
 	sessionId?: string,
@@ -173,6 +178,7 @@ async function searchWithAuthStorage(
 	// `statusCode`, which `withAuth`'s default classifier reads to detect a
 	// retryable 401 / usage-limit.
 	const keyOrResolver: ApiKey = authStorage.keys.resolver("parallel", { sessionId });
+	const nonEmptyQueries = queries.filter(query => query.trim().length > 0);
 	return withAuth(
 		keyOrResolver,
 		async key => {
@@ -185,10 +191,14 @@ async function searchWithAuthStorage(
 				},
 				body: JSON.stringify({
 					objective,
-					search_queries: queries,
+					// v1 requires a non-empty query; beta accepted an objective alone.
+					search_queries: nonEmptyQueries.length > 0 ? nonEmptyQueries : [objective],
 					mode: "fast",
-					max_chars_total: MAX_EXCERPT_CHARS_TOTAL,
-					...(sourcePolicy && { advanced_settings: { source_policy: sourcePolicy } }),
+					max_chars_total: params.numResults * PARALLEL_EXCERPT_CHARS_PER_RESULT,
+					advanced_settings: {
+						max_results: params.numResults,
+						...(sourcePolicy && { source_policy: sourcePolicy }),
+					},
 				}),
 				signal: withHardTimeout(params.signal, params.timeoutMs),
 			});
@@ -197,8 +207,8 @@ async function searchWithAuthStorage(
 				throw parseParallelErrorResponse(response.status, await response.text());
 			}
 
-			const payload = await parseParallelJsonResponse(response, "search");
-			return parseParallelSearchPayload(payload, { parseMetadata: false });
+			const payload = await parseParallelJsonResponse(response);
+			return parseParallelSearchPayload(payload);
 		},
 		{ signal: params.signal },
 	);
@@ -208,6 +218,8 @@ export async function searchParallel(
 	params: {
 		query: string;
 		num_results?: number;
+		/** Ranking goal sent as `objective`; the query then goes only into `search_queries`. */
+		objective?: string;
 		recency?: SearchParams["recency"];
 		signal?: AbortSignal;
 		timeoutMs?: number;
@@ -228,22 +240,23 @@ export async function searchParallel(
 
 	try {
 		const result = await searchWithAuthStorage(
-			query,
+			params.objective?.trim() || query,
 			[query],
 			{
 				signal: params.signal,
 				timeoutMs: params.timeoutMs,
 				fetch: params.fetch,
 				mcpQuery,
+				numResults,
 			},
 			authStorage,
 			sessionId,
 			sourcePolicy,
 		);
 
-		// `source_policy` takes bare domains and the request carries no result count, so the
-		// response can lead with results outside a `site:` path or `inurl:`. Keep in-scope results
-		// ahead of the cut; the central scope filter discards the rest regardless.
+		// `source_policy` takes bare domains, so the response can lead with results outside a
+		// `site:` path or `inurl:`. Keep in-scope results ahead of the cut; the central scope
+		// filter discards the rest regardless.
 		const scope = scopeConstraints(parsed);
 		const ranked = scope
 			? [...result.sources.filter(scope.matches), ...result.sources.filter(source => !scope.matches(source))]
@@ -283,6 +296,7 @@ export class ParallelProvider extends SearchProvider {
 			{
 				query: params.query,
 				num_results: params.numSearchResults ?? params.limit,
+				objective: params.objective,
 				recency: params.recency,
 				signal: params.signal,
 				timeoutMs: params.timeoutMs,

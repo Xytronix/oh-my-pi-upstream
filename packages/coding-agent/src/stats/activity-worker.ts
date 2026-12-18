@@ -42,13 +42,13 @@ function readStoredActivity(): DailyActivityPoint[] | null {
 	}
 }
 
-async function handleLoad(id: string): Promise<void> {
+async function handleLoad(id: string, journaledGatewayClients?: string): Promise<void> {
 	try {
 		// The stored rows paint first; the incremental sync then converges the
 		// heatmap on fresh session data.
 		const cached = readStoredActivity();
 		if (cached) send({ type: "activity", id, points: cached });
-		await syncAllSessions();
+		await syncAllSessions({ journaledGatewayClients });
 		send({ type: "activity", id, points: await getDailyActivity() });
 		send({ type: "done", id });
 	} catch (error) {
@@ -56,9 +56,9 @@ async function handleLoad(id: string): Promise<void> {
 	}
 }
 
-async function handleWrapped(id: string, year: number): Promise<void> {
+async function handleWrapped(id: string, year: number, journaledGatewayClients?: string): Promise<void> {
 	try {
-		await syncAllSessions();
+		await syncAllSessions({ journaledGatewayClients });
 		send({ type: "wrapped", id, report: await computeWrappedReport(year) });
 	} catch (error) {
 		send({ type: "error", id, error: error instanceof Error ? error.message : String(error) });
@@ -69,10 +69,10 @@ function handle(data: unknown): void {
 	const message = data as StatsActivityWorkerInbound;
 	switch (message.type) {
 		case "load":
-			void handleLoad(message.id);
+			void handleLoad(message.id, message.journaledGatewayClients);
 			return;
 		case "wrapped":
-			void handleWrapped(message.id, message.year);
+			void handleWrapped(message.id, message.year, message.journaledGatewayClients);
 			return;
 	}
 }

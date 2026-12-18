@@ -976,6 +976,12 @@ describe("Coding Agent Tools", () => {
 				reported = Object.assign(Object.create(Object.getPrototypeOf(settled)), settled, {
 					ctimeMs: settled.ctimeMs + 1,
 				});
+				expect({ ino: reported.ino, size: reported.size, mtimeMs: reported.mtimeMs }).toEqual({
+					ino: settled.ino,
+					size: settled.size,
+					mtimeMs: settled.mtimeMs,
+				});
+				expect(reported.ctimeMs).not.toBe(settled.ctimeMs);
 			});
 		});
 

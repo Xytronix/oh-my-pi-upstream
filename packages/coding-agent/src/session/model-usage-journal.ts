@@ -97,6 +97,9 @@ export function journalCompletion(
 					errorMessage: message.errorMessage,
 					duration: message.duration,
 					ttft: message.ttft,
+					// Fork: the gateway attempts behind the call, for ledger correlation.
+					...(message.gatewayRequestId ? { gatewayRequestId: message.gatewayRequestId } : {}),
+					...(message.gatewayRequestIds ? { gatewayRequestIds: message.gatewayRequestIds } : {}),
 					...(options.usageOnly ? {} : { completion: completionRecord(prompt, message) }),
 				},
 				owner,

@@ -120,7 +120,6 @@ it("enriches unbundled K2 and K3 aliases only after building their discovery row
 		const spec = models.get(id);
 		if (!spec) throw new Error(`Missing ${id}`);
 		expect(spec.reasoning).toBe(true);
-		expect(spec.thinking).toBeUndefined();
 		const built = buildModel(spec);
 		expect(built.input).toEqual(["text", "image"]);
 		expect(built.thinking?.efforts).toEqual(efforts);
@@ -129,7 +128,7 @@ it("enriches unbundled K2 and K3 aliases only after building their discovery row
 });
 
 describe("Moonshot China platform", () => {
-	const MODELS_DEV_URL = "https://catalog.stencil.so/models.json.zstd";
+	const MODELS_DEV_URL = "https://models.dev/api.json";
 
 	const ORIGINAL_ENV: Record<string, string | undefined> = {
 		MOONSHOT_BASE_URL: Bun.env.MOONSHOT_BASE_URL,

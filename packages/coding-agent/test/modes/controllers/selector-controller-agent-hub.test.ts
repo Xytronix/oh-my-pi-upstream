@@ -76,8 +76,8 @@ function setup(
 		session: {},
 		sessionManager: {
 			getCwd: () => TEST_CWD,
-			getSessionId: () => "test-session",
 			getSessionFile: () => options.sessionFile ?? null,
+			getSessionId: () => "test-session",
 		},
 	} as unknown as InteractiveModeContext;
 	const controller = new SelectorController(ctx);

@@ -105,4 +105,27 @@ describe("SessionObserverRegistry frame ordering", () => {
 		expect(status("KeptAlive")).toBe("active");
 		expect(registry.getActiveSubagentCount()).toBe(1);
 	});
+
+	it("counts a nested fan-out on the shared root bus, grandchildren included", () => {
+		lifecycle("Anna", "started");
+		lifecycle("Anna.Bob", "started");
+		progress("Anna.Bob.Cy", "running");
+		lifecycle("Anna.Bob.Cy", "started");
+		expect(registry.getActiveSubagentCount()).toBe(3);
+
+		lifecycle("Anna.Bob.Cy", "completed");
+		progress("Anna.Bob.Cy", "running");
+		lifecycle("Anna.Bob", "completed");
+		expect(registry.getActiveSubagentCount()).toBe(1);
+		expect(
+			registry
+				.getSessions()
+				.filter(session => session.kind === "subagent")
+				.map(session => [session.id, session.status]),
+		).toEqual([
+			["Anna", "active"],
+			["Anna.Bob", "completed"],
+			["Anna.Bob.Cy", "completed"],
+		]);
+	});
 });

@@ -1,6 +1,14 @@
 import type { AgentOptions, AgentTelemetryConfig, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { ToolConversationState } from "./tool-state";
-import type { FetchImpl, ImageContent, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
+import type {
+	FetchImpl,
+	ImageContent,
+	InferenceSessionContext,
+	Message,
+	Model,
+	ServiceTierByFamily,
+	ToolChoice,
+} from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { NamedSecretEntry } from "../secrets/obfuscator";
 import type { AsyncJobManagerApi } from "../async/job-manager";
@@ -10,6 +18,7 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
+import type { DecisionCallContext } from "../decision";
 import { EditTool } from "../edit";
 import { checkPythonKernelAvailability } from "../eval/py/kernel";
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
@@ -33,7 +42,9 @@ import type { PlanModeState } from "../plan-mode/state";
 import type { CallContext, SpotlightSession } from "../spotlight/types";
 import type { AgentLifecycleApi } from "../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../registry/agent-registry";
+import type { SupervisorJobs } from "../registry/supervisor-jobs";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
+import { RemoteTool } from "./remote";
 import type { ArtifactManagerApi } from "../session/artifacts";
 import type { PromptCacheEntry } from "../session/cache-warmer";
 import type { AsyncNotifyEntry, AsyncNotifySource } from "../session/async-notify";
@@ -50,6 +61,7 @@ import { type AgentDefinition, canSpawnAtDepth } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { EventBus } from "../utils/event-bus";
 import { WebSearchTool } from "../web/search";
+import { DeepResearchTool } from "../web/research";
 import type { WorkspaceTree } from "../workspace-tree";
 import { DSM_REFERENCES, type DsmReferenceOwner } from "../disasm/reference-owner";
 import { AskTool } from "./ask";
@@ -60,6 +72,7 @@ import { type BuiltinToolName, type HiddenToolName, normalizeToolName, normalize
 import { type CheckpointState, CheckpointTool, type CompletedRewindState, RewindTool } from "./checkpoint";
 import { ContextNotesTool, NewContextTool } from "./context-notes";
 import { DebugTool } from "./debug";
+import { DecideTool } from "./decide";
 import { EvalTool } from "./eval";
 import { resolveEvalBackends } from "./eval-backends";
 import { GithubTool } from "./gh";
@@ -68,11 +81,13 @@ import { GlobTool } from "./glob";
 import { GrepTool } from "./grep";
 import { FindTool, isFindEnabled } from "./jfind";
 import { LearnTool } from "./learn";
+import { LookupTool } from "./lookup";
 import { ManageSkillTool } from "./manage-skill";
 import { MemoryEditTool } from "./memory-edit";
 import { MemoryRecallTool } from "./memory-recall";
 import { MemoryReflectTool } from "./memory-reflect";
 import { MemoryRetainTool } from "./memory-retain";
+import { MonitorTool } from "./monitor";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { ReadTool } from "./read";
 import { type PlanProposalHandler, specialToolCommands } from "./resolve";
@@ -97,6 +112,8 @@ import {
 	cfgGitlabEnabled,
 	cfgGlobEnabled,
 	cfgGrepEnabled,
+	cfgLookupEnabled,
+	cfgMonitorEnabled,
 	cfgSecurityEnabled,
 	cfgTodoEnabled,
 	cfgToolsCommands,
@@ -112,6 +129,7 @@ import { cfgGoalEnabled } from "../goals/settings";
 import { cfgLspEnabled } from "../lsp/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgTaskMaxRecursionDepth } from "../task/settings";
+import { cfgDeepResearchEnabled } from "../config/fork-settings";
 import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { TodoApplyOutcome, TodoPhase } from "./details/todo";
@@ -250,6 +268,8 @@ export interface ToolSession {
 	refreshSkills?: () => Promise<void>;
 	/** The session as the holder `skill://` rediscovers through when a skill's files are gone. */
 	skillRediscoveryHost?: () => SkillRediscoveryHost;
+	/** Labels the session's current skill selection by a `skill://` read of this skill; best-effort. */
+	recordSkillRead?: (name: string) => void;
 	/** Pre-loaded prompt templates */
 	promptTemplates?: PromptTemplate[];
 	/** Pre-loaded rules (forwarded to subagents to skip re-discovery). */
@@ -346,13 +366,17 @@ export interface ToolSession {
 	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs, and
 	 * the recap journal the archive's recaps view reads (`getRecapJournalPath`).
 	 */
-	sessionManager?: Pick<SessionManager, "appendCustomEntry" | "ensureOnDisk" | "flush" | "getBranch" | "getEntries"> &
+	sessionManager?: Pick<
+		SessionManager,
+		"appendCustomEntry" | "appendCustomEntryForSession" | "ensureOnDisk" | "flush" | "getBranch" | "getEntries"
+	> &
 		Partial<
 			Pick<
 				SessionManager,
 				| "getSessionId"
 				| "getLeafId"
 				| "appendModelUsage"
+				| "getInferenceSessionContext"
 				| "getArtifactsDir"
 				| "getSessionStorageDirs"
 				| "getStorage"
@@ -381,6 +405,8 @@ export interface ToolSession {
 	trackEvalExecution?<T>(execution: Promise<T>, abortController: AbortController): Promise<T>;
 	/** Get tool-state session ID (distinct from the owning session for advisors). */
 	getSessionId?: () => string | null;
+	/** Real requester attribution, even when tool-state ids have a side-channel suffix. */
+	getInferenceSessionContext?: () => Promise<InferenceSessionContext>;
 	/** Id of the main session a session's spawns join when it holds one other than its own (see `spawnRootSessionId`). */
 	getRootSessionId?: () => string | undefined;
 	/** Get Hindsight runtime state for this agent session. */
@@ -397,12 +423,16 @@ export interface ToolSession {
 	getPromptCacheEntry?: () => PromptCacheEntry | undefined;
 	/** Whether something besides the current turn starts this agent's next one (see `AgentSession.hasWakeAfterTurn`). */
 	hasWakeAfterTurn?: () => boolean;
-	/** Look up a registered tool by name (used by the eval js backend's tool bridge). */
+	/** Look up a registered tool by canonical, wire, tool-command, or unambiguous MCP alias name. */
 	getToolByName?: (name: string) => AgentTool | undefined;
-	/** Look up an enabled tool through the eval bridge's normal permission pipeline. */
+	/** Look up an enabled/discoverable tool through the session's normal permission pipeline. */
 	getToolForEvalBridge?: (name: string) => AgentTool | undefined;
 	/** Current session context for eval-bridged tool execution. */
 	getToolContext?: () => AgentToolContext | undefined;
+	/** Decision origin inherited by manual bridges; absent for an ordinary session. */
+	getDecisionCallContext?: () => Partial<DecisionCallContext> | undefined;
+	/** Stable, bounded session tool-name examples for eval-bridge lookups, not an exhaustive allowlist. */
+	getEvalBridgeToolNames?: () => readonly string[];
 	/** Tool names the eval description advertises as callable from cells; frozen with the cached prompt prefix. */
 	getAdvertisedEvalToolNames?: () => readonly string[];
 	/** Return whether a built-in tool is active in this turn's tool set. */
@@ -415,6 +445,10 @@ export interface ToolSession {
 	toolCommands?: ToolCommandState;
 	/** Agent registry for IRC routing across live sessions. */
 	agentRegistry?: AgentRegistryApi;
+	/** Root-session observer for owned Supervisor children; execution remains external. */
+	getSupervisorJobs?: () => SupervisorJobs | undefined;
+	/** When the session's latest request (a non-synthetic user message or user-invoked `/skill` prompt) arrived; undefined with none. */
+	getLastRequestAt?: () => number | undefined;
 	/** Idle→parked→revive lifecycle owner; lets explicit cancellation stop a non-job-backed agent registration. Default: AgentLifecycleManager.global(). */
 	agentLifecycle?: () => AgentLifecycleApi;
 	/** The session directory (`<session>` beside `<session>.jsonl`); `local://` resolves under it. */
@@ -449,6 +483,8 @@ export interface ToolSession {
 	getModelString?: () => string | undefined;
 	/** Get the current session model string, regardless of how it was chosen */
 	getActiveModelString?: () => string | undefined;
+	/** Actual serving identity including upstream routing and the live native effort. */
+	getActiveModelSelector?: () => string | undefined;
 	/**
 	 * Replace configured secrets in `text` with this session's placeholders before
 	 * the tool reports text outside the session.
@@ -658,8 +694,12 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	new_context: NewContextTool.createIf,
 	task: s => TaskTool.create(s),
 	wait: s => new WaitTool(s),
+	remote: RemoteTool.createIf,
 	todo: s => new TodoTool(s),
 	web_search: s => new WebSearchTool(s),
+	deep_research: s => new DeepResearchTool(s),
+	lookup: s => new LookupTool(s),
+	monitor: s => new MonitorTool(s),
 	write: s => new WriteTool(s),
 	memory_edit: MemoryEditTool.createIf,
 	retain: MemoryRetainTool.createIf,
@@ -667,6 +707,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	reflect: MemoryReflectTool.createIf,
 	learn: LearnTool.createIf,
 	manage_skill: ManageSkillTool.createIf,
+	decide: DecideTool.createIf,
 };
 
 export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = {
@@ -869,6 +910,9 @@ async function buildBuiltinToolPlan(
 		if (name === "ast_grep") return cfgAstGrepEnabled.get(session.settings);
 		if (name === "ast_edit") return cfgAstEditEnabled.get(session.settings);
 		if (name === "web_search") return cfgWebSearchEnabled.get(session.settings);
+		if (name === "deep_research") return cfgDeepResearchEnabled.get(session.settings);
+		if (name === "lookup") return cfgLookupEnabled.get(session.settings);
+		if (name === "monitor") return cfgMonitorEnabled.get(session.settings);
 		if (name === "security_scan") return cfgSecurityEnabled.get(session.settings);
 		if (name === "think") return externalThinkingActive;
 		if (name === "ask") return cfgAskEnabled.get(session.settings);

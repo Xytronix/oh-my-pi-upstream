@@ -27,6 +27,7 @@ describe("InputController Python prompt prefix", () => {
 				images: undefined,
 				imageLinks: undefined,
 				streamingBehavior: "steer",
+				humanTyped: true,
 			};
 			expect(t.fn.startPendingSubmission).toHaveBeenCalledWith(submission, { clearEditor: false });
 			expect(t.onInput.mock.calls).toEqual([[expect.objectContaining(submission)]]);

@@ -1,9 +1,10 @@
 import { Database } from "bun:sqlite";
+import * as path from "node:path";
 import { describe, expect, it } from "bun:test";
 import * as db from "@oh-my-pi/omp-stats/db";
 import { refreshRollups } from "@oh-my-pi/omp-stats/rollup";
 import type { MessageStats } from "@oh-my-pi/omp-stats/types";
-import { getStatsDbPath } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { whileLocked, withBusyTimeout } from "./helpers/open-lock";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
@@ -112,13 +113,15 @@ describe("opening the stats database", () => {
 	it("does not publish an unmigrated db singleton when initDb fails on a transient write lock and completes migrations on retry", async () => {
 		await db.initDb();
 		const ts = Date.now() - 60_000;
-		db.insertMessageStats([request("lock-retry", ts)]);
+		// A nested transcript classifies as a subagent, so the backfill visibly moves it off the 'main' default.
+		const sessionFile = path.join(getSessionsDir(), "project", "parent", "child.jsonl");
+		db.insertMessageStats([{ ...request("lock-retry", ts), sessionFile }]);
 		db.closeDb();
 
 		// Put the database in a pending-migration state so initDb must write during initialization.
 		const raw = new Database(getStatsDbPath());
-		raw.run("UPDATE messages SET cost_no_cache_input = NULL WHERE entry_id = 'lock-retry'");
-		raw.run("DELETE FROM meta WHERE key = 'cost_no_cache_input_v1'");
+		raw.run("UPDATE messages SET agent_type = 'main' WHERE entry_id = 'lock-retry'");
+		raw.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('agent_type_v1', 'pending')");
 		raw.close();
 
 		await withBusyTimeout(25, async () => {
@@ -131,13 +134,11 @@ describe("opening the stats database", () => {
 			const opened = db.currentDb();
 			expect(opened).not.toBeNull();
 			const row = opened!
-				.query<{ cost_no_cache_input: number | null }, []>(
-					"SELECT cost_no_cache_input FROM messages WHERE entry_id = 'lock-retry'",
-				)
+				.query<{ agent_type: string }, []>("SELECT agent_type FROM messages WHERE entry_id = 'lock-retry'")
 				.get();
-			expect(row?.cost_no_cache_input).not.toBeNull();
+			expect(row?.agent_type).toBe("subagent");
 			const backfillSentinel = opened!
-				.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'cost_no_cache_input_v1'")
+				.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'agent_type_v1'")
 				.get();
 			expect(backfillSentinel?.value).toBe("complete");
 		});

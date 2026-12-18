@@ -15,14 +15,19 @@ import type { ContextUsage } from "../extensibility/extensions/types";
 import { RemoteUsage } from "../thread/services/auth-remote";
 import {
 	computeNonMessageBreakdown,
-	computeNonMessageTokens,
 	estimateContextToolSchemaTokens,
-	type NonMessageTokenSource,
+	getToolSchemaMetadataRevision,
 } from "./context-usage";
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
 import { getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import {
+	countContextTokens,
+	countMessagesTokens,
+	computeNonMessageTokens,
+	type NonMessageTokenSource,
+} from "./context-token-counts";
 
 /** Non-message accounting recorded with a provider prompt. */
 interface NonMessageSnapshot {
@@ -108,13 +113,29 @@ export class SessionStatsTracker {
 		return this.#host.agent.tokenizer;
 	}
 
+	#nonMessageTokens(tokenizer = this.#tokenizer): number {
+		return computeNonMessageTokens(this.#host.session, tokenizer, this.#host.session.settings?.revision);
+	}
+
+	#messageTokens(messages: readonly AgentMessage[], startIndex = 0, tokenizer = this.#tokenizer): number {
+		return countMessagesTokens(messages, tokenizer, undefined, startIndex);
+	}
+
 	/** Tool-schema tokens the active model carries in its prompt. */
 	#currentToolSchemaTokens(tokenizer = this.#tokenizer): number {
 		const session = this.#host.session;
-		return estimateContextToolSchemaTokens(session.agent?.state?.tools ?? [], tokenizer, session.model, {
-			sourceRevision: session.settings?.revision,
-			pruneDescriptions: session.agent?.prunesToolDescriptions?.(session.model),
-		});
+		const tools = session.agent?.state?.tools;
+		if (!tools) return 0;
+		const revision = session.settings?.revision;
+		return estimateContextToolSchemaTokens(
+			session.agent?.getContextTools?.(revision, getToolSchemaMetadataRevision(tools)) ?? tools,
+			tokenizer,
+			session.model,
+			{
+				sourceRevision: revision,
+				pruneDescriptions: session.agent?.prunesToolDescriptions?.(session.model),
+			},
+		);
 	}
 
 	/**
@@ -147,7 +168,7 @@ export class SessionStatsTracker {
 					anchor.toolSchemaTokens;
 		return (
 			Math.max(0, base + nonMessageDelta) +
-			tokenizer.countMessages(activeMessages.slice(tailFromIndex)) +
+			this.#messageTokens(activeMessages, tailFromIndex, tokenizer) +
 			pendingTokens
 		);
 	}
@@ -295,7 +316,7 @@ export class SessionStatsTracker {
 		let usedTokens = 0;
 		let anchored = false;
 		const pendingTokens =
-			pendingMessages && pendingMessages.length > 0 ? tokenizer.countMessages(pendingMessages) : 0;
+			pendingMessages && pendingMessages.length > 0 ? this.#messageTokens(pendingMessages, 0, tokenizer) : 0;
 		const pending = this.#pendingContextSnapshot;
 
 		let anchorEntry: SessionMessageEntry | undefined;
@@ -367,8 +388,9 @@ export class SessionStatsTracker {
 			}
 		}
 		if (!anchored) {
-			usedTokens = current.nonMessageTokens + tokenizer.countMessages(activeMessages) + pendingTokens;
+			usedTokens = current.nonMessageTokens + this.#messageTokens(activeMessages, 0, tokenizer) + pendingTokens;
 		}
+
 		return { usedTokens, anchored };
 	}
 
@@ -381,12 +403,14 @@ export class SessionStatsTracker {
 		const contextWindow = Number.isFinite(rawContextWindow) && rawContextWindow > 0 ? rawContextWindow : 0;
 		const tokenizer = this.#tokenizer;
 		const revision = this.#host.session.settings?.revision;
-		const { skillsTokens, instructionFilesTokens, toolsTokens, systemContextTokens, systemPromptTokens } =
-			computeNonMessageBreakdown(this.#host.session, tokenizer, revision);
+		const breakdown = computeNonMessageBreakdown(this.#host.session, tokenizer, revision);
+		const { skillsTokens, instructionFilesTokens, toolsTokens, systemContextTokens } = breakdown;
+		const currentNonMessageTokens = this.#nonMessageTokens(tokenizer);
+		const systemPromptTokens = breakdown.systemPromptTokens;
 		const categoryNonMessageTokens =
 			skillsTokens + instructionFilesTokens + toolsTokens + systemContextTokens + systemPromptTokens;
 		const current = {
-			nonMessageTokens: computeNonMessageTokens(this.#host.session, tokenizer, revision),
+			nonMessageTokens: currentNonMessageTokens,
 			toolSchemaTokens: toolsTokens,
 		};
 		const { usedTokens, anchored } = this.#computeUsedTokens(tokenizer, current, options?.pendingMessages);
@@ -443,11 +467,7 @@ export class SessionStatsTracker {
 
 	#currentNonMessageSnapshot(tokenizer = this.#tokenizer): Required<NonMessageSnapshot> {
 		return {
-			nonMessageTokens: computeNonMessageTokens(
-				this.#host.session,
-				tokenizer,
-				this.#host.session.settings?.revision,
-			),
+			nonMessageTokens: this.#nonMessageTokens(tokenizer),
 			toolSchemaTokens: this.#currentToolSchemaTokens(tokenizer),
 		};
 	}
@@ -481,14 +501,16 @@ export class SessionStatsTracker {
 		this.#compactionEpoch++;
 		if (!this.#pendingContextSnapshot) return;
 		const tokenizer = this.#tokenizer;
-		const nonMessageTokens = computeNonMessageTokens(
-			this.#host.session,
-			tokenizer,
-			this.#host.session.settings?.revision,
-		);
+		const nonMessageTokens = this.#nonMessageTokens(tokenizer);
 		const messages = this.#host.agent.state.messages;
 		this.setPendingSnapshot({
-			promptTokens: nonMessageTokens + tokenizer.countMessages(messages),
+			promptTokens: countContextTokens(
+				this.#host.session,
+				messages,
+				[],
+				tokenizer,
+				this.#host.session.settings?.revision,
+			),
 			nonMessageTokens,
 			cutoffCount: messages.length,
 		});

@@ -4,6 +4,8 @@ import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
 export interface AgentHubRemoteTranscript {
 	text: string;
 	newSize: number;
+	/** Replaces the prior transcript even when the generation cursor did not shrink. */
+	reset?: boolean;
 	/** Terminal read failure reported by the host; guests should surface it instead of retrying hot. */
 	error?: string;
 	/** The host file read; a caller sends it back with each read that continues from this one. */

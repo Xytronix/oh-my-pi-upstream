@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
-import { Effort, type Model } from "@oh-my-pi/pi-ai";
+import { Effort, type JudgmentRequest, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { classifyDifficulty } from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
@@ -17,9 +17,8 @@ import {
 	resolveProvisionalAutoLevel,
 	resolveTaskEffortLevel,
 } from "@oh-my-pi/pi-coding-agent/thinking/levels";
-import type { TinyMemoryLocalModelKey } from "@oh-my-pi/pi-coding-agent/tiny/models";
-import { tinyModelClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 
 const sonnet = getBundledModel("anthropic", "claude-sonnet-4-6")!;
 const MAX_LADDER = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
@@ -65,46 +64,71 @@ function createRegistry(models: Model[], keys: Record<string, string> = {}): Mod
 	return registry;
 }
 
-/** Local judge fixture; `complete` answers `answer` and records the options/prompt it saw. */
-function localFixture(judgeKey: TinyMemoryLocalModelKey, answer = "moderate", extraSettings = {}) {
-	const seen: { prompt?: string; maxTokens?: number } = {};
-	vi.spyOn(tinyModelClient, "complete").mockImplementation(async (_modelKey, prompt, options) => {
-		seen.prompt = prompt;
-		seen.maxTokens = options?.maxTokens;
-		return answer;
+/** Native SystemOne judge fixture; answers `answer` and records every judgment request it saw. */
+function nativeFixture(targetModel: Model, answer: string, maxEffort: "xhigh" | "max" = "xhigh", withFallback = false) {
+	const classifierModel = buildModel({
+		id: "effort-native",
+		name: "Native effort judge",
+		provider: "native-classifier",
+		api: "typesafe",
+		kind: "judge",
+		baseUrl: "https://effort-native.test",
+		reasoning: false,
+		input: ["text"],
+		contextWindow: 128_000,
+		maxTokens: 4096,
+		cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
 	});
-	return {
-		seen,
-		deps: {
-			settings: Settings.isolated({ modelRoles: { judge: `local/${judgeKey}` }, ...extraSettings }),
-			registry: createRegistry([getBundledModel("local", judgeKey)!]),
-			model: sonnet,
-		},
-	};
-}
-
-const usage = {
-	input: 11,
-	output: 2,
-	cacheRead: 3,
-	cacheWrite: 0,
-	totalTokens: 16,
-	cost: { input: 0.0011, output: 0.0004, cacheRead: 0.00003, cacheWrite: 0, total: 0.00153 },
-};
-const judgeResponse = (extra: Record<string, unknown>) =>
-	({ api: sonnet.api, provider: sonnet.provider, model: sonnet.id, usage, ...extra }) as never;
-
-function onlineFixture(targetModel: Model, answer: string, maxEffort: "xhigh" | "max" = "xhigh") {
+	const fallbackModel = { ...classifierModel, id: "effort-native-backup" };
 	const settings = Settings.isolated({
-		modelRoles: { judge: `${sonnet.provider}/${sonnet.id}` },
+		modelRoles: { judge: `${classifierModel.provider}/${classifierModel.id}` },
 		"providers.autoThinkingMaxEffort": maxEffort,
+		...(withFallback ? { "retry.fallbackChains": { judge: [`${fallbackModel.provider}/${fallbackModel.id}`] } } : {}),
 	});
-	const registry = createRegistry([sonnet], { [sonnet.provider]: "test-key" });
-	const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context) => {
-		const response = judgeResponse({ stopReason: "stop", content: [{ type: "text", text: answer }] });
-		return response;
+	const registry = createRegistry(withFallback ? [classifierModel, fallbackModel] : [classifierModel], {
+		[classifierModel.provider]: "native-key",
 	});
-	return { deps: { settings, registry, model: targetModel }, completeSimpleMock };
+	const requests: Array<JudgmentRequest & { model: string }> = [];
+	const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(async (url, init) => {
+			expect(String(url)).toBe("https://effort-native.test/v1/systemone");
+			expect(new Headers(init?.headers).get("authorization")).toBe("Bearer native-key");
+			const body = JSON.parse(String(init?.body)) as JudgmentRequest & { model: string };
+			requests.push(body);
+			expect([classifierModel.id, ...(withFallback ? [fallbackModel.id] : [])]).toContain(body.model);
+			const level = body.questions.level;
+			if (level?.type !== "choice") throw new Error("Expected the native effort choice");
+			return Response.json({
+				model: body.model,
+				answers: {
+					level: {
+						type: "choice",
+						choice: answer,
+						confidence: 1,
+						probabilities: Object.fromEntries(
+							Object.keys(level.criteria).map(label => [label, label === answer ? 1 : 0]),
+						),
+					},
+				},
+				usage: { input_tokens: 11, output_tokens: 2 },
+			});
+		}),
+	);
+	/** The effort labels the n-th native request offered. */
+	const offered = (n = 0): string[] => {
+		const level = requests[n]?.questions.level;
+		if (level?.type !== "choice") throw new Error("Expected the native effort choice");
+		return Object.keys(level.criteria);
+	};
+	return {
+		deps: { settings, registry, model: targetModel },
+		keyless: { settings, registry: createRegistry([classifierModel]), model: targetModel },
+		fetchMock,
+		requests,
+		offered,
+		classifierModel,
+		fallbackModel,
+	};
 }
 
 describe("auto thinking classifier helpers", () => {
@@ -128,37 +152,29 @@ describe("auto thinking classifier helpers", () => {
 		}
 	});
 
-	it.each([
-		["qwen3-1.7b", 1024],
-		["qwen2.5-1.5b", 16],
-	] as const)("sizes the local %s classifier budget", async (judgeKey, maxTokens) => {
-		const fixture = localFixture(judgeKey);
-		expect(await classifyDifficulty({ request: "rename a local helper" }, fixture.deps)).toBe(Effort.High);
-		expect(fixture.seen.maxTokens).toBe(maxTokens);
+	it("uses the complete effort ladder through the configured native SystemOne judge", async () => {
+		const fixture = nativeFixture(ladder(XHIGH_LADDER), "high");
+		const completion = vi.spyOn(ai, "completeSimple");
+
+		expect(await classifyDifficulty({ request: "classify this task" }, fixture.deps)).toBe(Effort.High);
+		expect(Object.keys(fixture.requests[0]!.questions)).toEqual(["level"]);
+		expect(fixture.offered()).toEqual(XHIGH_LADDER);
+		expect(completion).not.toHaveBeenCalled();
 	});
 
 	it.each([
-		["trivial", Effort.Low],
-		["moderate", Effort.High],
-		["hard", Effort.XHigh],
-	] as const)("maps the local %s bucket to its stable effort boundary", async (answer, expected) => {
-		const { deps } = localFixture("qwen3-1.7b", answer);
-		expect(
-			await classifyDifficulty({ request: "classify this task" }, { ...deps, model: ladder(XHIGH_LADDER) }),
-		).toBe(expected);
+		["low", Effort.Low],
+		["medium", Effort.Medium],
+		["high", Effort.High],
+		["xhigh", Effort.XHigh],
+	] as const)("maps the native %s answer to the target effort", async (answer, expected) => {
+		const fixture = nativeFixture(ladder(XHIGH_LADDER), answer);
+		expect(await classifyDifficulty({ request: "classify this task" }, fixture.deps)).toBe(expected);
 	});
 
-	it("keeps the local classifier capped at xhigh even when opted in to max", async () => {
-		// The local backend only emits trivial/moderate/hard: on [minimal, max] the ceiling hides max, and
-		// falling through to minimal would breach the Low floor, so nothing is eligible.
-		const { deps } = localFixture("qwen3-1.7b", "hard", { "providers.autoThinkingMaxEffort": "max" });
-		expect(
-			await classifyDifficulty({ request }, { ...deps, model: ladder([Effort.Minimal, Effort.Max]) }),
-		).toBeUndefined();
-	});
+	it("uses shared tiny-message preprocessing before native classification", async () => {
+		const fixture = nativeFixture(ladder(XHIGH_LADDER), "high");
 
-	it("uses shared tiny-message preprocessing before local classification", async () => {
-		const fixture = localFixture("qwen2.5-1.5b");
 		await classifyDifficulty(
 			{
 				request:
@@ -166,119 +182,116 @@ describe("auto thinking classifier helpers", () => {
 			},
 			fixture.deps,
 		);
-		expect(fixture.seen.prompt).toContain("investigate failure 54783db");
-		expect(fixture.seen.prompt).not.toContain("54783db3f0f17c74cae81976f0e825a909deb71e");
-		expect(fixture.seen.prompt).not.toContain("noisy code");
+
+		const state = JSON.stringify(fixture.requests[0]?.state);
+		expect(state).toContain("investigate failure 54783db");
+		expect(state).not.toContain("54783db3f0f17c74cae81976f0e825a909deb71e");
+		expect(state).not.toContain("noisy code");
 	});
 
-	it("uses a reasoning-safe online classifier budget when the catalog disables reasoning", async () => {
-		const classifierModel = { ...sonnet, reasoning: false };
-		const completeSimpleMock = vi
-			.spyOn(ai, "completeSimple")
-			.mockResolvedValue({ stopReason: "stop", content: [{ type: "text", text: "high" }] } as never);
-		const effort = await classifyDifficulty(
-			{ request: "add validation around the retry path" },
-			{
-				settings: Settings.isolated({ modelRoles: { judge: `${sonnet.provider}/${sonnet.id}` } }),
-				registry: createRegistry([classifierModel], { [sonnet.provider]: "test-key" }),
-				model: sonnet,
-			},
-		);
-		const options = completeSimpleMock.mock.calls[0]?.[2];
-		expect(effort).toBe(Effort.High);
-		// Must exceed Anthropic's 1024-token minimum thinking budget so a proxy that downgrades the disabled
-		// request to the lowest reasoning effort still satisfies `max_tokens > thinking.budget_tokens` (#8610).
-		expect(options?.disableReasoning).toBe(true);
-		expect(options?.maxTokens).toBe(4096);
+	it("does not fall back to the active model when its only configured native judge fails", async () => {
+		const fixture = nativeFixture(ladder(XHIGH_LADDER), "high");
+		fixture.fetchMock.mockImplementationOnce(asGlobalFetch(async () => new Response(null, { status: 401 })));
+		const completion = vi.spyOn(ai, "completeSimple");
+
+		await expect(classifyDifficulty({ request: "classify this task" }, fixture.deps)).rejects.toThrow();
+		expect(fixture.fetchMock).toHaveBeenCalledTimes(1);
+		expect(completion).not.toHaveBeenCalled();
 	});
 
 	it("classifies a delegated turn from its solution space alone, falling back to the request when blank", async () => {
-		const fixture = onlineFixture(ladder(XHIGH_LADDER), "xhigh");
-		// State rides the user message; the system prompt names the field in its instructions.
-		const judgeState = (call: number) => JSON.stringify(fixture.completeSimpleMock.mock.calls[call]?.[1].messages);
+		const fixture = nativeFixture(ladder(XHIGH_LADDER), "xhigh");
+
 		await classifyDifficulty(
 			{ request: "update the retry handler", solutionSpace: " deadlock cause open, no repro " },
 			fixture.deps,
 		);
 		await classifyDifficulty({ request: "update the retry handler", solutionSpace: "   " }, fixture.deps);
-		expect(judgeState(0)).toContain("<solution_space>deadlock cause open, no repro</solution_space>");
-		expect(judgeState(0)).not.toContain("update the retry handler");
-		expect(judgeState(1)).toContain("update the retry handler");
-		expect(judgeState(1)).not.toContain("<solution_space>");
+
+		expect(fixture.requests[0]?.state).toEqual({ solution_space: "deadlock cause open, no repro" });
+		expect(fixture.requests[1]?.state).toEqual({ request: "update the retry handler" });
 	});
 
-	it("reports usage for each response when a transient classifier failure is retried", async () => {
-		const fixture = onlineFixture(ladder(MAX_LADDER), "high");
-		fixture.completeSimpleMock.mockImplementationOnce(async (_model, _context) => {
-			const response = judgeResponse({
-				stopReason: "error",
-				errorStatus: 500,
-				errorMessage: "Internal Server Error",
-				content: [],
-			});
-			return response;
-		});
+	it("reports each configured native fallback attempt in role order", async () => {
+		const fixture = nativeFixture(ladder(MAX_LADDER), "high", "xhigh", true);
+		fixture.fetchMock.mockImplementationOnce(asGlobalFetch(async () => new Response(null, { status: 401 })));
 		const onUsage = vi.fn();
-		await classifyDifficulty({ request: "refactor the scheduler" }, { ...fixture.deps, onUsage });
-		expect(fixture.completeSimpleMock).toHaveBeenCalledTimes(2);
+		const completion = vi.spyOn(ai, "completeSimple");
+
+		expect(await classifyDifficulty({ request: "refactor the scheduler" }, { ...fixture.deps, onUsage })).toBe(
+			Effort.High,
+		);
+		expect(fixture.fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).model)).toEqual([
+			fixture.classifierModel.id,
+			fixture.fallbackModel.id,
+		]);
 		expect(onUsage).toHaveBeenCalledTimes(2);
 		expect(onUsage).toHaveBeenNthCalledWith(
 			1,
-			expect.objectContaining({ role: "judge", stopReason: "error", errorMessage: "Internal Server Error" }),
+			expect.objectContaining({ role: "judge", model: fixture.classifierModel.id, stopReason: "error" }),
 		);
-		expect(onUsage).toHaveBeenNthCalledWith(2, {
-			purpose: "auto-thinking",
-			role: "judge",
-			api: sonnet.api,
-			provider: sonnet.provider,
-			model: sonnet.id,
-			usage,
-			stopReason: "stop",
-			errorMessage: undefined,
-		});
+		expect(onUsage).toHaveBeenNthCalledWith(
+			2,
+			expect.objectContaining({
+				purpose: "auto-thinking",
+				role: "judge",
+				api: "typesafe",
+				provider: fixture.fallbackModel.provider,
+				model: fixture.fallbackModel.id,
+				usage: expect.objectContaining({ input: 11, output: 2 }),
+				stopReason: "stop",
+			}),
+		);
+		expect(onUsage.mock.calls[1]![0].usage.cost.total).toBeGreaterThan(0);
+		expect(completion).not.toHaveBeenCalled();
 	});
 
 	it.each([
-		["an off-ladder tier", [Effort.Medium, Effort.High], "low", "xhigh"],
-		// A `max` the question never offered fails classification rather than crossing the default ceiling.
+		["an effort the target does not support", [Effort.Medium, Effort.High], "low", "xhigh"],
+		// The native question does not offer max under the default ceiling; an unoffered answer
+		// cannot snap the target model across that ceiling.
 		["max without opt-in", MAX_LADDER, "max", "xhigh"],
-	] as const)("rejects judge answers naming %s", async (_name, efforts, answer, maxEffort) => {
-		const fixture = onlineFixture(ladder([...efforts]), answer, maxEffort);
-		await expect(classifyDifficulty({ request }, fixture.deps)).rejects.toThrow();
+		// An echoed label list is not a native choice.
+		["an echoed label list", MAX_LADDER, "low, medium, high, xhigh, max", "max"],
+	] as const)("abstains on a native answer naming %s", async (_name, efforts, answer, maxEffort) => {
+		const fixture = nativeFixture(ladder([...efforts]), answer, maxEffort);
+		expect(await classifyDifficulty({ request }, fixture.deps)).toBeUndefined();
+		if (efforts.length === 2) expect(fixture.offered()).toEqual(["medium", "high"]);
 	});
 
 	it.each([
-		["opted-in max", MAX_LADDER, "max", Effort.Max],
-		["max-only ladder when opted in", [Effort.Max], "max", Effort.Max],
-		// `earliest()` is deliberately conservative: an echoed list resolves to the lowest-positioned label.
-		["the first of several echoed labels", MAX_LADDER, "low, medium, high, xhigh, max", Effort.Low],
-	] as const)("resolves %s", async (_name, efforts, answer, expected) => {
-		const fixture = onlineFixture(ladder([...efforts]), answer, "max");
-		expect(await classifyDifficulty({ request }, fixture.deps)).toBe(expected);
-	});
-
-	it("keeps the judge prompt free of tiers the sparse ladder does not offer", async () => {
-		// Without `xhigh` on the ladder, `max` must still be decidable from its own rubric.
-		const fixture = onlineFixture(ladder([Effort.Low, Effort.High, Effort.Max]), "max", "max");
+		["opted-in max", MAX_LADDER, ["low", "medium", "high", "xhigh", "max"]],
+		["the sparse ladder's max tier when opted in", [Effort.High, Effort.Max], ["high", "max"]],
+		// Only the tiers the sparse ladder supports are offered.
+		[
+			"a sparse ladder offering only supported choices",
+			[Effort.Low, Effort.High, Effort.Max],
+			["low", "high", "max"],
+		],
+		// A single-tier ladder resolves without asking the judge.
+		["a max-only ladder when opted in", [Effort.Max], undefined],
+	] as const)("resolves %s", async (_name, efforts, offered) => {
+		const fixture = nativeFixture(ladder([...efforts]), "max", "max");
 		expect(await classifyDifficulty({ request }, fixture.deps)).toBe(Effort.Max);
-		expect(JSON.stringify(fixture.completeSimpleMock.mock.calls[0]?.[1])).not.toContain("xhigh");
+		if (offered) expect(fixture.offered()).toEqual([...offered]);
+		else expect(fixture.fetchMock).not.toHaveBeenCalled();
 	});
 
 	it.each([
-		// `["max"]` has nothing at or below the default ceiling; the session keeps its current level.
-		["no level on a max-only ladder", [Effort.Max], undefined],
+		// With no tier under the default ceiling, the session keeps its current level.
+		["no level on a max-only ladder without opt-in", [Effort.Max], undefined],
 		["the only tier under the ceiling", [Effort.High, Effort.Max], Effort.High],
 		// The question never offers `minimal`, yet auto must land on the model's only tier.
 		["a below-low ladder to its own tier", [Effort.Minimal], Effort.Minimal],
-	] as const)("resolves %s without consulting a judge", async (_name, efforts, expected) => {
-		const fixture = onlineFixture(ladder([...efforts]), "low");
-		const keyless = { ...fixture.deps, registry: createRegistry([sonnet]) };
-		expect(await classifyDifficulty({ request }, keyless)).toBe(expected);
-		expect(fixture.completeSimpleMock).not.toHaveBeenCalled();
+	] as const)("resolves %s without a judge credential or request", async (_name, efforts, expected) => {
+		const fixture = nativeFixture(ladder([...efforts]), "low");
+		expect(await classifyDifficulty({ request }, fixture.keyless)).toBe(expected);
+		expect(fixture.fetchMock).not.toHaveBeenCalled();
 	});
 
 	it("resolves provisional levels and clamps auto effort to model support, never below low", () => {
 		expect(resolveProvisionalAutoLevel(ladder([Effort.Max]))).toBeUndefined();
+		// The provisional level stays below max even when the model defaults to it.
 		expect(resolveProvisionalAutoLevel(ladder(MAX_LADDER, Effort.Max))).toBe(Effort.XHigh);
 		expect(clampAutoThinkingEffort(sonnet, Effort.XHigh)).toBe(Effort.High);
 		expect(clampAutoThinkingEffort(sonnet, Effort.Minimal)).toBe(Effort.Low);
@@ -290,30 +303,30 @@ describe("auto thinking classifier helpers", () => {
 		expect(resolveProvisionalAutoLevel(devinModel)).toBeUndefined();
 	});
 
-	it("keeps persistent out of automatic and capped task efforts, even above max on the selector", () => {
+	it("preserves exact task effort and rejects unsupported, above-ceiling, or legacy coarse efforts", () => {
+		const model = ladder(MAX_LADDER);
+		expect(resolveTaskEffortLevel(model, Effort.High)).toBe(Effort.High);
+		expect(resolveTaskEffortLevel(model, Effort.XHigh)).toBe(Effort.XHigh);
+		expect(resolveTaskEffortLevel(model, Effort.Max)).toBe(Effort.Max);
+		expect(resolveTaskEffortLevel(undefined, Effort.High)).toBe(Effort.High);
+		// Never rounds to a model tier.
+		expect(() => resolveTaskEffortLevel(ladder([Effort.Low, Effort.Max]), Effort.High)).toThrow(RangeError);
+		expect(() => resolveTaskEffortLevel({ ...model, thinking: undefined }, Effort.High)).toThrow(RangeError);
+		expect(() => resolveTaskEffortLevel({ ...model, reasoning: false }, Effort.High)).toThrow(RangeError);
+		// Never silently lowers an effort above the ceiling.
+		expect(() => resolveTaskEffortLevel(model, Effort.Max, Effort.High)).toThrow(RangeError);
+		expect(resolveTaskEffortLevel(model, Effort.High, Effort.High)).toBe(Effort.High);
+		for (const effort of ["lo", "med", "hi"]) {
+			expect(() => resolveTaskEffortLevel(model, effort as Effort)).toThrow(RangeError);
+		}
+	});
+
+	it("keeps persistent out of task efforts and automatic or capped levels, even above max on the selector", () => {
 		const astra = getBundledModel("openai-codex", "gpt-6.3-astra")!;
-		expect(resolveTaskEffortLevel(astra, "hi")).toBe(Effort.Max);
+		expect(() => resolveTaskEffortLevel(astra, Effort.Persistent)).toThrow(RangeError);
+		expect(resolveTaskEffortLevel(astra, Effort.Max)).toBe(Effort.Max);
 		expect(clampAutoThinkingEffort(astra, Effort.Max)).toBe(Effort.Max);
 		expect(clampThinkingLevelToCeiling(astra, Effort.Persistent, Effort.Max)).toBe(Effort.Max);
 		expect(clampThinkingLevelToCeiling(astra, Effort.Persistent, Effort.High)).toBe(Effort.High);
-	});
-
-	it("maps task effort selectors onto each model's supported thinking range", () => {
-		// hi = model ceiling; lo = floor; med = lower-middle of the supported range.
-		const xhigh = ladder(XHIGH_LADDER);
-		expect(resolveTaskEffortLevel(xhigh, "hi")).toBe(Effort.XHigh);
-		expect(resolveTaskEffortLevel(xhigh, "lo")).toBe(Effort.Low);
-		expect(resolveTaskEffortLevel(xhigh, "med")).toBe(Effort.Medium);
-		const sonnetEfforts = sonnet.thinking?.efforts ?? [];
-		expect(resolveTaskEffortLevel(sonnet, "hi")).toBe(sonnetEfforts.at(-1));
-		expect(resolveTaskEffortLevel(sonnet, "lo")).toBe(sonnetEfforts[0]);
-		expect(() => resolveTaskEffortLevel(ladder([Effort.High]), "hi", Effort.Low)).toThrow(
-			"mock/mock-high has no supported thinking effort at or below task.maxEffort=low",
-		);
-		// No controllable effort surface → undefined, so the spawn keeps its default selector.
-		expect(resolveTaskEffortLevel(devinModel, "hi")).toBeUndefined();
-		// No model at all → full canonical range.
-		expect(resolveTaskEffortLevel(undefined, "lo")).toBe(Effort.Minimal);
-		expect(resolveTaskEffortLevel(undefined, "hi")).toBe(Effort.Max);
 	});
 });

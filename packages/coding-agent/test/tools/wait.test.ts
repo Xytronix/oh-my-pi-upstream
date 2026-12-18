@@ -1548,4 +1548,91 @@ describe("wait", () => {
 			expect((await parentWait).details?.jobs?.[0]).toMatchObject({ id: "Child", status: "completed" });
 		});
 	});
+
+	describe("Supervisor children", () => {
+		/** Registers a remote child of `parentId` and a Supervisor-jobs stand-in listing the running ones. */
+		function supervisor(children: Array<{ id: string; parentId: string; machine: string; adopted?: boolean }>) {
+			const registry = AgentRegistry.global();
+			const refs = children.map(child =>
+				registry.register({
+					id: child.id,
+					displayName: child.id,
+					kind: "external",
+					session: null,
+					status: "running",
+					parentId: child.parentId,
+					execution: { backend: "supervisor", jobId: child.id, machine: child.machine, status: "running" },
+				}),
+			);
+			const running = new Set(refs.map(ref => ref.id));
+			const jobs = {
+				running: (owner?: string) =>
+					refs.filter(ref => running.has(ref.id) && (owner === undefined || ref.parentId === owner)),
+				getRef: (id: string) => refs.find(ref => ref.id === id),
+				isAdopted: (id: string) => children.some(child => child.id === id && child.adopted === true),
+			};
+			return { getSupervisorJobs: () => jobs, settle: (id: string) => running.delete(id) } as const;
+		}
+
+		test("a wait only they can end starts at the top rung and lists the caller's own", async () => {
+			vi.useFakeTimers();
+			const { getSupervisorJobs } = supervisor([
+				{ id: "sub_own", parentId: "Main", machine: "worker1" },
+				{ id: "sub_peer", parentId: "Peer", machine: "controller" },
+			]);
+			const tool = new WaitTool(session(undefined, "Main", false, { getSupervisorJobs } as Partial<ToolSession>));
+			const result = await elapse(tool, 240_000);
+			expect(result.useless).toBe(true);
+			expect(report(result)).toContain("No Supervisor child settled within 4m.");
+			// The first idle wait of a streak is patience, not a loop, even above the floor rung.
+			expect(notice(result)).toBeUndefined();
+			expect(result.details).toMatchObject({ op: "wait", jobs: [], outcome: "elapsed", windowMs: 240_000 });
+			expect(result.details?.agents?.map(agent => agent.id)).toEqual(["sub_own"]);
+			expect(result.details?.agents?.[0]?.activity).toStartWith("[Supervisor] worker1 · ");
+		});
+
+		test("another agent's remote children never hold a wait open", async () => {
+			const { getSupervisorJobs } = supervisor([{ id: "sub_peer", parentId: "Peer", machine: "controller" }]);
+			const tool = new WaitTool(session(undefined, "Main", false, { getSupervisorJobs } as Partial<ToolSession>));
+			const result = await tool.execute("wait-1", {});
+			expect(report(result)).toStartWith("Nothing to wait for");
+			expect(result.details).toMatchObject({ outcome: "nothing" });
+		});
+
+		test("a settle wakes the wait within a poll and points at the delivered result", async () => {
+			vi.useFakeTimers();
+			const { getSupervisorJobs, settle } = supervisor([
+				{ id: "sub_done", parentId: "Main", machine: "worker1" },
+				{ id: "sub_busy", parentId: "Main", machine: "worker1" },
+			]);
+			const tool = new WaitTool(session(undefined, "Main", false, { getSupervisorJobs } as Partial<ToolSession>));
+			const waiting = tool.execute("wait-1", {});
+			await flushMicrotasks();
+			settle("sub_done");
+			settle("sub_busy");
+			vi.advanceTimersByTime(1_000);
+			const result = await waiting;
+			expect(report(result)).toBe("A Supervisor child settled; its result arrives as the next message.");
+			expect(result.useless).toBeUndefined();
+			expect(result.details).toMatchObject({ outcome: "settled" });
+			expect(result.details?.agents).toBeUndefined();
+		});
+
+		test("a running linked child another process dispatched holds the wait, and its settle promises no result", async () => {
+			vi.useFakeTimers();
+			const { getSupervisorJobs, settle } = supervisor([
+				{ id: "sub_linked", parentId: "Main", machine: "worker1", adopted: true },
+			]);
+			const tool = new WaitTool(session(undefined, "Main", false, { getSupervisorJobs } as Partial<ToolSession>));
+			const waiting = tool.execute("wait-1", {});
+			await flushMicrotasks();
+			settle("sub_linked");
+			vi.advanceTimersByTime(1_000);
+			const result = await waiting;
+			expect(report(result)).toBe(
+				"A linked Supervisor child settled. Another process dispatched it and consumes its result, so no result message follows; inspect it in the roster.",
+			);
+			expect(result.details).toMatchObject({ outcome: "settled" });
+		});
+	});
 });

@@ -22,7 +22,7 @@ import { defineRoleWidget, nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { PickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { padTo, spaces, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { padTo, spaces, truncate, truncateMiddle, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import type { AggregateMetrics, AgentMetrics } from "../../../modes/view-model/overlays/agent-hub-projection";
 import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
@@ -47,7 +47,22 @@ export interface HubBadge {
 /** One roster entry. */
 export interface HubEntry {
 	readonly id: string;
+	/** Display status: the registry's, overlaid with the observed backend execution. */
 	readonly status: AgentStatus;
+	/** State word(s) the row can truthfully claim (`running`, `done · draining`, `configured`). */
+	readonly state: string;
+	/** Leading handle: the id for natives, the readable name for external executions. */
+	readonly handle: string;
+	/** Its companion: `· name` beside a native id, ` id` beside an external name. */
+	readonly companion?: string;
+	/** Whether {@link handle} is the id (natives); else the id is the companion. */
+	readonly idLeads: boolean;
+	/** Observed worker session title, distinct from the handle. */
+	readonly title?: string;
+	/** A non-default route (`supervisor`, `grok-webhook`). */
+	readonly route?: string;
+	/** The observer's word for a settled run (`failed`, `completed`). */
+	readonly observed?: string;
 	/** The spawner shown as `↳ parent` (flat roster, below the top level). */
 	readonly parent?: string;
 	readonly readOnly: boolean;
@@ -58,6 +73,8 @@ export interface HubEntry {
 	/** `just now`, `10m ago`. */
 	readonly age: string;
 	readonly metrics?: AgentMetrics;
+	/** Actual run time without usage (`3m`). */
+	readonly runtime?: string;
 	/** Tree rails of the identity row, innermost first (empty at the top level and in the flat roster). */
 	readonly branch: readonly string[];
 	/** Tree rails of the rows under it. */
@@ -89,10 +106,22 @@ export interface HubRecentLine {
 /** The selected agent's inspector. */
 export interface HubDetail {
 	readonly id: string;
-	readonly name: string;
+	readonly handle: string;
+	readonly companion?: string;
+	readonly title?: string;
 	readonly status: AgentStatus;
-	readonly duration?: string;
-	readonly active: string;
+	readonly state: string;
+	/** A turn is executing now: the current tool reads `Current`, else `Last`. */
+	readonly executing: boolean;
+	/** A Supervisor execution: the route leads in accent. */
+	readonly external: boolean;
+	/** Route, machine, worker session and connection. */
+	readonly route: readonly string[];
+	readonly observed?: string;
+	/** `3m ran`, `12s elapsed`. */
+	readonly runtime?: string;
+	/** Age of the last activity; absent for a virtual endpoint. */
+	readonly active?: string;
 	readonly role?: HubBadge;
 	readonly model?: HubModel;
 	readonly task?: string;
@@ -101,7 +130,7 @@ export interface HubDetail {
 	readonly metrics?: AgentMetrics;
 	readonly parent: string;
 	readonly children: readonly string[];
-	readonly registered: string;
+	readonly registered?: string;
 	readonly readOnly: boolean;
 	/** `Output …`, `Patch …`, `Worktree branch …` lines. */
 	readonly artifacts: readonly string[];
@@ -116,13 +145,19 @@ export interface HubField {
 	readonly editing: boolean;
 }
 
+/** The roster's status filter: every agent, the running ones, or the settled history. */
+export type HubStatusFilter = "all" | "running" | "history";
+
 export interface HubAgentsView {
 	readonly viewMode: "roster" | "tree";
 	readonly counts: Readonly<Record<AgentStatus, number>>;
 	readonly aggregate: AggregateMetrics;
 	readonly notice?: string;
+	/** Whether the selected row can be resumed (`r`) or terminated (`x`). */
+	readonly controls: { readonly resume: boolean; readonly cancel: boolean };
 	/** The saved-agent scan still runs. */
 	readonly loading: boolean;
+	readonly statusFilter: HubStatusFilter;
 	readonly filter: HubField;
 	readonly entries: HubEntries;
 	readonly selected: number;
@@ -135,7 +170,10 @@ export interface HubAgentsView {
 /** One activity-log row. */
 export interface HubActivityLine extends HubRecentLine {
 	readonly id: string;
+	/** The agent's readable name when known, else its id. */
 	readonly agent: string;
+	/** The id beside a readable name. */
+	readonly agentCompanion?: string;
 	readonly role?: HubBadge;
 	readonly response: boolean;
 }
@@ -295,7 +333,7 @@ function fitFrame(lines: string[], width: number, height: number): string[] {
 // ─── Roster ─────────────────────────────────────────────────────────────────
 
 /** The `Roster · Flat/By parent · counts` head and the usage line, wrapped. */
-function summaryLines(pen: Pen, view: HubAgentsView, width: number): string[] {
+function summaryLines(pen: Pen, view: HubAgentsView, width: number, showFilters: boolean): string[] {
 	const { theme, dimSep } = pen;
 	const active = (label: string) => theme.bg("selectedBg", theme.style("strong", theme.fg("accent", ` ${label} `)));
 	const inactive = (label: string) => theme.fg("muted", ` ${label} `);
@@ -307,7 +345,15 @@ function summaryLines(pen: Pen, view: HubAgentsView, width: number): string[] {
 		if (count > 0) counts.push(`${statusGlyph(pen, status)} ${theme.fg(STATUS_COLOR[status], `${count} ${status}`)}`);
 	}
 	const head = `${theme.style("strong", "Roster")}${dimSep}${projection}${counts.length > 0 ? dimSep + counts.join(pen.sep) : ""}`;
-	const lines = wrap(head, Math.max(1, width));
+	const lines: string[] = [];
+	if (showFilters) {
+		const filters = (["all", "running", "history"] as const)
+			.map(filter => (view.statusFilter === filter ? active(filter) : inactive(filter)))
+			.join(theme.fg("dim", "/"));
+		lines.push(...wrap(sectionTabs(pen, "agents"), Math.max(1, width)));
+		lines.push(...wrap(`Status (f): ${filters}`, Math.max(1, width)));
+	}
+	lines.push(...wrap(head, Math.max(1, width)));
 	const metrics = view.aggregate;
 	if (metrics.reportedAgents === 0) {
 		lines.push(...wrap(theme.fg("dim", `Usage —${pen.sep}0/${view.entries.length} measured`), Math.max(1, width)));
@@ -333,6 +379,41 @@ function treePrefix(pen: Pen, segments: readonly string[], width: number, contin
 	const most = Math.max(1, Math.floor(Math.max(TREE_SEGMENT_WIDTH, width - 2) / TREE_SEGMENT_WIDTH));
 	const omitted = segments.length > most ? (continuation ? "  " : "… ") : "";
 	return pen.theme.fg("dim", `${omitted}${segments.slice(0, most).toReversed().join("")}`);
+}
+
+/** Narrowest handle a roster row keeps before it also drops the route. */
+const ROW_HANDLE_MIN_WIDTH = 12;
+/** Narrowest stable-id fragment kept beside a readable name before the inspector alone shows it. */
+const ROW_ID_MIN_WIDTH = 6;
+
+/**
+ * Fit a roster handle into `budget` columns. The stable id gives way first: it is
+ * middle-elided (keeping both ends), and beside a readable name it drops entirely;
+ * the inspector's Address always shows it whole.
+ */
+function fitRowHandle(
+	handle: { primary: string; secondary?: string },
+	idLeads: boolean,
+	budget: number,
+): { primary: string; secondary: string } {
+	const primary = sanitizeDisplaySingleLine(handle.primary);
+	const secondary = handle.secondary ? sanitizeDisplaySingleLine(handle.secondary) : "";
+	if (visibleWidth(primary) + visibleWidth(secondary) <= budget) return { primary, secondary };
+	if (idLeads) {
+		// The id leads (native agents): keep the readable label beside a middle-elided id.
+		const id = truncateMiddle(
+			primary,
+			Math.min(budget, Math.max(ROW_ID_MIN_WIDTH, budget - visibleWidth(secondary))),
+		);
+		const room = budget - visibleWidth(id);
+		return { primary: id, secondary: secondary && room > 2 ? truncate(secondary, room) : "" };
+	}
+	// A readable name leads (external executions): the id beside it shrinks, then drops.
+	const idRoom = budget - visibleWidth(primary) - 1;
+	if (secondary && idRoom >= ROW_ID_MIN_WIDTH) {
+		return { primary, secondary: ` ${truncateMiddle(secondary.trimStart(), idRoom)}` };
+	}
+	return { primary: truncate(primary, budget), secondary: "" };
 }
 
 /** Fixed-width usage cells, so every entry's usage line shares one column layout. */
@@ -365,11 +446,29 @@ function entryRows(
 	const tree = view.viewMode === "tree";
 	const cursor = selected ? theme.fg("accent", pen.glyph("nav.cursor")) : " ";
 	const branch = tree ? treePrefix(pen, entry.branch, max, false) : "";
-	const id = sanitizeDisplaySingleLine(entry.id);
-	const styledId = theme.style("strong", selected ? theme.fg("accent", id) : agentColored(theme, entry.id, id));
-	const fields = [`${cursor} ${branch}${statusGlyph(pen, entry.status)} ${styledId}`];
+	// State and route are reserved first so a long handle can never push them off a
+	// narrow row; the handle shrinks into what remains.
+	const lead = `${cursor} ${branch}${statusGlyph(pen, entry.status)} `;
+	const stateField = theme.fg(STATUS_COLOR[entry.status], entry.state);
+	let routeField = entry.route ? theme.fg("dim", sanitizeDisplaySingleLine(entry.route)) : "";
+	const handleBudget = (): number =>
+		max - visibleWidth(lead) - 2 - visibleWidth(stateField) - (routeField ? 2 + visibleWidth(routeField) : 0);
+	if (routeField && handleBudget() < ROW_HANDLE_MIN_WIDTH) routeField = "";
+	const fitted = fitRowHandle(
+		{ primary: entry.handle, secondary: entry.companion },
+		entry.idLeads,
+		Math.max(1, handleBudget()),
+	);
+	const styledId = theme.style(
+		"strong",
+		selected ? theme.fg("accent", fitted.primary) : agentColored(theme, entry.id, fitted.primary),
+	);
+	const companion = fitted.secondary ? theme.fg("dim", fitted.secondary) : "";
+	const fields = [`${lead}${styledId}${companion}`, stateField];
+	if (routeField) fields.push(routeField);
 	if (entry.parent) fields.push(theme.fg("dim", `↳ ${sanitizeDisplaySingleLine(entry.parent)}`));
 	if (entry.readOnly) fields.push(theme.fg("warning", "read-only"));
+	if (entry.observed) fields.push(theme.fg(entry.observed === "failed" ? "error" : "dim", entry.observed));
 	if (entry.unread > 0) fields.push(theme.fg("warning", `⧉ ${entry.unread}`));
 	const left = fields.join("  ");
 	const right = modelLine(pen, entry.role, entry.model);
@@ -391,8 +490,15 @@ function entryRows(
 		: detailIndent;
 	const metadataPrefix = railed ? continuation + spaces(metadataIndent - detailIndent) : spaces(metadataIndent);
 	const detailWidth = Math.max(1, max - detailIndent);
-	if (entry.task) rows.push(`${indent}${theme.fg("muted", truncate(oneLine(entry.task, detailWidth), detailWidth))}`);
-	const metadata = entry.metrics ? metricColumns(entry.metrics, entry.age) : `usage ${pen.sep} ${entry.age}`;
+	const detailText = [entry.title, entry.task ? oneLine(entry.task, detailWidth) : undefined]
+		.filter(Boolean)
+		.join(pen.sep);
+	if (detailText) rows.push(`${indent}${theme.fg("muted", truncate(detailText, detailWidth))}`);
+	const metadata = entry.metrics
+		? metricColumns(entry.metrics, entry.age)
+		: entry.runtime
+			? `usage —${pen.sep}${entry.runtime}${pen.sep}${entry.age}`
+			: `usage ${pen.sep} ${entry.age}`;
 	rows.push(`${metadataPrefix}${theme.fg("dim", metadata)}`);
 	if (!hovered) return rows;
 	return rows.map(line => theme.bg("selectedBg", padTo(line, Math.max(max, visibleWidth(line)))));
@@ -482,7 +588,7 @@ function rosterPanel(
 	rows: number,
 ): { lines: string[]; items: (string | undefined)[] } {
 	const { theme } = pen;
-	const lines = summaryLines(pen, view, width);
+	const lines = summaryLines(pen, view, width, rows >= 16).slice(0, Math.max(0, rows - 3));
 	const items: (string | undefined)[] = lines.map(() => undefined);
 	if (rows >= 8) {
 		lines.push("");
@@ -493,11 +599,16 @@ function rosterPanel(
 	if (view.entries.length === 0) {
 		const empty = view.loading
 			? [`${statusGlyph(pen, "running")} ${theme.fg("accent", "Loading saved agents…")}`]
-			: [
-					`${theme.fg("muted", pen.glyph("status.shadowed"))} ${theme.style("strong", "No agents in this session")}`,
-					theme.fg("dim", "Finished, parked, and killed subagents remain with the session that created them."),
-					theme.fg("dim", "Resume that session with omp-dev --continue, or spawn a task here."),
-				];
+			: view.statusFilter !== "all" || view.filter.text
+				? [
+						theme.fg("muted", "No agents match this filter"),
+						theme.fg("dim", "Press f for All, or Esc to clear the name search."),
+					]
+				: [
+						`${theme.fg("muted", pen.glyph("status.shadowed"))} ${theme.style("strong", "No agents in this session")}`,
+						theme.fg("dim", "Finished, parked, and killed subagents remain with the session that created them."),
+						theme.fg("dim", "Resume that session with omp-dev --continue, or spawn a task here."),
+					];
 		for (const line of empty.slice(0, budget)) {
 			lines.push(line);
 			items.push(undefined);
@@ -569,12 +680,26 @@ function detailPanel(
 		if (lines.length > 0 && lines.length + 1 + contentRows < rows) add();
 		add(theme.style("strong", theme.fg("accent", label)));
 	};
+	const companion = detail.companion ? theme.fg("dim", sanitizeDisplaySingleLine(detail.companion)) : "";
+	const handleLine = `${statusGlyph(pen, detail.status)} ${theme.style("strong", sanitizeDisplaySingleLine(detail.handle))}${companion}`;
+	add(handleLine);
+	// Rows may elide the stable id to fit; the inspector always shows it whole.
+	if (visibleWidth(handleLine) > width) addWrapped(`id ${detail.id}`, 3);
+	if (detail.title) add(theme.fg("muted", sanitizeDisplaySingleLine(detail.title)));
+	const [route = "unknown", ...routeRest] = detail.route;
 	add(
-		`${statusGlyph(pen, detail.status)} ${theme.style("strong", sanitizeDisplaySingleLine(detail.name || detail.id))}`,
+		`${theme.fg(detail.external ? "accent" : "dim", sanitizeDisplaySingleLine(route))}${theme.fg(
+			"dim",
+			routeRest.map(part => `${pen.sep}${sanitizeDisplaySingleLine(part)}`).join(""),
+		)}`,
 	);
-	if (detail.name && detail.name !== detail.id) add(theme.fg("dim", sanitizeDisplaySingleLine(detail.id)));
-	const lifecycle = [detail.duration, `active ${detail.active}`].filter(Boolean).join(pen.sep);
-	add(`${theme.fg(STATUS_COLOR[detail.status], detail.status)}${theme.fg("dim", `${pen.sep}${lifecycle}`)}`);
+	const lifecycle = [detail.runtime, detail.active ? `active ${detail.active}` : undefined]
+		.filter(Boolean)
+		.join(pen.sep);
+	add(
+		`${theme.fg(STATUS_COLOR[detail.status], detail.state)}${lifecycle ? theme.fg("dim", `${pen.sep}${lifecycle}`) : ""}`,
+	);
+	if (detail.observed) add(theme.fg(detail.observed === "failed" ? "error" : "dim", detail.observed));
 	const model = modelLine(pen, detail.role, detail.model);
 	if (model) add(model);
 	if (detail.task) {
@@ -582,7 +707,8 @@ function detailPanel(
 		addWrapped(detail.task);
 	}
 	if (detail.current) {
-		section("Current");
+		// Only an executing turn has current work; a settled or draining run shows its last tool.
+		section(detail.executing ? "Current" : "Last");
 		addWrapped(detail.current);
 		if (detail.retry) add(theme.fg("warning", detail.retry));
 	}
@@ -598,7 +724,7 @@ function detailPanel(
 		`Spawned by ${sanitizeDisplaySingleLine(detail.parent)}${children.length > 0 ? ` · ${children.length} children` : ""}`,
 	);
 	if (children.length > 0) add(theme.fg("dim", childIds(children, width)));
-	add(theme.fg("dim", `Registered ${detail.registered}`));
+	if (detail.registered) add(theme.fg("dim", `Registered ${detail.registered}`));
 	section("Changes");
 	add(theme.fg("dim", detail.readOnly ? "Read-only · 0 LoC" : "Shared workspace · per-agent LoC not attributable"));
 	for (const artifact of detail.artifacts) addWrapped(artifact);
@@ -629,19 +755,24 @@ function keyHints(pen: Pen, view: HubAgentsView, narrowDetails: boolean, inner: 
 	const esc = bindingGlyph("tui.select.cancel", "escape", theme);
 	const pages = `${bindingGlyph("tui.select.pageUp", "pageUp", theme)}/${bindingGlyph("tui.select.pageDown", "pageDown", theme)}`;
 	const tab = keyLabel(theme, "tab");
+	// `r`/`x` show only when the selected row supports them (owned capabilities, native lifecycle).
+	const manage = [view.controls.resume ? "r:resume" : "", view.controls.cancel ? "x:terminate" : ""]
+		.filter(Boolean)
+		.map(hint => `${hint}  `)
+		.join("");
 	if (narrowDetails)
 		return pen.theme.fg(
 			"dim",
-			`${filter}1:agents  2:activity  ${tab}:roster  ${pages}:scroll  ${ok}:open  t:${next}  ${esc}:roster`,
+			`${filter}1:agents  2:activity  ${tab}:roster  ${pages}:scroll  ${ok}:open  f:${view.statusFilter}  t:${next}  ${esc}:roster`,
 		);
 	if (inner < FULL_HINTS_WIDTH)
 		return pen.theme.fg(
 			"dim",
-			`${filter}j/k:select  ${ok}:open  t:${next}  ${tab}:details  r/x:manage  ${esc}:close`,
+			`${filter}j/k:select  ${ok}:open  f:${view.statusFilter}  t:${next}  ${tab}:details  ${manage}${esc}:close`,
 		);
 	return pen.theme.fg(
 		"dim",
-		`${filter}1:agents  2:activity  j/k/wheel:select  ${pages}:details  ${ok}/click:open  t:${next}  r:revive  x:kill  ${esc}:close`,
+		`${filter}1:agents  2:activity  j/k/wheel:select  ${pages}:details  ${ok}/click:open  f:${view.statusFilter}  t:${next}  ${manage}${esc}:close`,
 	);
 }
 
@@ -714,9 +845,15 @@ function activityRow(pen: Pen, row: HubActivityLine, selected: boolean, width: n
 	const { theme } = pen;
 	const cursor = selected ? theme.fg("accent", pen.glyph("nav.cursor")) : " ";
 	const role = row.role ? `${theme.fg(row.role.color, row.role.text)} ` : "";
-	const agent = oneLine(row.agent, Math.max(8, Math.min(18, Math.floor(width * 0.18))));
+	const budget = Math.max(8, Math.min(28, Math.floor(width * 0.24)));
+	const primary = oneLine(row.agent, budget);
+	const companionBudget = budget - visibleWidth(primary);
+	const agent =
+		row.agentCompanion && companionBudget > 1
+			? `${theme.style("strong", primary)}${theme.fg("dim", oneLine(row.agentCompanion, companionBudget))}`
+			: theme.style("strong", primary);
 	const title = oneLine(row.title, width);
-	const prefix = `${cursor} ${theme.fg("dim", row.clock)} ${glyphText(theme, row.glyph)} ${role}${theme.style("strong", agent)} ${theme.fg(row.response ? "success" : "muted", title)}`;
+	const prefix = `${cursor} ${theme.fg("dim", row.clock)} ${glyphText(theme, row.glyph)} ${role}${agent} ${theme.fg(row.response ? "success" : "muted", title)}`;
 	const available = Math.max(1, width - visibleWidth(prefix) - visibleWidth(pen.sep));
 	return `${prefix}${pen.dimSep}${oneLine(row.summary, available)}`;
 }

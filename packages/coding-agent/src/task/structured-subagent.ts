@@ -7,16 +7,20 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
+import type { Effort, ImageContent } from "@oh-my-pi/pi-ai";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
-import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
-	resolveAgentModelSelection,
-	resolveConfiguredModelPatterns,
-	resolveExplicitModelRole,
+	type AgentModelPatternSource,
+	type ModelSelectionTier,
+	filterAvailableModelsByEnabledPatterns,
 	getModelMatchPreferences,
+	resolveAgentModelPatternSource,
+	resolveEffectiveAgentModelSelection,
+	resolveExplicitModelRole,
 	resolveModelOverride,
 } from "../config/model-resolver";
+import { ModelRegistry } from "../config/model-registry";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
 import { type CacheRetentionSettingValue, validateAgentCacheRetentionOverrides } from "../config/cache-retention";
 import {
@@ -25,12 +29,15 @@ import {
 } from "../config/compaction-threshold";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
 import type { Settings } from "../config/settings";
+import { routeSubagent, type SubagentProfileId, type SubagentRoutingDecision } from "../decision/routing/subagent";
 import { isProviderEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
+import { cfgEnabledModels } from "../config/model-settings";
 import { MCPManager } from "../mcp/manager";
+import { cfgImagesBlockImages } from "../modes/settings";
 import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
 import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" with { type: "text" };
 import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.md" with { type: "text" };
@@ -38,6 +45,7 @@ import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-h
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { discoverAuthStorage } from "../sdk";
 import { journalCompletion } from "../session/model-usage-journal";
 import { AUTO_THINKING, type TaskEffort } from "../thinking/levels";
 import type { ToolSession } from "../tools";
@@ -45,6 +53,7 @@ import { owningSessionId } from "../tools/session-id";
 import { isSessionIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
 import { trackLateCleanup } from "../utils/late-cleanup";
+import { getAgentModelConfig } from "./agents";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
 import { renderStepPrompts } from "./steps";
 import {
@@ -66,10 +75,13 @@ import {
 	renderIsolationSummary,
 	runIsolatedSubprocess,
 } from "./isolation-runner";
+import type { ExecutionSlot } from "./execution-slot";
 import { AgentOutputManager } from "./output-manager";
 import { ovnfsWorkspace } from "./ovnfs";
 import { spawnRootSessionId } from "./root-session";
 import { resolveSpawnPolicy, spawnDenial } from "./spawn-policy";
+import { parentModelGrantPattern, type PerCallModelGrants } from "./model-approval";
+import { type PerCallModelResolution, perCallModelDisabledReason, resolvePerCallModel } from "./per-call-model";
 import type { AgentDefinition } from "./types";
 import type {
 	AgentProgress,
@@ -91,16 +103,9 @@ import {
 	cfgTaskIsolationApply,
 	cfgTaskIsolationEnabled,
 	cfgTaskIsolationMerge,
-	cfgTaskPerCallModel,
 	ovnfsCommand,
-	perCallModelEnabled,
 } from "./settings";
-import {
-	assertPerCallModelApproved,
-	parentModelGrantPattern,
-	PerCallModelError,
-	type PerCallModelGrants,
-} from "./model-approval";
+import { cfgTaskRoutingProfiles } from "../config/fork-settings";
 
 /** A selected schema paired with its source and enforcement mode. */
 export interface StructuredSubagentSchemaResolution {
@@ -138,16 +143,23 @@ export interface StructuredSubagentRequest {
 	steps?: string[];
 	agent?: string;
 	/**
-	 * Model chosen by host code (SDK callers, `omp cleanse --model`).
-	 * Not gated by `task.perCallModel`.
+	 * Model chosen by host code (SDK callers, `omp cleanse --model`), not gated by
+	 * `modelPolicy.select`.
 	 */
 	model?: string | string[];
 	/**
 	 * Per-call `model` from the model-facing surfaces (task items, eval `agent()`
-	 * and `workpool()`): gated by `task.perCallModel`, exact-only, and limited to
-	 * operator-approved models.
+	 * and `workpool()`): gated by `modelPolicy.select`, exact ids or configured
+	 * roles (one, or an ordered list), and limited to what the model policy allows.
 	 */
-	perCallModel?: string;
+	perCallModel?: string | string[];
+	/**
+	 * `"none"` pins the spawn to its resolved primary model: a `@role` resolves only its first
+	 * configured pattern, and the child never walks a runtime fallback chain — no model switch
+	 * on usage limits or provider errors, no auth substitution, promotion, prewalk or
+	 * server-side fallback. Conflicts with an ordered `model`/`perCallModel` list.
+	 */
+	fallback?: "none";
 
 	/** Presence, rather than truthiness, makes this the highest-priority schema. */
 	outputSchema?: unknown;
@@ -159,8 +171,8 @@ export interface StructuredSubagentRequest {
 	 * assistant message is its result.
 	 */
 	structured?: boolean;
-	/** Per-spawn thinking effort mapped onto the resolved model's supported range; overrides the agent's default selector. */
-	effort?: TaskEffort;
+	/** Exact caller-requested effort; must be supported and overrides the agent's default selector. */
+	effort?: Effort;
 	/** Caller's description of how open-ended the work is; steers the child's `auto` thinking classification. */
 	solutionSpace?: string;
 	identity?: StructuredSubagentIdentity;
@@ -195,11 +207,15 @@ export interface StructuredSubagentRequest {
 	/** Workpool items accepted by the child yield tool during this turn. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
 	signal?: AbortSignal;
+	/** Explicit image snapshot resolved by the trusted caller; never inherited from parent history. */
+	images?: ImageContent[];
 	onProgress?: (progress: AgentProgress) => void;
 	/** See {@link ExecutorOptions.onToolResult}. */
 	onToolResult?: (result: SubagentToolResult) => void;
 	/** See {@link ExecutorOptions.onWakeJob}. */
 	onWakeJob?: (update: WakeJobUpdate) => void;
+	/** See {@link ExecutorOptions.executionSlot}. */
+	executionSlot?: ExecutionSlot;
 }
 
 /** A normalized preflight result, reusable by tests and adapters. */
@@ -209,24 +225,33 @@ export interface EffectiveSubagentPolicy {
 	agent: AgentDefinition;
 	effectiveAgent: AgentDefinition;
 	modelOverride?: string[];
+	/** See {@link StructuredSubagentRequest.fallback}. */
+	fallback?: "none";
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	selectionTier?: ModelSelectionTier;
+	/** Non-binding decision profile exposed in suggest mode. */
+	suggestedProfile?: SubagentProfileId;
 	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
 	modelRoute?: string;
 	/** The agent's tagged tier, else its exact-name `task.agentServiceTierOverrides` entry; applied after model resolution. */
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name entry normalized to both child compaction threshold fields. */
 	compactionThresholdOverride?: CompactionThresholdPair;
+	/** Absent for per-call models: unavailable selections never fall back to the parent's model. */
+	parentActiveModelPattern?: string;
+	/** Per-candidate role and inherited-effort metadata for ordered selections. */
+	modelPatternSources?: readonly AgentModelPatternSource[];
+	/** Per-call models hold every child request to these grants. */
+	perCallModelGrants?: PerCallModelGrants;
+	/** Registry a per-call role was resolved against when the session had none; the child reuses it. */
+	modelRegistry?: ModelRegistry;
 	/** Exact-name `task.agentCacheRetentionOverrides` entry; replaces `providers.cacheRetention` for this child only. */
 	cacheRetentionOverride?: CacheRetentionSettingValue;
 	/** Exact-name `task.agentAccountPools` entry: the only OAuth accounts the child may use, per listed provider. */
 	oauthAccountPools?: OAuthAccountPools;
-	/** Absent for a per-call `model`: a requested model that cannot run fails instead of falling back to the parent's. */
-	parentActiveModelPattern?: string;
 	/** Whether the child gets the `yield` tool: exactly when {@link schema} resolved one (see {@link usesYield}). */
 	structured: boolean;
-	/** Present for a per-call `model`: every model the child sends to must stay approved by these grants. */
-	perCallModelGrants?: PerCallModelGrants;
 	/** The selector the user tagged this `m<N>` agent with; absent for every other agent. */
 	taggedModel?: string;
 	schema: StructuredSubagentSchemaResolution;
@@ -354,59 +379,22 @@ function assertPlanControlsAllowed(request: StructuredSubagentRequest, planMode:
 	}
 }
 
-/** The per-call gate's refusal for `invocationKind` calls, or `undefined` when `task.perCallModel` allows them. */
-function perCallModelDisabledReason(settings: Settings, invocationKind: "task" | "eval"): string | undefined {
-	if (perCallModelEnabled(settings, invocationKind)) return undefined;
-	const mode = cfgTaskPerCallModel.get(settings);
-	const operatorMode = cfgTaskPerCallModel.get(settings.grantAuthority());
-	// Project settings can turn the gate off but never on, so name both values when they differ.
-	const setting = mode === operatorMode ? mode : `${operatorMode}, project: ${mode}`;
-	return `Per-call model is disabled for ${invocationKind} calls (task.perCallModel: ${setting}). Omit model to use the agent's configured model.`;
+/** A per-call `model` that passed preflight. */
+interface PerCallModelSelection extends PerCallModelResolution {
+	/** Grants the running child stays held to. */
+	grants: PerCallModelGrants;
 }
 
-/**
- * A blank `model` is absence, not a selector: callers that emit JSON pad optional
- * fields with `""` or `[]`, and whitespace alone names no model.
- */
-export function normalizeModelSelector<T>(model: T): T | undefined {
-	if (typeof model === "string") return model.trim() === "" ? undefined : model;
-	return Array.isArray(model) && model.length === 0 ? undefined : model;
-}
-
-/**
- * Why a per-call `model` cannot be used before dispatch: the `task.perCallModel` gate first, so a
- * caller is never told to fix a selector it may not send, then anything but one exact
- * `provider/model-id[:level]` selector. `undefined` when there is no problem.
- */
-export function invalidModelSelectorReason(
-	model: unknown,
-	label: string,
-	gate: { settings: Settings; invocationKind: "task" | "eval" },
-): string | undefined {
-	if (normalizeModelSelector(model) === undefined) return undefined;
-	const disabled = perCallModelDisabledReason(gate.settings, gate.invocationKind);
-	if (disabled) return disabled;
-	if (
-		typeof model !== "string" ||
-		!/^[^\s/@,*?[\]{}]+\/[^\s,*?{}]+$/.test(model.trim()) ||
-		// Settings make a legacy `pi/<custom role>` alias read as the role it names.
-		resolveExplicitModelRole(model.trim(), gate.settings) !== undefined
-	) {
-		return `${label} has an invalid \`model\` value ${JSON.stringify(model)}. Use one exact provider/model-id selector, optionally followed by a supported :level. Role aliases, patterns, and candidate arrays are not accepted.`;
-	}
-	return undefined;
-}
-
-/** Gate, validate and approve a per-call `model`; returns the grants the running child stays held to. */
-function preflightPerCallModel(
+/** Gate, validate and approve a per-call `model`. */
+async function preflightPerCallModel(
 	request: StructuredSubagentRequest,
 	selector: unknown,
 	agent: AgentDefinition,
 	hasModelOverride: boolean,
 	userTaggedEffort: boolean,
 	parentModelPattern: string | undefined,
-): PerCallModelGrants {
-	const { settings, modelRegistry } = request.session;
+): Promise<PerCallModelSelection> {
+	const { settings } = request.session;
 	const fail = (message: string): never => {
 		throw new StructuredSubagentError("preflight", message);
 	};
@@ -423,12 +411,6 @@ function preflightPerCallModel(
 			`Per-call model conflicts with the user's \`^model:level\` tag for agent "${agent.name}". Omit model to use the tagged model and effort.`,
 		);
 	}
-	const selectorProblem = invalidModelSelectorReason(selector, "The call", {
-		settings,
-		invocationKind: request.invocationKind,
-	});
-	if (selectorProblem) fail(selectorProblem);
-	const perCallModel = selector as string;
 	const grants: PerCallModelGrants = {
 		settings,
 		agentName: agent.name,
@@ -437,29 +419,23 @@ function preflightPerCallModel(
 		parentModelPattern,
 		matchPreferences: structuredClone(getModelMatchPreferences(settings.grantAuthority())),
 	};
-	// A cold registry is checked again in the executor once models are loaded.
-	const available = modelRegistry?.getAvailable("all");
-	if (!modelRegistry || !available?.length) return grants;
-	const model = resolveModelOverride([perCallModel], { getAvailable: () => available }, settings, {
-		exactOnly: true,
-	}).model;
-	// Discovery still running may add it; the executor checks again once the refresh settles.
-	if (!model && modelRegistry.isBackgroundRefreshPending()) return grants;
-	if (!model || modelKind(model) !== "chat") {
-		throw new StructuredSubagentError(
-			"preflight",
-			model
-				? `\`model\` ${JSON.stringify(perCallModel)} is a ${modelKind(model)} model; a subagent needs a chat model.`
-				: `No available model matches \`model\` ${JSON.stringify(perCallModel)}. Use the exact provider/model-id and a supported thinking level. Stop and report an unavailable model instead of substituting another or dropping \`model\`.`,
-		);
-	}
-	try {
-		assertPerCallModelApproved(model, grants, modelRegistry);
-	} catch (error) {
-		if (error instanceof PerCallModelError) fail(error.message);
-		throw error;
-	}
-	return grants;
+	const resolution = await resolvePerCallModel({
+		caller: request.invocationKind,
+		selector,
+		effort: request.effort,
+		fallback: request.fallback,
+		grants,
+		modelRegistry: request.session.modelRegistry,
+		createRegistry: async () => {
+			const registry = new ModelRegistry(request.session.authStorage ?? (await discoverAuthStorage()));
+			registry.refreshInBackground();
+			return registry;
+		},
+		// The launch repeats this check and logs it; a report-mode violation is not refused here.
+		log: false,
+		fail,
+	});
+	return { grants, ...resolution };
 }
 
 /**
@@ -502,6 +478,25 @@ export async function resolveEffectiveSubagentPolicy(
 	await request.session.settings.reloadFromDisk({
 		includeParents: request.perCallModel !== undefined,
 	});
+	if (request.images?.length && cfgImagesBlockImages.get(request.session.settings)) {
+		throw new StructuredSubagentError(
+			"preflight",
+			"Image handoff is disabled by settings (images.blockImages=true).",
+		);
+	}
+	if (request.fallback !== undefined && request.fallback !== "none") {
+		throw new StructuredSubagentError("preflight", `\`fallback\` accepts only "none".`);
+	}
+	if (
+		request.fallback === "none" &&
+		((Array.isArray(request.perCallModel) && request.perCallModel.length > 1) ||
+			(Array.isArray(request.model) && request.model.length > 1))
+	) {
+		throw new StructuredSubagentError(
+			"preflight",
+			`\`fallback: "none"\` conflicts with an ordered \`model\` list. Give one selector or drop \`fallback\`.`,
+		);
+	}
 	const spawnPolicy = resolveSpawnPolicy(request.session.getSessionSpawns());
 	const agentName = request.agent?.trim() || spawnPolicy.defaultAgent;
 	const planMode = request.session.getPlanModeState?.()?.enabled === true;
@@ -531,7 +526,35 @@ export async function resolveEffectiveSubagentPolicy(
 			`Agent "${agentName}" is disabled in settings. Enable it via /agents, or use a different agent type.${enabled.length > 0 ? ` Available: ${enabled.join(", ")}` : ""}`,
 		);
 	}
+	const agentModelOverrides = cfgTaskAgentModelOverrides.get(request.session.settings);
+	const hasConfiguredOverride = Object.hasOwn(agentModelOverrides, agentName);
+	const configuredOverride = hasConfiguredOverride ? agentModelOverrides[agentName] : undefined;
+	// A multi-upstream or otherwise richer parent route cannot grant a simpler selector.
+	const parentActiveModel = request.session.getActiveModel?.();
+	const parentModelPattern = parentActiveModel
+		? parentModelGrantPattern(parentActiveModel)
+		: request.session.getActiveModelString?.();
+	const perCallSelector: unknown = request.perCallModel;
+	const userTagged = sessionAgents.includes(agent);
+	const userTaggedEffort =
+		userTagged &&
+		agent.thinkingLevel !== undefined &&
+		agent.thinkingLevel !== AUTO_THINKING &&
+		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
+	const perCall =
+		perCallSelector === undefined
+			? undefined
+			: await preflightPerCallModel(
+					request,
+					perCallSelector,
+					agent,
+					hasConfiguredOverride,
+					userTaggedEffort,
+					parentModelPattern,
+				);
+	const perCallModelGrants = perCall?.grants;
 	const effectiveAgent = planMode ? createPlanModeAgent(agent) : agent;
+	const agentModelConfig = getAgentModelConfig(effectiveAgent);
 	// An agent declaring `structured: true` keeps its result contract when the caller opts out (`task.structured` off).
 	const schema = resolveSchema(
 		request,
@@ -547,7 +570,6 @@ export async function resolveEffectiveSubagentPolicy(
 			throw new StructuredSubagentError("preflight", `Invalid ${scope} output schema: ${error}`);
 		}
 	}
-	const agentModelOverrides = cfgTaskAgentModelOverrides.get(request.session.settings);
 	const agentServiceTierOverrides = validateAgentServiceTierOverrides(
 		cfgTaskAgentServiceTierOverrides.get(request.session.settings),
 	);
@@ -568,44 +590,93 @@ export async function resolveEffectiveSubagentPolicy(
 		: undefined;
 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(request.session.settings));
 	const oauthAccountPools = Object.hasOwn(agentAccountPools, agentName) ? agentAccountPools[agentName] : undefined;
-	const perCallSelector: unknown = request.perCallModel;
-	const parentActiveModel = request.session.getActiveModel?.();
-	const userTagged = sessionAgents.includes(agent);
-	const userTaggedEffort =
-		userTagged &&
-		agent.thinkingLevel !== undefined &&
-		agent.thinkingLevel !== AUTO_THINKING &&
-		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
-	const perCallModelGrants =
-		perCallSelector === undefined
-			? undefined
-			: preflightPerCallModel(
-					request,
-					perCallSelector,
-					agent,
-					Object.hasOwn(agentModelOverrides, agentName),
-					userTaggedEffort,
-					// A multi-upstream or otherwise richer parent route cannot grant a simpler selector.
-					parentActiveModel
-						? parentModelGrantPattern(parentActiveModel)
-						: request.session.getActiveModelString?.(),
-				);
-	const parentActiveModelPattern = perCallModelGrants ? undefined : request.session.getActiveModelString?.();
+	const parentActiveModelPattern = perCallModelGrants
+		? undefined
+		: (request.session.getActiveModelSelector?.() ?? request.session.getActiveModelString?.());
 	const modelResolution = {
 		requestModel: request.model,
-		settingsOverride: agentModelOverrides[agentName],
-		agentModel: effectiveAgent.model,
+		settingsOverride: configuredOverride,
+		agentModel: agentModelConfig.model,
 		settings: request.session.settings,
+		modelRegistry: request.session.modelRegistry,
 		activeModelPattern: parentActiveModelPattern,
 		fallbackModelPattern: request.session.getModelString?.(),
 	};
-	// Role identity and patterns come from one call so they cannot be derived
-	// from different sources: the expansion below discards the alias, and the
-	// child's inherited retry-fallback chain is keyed off the role. A per-call
-	// model is already one exact selector and stays literal, never a role alias.
-	const { patterns: modelOverride, role: modelRole } = perCallModelGrants
-		? { patterns: [(perCallSelector as string).trim()], role: undefined }
-		: resolveAgentModelSelection(modelResolution);
+	// Approved per-call candidates bypass ordinary model routing. Ordinary spawns keep the
+	// existing tiered routing and per-candidate role/effort metadata.
+	const approvedModelPatterns = perCallModelGrants ? perCall?.patterns : undefined;
+	const selection = approvedModelPatterns ? undefined : resolveEffectiveAgentModelSelection(modelResolution);
+	let modelOverride = approvedModelPatterns ?? selection?.patterns ?? [];
+	// `fallback: "none"` pins the primary of whatever selection produced the override; later
+	// patterns are alternates the run must not substitute onto.
+	if (request.fallback === "none" && modelOverride.length > 1) {
+		modelOverride = modelOverride.slice(0, 1);
+	}
+	let modelRole =
+		perCall?.role ??
+		(selection
+			? (resolveExplicitModelRole(selection.source, request.session.settings) ?? selection.patternSources?.[0]?.role)
+			: undefined);
+	let modelPatternSources = perCall?.patternSources ?? selection?.patternSources;
+	let selectionTier: ModelSelectionTier | undefined = approvedModelPatterns ? "request-explicit" : selection?.tier;
+	let routing: SubagentRoutingDecision | undefined;
+	if (
+		!perCall &&
+		request.model === undefined &&
+		selection?.tier !== "agent-override" &&
+		selection?.tier !== "agent-frontmatter"
+	) {
+		const baseSelection = resolveEffectiveAgentModelSelection({
+			settings: request.session.settings,
+			modelRegistry: request.session.modelRegistry,
+			activeModelPattern: parentActiveModelPattern,
+			fallbackModelPattern: request.session.getModelString?.(),
+		});
+		const decisionContext = request.session.getDecisionCallContext?.();
+		routing = await routeSubagent(
+			{
+				assignment: request.assignment,
+				context: request.context,
+				agentName,
+				structured: schema.source !== "none",
+				imageCount: request.images?.length ?? 0,
+				isolated: request.isolation?.requested === true,
+				parentModel: parentActiveModelPattern,
+				selectionTier: baseSelection.tier,
+				requiresTools: true,
+			},
+			{
+				settings: request.session.settings,
+				sessionId: request.session.getSessionId?.() ?? "subagent-routing",
+				generation: 0,
+				sequence: request.session.sessionManager?.getBranch?.().length ?? 0,
+				agentKind: request.session.taskDepth ? "sub" : "main",
+				isAdvisorSession: decisionContext?.isAdvisorSession ?? false,
+				depth: decisionContext?.depth ?? 0,
+				decisionDepth: decisionContext?.decisionDepth,
+				signal: request.signal,
+				sink: request.session.sessionManager,
+				modelRegistry: request.session.modelRegistry,
+			},
+		);
+		if (routing.tier === "automatic" && routing.profile) {
+			const profiles = cfgTaskRoutingProfiles.get(request.session.settings);
+			const routed = resolveEffectiveAgentModelSelection({
+				...modelResolution,
+				routedModel: profiles[routing.profile],
+			});
+			modelOverride = routed.patterns;
+			modelRole = resolveExplicitModelRole(routed.source, request.session.settings);
+			modelPatternSources = routed.patternSources;
+			selectionTier = routed.tier;
+		}
+	}
+	if (request.images?.length && request.session.modelRegistry) {
+		const selected = resolveModelOverride(modelOverride, request.session.modelRegistry, request.session.settings);
+		if (selected.model && !selected.model.input.includes("image")) {
+			throw new StructuredSubagentError("preflight", "The selected subagent model does not support image input.");
+		}
+	}
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
 	const isIsolated = request.isolation?.requested === true;
 	if (isIsolated && !isolationEnabled) {
@@ -614,19 +685,58 @@ export async function resolveEffectiveSubagentPolicy(
 			"Subagent isolated execution requires task.isolation.enabled; it is currently false.",
 		);
 	}
+	const { settings, modelRegistry } = request.session;
+	const enabledPatterns = cfgEnabledModels.get(settings);
+	if (enabledPatterns.length > 0 && modelOverride.length > 0 && modelRegistry) {
+		const available = modelRegistry.getAvailable();
+		const scopedModels = filterAvailableModelsByEnabledPatterns(available, enabledPatterns, settings);
+		// Reject only what the registry can already decide: discovery has settled, every
+		// selector is an exact `provider/id` that already resolves, every enabledModels
+		// pattern matches something, and none of it is in scope. While discovery runs, a
+		// model matching both the selection and the scope may still arrive, and a bare or
+		// fuzzy selector may still resolve to an in-scope model a child extension registers.
+		// Those are left to execution, which resolves the same scope once models are loaded.
+		const catalog = modelRegistry.getAll();
+		const availableLookup = { getAvailable: () => available, getAll: () => catalog };
+		const decidable =
+			!modelRegistry.isBackgroundRefreshPending() &&
+			!modelRegistry.isDiscoveryPending() &&
+			modelOverride.every(
+				pattern =>
+					resolveModelOverride([pattern], availableLookup, settings, { exactOnly: true }).model !== undefined,
+			) &&
+			enabledPatterns.every(
+				pattern => filterAvailableModelsByEnabledPatterns(available, [pattern], settings).length > 0,
+			);
+		if (
+			decidable &&
+			!resolveModelOverride(modelOverride, { getAvailable: () => scopedModels, getAll: () => catalog }, settings)
+				.model
+		) {
+			throw new StructuredSubagentError(
+				"preflight",
+				`No enabled model matches the subagent selection: ${JSON.stringify(modelOverride)}. Check enabledModels.`,
+			);
+		}
+	}
 	return {
 		discovery,
 		agentName,
 		agent,
 		effectiveAgent,
 		modelOverride,
+		fallback: request.fallback,
 		modelRole,
+		modelPatternSources,
+		perCallModelGrants,
+		modelRegistry: perCall?.modelRegistry,
+		selectionTier,
+		suggestedProfile: routing?.tier === "suggest" ? routing.profile : undefined,
 		serviceTierOverride,
 		compactionThresholdOverride,
 		cacheRetentionOverride,
-		oauthAccountPools,
 		parentActiveModelPattern,
-		perCallModelGrants,
+		oauthAccountPools,
 		taggedModel: userTagged ? agent.model?.[0] : undefined,
 		structured,
 		schema,
@@ -666,7 +776,7 @@ async function applySpawnHook(
 			agent: policy.agentName,
 			invocationKind: request.invocationKind,
 			modelRole: policy.modelRole,
-			patterns: policy.modelOverride ?? [],
+			patterns: [...(policy.modelOverride ?? [])],
 			spawnKey,
 			...(request.parentToolCallId !== undefined
 				? { parentToolCallId: request.parentToolCallId, itemIndex: request.index ?? 0 }
@@ -678,9 +788,35 @@ async function applySpawnHook(
 		throw new StructuredSubagentError("preflight", spawnResult.reason ?? "Subagent spawn blocked by extension.");
 	}
 	if (spawnResult?.model === undefined) return policy;
-	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
-	if (replacement.length === 0) return policy;
-	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
+	const replacement = resolveEffectiveAgentModelSelection({
+		requestModel: spawnResult.model,
+		settings: request.session.settings,
+		modelRegistry: request.session.modelRegistry,
+		activeModelPattern: request.session.getActiveModelSelector?.() ?? request.session.getActiveModelString?.(),
+		fallbackModelPattern: request.session.getModelString?.(),
+	});
+	const registry = request.session.modelRegistry;
+	const previousSource = registry
+		? resolveAgentModelPatternSource(
+				policy.modelPatternSources,
+				resolveModelOverride(policy.modelOverride ?? [], registry, request.session.settings),
+				registry,
+				request.session.settings,
+			)
+		: undefined;
+	const preservedModelRole = previousSource ? previousSource.role : policy.modelRole;
+	return replacement.patterns.length === 0
+		? policy
+		: {
+				...policy,
+				modelOverride: replacement.patterns,
+				modelPatternSources: replacement.patternSources?.map(source => ({
+					...source,
+					role: source.role ?? preservedModelRole,
+				})),
+				modelRole: resolveExplicitModelRole(replacement.source, request.session.settings) ?? preservedModelRole,
+				modelRoute: spawnResult.note,
+			};
 }
 
 /** Reserve a session-global agent id only after preflight has succeeded. */
@@ -817,7 +953,13 @@ function buildExecutorOptions(
 		invokedAt: request.invokedAt,
 		acquiredAt: request.acquiredAt,
 		modelOverride: policy.modelOverride,
+		fallback: policy.fallback,
+		suggestedProfile: policy.suggestedProfile,
 		modelRole: policy.modelRole,
+		modelPatternSources: policy.modelPatternSources,
+		perCallModelGrants: policy.perCallModelGrants,
+		requestedModel: [request.perCallModel ?? []].flat().join(",") || undefined,
+		selectionTier: policy.selectionTier,
 		modelRoute: policy.modelRoute,
 		serviceTierOverride: policy.serviceTierOverride,
 		compactionThresholdOverride: policy.compactionThresholdOverride,
@@ -825,10 +967,10 @@ function buildExecutorOptions(
 		oauthAccountPools: policy.oauthAccountPools,
 		parentActiveModelPattern: policy.parentActiveModelPattern,
 		parentActiveProvider: session.getActiveModel?.()?.provider,
+		images: request.images,
 		journalTaskLabel: journalCompletion(session.sessionManager, { purpose: "task-label" }),
-		perCallModelGrants: policy.perCallModelGrants,
 		callerSelectedModel:
-			request.perCallModel !== undefined &&
+			typeof request.perCallModel === "string" &&
 			policy.modelOverride?.length === 1 &&
 			policy.modelOverride[0] === request.perCallModel.trim(),
 		// An operator override, a per-call model or a spawn-hook reroute replaces the tag's selector and lifts the pin.
@@ -866,8 +1008,9 @@ function buildExecutorOptions(
 		onProgress: request.onProgress,
 		onToolResult: request.onToolResult,
 		onWakeJob: request.onWakeJob,
+		executionSlot: request.executionSlot,
 		authStorage: session.authStorage,
-		modelRegistry: session.modelRegistry,
+		modelRegistry: policy.modelRegistry ?? session.modelRegistry,
 		settings: session.settings,
 		asyncJobManager: session.asyncJobManager,
 		backgroundLifecycle: session.backgroundLifecycle,

@@ -50,6 +50,52 @@ function projection(delta = false) {
 }
 
 describe("RpcSessionEventForwarder", () => {
+	test("distinguishes a denied quota recovery from an older sender without a decision", () => {
+		const { forwarder, frames } = projection(true);
+		const finalError = "429 rate_limit_error retry-after-ms=300000";
+		const end = { type: "auto_retry_end", success: false, attempt: 1, finalError } as const;
+		forwarder.forward(end);
+		const quotaResetAtMs = Date.now() + 300_000;
+		forwarder.forward({ ...end, quotaResetAtMs });
+		expect(frames).toEqual([
+			{ ...end, quotaResetAtMs: 0 },
+			{ ...end, quotaResetAtMs },
+		]);
+	});
+
+	test("projects goal state without leaking or mutating the pending-input activation binding", () => {
+		const state = {
+			enabled: false,
+			mode: "exiting" as const,
+			reason: "completed" as const,
+			pendingInputId: "private-submission-id",
+			goal: {
+				id: "goal-1",
+				objective: "Finish the task",
+				status: "complete" as const,
+				tokensUsed: 10,
+				timeUsedSeconds: 1,
+				createdAt: 1,
+				updatedAt: 2,
+			},
+		};
+		const frames: RpcProjectedSessionEventFrame[] = [];
+		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
+		Object.freeze(state);
+		forwarder.forward({ type: "goal_updated", goal: state.goal, state });
+		forwarder.forward({ type: "goal_updated", goal: null });
+		expect(frames).toEqual([
+			{
+				type: "goal_updated",
+				goal: state.goal,
+				state: { enabled: false, mode: "exiting", reason: "completed", goal: state.goal },
+			},
+			{ type: "goal_updated", goal: null },
+		]);
+		expect(JSON.stringify(frames)).not.toContain("private-submission-id");
+		expect(state.pendingInputId).toBe("private-submission-id");
+	});
+
 	test("delta updates preserve each streaming subtype without mutating shared events", () => {
 		const message = makeAssistantMessage();
 		const toolCall = { type: "toolCall" as const, id: "call-1", name: "read", arguments: { path: "file" } };
@@ -95,6 +141,71 @@ describe("RpcSessionEventForwarder", () => {
 		}
 	});
 
+	test("delta toolcall frames keep call identity after the partial snapshot is dropped", () => {
+		const message: AssistantMessage = makeAssistantMessage();
+		message.content = [
+			{
+				type: "toolCall",
+				id: "call-read",
+				name: "read",
+				arguments: {},
+				intent: "open the file",
+				customWireName: "apply_patch",
+			},
+		];
+		const frames: RpcProjectedSessionEventFrame[] = [];
+		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
+		forwarder.setFilter(null, "delta");
+		forwarder.forward({
+			type: "message_update",
+			message,
+			assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, partial: message },
+		});
+		forwarder.forward({
+			type: "message_update",
+			message,
+			assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, delta: "{}", partial: message },
+		});
+		forwarder.forward({
+			type: "message_update",
+			message,
+			assistantMessageEvent: {
+				type: "toolcall_end",
+				contentIndex: 0,
+				toolCall: message.content[0] as Extract<(typeof message.content)[number], { type: "toolCall" }>,
+				partial: message,
+			},
+		});
+		expect(frames[0]).toMatchObject({
+			message: { role: "assistant" },
+			assistantMessageEvent: {
+				type: "toolcall_start",
+				contentIndex: 0,
+				toolCallMetadata: {
+					id: "call-read",
+					name: "read",
+					intent: "open the file",
+					customWireName: "apply_patch",
+				},
+			},
+		});
+		expect(frames[0]).not.toHaveProperty("assistantMessageEvent.partial");
+		expect(JSON.stringify(frames[0])).not.toContain('"partial"');
+		expect(frames[1]).toMatchObject({
+			assistantMessageEvent: {
+				type: "toolcall_delta",
+				delta: "{}",
+				toolCallMetadata: { id: "call-read", name: "read" },
+			},
+		});
+		expect(frames[2]).toMatchObject({
+			assistantMessageEvent: { type: "toolcall_end", toolCall: { id: "call-read", name: "read" } },
+		});
+		const ended = frames[2];
+		if (ended?.type !== "message_update") throw new Error("expected message_update");
+		expect(ended.assistantMessageEvent).not.toHaveProperty("toolCallMetadata");
+	});
+
 	test("a delta stream carries each block once: whole at its start, only the missing metadata at its end", () => {
 		const message = makeAssistantMessage();
 		const text = { type: "text" as const, text: "hello", textSignature: "sig-1" };
@@ -131,8 +242,18 @@ describe("RpcSessionEventForwarder", () => {
 				block: { type: "thinking", thinkingSignature: "sig-2" },
 			},
 			{ type: "image_end", contentIndex: 2, content: image },
-			{ type: "toolcall_start", contentIndex: 3, block: { ...toolCall, arguments: {} } },
-			{ type: "toolcall_delta", contentIndex: 3, delta: "{}" },
+			{
+				type: "toolcall_start",
+				contentIndex: 3,
+				block: { ...toolCall, arguments: {} },
+				toolCallMetadata: { id: "call-1", name: "read" },
+			},
+			{
+				type: "toolcall_delta",
+				contentIndex: 3,
+				delta: "{}",
+				toolCallMetadata: { id: "call-1", name: "read" },
+			},
 			{ type: "toolcall_end", contentIndex: 3, toolCall },
 		]);
 		for (const event of events) expect(event).not.toHaveProperty("partial");
@@ -198,6 +319,22 @@ describe("RpcSessionEventForwarder", () => {
 			assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "hi" },
 		});
 		expect(frames[5]).toEqual({ ...messageEvent("message_end", reply), messageId: "msg-1" });
+	});
+
+	test("delta mode keeps message_start as a full snapshot", () => {
+		const frames: RpcProjectedSessionEventFrame[] = [];
+		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
+		const started = makeAssistantMessage();
+		started.content = [{ type: "text", text: "seed" }];
+		forwarder.setFilter(null, "delta");
+		forwarder.forward(messageEvent("message_start", started));
+		forwarder.forward(update());
+		expect(frames[0]).toEqual({ ...messageEvent("message_start", started), messageId: "msg-1" });
+		expect(frames[1]).toMatchObject({
+			type: "message_update",
+			message: { role: "assistant" },
+			assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "hi" },
+		});
 	});
 
 	test("delta projection avoids v2 chunking caused by accumulated snapshots, not by the text delta", () => {

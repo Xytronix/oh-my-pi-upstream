@@ -30,7 +30,7 @@ export interface MagicKeywordContext {
 	js: boolean;
 	/** `eval.workpool.freshAgents`: whether workpools spawn a new agent per item instead of reusing workers. */
 	freshAgents: boolean;
-	/** `task.perCallModel` admits `model` on eval `agent()`/`workpool()` (`eval` or `on`). */
+	/** `modelPolicy.select` admits `model` on eval `agent()`/`workpool()` (`eval` or `on`). */
 	perCallModel: boolean;
 }
 

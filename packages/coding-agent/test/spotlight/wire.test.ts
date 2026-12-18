@@ -3,22 +3,30 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage, AgentTool, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { Message } from "@oh-my-pi/pi-ai";
+import type { JudgmentRequest, JudgmentResult, Message, Questions } from "@oh-my-pi/pi-ai";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import * as judgment from "@oh-my-pi/pi-coding-agent/judgment";
 import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/intent";
 import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { AgentStorageApi } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { spotlightSessionAccess } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient, spotlightAccess } from "@oh-my-pi/pi-coding-agent/spotlight/client";
 import { type CalledToolResult, shapeCalledTool } from "@oh-my-pi/pi-coding-agent/spotlight/index";
+import { JudgeScorer } from "@oh-my-pi/pi-coding-agent/spotlight/judge-scorer";
 import { buildCallContext, callSummary } from "@oh-my-pi/pi-coding-agent/spotlight/context";
 import { RecordingScorer } from "@oh-my-pi/pi-coding-agent/spotlight/scorer";
 import { readArtifactText } from "@oh-my-pi/pi-coding-agent/spotlight/sink";
 import {
+	accessDeniedNotice,
+	noCredentialNotice,
 	SpotlightExperiment,
 	type SpotlightExperimentOptions,
+	standaloneFindSpotlight,
 	startSpotlightExperiment,
 } from "@oh-my-pi/pi-coding-agent/spotlight/session";
 import { countTokens, SHAPE_INTENT_PROBE, SHAPE_PROBE } from "@oh-my-pi/pi-coding-agent/spotlight/shape/shape";
@@ -31,7 +39,9 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { CLIENT_IDENTITY, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
 import { asGlobalFetch, mockFetch } from "../helpers/fetch-mock";
+import { type FakeDaemon, startFakeDaemon } from "../tools/tern-fake-daemon";
 
 const tmpDirs: string[] = [];
 
@@ -85,7 +95,7 @@ function fakeSpotlight(options: {
 }
 
 function spotlightClient(spotlightFetch: typeof fetch, timeoutMs = 2_000): SpotlightClient {
-	const credential = new StencilCredential();
+	const credential = new StencilCredential(undefined, "spotlight-gateway");
 	vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
 	return new SpotlightClient({
 		url: "http://spotlight.test/v1/spotlight",
@@ -108,6 +118,144 @@ async function scoreOnce(client: SpotlightClient) {
 		usage: scorer.usage,
 	};
 }
+
+it("uses distinct credentials for the fixed Spotlight origin and an explicit gateway", async () => {
+	const cloudKey = Bun.env.STENCIL_CLOUD_API_KEY;
+	const genericKey = Bun.env.STENCIL_API_KEY;
+	const sent: [string, string | null][] = [];
+	const reply = fakeSpotlight({ score: () => 0.5 });
+	const capture = (async (input: string | URL | Request, init?: RequestInit) => {
+		sent.push([String(input), new Headers(init?.headers).get("authorization")]);
+		return reply(input, init);
+	}) as typeof fetch;
+	const gatewayUrl = "https://gateway.test/v1/spotlight";
+	const cloud = new SpotlightClient({ timeoutMs: 2_000, fetch: capture });
+	const gateway = new SpotlightClient({ url: gatewayUrl, timeoutMs: 2_000, fetch: capture });
+	try {
+		Bun.env.STENCIL_CLOUD_API_KEY = "public-spotlight-key";
+		Bun.env.STENCIL_API_KEY = "private-gateway-key";
+		expect((await scoreOnce(cloud)).scores).toEqual([0.5]);
+		expect((await scoreOnce(gateway)).scores).toEqual([0.5]);
+		expect(sent).toEqual([
+			[DEFAULT_SPOTLIGHT_URL, "Bearer public-spotlight-key"],
+			[gatewayUrl, "Bearer private-gateway-key"],
+		]);
+	} finally {
+		cloud.close();
+		gateway.close();
+		if (cloudKey === undefined) delete Bun.env.STENCIL_CLOUD_API_KEY;
+		else Bun.env.STENCIL_CLOUD_API_KEY = cloudKey;
+		if (genericKey === undefined) delete Bun.env.STENCIL_API_KEY;
+		else Bun.env.STENCIL_API_KEY = genericKey;
+	}
+});
+
+describe("Spotlight Cloud credential scope", () => {
+	const saved = ["STENCIL_API_KEY", "STENCIL_CLOUD_API_KEY", "STENCIL_AUTH_URL", "TERN_PANE_SOCKET", "TERN_PANE"].map(
+		name => [name, Bun.env[name]] as const,
+	);
+	let daemon: FakeDaemon | undefined;
+	afterEach(async () => {
+		for (const [name, value] of saved) {
+			if (value === undefined) delete Bun.env[name];
+			else Bun.env[name] = value;
+		}
+		await daemon?.close();
+		daemon = undefined;
+	});
+	const jwt = (claims: Record<string, unknown>) =>
+		`e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`;
+	const capture = () => {
+		const sent: [string, string | null][] = [];
+		const reply = fakeSpotlight({ score: () => 0.5 });
+		const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+			sent.push([String(input), new Headers(init?.headers).get("authorization")]);
+			return reply(input, init);
+		}) as typeof fetch;
+		return { sent, fetchImpl };
+	};
+	const rankOnce = (client: SpotlightClient) =>
+		client.rank({ state: {}, source: "test", items: ["line"], questions: { q: "probe" } });
+
+	it("never sends the gateway key or a private-issuer Tern token to Stencil Cloud", async () => {
+		delete Bun.env.STENCIL_CLOUD_API_KEY;
+		delete Bun.env.STENCIL_AUTH_URL;
+		Bun.env.STENCIL_API_KEY = "private-gateway-key";
+		const privateTernToken = jwt({ iss: "https://auth.private.test", sub: "a", exp: Date.now() / 1000 + 3600 });
+		daemon = await startFakeDaemon(() => null, {
+			welcome: { ops: ["stencil"] },
+			stencil: () => ({ ok: { token: privateTernToken, expires: Math.floor(Date.now() / 1000) + 3600 } }),
+		});
+		Bun.env.TERN_PANE_SOCKET = daemon.socketPath;
+		Bun.env.TERN_PANE = "7";
+		const storage = await AuthStorage.create(":memory:");
+		const { sent, fetchImpl } = capture();
+		const client = new SpotlightClient({
+			timeoutMs: 2_000,
+			fetch: fetchImpl,
+			credential: new StencilCredential(storage),
+		});
+		try {
+			await expect(rankOnce(client)).rejects.toMatchObject({ code: "no_credential" });
+			expect(sent).toEqual([]);
+		} finally {
+			client.close();
+			storage.close();
+		}
+	});
+
+	it.each(["http://cloud.stencil.so/v1/spotlight", "https://cloud.stencil.so./v1/spotlight"])(
+		"treats %s as Stencil Cloud, not a gateway",
+		async url => {
+			delete Bun.env.STENCIL_CLOUD_API_KEY;
+			delete Bun.env.TERN_PANE_SOCKET;
+			Bun.env.STENCIL_API_KEY = "private-gateway-key";
+			const storage = await AuthStorage.create(":memory:");
+			const { sent, fetchImpl } = capture();
+			const client = new SpotlightClient({
+				url,
+				timeoutMs: 2_000,
+				fetch: fetchImpl,
+				credential: new StencilCredential(storage),
+			});
+			try {
+				await expect(rankOnce(client)).rejects.toMatchObject({ code: "no_credential" });
+				expect(sent).toEqual([]);
+			} finally {
+				client.close();
+				storage.close();
+			}
+		},
+	);
+
+	it("judges session access by the credential the endpoint would receive", () => {
+		// Tokens and gateway URL of their own: verdicts other tests met are shared per process.
+		const gatewayKey = "access-scope-gateway-key";
+		const cloudKey = "access-scope-cloud-key";
+		const cloud = Settings.isolated({});
+		const gateway = Settings.isolated({ "spotlight.url": "https://access-scope-gateway.test/v1/spotlight" });
+		delete Bun.env.STENCIL_AUTH_URL;
+		expect(spotlightSessionAccess(cloud, undefined, "anthropic", { STENCIL_API_KEY: gatewayKey })).toBe(
+			"unavailable",
+		);
+		expect(spotlightSessionAccess(cloud, undefined, "anthropic", { STENCIL_CLOUD_API_KEY: cloudKey })).toBe(
+			"unknown",
+		);
+		expect(spotlightSessionAccess(gateway, undefined, "anthropic", { STENCIL_CLOUD_API_KEY: cloudKey })).toBe(
+			"unavailable",
+		);
+		expect(spotlightSessionAccess(gateway, undefined, "anthropic", { STENCIL_API_KEY: gatewayKey })).toBe("unknown");
+	});
+
+	it("closes the credential it narrowed from an injected one", () => {
+		const close = vi.spyOn(StencilCredential.prototype, "close");
+		const injected = new StencilCredential();
+		const client = new SpotlightClient({ timeoutMs: 2_000, credential: injected });
+		client.close();
+		expect(close).toHaveBeenCalledTimes(1);
+		injected.close();
+	});
+});
 
 /** A tool session with the experiment on, shaping the tools `shares.tools` names (default all). */
 async function experimentSession(
@@ -172,6 +320,121 @@ const LONG_LOG = Array.from({ length: 400 }, (_, i) =>
 		? "ERROR: connection refused at db.ts:42"
 		: `step ${i + 1}: worker-${i % 7} synced ${(i * 37) % 1000} rows from shard-${i % 5} in ${(i * 13) % 90}ms`,
 ).join("\n");
+
+describe("spotlight ranker", () => {
+	it("journals the ranker it shaped with and asks no Spotlight client under the judge ranker", async () => {
+		const { session, manager } = await toolSession(
+			{},
+			manager => new SpotlightExperiment(undefined, "low", manager, { ranker: "judge" }),
+		);
+		const experiment = session.spotlight as SpotlightExperiment;
+		expect(experiment.sessionEntry()).toMatchObject({ ranker: "judge", model: "", urlHost: "" });
+
+		vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashOutput(LONG_LOG));
+		await new BashTool(session).execute("b1", { command: "cat fixture.ts" });
+
+		// No judge candidate in this fixture session, so shaping keeps its unranked rules and says why.
+		const [entry] = entries(manager, SPOTLIGHT_ENTRY.shape);
+		expect(entry).toMatchObject({ tool: "bash", ranker: "judge" });
+		expect((entry!.spotlight as Record<string, unknown>).failureCauses).toMatchObject({
+			no_judge: expect.any(Number),
+		});
+	});
+
+	it("starts no client and warms nothing when the ranker is the judge role", () => {
+		const settings = Settings.isolated({ "spotlight.experiment.enabled": true, "spotlight.ranker": "judge" });
+		const manager = SessionManager.inMemory("/nonexistent");
+		const experiment = startSpotlightExperiment(settings, manager);
+		expect(experiment?.client).toBeUndefined();
+		expect(entries(manager, SPOTLIGHT_ENTRY.session)[0]).toMatchObject({ ranker: "judge", urlHost: "", model: "" });
+	});
+
+	it("builds the Spotlight client for auto through the real session path", async () => {
+		// Policy-blocked, so the warm-up the start sends never reaches the network.
+		const settings = Settings.isolated({
+			"spotlight.experiment.enabled": true,
+			"spotlight.ranker": "auto",
+			"models.noSpotlight": true,
+		});
+		const manager = SessionManager.inMemory(await tmpDir());
+		const fetchSpy = vi.spyOn(globalThis, "fetch");
+		const experiment = startSpotlightExperiment(settings, manager, () => "local");
+		expect(experiment?.client).toBeDefined();
+		expect(experiment?.ranker).toBe("auto");
+		// Auto ranks with Spotlight first, so the entry names the endpoint it will try.
+		expect(entries(manager, SPOTLIGHT_ENTRY.session)[0]).toMatchObject({ ranker: "auto" });
+		expect(fetchSpy).not.toHaveBeenCalled();
+		experiment!.client!.close();
+	});
+
+	it("ranks standalone find with Spotlight under auto, and only skips it for judge", () => {
+		const auto = Settings.isolated({ "spotlight.experiment.enabled": true, "spotlight.ranker": "auto" });
+		const judge = Settings.isolated({ "spotlight.experiment.enabled": true, "spotlight.ranker": "judge" });
+		const found = standaloneFindSpotlight(auto);
+		expect(found?.client).toBeDefined();
+		found?.client.close();
+		expect(standaloneFindSpotlight(judge)).toBeUndefined();
+	});
+
+	it("puts a judge fallback behind the Spotlight client in auto mode", () => {
+		const manager = SessionManager.inMemory("/nonexistent");
+		const client = new SpotlightClient({ url: "https://example.test/v1/spotlight", model: "m", timeoutMs: 10 });
+		const experiment = new SpotlightExperiment(client, "low", manager, { ranker: "auto" });
+		const scorer = experiment.makeScorer({
+			settings: Settings.isolated({}),
+			sessionManager: manager,
+		});
+		// Spotlight ranks first; the judge reranks the whole call when a chunk cannot be answered.
+		expect(scorer.fallback).toBeDefined();
+		expect(scorer.fallback!.fallback).toBeUndefined();
+		expect(scorer.scoreFree).toBeUndefined();
+		client.close();
+	});
+
+	it("gives the judge a budget of its own on every call it reranks under auto", async () => {
+		// Spotlight's client waits longer than the judge's budget: each call spends that wait before the handover.
+		const settings = Settings.isolated({ "spotlight.timeoutMs": 60 });
+		const manager = SessionManager.inMemory(await tmpDir());
+		const client = spotlightClient(fakeSpotlight({ hang: true }), 120);
+		const experiment = new SpotlightExperiment(client, "low", manager, { ranker: "auto" });
+		let asked = 0;
+		const judge = {
+			label: "fake/judge",
+			async judge<Q extends Questions>(
+				request: JudgmentRequest<Q>,
+				options?: { signal?: AbortSignal },
+			): Promise<JudgmentResult<Q>> {
+				await Promise.resolve();
+				if (options?.signal?.aborted) throw new Error("aborted");
+				asked++;
+				const answers: Record<string, unknown> = {};
+				for (const key of Object.keys(request.questions)) answers[key] = { type: "noul", noul: 0.5 };
+				return {
+					answers,
+					usage: { input: 100, output: 1, totalTokens: 101, cacheRead: 0, cacheWrite: 0, cost: { total: 0.001 } },
+				} as unknown as JudgmentResult<Q>;
+			},
+		};
+		vi.spyOn(judgment, "resolveJudge").mockReturnValue(judge as unknown as judgment.ChainJudge);
+		const scorer = experiment.makeScorer({ settings, sessionManager: manager, modelRegistry: {} as ModelRegistry });
+		const ctx = { task: "Fix the service.", said: "", intent: "", commands: [], source: "bash cat log" };
+		// Two ranking calls of one result, each as `scoreLines` runs it: Spotlight times out, the judge reranks.
+		for (let call = 0; call < 2; call++) {
+			expect(await scorer.score(["a", "b"], ctx)).toBeNull();
+			expect(await scorer.fallback!.score(["a", "b"], ctx)).toEqual([0.5, 0.5]);
+		}
+		expect(asked).toBe(2);
+		expect(scorer.fallback).toBeInstanceOf(JudgeScorer);
+		expect((scorer.fallback as JudgeScorer).usage).toMatchObject({ calls: 2, failures: 0, tokens: 200 });
+		client.close();
+	});
+
+	it("keeps the Spotlight client under the default ranker", async () => {
+		const { session } = await experimentSession();
+		expect(session.spotlight?.ranker).toBe("spotlight");
+		expect(session.spotlight?.client).toBeDefined();
+	});
+});
 
 describe("spotlight shaping hooks", () => {
 	const SOURCE =
@@ -335,7 +598,7 @@ describe("spotlight shaping hooks", () => {
 	});
 
 	it("reports a lost Stencil credential once per loss, not on warm-up, and again after a re-sign-in", async () => {
-		const credential = new StencilCredential();
+		const credential = new StencilCredential(undefined, "spotlight-gateway");
 		const tokens: (string | null)[] = [null, null, null, "test-token", null];
 		vi.spyOn(credential, "resolve").mockImplementation(async () => tokens.shift() ?? null);
 		const client = new SpotlightClient({
@@ -387,7 +650,7 @@ describe("Spotlight request transport", () => {
 
 	it("names omp and the live session on each ranking, and no session outside one", async () => {
 		const sent: Headers[] = [];
-		const credential = new StencilCredential();
+		const credential = new StencilCredential(undefined, "spotlight-gateway");
 		vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
 		let sessionId: string | undefined = "session-1";
 		const client = new SpotlightClient({
@@ -439,7 +702,7 @@ describe("Spotlight request transport", () => {
 
 describe("spotlight access denial", () => {
 	it("stops asking for a waitlisted account, says so once, and asks again for another account", async () => {
-		const credential = new StencilCredential();
+		const credential = new StencilCredential(undefined, "spotlight-gateway");
 		let token = "waitlisted-account";
 		const resolve = vi.spyOn(credential, "resolve").mockImplementation(async () => token);
 		const sent: (string | null)[] = [];
@@ -501,7 +764,13 @@ describe("spotlight access verdicts in agent.db", () => {
 		new SpotlightClient({
 			url,
 			timeoutMs: 2_000,
-			credential: { resolve: async () => token, close() {} } as never,
+			credential: {
+				resolve: async () => token,
+				forScope() {
+					return this;
+				},
+				close() {},
+			} as never,
 			fetch: fetchImpl,
 			storage,
 		});
@@ -585,7 +854,7 @@ describe("spotlight refusals from in front of Cloud", () => {
 			message: "spotlight HTTP 403: Cloudflare challenged the request (cf-ray 8f00-AMS)",
 		},
 	])("names $page in one line with its ray instead of dumping HTML", async ({ response, message }) => {
-		const credential = new StencilCredential();
+		const credential = new StencilCredential(undefined, "spotlight-gateway");
 		vi.spyOn(credential, "resolve").mockResolvedValue("token");
 		const client = new SpotlightClient({
 			url: "http://blocked.test/v1/spotlight",
@@ -1508,7 +1777,7 @@ describe("spotlight session entry", () => {
 		);
 		expect(experiment).toBeDefined();
 		await expect(
-			experiment!.client.rank({
+			experiment!.client!.rank({
 				state: { task: "find files" },
 				source: "search",
 				items: ["one"],
@@ -1516,7 +1785,7 @@ describe("spotlight session entry", () => {
 			}),
 		).rejects.toThrow("disabled by model policy");
 		expect(fetchSpy).not.toHaveBeenCalled();
-		experiment!.client.close();
+		experiment!.client?.close();
 	});
 	it("journals the session entry on a session change only when the journal's last one differs", async () => {
 		const manager = SessionManager.inMemory(await tmpDir());
@@ -1535,6 +1804,17 @@ describe("spotlight session entry", () => {
 		const manager = SessionManager.inMemory(await tmpDir());
 		expect(startSpotlightExperiment(Settings.isolated(), manager)).toBeUndefined();
 		expect(entries(manager, SPOTLIGHT_ENTRY.session)).toEqual([]);
+	});
+
+	it("warns without a credential that the judge ranks under auto, not that the unranked rules cut", () => {
+		expect(noCredentialNotice("auto")).not.toBe(noCredentialNotice("spotlight"));
+	});
+
+	it("warns on denied access that the judge ranks under auto, not that the unranked rules cut", () => {
+		const reason = "This account is waitlisted.";
+		expect(accessDeniedNotice(reason, "auto")).toContain("judge role ranks tool output");
+		expect(accessDeniedNotice(reason, "auto")).not.toContain("unranked fallback rules");
+		expect(accessDeniedNotice(reason, "spotlight")).toContain("unranked fallback rules");
 	});
 });
 

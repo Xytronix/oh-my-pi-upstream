@@ -255,7 +255,7 @@ async function* generate(request: GenerateRequest, signal: AbortSignal | undefin
 export const streamAppleFoundationModels: StreamFunction<"apple-foundation-models"> = (
 	model,
 	context,
-	options = {},
+	options: AppleFoundationModelsOptions = {},
 ) => {
 	const stream = new AssistantMessageEventStream();
 	const output = createInitialAssistantMessage(model.api, model.provider, model.id);

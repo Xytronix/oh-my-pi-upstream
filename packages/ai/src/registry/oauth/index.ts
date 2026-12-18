@@ -9,6 +9,7 @@ import {
 	providerLoginWarning,
 	scheduledDisablesInEffect,
 } from "@oh-my-pi/pi-catalog/compat/auth";
+import { assertNotNativeTransportRegistration } from "../../api-registry";
 import type { CredentialsApi, OAuthRefreshReason } from "../../auth/types";
 import * as AIError from "../../error";
 import { jwtExpiryMs, NEVER_EXPIRES } from "../engine/common";
@@ -75,6 +76,7 @@ export function setUnpausedProviders(providers: Iterable<string>): void {
  * Register a custom OAuth provider.
  */
 export function registerOAuthProvider(provider: OAuthProviderInterface): void {
+	assertNotNativeTransportRegistration(provider.id);
 	customOAuthProviders.set(provider.id, provider);
 	notePauseOverride(provider.id);
 }
@@ -260,6 +262,7 @@ export async function getOAuthApiKey(
 					token: creds.access,
 					enterpriseUrl: creds.enterpriseUrl,
 					projectId: creds.projectId,
+					userTier: creds.userTier,
 					refreshToken: creds.refresh,
 					expiresAt: creds.expires,
 					email: creds.email,

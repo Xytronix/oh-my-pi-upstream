@@ -1,4 +1,5 @@
 class "gpt-oss" {
+    logo "openai"
     namespace "gpt-oss" bounded=#true
     bounded "gpt-oss"
 

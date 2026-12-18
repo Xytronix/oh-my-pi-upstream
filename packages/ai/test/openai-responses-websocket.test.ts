@@ -349,9 +349,10 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 
 		expect(f.counts()).toEqual({ ws: 3, upgrades: 2, http: 0 });
 		const headers = f.upgrades[1]!.headers;
-		expect(headers.get("session-id")).toBe("main");
-		expect(headers.get("thread-id")).toBe(side.sessionId);
-		expect(headers.get("x-client-request-id")).toBe(side.sessionId);
+		// Fork: affinity rides `x-session-affinity`; `x-opencode-session-id` keeps the side id.
+		expect(headers.get("x-session-affinity")).toBe("main");
+		expect(headers.get("x-opencode-session-id")).toBe(side.sessionId);
+		expect(headers.get("x-client-request-id")).toBeNull();
 		expect(f.requests[1]!.body.prompt_cache_key).toBe(main.promptCacheKey);
 		expect(f.requests[1]!.body).not.toHaveProperty("previous_response_id");
 		expect(f.requests[2]!.body.previous_response_id).toBe("resp_1");

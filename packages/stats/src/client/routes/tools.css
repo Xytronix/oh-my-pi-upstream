@@ -12,3 +12,13 @@
 	margin-left: 8px;
 	text-align: right;
 }
+
+.tools-errors-link {
+	border-radius: var(--r-control);
+	text-decoration: none;
+}
+
+.tools-errors-link:hover .num {
+	color: var(--accent);
+	text-decoration: underline;
+}

@@ -3,6 +3,7 @@ import { extractRetryHint } from "@oh-my-pi/pi-utils/fetch-retry";
 
 /**
  * Rate limit reason classification and backoff calculation utilities.
+ * Ported from opencode-antigravity-auth plugin for consistency.
  */
 
 export type RateLimitReason =
@@ -12,6 +13,7 @@ export type RateLimitReason =
 	| "CONCURRENT_LIMIT"
 	| "MODEL_CAPACITY_EXHAUSTED"
 	| "SERVER_ERROR"
+	| "UNATTRIBUTED_REJECTION"
 	| "UNKNOWN";
 
 const QUOTA_EXHAUSTED_BACKOFF_MS = 30 * 60 * 1000; // 30 min
@@ -47,6 +49,7 @@ const PREPAID_BALANCE_EXHAUSTED_PATTERN =
 // "Your project has exceeded its monthly spending cap" (#13090). The `\b` after
 // `cap` keeps "spending capacity" — a throttle, not a billing ceiling — out.
 const SPEND_LIMIT_PATTERN = /spend(?:ing)?[\s_-]?(?:limit|cap)\b/i;
+const ZAI_NO_RESOURCE_PACKAGE_PATTERN = /no resource package|please recharge|\b1113\b/i;
 // LiteLLM rejects a spent virtual key with HTTP 422 and either "Budget
 // Exceeded" or "Budget has been exceeded!", not a quota/usage-limit phrase.
 const BUDGET_EXCEEDED_PATTERN = /\bbudget(?:[\s_-]+has[\s_-]+been)?[\s_-]+exceeded\b/i;
@@ -159,7 +162,109 @@ export function formatZeroAllowanceNotice(header: string): string {
 const GOOGLE_RPC_ERROR_INFO_TYPE = "type.googleapis.com/google.rpc.ErrorInfo";
 const GOOGLE_RPC_QUOTA_FAILURE_TYPE = "type.googleapis.com/google.rpc.QuotaFailure";
 const GOOGLE_RPC_RETRY_INFO_TYPE = "type.googleapis.com/google.rpc.RetryInfo";
+const ANTIGRAVITY_MODEL_QUOTA_PATTERN = /\bexhausted your capacity on this model\b/i;
 const LONG_RATE_LIMIT_DELAY_MS = 5 * 60 * 1000;
+
+/**
+ * Text of the error for a Cloud Code Assist 429 that names no quota. The
+ * classifiers key off it so the verdict survives the trip from a thrown error
+ * to a finalized (possibly prefixed) assistant `errorMessage`.
+ */
+export const UNATTRIBUTED_REJECTION_PREFIX =
+	"Cloud Code Assist refused this request (429 without quota details); not retrying on other accounts";
+const ANTIGRAVITY_QUOTA_RESET_PATTERN = /quota will reset|exhausted your capacity/i;
+/** `google.rpc.ErrorInfo` reasons {@link parseGoogleRpcRateLimitReason} classifies as a quota or capacity limit. */
+const GOOGLE_RPC_QUOTA_REASONS: Record<string, true> = {
+	QUOTA_EXHAUSTED: true,
+	RATE_LIMIT_EXCEEDED: true,
+	INSUFFICIENT_G1_CREDITS_BALANCE: true,
+	MODEL_CAPACITY_EXHAUSTED: true,
+	MODEL_CAPACITY_EXCEEDED: true,
+};
+
+/** Whether a Google RPC error body names its limit: RetryInfo, QuotaFailure, or a known ErrorInfo reason. */
+function hasGoogleRpcQuotaDetail(body: string): boolean {
+	const details = asRecord(parseJsonBody(body)?.error)?.details;
+	if (!Array.isArray(details)) return false;
+	return details.some(value => {
+		const detail = asRecord(value);
+		const type = detail?.["@type"];
+		if (type === GOOGLE_RPC_RETRY_INFO_TYPE || type === GOOGLE_RPC_QUOTA_FAILURE_TYPE) return true;
+		return (
+			type === GOOGLE_RPC_ERROR_INFO_TYPE &&
+			typeof detail?.reason === "string" &&
+			Object.hasOwn(GOOGLE_RPC_QUOTA_REASONS, detail.reason.trim().toUpperCase())
+		);
+	});
+}
+
+/**
+ * Whether a Google Antigravity 429 fails to identify a quota. A 429 is a
+ * quota limit only when it says so: retry timing (a `Retry-After` header or a
+ * body retry hint), a `RetryInfo` / `QuotaFailure` detail, an `ErrorInfo`
+ * reason in the known quota set, or the daily-quota text ("quota will reset",
+ * "exhausted your capacity"). Anything else, such as the bare
+ * `RESOURCE_EXHAUSTED` "check quota" body Google returns for requests it
+ * refuses on client-fingerprint grounds, is a refusal: rotating it through the
+ * pool only exposes every sibling account to it, so it fails on the account
+ * that received it.
+ */
+export function isUnattributedAntigravity429(
+	provider: string | undefined,
+	status: number | undefined,
+	headers: Headers | undefined,
+	body: string,
+): boolean {
+	if (provider !== "google-antigravity" || status !== 429) return false;
+	if (extractRetryHint(headers, body) !== undefined) return false;
+	if (ANTIGRAVITY_QUOTA_RESET_PATTERN.test(body)) return false;
+	return !hasGoogleRpcQuotaDetail(body);
+}
+
+/** A failed Cloud Code Assist response, as {@link classifyCloudCodeAssistFailure} reports it. */
+export interface CloudCodeAssistFailure {
+	/** Whether the failure is an {@link isUnattributedAntigravity429} refusal. */
+	unattributed: boolean;
+	/** The caller's message, led by {@link UNATTRIBUTED_REJECTION_PREFIX} when `unattributed`. */
+	message: string;
+}
+
+/**
+ * Classifies a failed Cloud Code Assist response for a caller that builds its
+ * own error from it (chat stream, image generation, web search). An
+ * {@link isUnattributedAntigravity429} refusal gets
+ * {@link UNATTRIBUTED_REJECTION_PREFIX} ahead of `message`: that prefix is the
+ * marker {@link isUnattributedRejection} reads, so the retry, rotation, and
+ * credential-block layers keep the error on the account that received it
+ * instead of replaying it through the pool.
+ */
+export function classifyCloudCodeAssistFailure(
+	provider: string | undefined,
+	status: number | undefined,
+	headers: Headers | undefined,
+	body: string,
+	message: string,
+): CloudCodeAssistFailure {
+	const unattributed = isUnattributedAntigravity429(provider, status, headers, body);
+	return { unattributed, message: unattributed ? `${UNATTRIBUTED_REJECTION_PREFIX}. ${message}` : message };
+}
+
+/** Whether an error message reports an {@link isUnattributedAntigravity429} refusal. */
+export function isUnattributedRejectionText(message: string | undefined): boolean {
+	return message?.includes(UNATTRIBUTED_REJECTION_PREFIX) === true;
+}
+
+/** Whether an error, or an assistant message's `errorMessage`, reports an {@link isUnattributedAntigravity429} refusal. */
+export function isUnattributedRejection(error: unknown): boolean {
+	if (typeof error === "string") return isUnattributedRejectionText(error);
+	if (!error || typeof error !== "object") return false;
+	if ("message" in error && typeof error.message === "string" && isUnattributedRejectionText(error.message)) {
+		return true;
+	}
+	return "errorMessage" in error && typeof error.errorMessage === "string"
+		? isUnattributedRejectionText(error.errorMessage)
+		: false;
+}
 
 /** Parse an embedded JSON object from an error message. */
 export function parseJsonBody(errorMessage: string): Record<string, unknown> | undefined {
@@ -176,7 +281,7 @@ export function parseJsonBody(errorMessage: string): Record<string, unknown> | u
 
 /**
  * Classify structured Google RESOURCE_EXHAUSTED bodies before consulting text.
- * Some transports prefix the JSON with an HTTP error label, so accept an
+ * Cloud Code Assist prefixes the JSON with its HTTP error label, so accept an
  * embedded top-level object as well as a raw JSON body.
  */
 function parseGoogleRpcRateLimitReason(errorMessage: string): RateLimitReason | undefined {
@@ -205,9 +310,18 @@ function parseGoogleRpcRateLimitReason(errorMessage: string): RateLimitReason | 
 				// Keep Google's specific credit-balance reason available to logs
 				// and callers while treating it as credential-rotatable below.
 				return "INSUFFICIENT_G1_CREDITS_BALANCE";
-			case "RATE_LIMIT_EXCEEDED":
+			case "RATE_LIMIT_EXCEEDED": {
+				// Cloud Code Assist also uses this reason for an account's
+				// per-model quota, even when that quota resets within seconds.
+				if (
+					(typeof error.message === "string" && ANTIGRAVITY_MODEL_QUOTA_PATTERN.test(error.message)) ||
+					ANTIGRAVITY_MODEL_QUOTA_PATTERN.test(errorMessage)
+				) {
+					return "QUOTA_EXHAUSTED";
+				}
 				sawGenericRateLimitInfo = true;
 				break;
+			}
 		}
 	}
 
@@ -272,7 +386,7 @@ function isQuotaExhaustedReason(reason: RateLimitReason): boolean {
 /**
  * Classify a rate-limit error message into a reason category.
  * Priority order: explicit details in a resource-exhausted error > QUOTA
- * (zero allowance) > CN quota > DASHSCOPE_TOKEN_LIMIT (TPM/TPS
+ * (Antigravity "quota will reset") > CN quota > DASHSCOPE_TOKEN_LIMIT (TPM/TPS
  * throttle) > CONCURRENT_LIMIT > MODEL_CAPACITY > QUOTA (account) > RATE_LIMIT
  * (including TPM/RPM rolling windows) > QUOTA (generic) > SERVER_ERROR > bare
  * resource-exhausted > UNKNOWN.
@@ -281,16 +395,32 @@ function isQuotaExhaustedReason(reason: RateLimitReason): boolean {
  * Explicit details such as "quota exceeded" retain their normal classification.
  */
 export function parseRateLimitReason(errorMessage: string): RateLimitReason {
+	if (isUnattributedRejectionText(errorMessage)) return "UNATTRIBUTED_REJECTION";
 	const structuredReason = parseGoogleRpcRateLimitReason(errorMessage);
 	if (structuredReason !== undefined) return structuredReason;
 	const lowerWithStatus = errorMessage.toLowerCase();
 	const lower = lowerWithStatus.replace(RESOURCE_EXHAUSTED_PATTERN, "");
 	const hasResourceExhaustedStatus = lower !== lowerWithStatus;
 
-	// A zero-allowance notice is a quota state, though its "Rate limit exceeded"
-	// body would otherwise land in RATE_LIMIT_EXCEEDED below.
-	if (ZERO_ALLOWANCE_PATTERN.test(errorMessage)) {
+	// Antigravity / Cloud Code Assist surface multi-hour daily-quota exhaustion as
+	// "You have exhausted your capacity on this model. Your quota will reset after …".
+	// The literal "capacity" used to pre-empt the QUOTA branch even though "quota
+	// will reset" is the long-wait signal — short-circuit here before the
+	// MODEL_CAPACITY fallthrough so credential rotation (not 60s backoff) kicks in.
+	// A zero-allowance notice is the same quota state, though its "Rate limit
+	// exceeded" body would otherwise land in RATE_LIMIT_EXCEEDED below.
+	if (
+		lower.includes("quota will reset") ||
+		lower.includes("exhausted your capacity") ||
+		ZERO_ALLOWANCE_PATTERN.test(errorMessage)
+	) {
 		return "QUOTA_EXHAUSTED";
+	}
+
+	// Z.AI 1113 is a permanent no-plan / no-balance refusal, not a resettable
+	// quota window. Classify UNKNOWN so session retry does not wait 30 minutes.
+	if (ZAI_NO_RESOURCE_PACKAGE_PATTERN.test(errorMessage)) {
+		return "UNKNOWN";
 	}
 
 	// Simplified Chinese quota-exhaustion phrasing (Zhipu Coding Plan and other
@@ -421,7 +551,7 @@ export function calculateRateLimitBackoffMs(reason: RateLimitReason): number {
  * so it costs one refused request per backoff window until the weekly reset.
  */
 const USAGE_LIMIT_PATTERN =
-	/usage.?limit|usage_limit_reached|usage_not_included|limit_reached|quota.?(?:exceeded|reached|insufficient)|额度不足|额度耗尽|resource.?exhausted|(?:daily|weekly) usage quota has been exhausted|insufficient.?(?:balance|quota)|balance.?exhausted|run out of credits|out of credits|out of (?:extra )?usage|spending[- _]?limit|personal-team-blocked|clinepass limit|free limit reached on model|access_terminated_error/i;
+	/usage.?limit|usage_limit_reached|usage_not_included|limit_reached|quota.?(?:exceeded|reached|insufficient)|额度不足|额度耗尽|resource has been exhausted|(?:daily|weekly) usage quota has been exhausted|exhausted your capacity|quota will reset|insufficient.?(?:balance|quota)|balance.?exhausted|run out of credits|out of credits|out of (?:extra )?usage|spending[- _]?limit|personal-team-blocked|clinepass limit|free limit reached on model|access_terminated_error/i;
 
 /**
  * HTTP status codes that, absent richer body classification, represent an
@@ -440,7 +570,7 @@ export function isUsageLimitStatus(status: number | undefined): boolean {
 // Vercel AI Gateway answers 402 "A positive credit balance is required" with no
 // quota marker, so it is a billing cap like the rest.
 const STATUS_402_QUOTA_PATTERN =
-	/\b(?:payment(?:\s+is)?[-_.\s]*required|deactivated_workspace|insufficient.?(?:balance|credits?|account.?funds)|requires?\s+more\s+credits|billing[-_.\s]*(?:verification|error|issue)|can only afford|positive\s+credit\s+balance\s+(?:is\s+)?required)\b/i;
+	/\b(?:payment(?:\s+is)?[-_.\s]*required|deactivated_workspace|insufficient.?(?:balance|credits?|account.?funds)|requires?\s+more\s+credits|billing[-_.\s]*(?:verification|error|issue)|can only afford|positive\s+credit\s+balance\s+(?:is\s+)?required|resource[_ -]?exhausted)\b/i;
 
 // Machine fields survive provider parsing even when the human detail is generic.
 const BILLING_ERROR_CODE_PATTERN = /^billing_(?:error|not_configured)$/i;
@@ -516,8 +646,9 @@ export function isBillingCapUsageLimit(status: number | undefined, message: stri
  * sibling account. Decision tree:
  *
  *  1. Body matches {@link isUsageLimitError} (Codex `usage_limit_reached`,
- *     Anthropic account rate-limit, Google `resource_exhausted`, OpenAI
- *     `insufficient_quota`, …) → rotate.
+ *     Anthropic account rate-limit, Google "Resource has been exhausted (e.g. check
+ *     quota)", OpenAI `insufficient_quota`, …) → rotate. Bare gRPC/Connect
+ *     `resource_exhausted` is NOT a usage limit — it is transient capacity.
  *  2. Status is not a usage-limit status (429/402) → backoff (caller's domain).
  *  3. Body is absent or {@link isOpaqueStatusBody opaque} (just the status,
  *     empty JSON, HTTP framing only) → rotate conservatively: the server
@@ -532,6 +663,8 @@ export function isBillingCapUsageLimit(status: number | undefined, message: stri
  *     layer so transient or non-quota responses don't burn sibling credentials.
  */
 export function isUsageLimitOutcome(status: number | undefined, message: string | undefined): boolean {
+	// Refused without quota attribution: no sibling account may be exposed to it.
+	if (isUnattributedRejectionText(message)) return false;
 	const structuredReason = message ? parseGoogleRpcRateLimitReason(message) : undefined;
 	if (structuredReason !== undefined) return isQuotaExhaustedReason(structuredReason);
 	if (isConcurrencyCapExclusion(status, message)) return false;
@@ -586,9 +719,11 @@ export function isOpaqueStatusBody(message: string): boolean {
  * {@link isUsageLimitOutcome} uses it for the account-rotation decision.
  */
 export function matchesUsageLimitText(errorMessage: string): boolean {
+	if (isUnattributedRejectionText(errorMessage)) return false;
 	const structuredReason = parseGoogleRpcRateLimitReason(errorMessage);
 	if (structuredReason !== undefined) return isQuotaExhaustedReason(structuredReason);
 	if (isDashScopeTokenLimitText(errorMessage)) return false;
+	if (ZAI_NO_RESOURCE_PACKAGE_PATTERN.test(errorMessage)) return false;
 	// Rolling TPM/RPM windows self-heal, so they never rotate a credential. The
 	// reason re-check is the precedence guard: an account-scoped cap that merely
 	// quotes a TPM number resolves to QUOTA_EXHAUSTED earlier in that ladder and

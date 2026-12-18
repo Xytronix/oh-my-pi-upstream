@@ -174,6 +174,24 @@ describe("Kimi Code provider catalog", () => {
 		}
 	});
 
+	it("repairs the omitted K3 cache-write rate when rebuilding a priced snapshot", () => {
+		for (const id of ["k3", "k3-256k"]) {
+			const model = buildModel({
+				id,
+				name: id,
+				provider: "kimi-code",
+				api: "openai-completions",
+				baseUrl: "https://api.kimi.com/coding/v1",
+				reasoning: true,
+				input: ["text", "image"],
+				cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 0 },
+				contextWindow: 262_144,
+				maxTokens: 131_072,
+			});
+			expect(model.cost).toMatchObject({ input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3 });
+		}
+	});
+
 	it("bills K3 and K3.1 Pro cache writes from the cold offline and failed-discovery catalogs", async () => {
 		await using temp = await TempDir.create("kimi-code-cache-write-");
 		for (const strategy of ["offline", "online"] as const) {

@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import type { AgentStatus, ExternalAgentExecution } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
@@ -57,6 +58,27 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		// Only the run-open corroboration `registry.isRunning` reads matters here.
 		const childSession = { runStartedAt: Date.now() } as unknown as AgentSessionHandle;
 		registry.register({ id, displayName: id, kind: "sub", parentId: "Main", session: childSession });
+	}
+
+	/** A running Supervisor job Main spawned, as its observer projects it; returns how to report a new observation. */
+	function registerRemoteJob(
+		id = "sub_remote",
+	): (change: Partial<ExternalAgentExecution>, status: AgentStatus) => void {
+		const execution: ExternalAgentExecution = {
+			backend: "supervisor",
+			jobId: id,
+			status: "running",
+			connection: "connected",
+		};
+		const ref = registry.register({
+			id,
+			displayName: id,
+			kind: "external",
+			parentId: "Main",
+			session: null,
+			execution,
+		});
+		return (change, status) => registry.updateExternal(id, { ...execution, ...change }, status, ref);
 	}
 
 	/** `Child` waits on Main (for its next message unless `message: false`), released after the test. */
@@ -115,6 +137,28 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		expect(runEvents).toEqual(["pause:true", "end"]);
 		expect(runStates).toEqual(["running", "idle"]);
 		expect(session.isRunActive).toBe(false);
+	});
+
+	it("pauses while its own remote job runs and ends once the job settles", async () => {
+		const observe = registerRemoteJob();
+		await promptUntilIdle("Spawn the remote job, then stop");
+
+		expect(runStates).toEqual(["running"]);
+		expect(session.wakeSources?.agents).toEqual(["sub_remote"]);
+
+		observe({ status: "done" }, "idle");
+		await session.waitForRunEnd();
+		expect(runStates).toEqual(["running", "idle"]);
+	});
+
+	it("stops holding the run once a remote job's Supervisor is unreachable", async () => {
+		const observe = registerRemoteJob();
+		await promptUntilIdle("Spawn the remote job, then stop");
+		expect(runStates).toEqual(["running"]);
+
+		observe({ connection: "disconnected" }, "running");
+		await session.waitForRunEnd();
+		expect(runStates).toEqual(["running", "idle"]);
 	});
 
 	it("names a waiting child only once nothing else can wake Main", async () => {

@@ -46,6 +46,22 @@ export function statusModel(model: Model): StatusModel {
 	};
 }
 
+/** A retry fallback serving the session's turns in place of the configured model. */
+export interface StatusServingFallback {
+	/** Provider/id of the serving model (routing included, thinking suffix dropped). */
+	readonly identity: string;
+}
+
+/** A focused worker drawn from its execution snapshot instead of a local session. */
+export interface StatusWorker {
+	/** Display name (the `pi` segment). */
+	readonly name: string;
+	/** `disconnected` while its host is unreachable, else its execution status (`running`, `error`, ...). */
+	readonly status: string;
+	/** Machine the worker runs on, appended to the model. */
+	readonly machine?: string;
+}
+
 /** Prompt-cache token counters for a session's own assistant turns in the active window. */
 export interface StatusCacheUsage {
 	readonly input: number;
@@ -116,6 +132,13 @@ export interface StatusAdvisor {
 /** One snapshot of everything the status line and footer show. */
 export interface StatusFacts {
 	readonly model?: StatusModel;
+	/** Set while a retry fallback, which is {@link model}, serves the turns: the model segment marks it. */
+	readonly servingFallback?: StatusServingFallback;
+	/**
+	 * Set while a worker is focused: the bar shows only what its snapshot reports (name, status,
+	 * model, tokens, cost, context, time, activity, clock, vim) and hides main-session segments.
+	 */
+	readonly worker?: StatusWorker;
 	readonly thinkingLevel?: string;
 	readonly autoThinking?: boolean;
 	/** The level auto thinking resolved for the turn, once classified. */

@@ -32,6 +32,20 @@ test("current() reflects the live session model, read lazily", () => {
 	expect(q.current()).toBe(gpt);
 });
 
+test("currentRole() reflects role switches independently of the model", () => {
+	let role: string | undefined = "default";
+	const q = createExtensionModelQuery(
+		registry,
+		undefined,
+		() => claude,
+		() => role,
+	);
+	expect(q.currentRole()).toBe("default");
+	role = "customrole";
+	expect(q.current()).toBe(claude);
+	expect(q.currentRole()).toBe("customrole");
+});
+
 test("resolve() matches model strings and role aliases through the core resolver", () => {
 	const q = createExtensionModelQuery(registry, undefined, () => undefined);
 	expect(q.resolve("anthropic/claude-opus-4-8")).toBe(claude);

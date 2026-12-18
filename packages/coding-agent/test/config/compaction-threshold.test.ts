@@ -153,7 +153,7 @@ describe("compaction.modelThresholds", () => {
 
 	it("writes a point past the standard window only once confirmed, and rejects one past the largest window", () => {
 		const settings = Settings.isolated({ extendedContext: false });
-		const model = terra(272_000, { cost: { longContext: { inputThreshold: 272_000 } } });
+		const model = terra(272_000, { cost: { longContext: [{ inputThreshold: 272_000 }] } });
 		const set = (input: string, confirmed?: boolean) => setPoint(settings, model, input, { tiers, confirmed });
 		// The warning says when input reaches the premium tier.
 		expect(set("400k")).toMatchObject({ kind: "confirm", extendedWindow: 1_050_000, premiumFrom: 272_000 });

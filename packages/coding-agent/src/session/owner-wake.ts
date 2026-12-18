@@ -15,8 +15,9 @@ import { RemoteAsyncJobManager } from "../thread/services/async-jobs-remote";
 /** Main-derived wake inputs of one agent; plain data so it crosses the worker link as is. */
 export interface OwnerWake {
 	/**
-	 * Owned running jobs that hold the owner's run with delivery not suppressed, then
-	 * jobs whose completion is still pending delivery; each once.
+	 * Owned running jobs that hold the owner's run with delivery not suppressed (an
+	 * `idle`-delivery job never does), then jobs whose completion is still pending
+	 * delivery; each once.
 	 */
 	readonly jobs: readonly string[];
 	/** Whether a job in {@link jobs} can settle before the owner acts: no agent running it blocks on the owner. */
@@ -26,6 +27,11 @@ export interface OwnerWake {
 	 * on the owner. Empty without a registry or agent id.
 	 */
 	readonly agents: readonly string[];
+	/**
+	 * Running, connected Supervisor jobs (`external` children on the `supervisor` backend) the
+	 * owner spawned: their result wakes it like an async job's. Empty without a registry or agent id.
+	 */
+	readonly supervisorJobs: readonly string[];
 }
 
 /** A known answer, or which owner-side sources can still wake the session. */
@@ -36,7 +42,7 @@ export function hasOwnerWake(wake: OwnerWake, sources: "jobs" | "jobs-or-agents"
 	return wake.jobsWake || (sources === "jobs-or-agents" && wake.agents.length > 0);
 }
 
-const NO_WAKE: OwnerWake = { jobs: [], jobsWake: false, agents: [] };
+const NO_WAKE: OwnerWake = { jobs: [], jobsWake: false, agents: [], supervisorJobs: [] };
 
 /**
  * Read {@link OwnerWake} for `agentId` (unowned jobs manager-wide without one) from a
@@ -54,19 +60,28 @@ export function computeOwnerWake(
 		const ownerFilter = agentId ? { ownerId: agentId } : undefined;
 		for (const job of manager.getRunningJobs(ownerFilter)) {
 			if (job.request !== undefined && job.agentId !== undefined) (tangents ??= new Set()).add(job.agentId);
-			if (holdsOwnerRun(job) && !manager.isDeliverySuppressed(job.id)) jobs.add(job.id);
+			if (job.deliver !== "idle" && holdsOwnerRun(job) && !manager.isDeliverySuppressed(job.id)) jobs.add(job.id);
 		}
 		for (const jobId of manager.getDeliveryState(ownerFilter, true).pendingJobIds) jobs.add(jobId);
 	}
 	const agents: string[] = [];
+	const supervisorJobs: string[] = [];
 	if (registry && agentId) {
 		for (const ref of registry.list()) {
-			if (ref.parentId !== agentId || ref.kind !== "sub" || !registry.isRunning(ref)) continue;
+			if (ref.parentId !== agentId || !registry.isRunning(ref)) continue;
+			if (ref.kind === "external") {
+				// A failed poll marks the job disconnected, so an unreachable Supervisor does not hold the run open.
+				if (ref.execution?.backend === "supervisor" && ref.execution.connection !== "disconnected") {
+					supervisorJobs.push(ref.id);
+				}
+				continue;
+			}
+			if (ref.kind !== "sub") continue;
 			if (tangents?.has(ref.id) || registry.awaits.blocksOn(ref.id, agentId, 0)) continue;
 			agents.push(ref.id);
 		}
 	}
-	if (jobs.size === 0 && agents.length === 0) return NO_WAKE;
+	if (jobs.size === 0 && agents.length === 0 && supervisorJobs.length === 0) return NO_WAKE;
 	let jobsWake = false;
 	for (const id of jobs) {
 		const jobAgent = manager?.getJob(id)?.agentId;
@@ -75,7 +90,7 @@ export function computeOwnerWake(
 			break;
 		}
 	}
-	return { jobs: [...jobs], jobsWake, agents };
+	return { jobs: [...jobs], jobsWake, agents, supervisorJobs };
 }
 
 /**

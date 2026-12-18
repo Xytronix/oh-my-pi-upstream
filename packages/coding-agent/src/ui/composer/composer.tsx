@@ -537,6 +537,14 @@ export class Composer {
 	 */
 	onSubmit: ((text: string, richText: readonly RichTextPart[]) => void) | undefined;
 	/**
+	 * Durable admission ahead of a submission, given the trimmed expanded text: a promise holds the
+	 * draft until it settles (false leaves the draft untouched; true submits, clearing the draft only
+	 * when it did not change meanwhile); undefined submits at once. The app's input loop sets it.
+	 */
+	onBeforeSubmit: ((text: string) => Promise<boolean> | undefined) | undefined;
+	/** An {@link onBeforeSubmit} admission is pending: further submissions wait for it. */
+	#submitAdmissionPending = false;
+	/**
 	 * Receives every Vim yank, and anything stored into `"+`/`"*` (`register`), for the system
 	 * clipboard; linewise text ends in a newline.
 	 */
@@ -2822,7 +2830,7 @@ export class Composer {
 
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(): void {
-		if (this.#disableSubmit()) return;
+		if (this.#disableSubmit() || this.#submitAdmissionPending) return;
 		// Sent with its attachments: one still loading holds the submission until it is in.
 		if (this.afterAttachments(() => this.submit())) return;
 		const raw = this.#text();
@@ -2839,6 +2847,32 @@ export class Composer {
 			text = next;
 		}
 		const entry: HistoryEntry = { text: this.#text(), state: this.#draftState() };
+		const admission = this.onBeforeSubmit?.(text.trim());
+		if (!admission) {
+			this.#finishSubmit(entry, text, richText, compacted, compactedAudios, true);
+			return;
+		}
+		this.#submitAdmissionPending = true;
+		void admission
+			.then(admitted => {
+				if (admitted)
+					this.#finishSubmit(entry, text, richText, compacted, compactedAudios, this.#text() === entry.text);
+			})
+			.catch(error => logger.error("Submission admission failed", { error: String(error) }))
+			.finally(() => {
+				this.#submitAdmissionPending = false;
+			});
+	}
+
+	/** Hand an accepted submission to the app; `clear` resets the draft it came from. */
+	#finishSubmit(
+		entry: HistoryEntry,
+		text: string,
+		richText: readonly RichTextPart[],
+		compacted: { readonly keep: readonly number[] } | null,
+		compactedAudios: { readonly keep: readonly number[] } | null,
+		clear: boolean,
+	): void {
 		// The app's handler records what it accepted (`addToHistory`); without one the draft is recorded here.
 		if (this.onSubmit) this.#submitted = { entry, sent: text };
 		else {
@@ -2846,20 +2880,24 @@ export class Composer {
 			if (plain) this.#persistHistory?.(plain);
 			this.#remember(entry);
 		}
-		// The synchronous submission handler reads these slots; unreferenced attachments stay in recall only.
-		const images = compacted ? compacted.keep.map(i => this.pendingImages[i]!) : this.pendingImages.splice(0);
-		const links = compacted ? compacted.keep.map(i => this.pendingImageLinks[i]) : this.pendingImageLinks.splice(0);
-		const audios = compactedAudios
-			? compactedAudios.keep.map(i => this.pendingAudios[i]!)
-			: this.pendingAudios.splice(0);
-		const audioLinks = compactedAudios
-			? compactedAudios.keep.map(i => this.pendingAudioLinks[i])
-			: this.pendingAudioLinks.splice(0);
-		this.#resetDraft();
-		this.pendingImages.push(...images);
-		this.pendingImageLinks.push(...links);
-		this.pendingAudios.push(...audios);
-		this.pendingAudioLinks.push(...audioLinks);
+		if (clear) {
+			// The synchronous submission handler reads these slots; unreferenced attachments stay in recall only.
+			const images = compacted ? compacted.keep.map(i => this.pendingImages[i]!) : this.pendingImages.splice(0);
+			const links = compacted
+				? compacted.keep.map(i => this.pendingImageLinks[i])
+				: this.pendingImageLinks.splice(0);
+			const audios = compactedAudios
+				? compactedAudios.keep.map(i => this.pendingAudios[i]!)
+				: this.pendingAudios.splice(0);
+			const audioLinks = compactedAudios
+				? compactedAudios.keep.map(i => this.pendingAudioLinks[i])
+				: this.pendingAudioLinks.splice(0);
+			this.#resetDraft();
+			this.pendingImages.push(...images);
+			this.pendingImageLinks.push(...links);
+			this.pendingAudios.push(...audios);
+			this.pendingAudioLinks.push(...audioLinks);
+		}
 		(this.onSubmit ?? this.#options.onSubmit)?.(text, richText);
 	}
 

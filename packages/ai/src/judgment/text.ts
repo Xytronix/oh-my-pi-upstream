@@ -24,6 +24,7 @@ import {
 	idMap,
 	type Judge,
 	type JudgeOptions,
+	type JudgmentContent,
 	type JudgmentRequest,
 	type JudgmentResult,
 	JudgmentParseError,
@@ -75,6 +76,11 @@ interface RenderedQuestion {
 
 const XML_TAG_NAME = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 
+/** Keep structured rubric content as JSON instead of lossy object-to-string coercion. */
+function contentText(content: JudgmentContent): string {
+	return typeof content === "string" ? content : JSON.stringify(content);
+}
+
 function isJsonArray(value: JudgmentState): value is readonly JsonValue[] {
 	return Array.isArray(value);
 }
@@ -112,24 +118,37 @@ function renderStateField(key: string, value: JsonValue): string {
  * cue keep them on task.
  */
 export function renderJudgmentPrompt(request: JudgmentRequest, options: { guardState?: boolean } = {}): TextPrompt {
+	if (Object.keys(request.assets ?? {}).length > 0) {
+		throw new AIError.ConfigurationError(
+			"Text judgments do not support image assets; select a compatible System One route",
+		);
+	}
+	if (Object.values(request.questions).some(question => question.type === "box")) {
+		throw new AIError.ConfigurationError(
+			"Text judgments do not support Box questions; select a compatible System One route",
+		);
+	}
 	const questions: RenderedQuestion[] = [];
 	for (const id in request.questions) {
 		const question = request.questions[id];
-		const rendered: RenderedQuestion = { id, instructions: question.instructions };
+		const rendered: RenderedQuestion = { id, instructions: contentText(question.instructions) };
 		switch (question.type) {
 			case "choice": {
 				const options: RenderedQuestion["options"] = [];
-				for (const label in question.criteria) options.push({ label, description: question.criteria[label] });
+				for (const label in question.criteria) {
+					const content = question.criteria[label];
+					options.push({ label, description: content === null ? null : contentText(content) });
+				}
 				rendered.options = options;
 				break;
 			}
 			case "score":
-				rendered.levels = question.criteria.map((description, index) => ({ index, description }));
+				rendered.levels = question.criteria.map((content, index) => ({ index, description: contentText(content) }));
 				break;
 			case "noul":
 				rendered.yesno = true;
-				rendered.yes = question.criteria?.true;
-				rendered.no = question.criteria?.false;
+				rendered.yes = question.criteria?.true === undefined ? undefined : contentText(question.criteria.true);
+				rendered.no = question.criteria?.false === undefined ? undefined : contentText(question.criteria.false);
 				break;
 		}
 		questions.push(rendered);
@@ -238,6 +257,8 @@ function oneHot<L extends string>(labels: readonly L[], chosen: L): Record<L, nu
 /** Parse one question's keyword reply into its typed, one-hot answer. */
 export function parseAnswer(id: string, question: Question, reply: string): Answer {
 	switch (question.type) {
+		case "box":
+			throw new AIError.ConfigurationError("Text judgments do not support Box answers");
 		case "choice": {
 			const labels = Object.keys(question.criteria);
 			const choice = parseChoiceReply(reply, labels);
@@ -258,8 +279,6 @@ export function parseAnswer(id: string, question: Question, reply: string): Answ
 			}
 			return { type: "score", score: level, probabilities, confidence: 1 };
 		}
-		case "box":
-			throw new AIError.ValidationError(`judgment "${id}": text judges cannot answer box questions`);
 	}
 }
 
@@ -315,6 +334,8 @@ export class TextJudge implements Judge {
 					answers[id] = parseAnswer(id, request.questions[id], reply);
 				}
 				return {
+					confidenceKind: "categorical",
+					requestedModel: this.#backend.model,
 					api: this.#backend.api,
 					provider: this.#backend.provider,
 					model: this.#backend.model,

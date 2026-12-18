@@ -4,15 +4,17 @@
  * Resolves skill names to their SKILL.md files or relative paths within skill directories.
  *
  * URL forms:
+ * - skill:// or skill://?q=<query> - Pages the non-hidden catalogue
  * - skill://<name> - Reads SKILL.md
  * - skill://<name>/<path> - Reads relative path within skill's baseDir
  * - skill://<namespace>/<name>[/<path>] - Same, for a collision-namespaced skill
- * - Any skill:// URI an MCP server advertises, when no loaded skill owns it - Reads that MCP resource
  */
 import type * as fsTypes from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils";
+import { buildSkillCatalogueSnapshot, lexicalSkillCandidates } from "../decision/inputs/skills";
+import { MCPManager, type MCPManagerApi } from "../mcp/manager";
 import { resolveContainedPath } from "../discovery/contained-path";
 import { substitutePluginRoot } from "../discovery/substitute-plugin-root";
 import {
@@ -23,9 +25,9 @@ import {
 	type Skill,
 	type SkillRediscoveryHost,
 } from "../extensibility/skills";
-import { MCPManager, type MCPManagerApi } from "../mcp/manager";
 import { scopeMCPManager } from "../mcp/server-scope";
 import skillDoc from "../prompts/internal-urls/skill.md" with { type: "text" };
+import { readMcpResource } from "./mcp-protocol";
 import {
 	buildDirectoryResource,
 	contentTypeForPath,
@@ -33,7 +35,6 @@ import {
 	UrlContainmentError,
 	validateRelativePath,
 } from "./filesystem-resource";
-import { readMcpResource } from "./mcp-protocol";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -88,9 +89,13 @@ function findUrlSkill(url: InternalUrl, skills: readonly Skill[]): UrlSkill {
 	}
 	skill ??= skills.find(s => s.name === skillName);
 	if (!skill) {
-		const available = skills.map(s => s.name);
-		const availableStr = available.length > 0 ? available.join(", ") : "none";
-		throw new UnknownSkillError(`Unknown skill: ${skillName}\nAvailable: ${availableStr}`);
+		const available = skills.filter(s => !s.hide).map(s => s.name);
+		const preview = available.slice(0, 10);
+		const availableStr = preview.length > 0 ? preview.join(", ") : "none";
+		const more = available.length > preview.length ? ` (${available.length - preview.length} more)` : "";
+		throw new UnknownSkillError(
+			`Unknown skill: ${skillName}\nAvailable: ${availableStr}${more}\nSearch skill://?q=<query> or read skill:// for the complete catalogue.`,
+		);
 	}
 	return { skill, urlPath };
 }
@@ -322,6 +327,66 @@ export class SkillProtocolHandler implements ProtocolHandler {
 	}
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource<string | Buffer>> {
+		const skills = context?.skills ?? getActiveSkills();
+		const skillName = url.rawHost || url.hostname;
+		if (!skillName) {
+			if (url.pathname && url.pathname !== "/") throw new Error("Catalogue URLs cannot include a relative path");
+			const snapshot = buildSkillCatalogueSnapshot(skills);
+			const query = (url.searchParams.get("q") ?? "").trim();
+			const rawLimit = url.searchParams.get("limit") ?? "50";
+			if (!/^\d+$/.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > 100) {
+				throw new Error("skill:// catalogue limit must be an integer from 1 to 100");
+			}
+			const limit = Number(rawLimit);
+			let offset = 0;
+			const cursor = url.searchParams.get("cursor");
+			if (cursor) {
+				try {
+					const decoded: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+					if (
+						!Array.isArray(decoded) ||
+						decoded.length !== 3 ||
+						decoded[0] !== snapshot.skillCatalogueDigest ||
+						decoded[1] !== query ||
+						!Number.isSafeInteger(decoded[2]) ||
+						decoded[2] < 0
+					)
+						throw new Error("invalid");
+					offset = decoded[2];
+				} catch {
+					throw new Error("Invalid or stale skill catalogue cursor; restart with skill:// or the original query");
+				}
+			}
+			const candidates = query
+				? lexicalSkillCandidates(snapshot, query, false)
+				: snapshot.skills.filter(skill => !skill.hide).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+			if (offset > candidates.length) throw new Error("Skill catalogue cursor is outside the result set");
+			const end = Math.min(offset + limit, candidates.length);
+			const nextCursor =
+				end < candidates.length
+					? Buffer.from(JSON.stringify([snapshot.skillCatalogueDigest, query, end])).toString("base64url")
+					: null;
+			const content = JSON.stringify(
+				{
+					skills: candidates.slice(offset, end).map(({ id, name, description }) => ({ id, name, description })),
+					skillCatalogueDigest: snapshot.skillCatalogueDigest,
+					query,
+					total: candidates.length,
+					coverageComplete: nextCursor === null,
+					nextCursor,
+				},
+				null,
+				2,
+			);
+			return {
+				url: url.href,
+				content,
+				contentType: "application/json",
+				size: Buffer.byteLength(content),
+				immutable: false,
+			};
+		}
+
 		let target: LocatedSkillTarget;
 		try {
 			target = await locateSkillTarget(url, context, false);
@@ -356,28 +421,30 @@ export class SkillProtocolHandler implements ProtocolHandler {
 					signal: context?.signal,
 				}));
 			if (!resource) throw error;
-			// The server, not a loaded skill, sizes this text: keep `read`'s normal result limits.
 			return { ...resource, unbounded: false };
 		}
 
+		let resource: InternalResource<string | Buffer>;
 		try {
-			return await readSkillTarget(url, target);
+			resource = await readSkillTarget(url, target);
 		} catch (error) {
 			if (!isEnoent(error)) throw error;
 			// The target was removed after it was located: an upgrade published the plugin's new
 			// version and deleted the old directory between the check and the read. Locate it again,
 			// which now finds the old skill gone and rediscovers it.
-			return readSkillTarget(url, await locateSkillTarget(url, context, false));
+			resource = await readSkillTarget(url, await locateSkillTarget(url, context, false));
 		}
+		context?.session?.recordSkillRead?.(target.skill.name);
+		return resource;
 	}
 
 	/**
 	 * Skill file or directory; `options.directory` maps a bare `skill://<name>` to the skill base dir.
-	 * Null for a missing entry (or dangling symlink) without `create`, plugin skill or not, and for a
-	 * name no loaded skill owns while MCP is available unless `options.localOnly`: an MCP server may
-	 * advertise the URL, which {@link resolve} settles (its servers may still be connecting).
+	 * Null for a hostless catalogue (`skill://`, `skill://?q=...`) and for a missing entry (or dangling
+	 * symlink) without `create`, plugin skill or not.
 	 */
 	async locate(url: InternalUrl, context?: ResolveContext, options?: LocateOptions): Promise<string | null> {
+		if (!(url.rawHost || url.hostname)) return null;
 		let target: LocatedSkillTarget;
 		try {
 			target = await locateSkillTarget(
@@ -394,10 +461,12 @@ export class SkillProtocolHandler implements ProtocolHandler {
 		return options?.create || target.stats ? target.path : null;
 	}
 
-	async complete(): Promise<UrlCompletion[]> {
-		return getActiveSkills().map(skill => ({
-			value: skill.name,
-			...(skill.description ? { description: skill.description } : {}),
-		}));
+	async complete(_query?: string, context?: ResolveContext): Promise<UrlCompletion[]> {
+		return (context?.skills ?? getActiveSkills())
+			.filter(skill => !skill.hide)
+			.map(skill => ({
+				value: skill.name,
+				...(skill.description ? { description: skill.description } : {}),
+			}));
 	}
 }

@@ -53,7 +53,8 @@ export function closestEndpointType(value: string): string | undefined {
 }
 
 /**
- * A provider's endpoint type: its explicit `type`, else the one its discovery
+ * A provider's endpoint type: its explicit `type` (or the fork's `providerType`
+ * route label), else the one its discovery
  * protocol implies, else the one its name carries, else `detected` (the
  * cached fingerprint of a provider {@link endpointTypeProbeBaseUrl} admits).
  * Catalog providers (e.g. `ollama-cloud`) keep their own rules, so their names
@@ -61,10 +62,11 @@ export function closestEndpointType(value: string): string | undefined {
  */
 export function resolveProviderEndpointType(
 	provider: string,
-	config: { type?: string; discovery?: { type: string } },
+	config: { type?: string; providerType?: string; discovery?: { type: string } },
 	detected?: string,
 ): string | undefined {
-	if (config.type !== undefined) return config.type;
+	const explicit = config.type ?? config.providerType;
+	if (explicit !== undefined) return explicit;
 	const discovered = config.discovery ? impliedEndpointType(config.discovery.type) : undefined;
 	if (discovered !== undefined) return discovered;
 	return (providerEntry(provider) === undefined ? endpointTypeOfName(provider) : undefined) ?? detected;
@@ -74,14 +76,23 @@ export function resolveProviderEndpointType(
  * The base URL to fingerprint a provider's endpoint type at, or `undefined`
  * when it may not be detected: only a custom (non-catalog) provider serving
  * OpenAI chat completions over http(s) whose config, discovery and name imply
- * no type is probed.
+ * no type is probed. A declared gateway route (`gateway`, `discovery.bifrost`)
+ * is already known, so it is not probed either.
  */
 export function endpointTypeProbeBaseUrl(
 	provider: string,
-	config: { type?: string; discovery?: { type: string }; api?: Api; baseUrl?: string },
+	config: {
+		type?: string;
+		providerType?: string;
+		gateway?: string;
+		discovery?: { type: string; bifrost?: boolean };
+		api?: Api;
+		baseUrl?: string;
+	},
 ): string | undefined {
 	const { baseUrl } = config;
 	if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) return undefined;
+	if (config.gateway || config.discovery?.bifrost) return undefined;
 	if (providerEntry(provider) !== undefined || resolveProviderApi(config) !== "openai-completions") return undefined;
 	return resolveProviderEndpointType(provider, config) === undefined ? baseUrl : undefined;
 }

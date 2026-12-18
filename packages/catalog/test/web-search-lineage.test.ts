@@ -34,4 +34,21 @@ describe("hosted web search follows model lineage and transport", () => {
 		const model = proxy("claude-opus-4-5", "anthropic-messages", { webSearchModel: "claude-3-5-haiku" });
 		expect(model.webSearchModel).toBe("claude-haiku-4-5");
 	});
+
+	it.each<[string, string, Api, WebSearchGrounding | undefined]>([
+		["mistral", "mistral-medium-latest", "openai-completions", "mistral"],
+		["mistral", "zai-glm-5-3", "openai-completions", undefined],
+		["mistral", "voxtral-small-latest", "openai-completions", undefined],
+		["groq", "openai/gpt-oss-120b", "openai-completions", "groq"],
+		["groq", "llama-3.3-70b-versatile", "openai-completions", undefined],
+		["moonshot", "kimi-k3", "openai-completions", "moonshot"],
+		["minimax-code", "MiniMax-M4", "anthropic-messages", "minimax"],
+		["minimax-code-cn", "MiniMax-M4", "anthropic-messages", "minimax"],
+		["minimax", "MiniMax-M4", "anthropic-messages", undefined],
+		["minimax-cn", "MiniMax-M4", "anthropic-messages", undefined],
+		["venice", "venice-uncensored", "openai-completions", "venice"],
+		["qianfan", "deepseek-v3.2", "openai-completions", "qianfan"],
+	])("a %s model %s on %s grants %p", (provider, id, api, grounding) => {
+		expect(buildModel(spec(api, provider, id)).webSearch).toBe(grounding);
+	});
 });

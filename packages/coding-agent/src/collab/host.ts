@@ -12,7 +12,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs/promises";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { inflateGzipContent, isGzipContent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type {
 	BusChannel,
 	CollabUiRequest,
@@ -24,6 +24,7 @@ import type {
 } from "@oh-my-pi/pi-wire";
 import { cfgContinueShortcuts } from "../modes/settings";
 import type { InteractiveModeContext } from "../modes/types";
+import { isAgentInSession } from "../modes/agent-hub-runtime";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { sendOperatorMessage } from "../registry/agent-chat";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
@@ -1492,14 +1493,18 @@ export class CollabHost {
 				// Advisor transcripts are local observability only; never mirror them to
 				// guests (the wire AgentSnapshot kind has no `advisor`, and guests must not
 				// be able to chat/kill/revive them).
-				.filter((ref): ref is AgentRef & { kind: "main" | "sub" } => ref.kind !== "advisor")
+				.filter(
+					(ref): ref is AgentRef & { kind: "main" | "sub" | "external" } =>
+						ref.kind !== "advisor" && isAgentInSession(ref, this.#ctx.sessionManager.getSessionId()),
+				)
 				.map(ref => ({
 					id: ref.id,
 					displayName: ref.displayName,
 					kind: ref.kind,
 					parentId: ref.parentId,
 					status: ref.status,
-					hasSessionFile: !!ref.sessionFile,
+					hasSessionFile: ref.kind === "external" ? Boolean(ref.external) : Boolean(ref.sessionFile),
+					execution: ref.execution,
 					createdAt: ref.createdAt,
 					lastActivity: ref.lastActivity,
 				}))
@@ -1531,6 +1536,24 @@ export class CollabHost {
 			logger.warn("collab agent-cmd failed", { cmd, agentId, error: String(err) });
 			this.#send({ t: "error", message: `agent ${agentId}: ${String(err)}` }, fromPeer);
 		};
+		const ref = AgentRegistry.global().get(agentId);
+		if (ref?.kind === "external") {
+			if (!isAgentInSession(ref, this.#ctx.sessionManager.getSessionId()) || !ref.external) {
+				fail(new Error("Unknown external agent in this session"));
+				return;
+			}
+			if (cmd === "revive") {
+				fail(new Error("Supervisor children cannot be revived locally"));
+				return;
+			}
+			if (cmd === "chat" && !text?.trim()) {
+				fail(new Error("empty chat message"));
+				return;
+			}
+			const operation = cmd === "kill" ? ref.external.cancel() : ref.external.steer(text!.trim());
+			void operation.catch(fail);
+			return;
+		}
 		switch (cmd) {
 			case "chat": {
 				const trimmed = text?.trim();
@@ -1577,9 +1600,47 @@ export class CollabHost {
 		lastFile: TranscriptFileIdentity | undefined,
 		fromPeer: number,
 	): Promise<void> {
-		const reply = (text: string, newSize: number, error?: string, file?: TranscriptFileIdentity) =>
-			this.#send({ t: "transcript", reqId, text, newSize, error, file }, fromPeer);
+		const reply = (text: string, newSize: number, error?: string, file?: TranscriptFileIdentity, reset?: boolean) =>
+			this.#send(
+				{ t: "transcript", reqId, text, newSize, error, file, ...(reset === undefined ? {} : { reset }) },
+				fromPeer,
+			);
 		const ref = AgentRegistry.global().get(agentId);
+		if (ref?.kind === "external") {
+			if (!isAgentInSession(ref, this.#ctx.sessionManager.getSessionId()) || !ref.external) {
+				reply("", fromByte, "no transcript available");
+				return;
+			}
+			try {
+				const page = await ref.external.readTranscript(fromByte);
+				if (!page) {
+					reply("", fromByte, "Supervisor transcript unavailable");
+					return;
+				}
+				if ((!page.reset && page.newSize < fromByte) || page.error) {
+					reply("", page.newSize, page.error, undefined, page.reset);
+					return;
+				}
+				const bytes = Buffer.from(page.text);
+				if (bytes.length > TRANSCRIPT_READ_CAP) {
+					const end = bytes.subarray(0, TRANSCRIPT_READ_CAP).lastIndexOf(0x0a);
+					if (end < 0) reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
+					else
+						reply(
+							bytes.subarray(0, end + 1).toString("utf8"),
+							page.newSize - bytes.length + end + 1,
+							undefined,
+							undefined,
+							page.reset,
+						);
+				} else {
+					reply(page.text, page.newSize, undefined, undefined, page.reset);
+				}
+			} catch (error) {
+				reply("", fromByte, error instanceof Error ? error.message : String(error));
+			}
+			return;
+		}
 		if (!ref?.sessionFile || ref.kind === "advisor") {
 			reply("", fromByte, "no transcript available");
 			return;
@@ -1590,7 +1651,7 @@ export class CollabHost {
 			const handle = await fs.open(file, "r");
 			try {
 				const stat = await handle.stat({ bigint: true });
-				const size = Number(stat.size);
+				let size = Number(stat.size);
 				// Each value is left out where the file system reports none (0).
 				const identity: TranscriptFileIdentity = {
 					dev: stat.dev > 0n ? String(stat.dev) : undefined,
@@ -1609,6 +1670,12 @@ export class CollabHost {
 					reply("", 0);
 					return;
 				}
+				// Offsets are content offsets: a finished agent's transcript that gc compressed inflates whole.
+				const magic = Buffer.alloc(2);
+				if (size >= 2) await handle.read(magic, 0, 2, 0);
+				const inflated = isGzipContent(magic) ? await inflateGzipContent(await handle.readFile()) : undefined;
+				const content = inflated && Buffer.from(inflated.buffer, inflated.byteOffset, inflated.byteLength);
+				if (content) size = content.byteLength;
 				// A guest at a record start gets the byte before `fromByte` read too, to check a record still ends there.
 				const lead = atRecordStart && fromByte > 0 && fromByte <= size ? 1 : 0;
 				if (lead === 0 && size <= fromByte) {
@@ -1616,9 +1683,14 @@ export class CollabHost {
 					return;
 				}
 				const want = lead + Math.min(size - fromByte, TRANSCRIPT_READ_CAP);
-				const buf = Buffer.allocUnsafe(want);
-				const { bytesRead } = await handle.read(buf, 0, want, fromByte - lead);
-				let slice = buf.subarray(0, bytesRead);
+				let slice: Buffer;
+				if (content) {
+					slice = content.subarray(fromByte - lead, fromByte - lead + want);
+				} else {
+					const buf = Buffer.allocUnsafe(want);
+					const { bytesRead } = await handle.read(buf, 0, want, fromByte - lead);
+					slice = buf.subarray(0, bytesRead);
+				}
 				if (lead > 0) {
 					// No record ends there now: the transcript was rewritten, so the guest starts over.
 					if (slice[0] !== 0x0a) {

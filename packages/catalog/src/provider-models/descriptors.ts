@@ -4,8 +4,8 @@
  * rows — is authored in `src/compat/rules/providers/<id>.kdl` and read from
  * the compiled entry (`src/compat/providers.ts`); this table holds only the
  * code half. Providers without a factory (`azure`,
- * `gitlab-duo`, MiniMax, and the bespoke OAuth-driven manager
- * `openai-codex` built by the
+ * `gitlab-duo`, MiniMax, and the bespoke OAuth-driven managers
+ * `google-antigravity` / `openai-codex` built by the
  * coding-agent runtime) still have a KDL entry but no runtime discovery here.
  */
 import { providerEntries } from "../compat/providers";
@@ -63,6 +63,7 @@ import {
 	openrouterModelManagerOptions,
 	otariModelManagerOptions,
 	qianfanModelManagerOptions,
+	qoderModelManagerOptions,
 	qwenPortalModelManagerOptions,
 	refuselessModelManagerOptions,
 	sakanaModelManagerOptions,
@@ -81,6 +82,7 @@ import {
 	verdaModelManagerOptions,
 	vllmModelManagerOptions,
 	waferServerlessModelManagerOptions,
+	xaiGrokBuildModelManagerOptions,
 	xaiModelManagerOptions,
 	xaiOAuthModelManagerOptions,
 	xiaomiModelManagerOptions,
@@ -166,6 +168,7 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	otari: config => otariModelManagerOptions(config),
 	qianfan: config => qianfanModelManagerOptions(config),
 	"qwen-portal": config => qwenPortalModelManagerOptions(config),
+	qoder: config => qoderModelManagerOptions(config),
 	refuseless: config => refuselessModelManagerOptions(config),
 	sakana: config => sakanaModelManagerOptions(config),
 	sambanova: config => sambanovaModelManagerOptions(config),
@@ -187,6 +190,7 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	web: () => webModelManagerOptions(),
 	coreweave: config => coreWeaveModelManagerOptions(config),
 	xai: config => xaiModelManagerOptions(config),
+	"xai-grok-build": config => xaiGrokBuildModelManagerOptions(config),
 	"xai-oauth": config => xaiOAuthModelManagerOptions(config),
 	xiaomi: config => xiaomiModelManagerOptions(config),
 	"xiaomi-token-plan-ams": config =>

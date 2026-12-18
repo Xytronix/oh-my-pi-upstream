@@ -17,9 +17,10 @@ describe("AIML API built-in provider", () => {
 		const models = await options.fetchDynamicModels?.();
 
 		expect(options.providerId).toBe("aimlapi");
-		expect(calls).toMatchObject([
-			{ url: "https://api.aimlapi.com/v1/models", authorization: "Bearer aiml-test-key" },
-		]);
+		// Fork discovery may also issue a models.dev gap-fill fetch.
+		expect(calls).toContainEqual(
+			expect.objectContaining({ url: "https://api.aimlapi.com/v1/models", authorization: "Bearer aiml-test-key" }),
+		);
 		expect(models?.map(model => model.id)).toEqual(["claude-sonnet-4-5", "gpt-4o"]);
 		expect(models?.[1]).toMatchObject({
 			name: "GPT-4o",

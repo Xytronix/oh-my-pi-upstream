@@ -1,11 +1,38 @@
 import { type } from "@oh-my-pi/omptype";
-import type { EffectiveTokenCost, ModelCost, TimeBasedCost, TokenCost } from "./types";
+import type {
+	EffectiveTokenCost,
+	LongContextTokenCost,
+	ModelCost,
+	TimeBasedCost,
+	TokenCost,
+	TokenCostLeg,
+} from "./types";
 import { isRecord, utcInstant } from "./utils";
 
 // Schedules are also checked on in-memory discovery output, where absent optionals may be explicit `undefined`.
 const Rate = type("number >= 0");
 const Rates = type({ input: Rate, output: Rate, cacheRead: Rate, cacheWrite: Rate });
-const LongContext = Rates.and({ inputThreshold: "number > 0", "inputThresholdInclusive?": "boolean | undefined" });
+const TOKEN_COST_LEGS: readonly TokenCostLeg[] = ["input", "output", "cacheRead", "cacheWrite"];
+const UnknownLegs = type("('input' | 'output' | 'cacheRead' | 'cacheWrite')[]").narrow(
+	legs => new Set(legs).size === legs.length,
+);
+const LongContext = Rates.and({
+	inputThreshold: "number > 0",
+	"inputThresholdInclusive?": "boolean | undefined",
+	"unknownLegs?": UnknownLegs.or("undefined"),
+});
+/**
+ * Non-empty canonical tier lists have strictly ascending thresholds. Duplicate
+ * thresholds are ambiguous even when their inclusivity differs.
+ */
+export const LongContextTiersShape = LongContext.array()
+	.atLeastLength(1)
+	.narrow(tiers => {
+		for (let i = 1; i < tiers.length; i++) {
+			if (tiers[i - 1]!.inputThreshold >= tiers[i]!.inputThreshold) return false;
+		}
+		return true;
+	});
 const PeakWindow = type({
 	weekdays: type("0 <= number.integer <= 6").array().atLeastLength(1),
 	startMinute: "number.integer >= 0",
@@ -14,18 +41,69 @@ const PeakWindow = type({
 const EffectiveRate = Rates.and({
 	// The `Date` range.
 	effectiveFrom: "-8640000000000000 <= number.integer <= 8640000000000000",
-	"longContext?": LongContext.or("undefined"),
+	"unknownLegs?": UnknownLegs.or("undefined"),
+	"longContext?": LongContextTiersShape.or("undefined"),
 });
 /** Serialized time-based pricing schedule, as cached model rows carry it. */
 export const TimeBasedCostShape = type({
-	offPeakMultiplier: Rate,
-	peakWindows: PeakWindow.array(),
+	"offPeakMultiplier?": Rate.or("undefined"),
+	"peakWindows?": PeakWindow.array().or("undefined"),
+	"timezone?": "string | undefined",
 	"effectiveRates?": EffectiveRate.array().or("undefined"),
-}).narrow(
-	cost =>
-		cost.effectiveRates === undefined ||
-		new Set(cost.effectiveRates.map(rate => rate.effectiveFrom)).size === cost.effectiveRates.length,
+}).narrow(cost =>
+	cost.effectiveRates === undefined
+		? cost.offPeakMultiplier !== undefined || cost.peakWindows !== undefined
+		: new Set(cost.effectiveRates.map(rate => rate.effectiveFrom)).size === cost.effectiveRates.length,
 );
+
+function positive(value: number): boolean {
+	return Number.isFinite(value) && value > 0;
+}
+
+/** True when any base rate of the card is a finite positive number. */
+export function hasTokenPrice(cost: ModelCost): boolean {
+	return positive(cost.input) || positive(cost.output) || positive(cost.cacheRead) || positive(cost.cacheWrite);
+}
+
+/**
+ * A card with no positive base rate and an invalid leg (a negative sentinel
+ * such as OpenRouter's `-1` for dynamic routers, or a non-finite value) quotes
+ * no price: it becomes the unknown placeholder instead of reading as free.
+ * Priced cards and explicit zero cards are returned unchanged.
+ */
+export function normalizeUnpricedCost(cost: ModelCost): ModelCost {
+	if (
+		hasTokenPrice(cost) ||
+		(Rate.allows(cost.input) &&
+			Rate.allows(cost.output) &&
+			Rate.allows(cost.cacheRead) &&
+			Rate.allows(cost.cacheWrite))
+	) {
+		return cost;
+	}
+	return { ...cost, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true };
+}
+
+/** Validate a canonical long-context tier list before admitting discovery rows. */
+export function isLongContextTiers(value: unknown): value is readonly LongContextTokenCost[] {
+	return LongContextTiersShape.allows(value);
+}
+
+/**
+ * Canonical long-context tier order (strictly ascending threshold), returned
+ * as a new array; the input is never mutated. Of several tiers at one
+ * threshold the first published is kept.
+ */
+export function sortLongContextTiers(tiers: readonly LongContextTokenCost[]): LongContextTokenCost[] {
+	const sorted = tiers
+		.map((tier, index) => ({ tier, index }))
+		.sort((a, b) => a.tier.inputThreshold - b.tier.inputThreshold || a.index - b.index);
+	return sorted
+		.filter(
+			({ tier }, position) => position === 0 || sorted[position - 1].tier.inputThreshold !== tier.inputThreshold,
+		)
+		.map(({ tier }) => tier);
+}
 
 /** Validate serialized schedules before admitting cached model rows. */
 export function isTimeBasedCost(value: unknown): value is TimeBasedCost {
@@ -53,14 +131,17 @@ function parseUtcInstant(date: unknown, axis: string): number {
 
 /** KDL object children are named records; normalize them once while constructing the model. */
 export function materializeTimeBasedCost(value: unknown): TimeBasedCost {
-	const source = payload(value, ["offPeakMultiplier", "peakWindows", "effectiveRates"], "schedule");
-	const peakWindows = namedEntries(source.peakWindows, "peak-windows").map(entry => {
-		const window = payload(entry, ["weekdays", "startMinute", "endMinute"], "peak-window");
-		if (typeof window.weekdays !== "string" || !/^[0-6](,[0-6])*$/.test(window.weekdays)) {
-			throw new Error("Invalid time-based-cost weekdays: expected comma-separated UTC weekday numbers");
-		}
-		return { ...window, weekdays: window.weekdays.split(",").map(Number) };
-	});
+	const source = payload(value, ["offPeakMultiplier", "peakWindows", "timezone", "effectiveRates"], "schedule");
+	const peakWindows =
+		source.peakWindows === undefined
+			? undefined
+			: namedEntries(source.peakWindows, "peak-windows").map(entry => {
+					const window = payload(entry, ["weekdays", "startMinute", "endMinute"], "peak-window");
+					if (typeof window.weekdays !== "string" || !/^[0-6](,[0-6])*$/.test(window.weekdays)) {
+						throw new Error("Invalid time-based-cost weekdays: expected comma-separated weekday numbers");
+					}
+					return { ...window, weekdays: window.weekdays.split(",").map(Number) };
+				});
 	const effectiveRates =
 		source.effectiveRates === undefined
 			? undefined
@@ -71,22 +152,25 @@ export function materializeTimeBasedCost(value: unknown): TimeBasedCost {
 						"effective-rate",
 					);
 					const effectiveFrom = parseUtcInstant(rate.effectiveFrom, "time-based-cost");
+					// KDL authors one tier per dated card; the model carries tier lists.
 					if (rate.longContext !== undefined) {
-						payload(
+						const tier = payload(
 							rate.longContext,
 							["inputThreshold", "inputThresholdInclusive", "input", "output", "cacheRead", "cacheWrite"],
 							"long-context",
 						);
+						return { ...rate, effectiveFrom, longContext: [tier] };
 					}
 					return { ...rate, effectiveFrom };
 				});
 	const schedule = {
-		offPeakMultiplier: source.offPeakMultiplier,
-		peakWindows,
+		...(source.offPeakMultiplier !== undefined && { offPeakMultiplier: source.offPeakMultiplier }),
+		...(peakWindows && { peakWindows }),
+		...(source.timezone !== undefined && { timezone: source.timezone }),
 		...(effectiveRates && { effectiveRates }),
 	};
 	if (!isTimeBasedCost(schedule))
-		throw new Error("Invalid time-based-cost schedule: invalid windows, rates, or multiplier");
+		throw new Error("Invalid time-based-cost schedule: invalid windows, rates, zone, or multiplier");
 	return schedule;
 }
 
@@ -118,7 +202,6 @@ export function dueEffectiveRate(
 	return dueDatedCard(schedule?.effectiveRates ?? [], timestamp);
 }
 
-const TOKEN_COST_LEGS = ["input", "output", "cacheRead", "cacheWrite"] as const;
 const DATED_CARD_KEYS: readonly string[] = ["effectiveFrom", ...TOKEN_COST_LEGS];
 
 /**
@@ -194,11 +277,14 @@ export function datedCost(base: TokenCost, cards: readonly DatedCostCard[], now 
  * Overwrite `cost` legs with the latest dated card due at `now`. Leaves
  * `cost` unchanged before the first card.
  */
-export function applyDueDatedCostCard(cost: TokenCost, cards: readonly DatedCostCard[], now = Date.now()): void {
+export function applyDueDatedCostCard(cost: ModelCost, cards: readonly DatedCostCard[], now = Date.now()): void {
 	const due = dueDatedCard(cards, now);
 	if (due === undefined) return;
 	for (const leg of TOKEN_COST_LEGS) {
 		const value = due[leg];
 		if (value !== undefined) cost[leg] = value;
 	}
+	const stillUnknown = cost.unknownLegs?.filter(leg => due[leg] === undefined);
+	if (stillUnknown?.length) cost.unknownLegs = stillUnknown;
+	else delete cost.unknownLegs;
 }

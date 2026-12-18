@@ -86,6 +86,7 @@ beforeAll(async () => {
 		"native/loader-state.js",
 		"native/embedded-addon.js",
 		"native/version-sentinel.js",
+		"native/capability-manifest.js",
 		"package.json",
 	]) {
 		await fs.copyFile(path.join(packageDir, file), path.join(loaderDir, file));

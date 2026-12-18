@@ -8,7 +8,11 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction";
+import {
+	type CompactionMethod,
+	type HandoffDocument,
+	resolveSpeculationMethod,
+} from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -111,6 +115,7 @@ describe("async speculative compaction", () => {
 		const fields: Record<string, unknown> = {
 			agent,
 			sessionManager,
+			getInferenceSessionContext: () => sessionManager.getInferenceSessionContext(),
 			settings: maintenanceSettings,
 			modelRegistry,
 			extensionRunner: undefined,
@@ -221,18 +226,21 @@ describe("async speculative compaction", () => {
 	beforeAll(async () => {
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() });
 		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!bundled) throw new Error("Expected built-in model");
 		defaultModel = { ...bundled, contextWindow: CONTEXT_WINDOW };
 	});
 
-	beforeEach(() => {
+	beforeEach(async () => {
 		model = defaultModel;
 		sessionManager = SessionManager.inMemory();
 		events = [];
 		appendSummarizableConversation();
 		maintenance = createMaintenance();
+		// The host resolves the requester's inference context before each summarizer call. A live
+		// session resolved it on its first request, so arming fits in the microtasks waitForState allows.
+		await sessionManager.getInferenceSessionContext();
 	});
 
 	afterEach(() => {
@@ -283,6 +291,11 @@ describe("async speculative compaction", () => {
 		expect(maintenance.speculationState).toBe("running");
 		await waitForState("armed");
 		expect(compactSpy).toHaveBeenCalledTimes(1);
+		expect(compactSpy.mock.calls[0]?.[5]).toMatchObject({
+			inferenceSession: { id: sessionManager.getSessionId() },
+			requestPurpose: "compaction",
+			onUsage: expect.any(Function),
+		});
 	});
 
 	it("does not recall unused memory while arming native Codex compaction", async () => {
@@ -588,7 +601,7 @@ describe("async speculative compaction", () => {
 			persistTurnMessagesForMidRunCompaction: async () => true,
 			generateHandoffDocument: async (_instructions, options) => {
 				handoffMessages = options.messages;
-				return "## Goal\nFinish once the tool returns.\n";
+				return { text: "## Goal\nFinish once the tool returns.\n" };
 			},
 		});
 		// The live loop holds the call while its tool runs.
@@ -839,7 +852,7 @@ describe("async speculative compaction", () => {
 
 	/** Remote endpoint answers `status`; returns the endpoint request count and the handoff spy. */
 	function useRejectingRemoteEndpoint(status: number) {
-		const generateHandoffDocument = vi.fn(async () => "## Goal\nContinue from the handoff.\n");
+		const generateHandoffDocument = vi.fn(async () => ({ text: "## Goal\nContinue from the handoff.\n" }));
 		maintenance = createMaintenance({ methodOrder: ["remote", "handoff"], generateHandoffDocument });
 		cfgCompactionRemoteEndpoint.override(maintenanceSettings, REMOTE_ENDPOINT);
 		// End on a turn start: a split turn summarizes its prefix through the side stream, which this host rejects.
@@ -890,11 +903,11 @@ describe("async speculative compaction", () => {
 	});
 
 	describe("handoff speculation", () => {
-		let generateHandoffDocument: Mock<() => Promise<string>>;
+		let generateHandoffDocument: Mock<() => Promise<HandoffDocument>>;
 
 		beforeEach(() => {
 			let call = 0;
-			generateHandoffDocument = vi.fn(async () => `handoff plan ${++call}`);
+			generateHandoffDocument = vi.fn(async () => ({ text: `handoff plan ${++call}` }));
 			maintenance = createMaintenance({ methodOrder: ["handoff"], generateHandoffDocument });
 		});
 

@@ -10,8 +10,10 @@ import * as taskExecutor from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import { cfgTaskIsolationEnabled } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import * as structured from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { configureTaskRoleFixture } from "../helpers/task-role-fixture";
 
 const managers = new Set<AsyncJobManager>();
 
@@ -44,7 +46,7 @@ function createResult(output: number, overrides: Partial<SingleResult> = {}): Si
 function createBudgetSession(sessionManager: SessionManager): ToolSession {
 	const asyncJobManager = new AsyncJobManager({});
 	managers.add(asyncJobManager);
-	return {
+	return configureTaskRoleFixture({
 		cwd: "/tmp",
 		settings: Settings.isolated(),
 		asyncJobManager,
@@ -52,7 +54,7 @@ function createBudgetSession(sessionManager: SessionManager): ToolSession {
 		getSessionFile: () => null,
 		getTurnBudget: () => sessionManager.getTurnBudget(),
 		recordEvalSubagentUsage: (output: number) => sessionManager.recordEvalSubagentOutput(output),
-	} as unknown as ToolSession;
+	} as unknown as ToolSession);
 }
 
 afterEach(async () => {
@@ -141,8 +143,32 @@ describe("runEvalAgent turn budget", () => {
 		mockTaskAgent();
 		vi.spyOn(taskExecutor, "runSubprocess").mockResolvedValue(createResult(3_456));
 
-		await runStructuredSubagent({ session, invocationKind: "task", assignment: "do work", agent: "task" });
+		await runStructuredSubagent({
+			session: configureTaskRoleFixture(session),
+			invocationKind: "task",
+			assignment: "do work",
+			agent: "task",
+		});
 
 		expect(recordEvalSubagentUsage).not.toHaveBeenCalled();
+	});
+});
+
+describe("runEvalAgent execution slot", () => {
+	it("gives the background-job running slot back while a quota-paused run waits", async () => {
+		const session = createBudgetSession(SessionManager.inMemory());
+		mockTaskAgent();
+		const queued: Array<boolean | undefined> = [];
+		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
+			const job = () => session.asyncJobManager?.getJob(request.identity?.id ?? "");
+			await request.executionSlot!.release();
+			queued.push(job()?.queued);
+			await request.executionSlot!.reacquire(new AbortController().signal);
+			queued.push(job()?.queued);
+			throw new Error("stop");
+		});
+		const handle = await runEvalAgent({ prompt: "do work", agent: "task" }, { session });
+		await runEvalWait({ items: [{ kind: "agent", id: handle.id }] }, { session });
+		expect(queued).toEqual([true, false]);
 	});
 });

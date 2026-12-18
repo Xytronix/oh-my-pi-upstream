@@ -1,9 +1,8 @@
 /**
- * Contract: when delivering the messages typed during compaction fails, the batch goes back to
- * the compaction queue and the messages that flush queued leave the session queue. Messages other
- * sources queued in the session (an extension's prompt, for example) stay queued whether they
- * arrived before the flush, while it was delivering, or after it finished; they are never
- * discarded with the failed batch.
+ * Contract: a failed compaction flush quarantines its durable input for explicit recovery
+ * and takes back only the messages it queued. Messages other sources queued before, during
+ * or after the flush survive. An admitted first prompt is not quarantined unless its own
+ * dispatch later fails or is dropped; no batch is automatically replayed.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, mock, vi } from "bun:test";
 import { Agent, AgentBusyError } from "@oh-my-pi/pi-agent-core";
@@ -22,8 +21,15 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { initTheme } from "../src/ui/theme/service";
 
-const typed = (...texts: string[]): CompactionQueuedMessage[] => texts.map(text => ({ text, mode: "steer" }));
+type QueuedDraft = Omit<CompactionQueuedMessage, "queuedInputId">;
+
+const typed = (...texts: string[]): QueuedDraft[] => texts.map(text => ({ text, mode: "steer" }));
 const fromExtension = (live: AgentSession) => live.sendUserMessage("from the extension", { deliverAs: "followUp" });
+
+function expectRecovery(ctx: InteractiveModeContext, live: AgentSession, messages: readonly QueuedDraft[]): void {
+	expect(ctx.compactionQueuedMessages).toEqual([]);
+	expect(live.getPendingInputRecovery().map(input => input.text)).toEqual(messages.map(message => message.text));
+}
 
 describe("flushCompactionQueue failure", () => {
 	let tempDir: TempDir;
@@ -84,15 +90,23 @@ describe("flushCompactionQueue failure", () => {
 		return live;
 	}
 
-	function flushContext(
+	/** Stages each typed draft as durable pending input, as the compaction queue does. */
+	async function flushContext(
 		live: AgentSession,
-		queue: CompactionQueuedMessage[],
+		queue: QueuedDraft[],
 		showError: (message: string) => void = () => {},
 		skillCommands = new Map<string, Skill>(),
 	) {
+		const queued: CompactionQueuedMessage[] = [];
+		for (const message of queue) {
+			const queuedInputId = await live.stagePendingInput(message.text, message.mode, message.images, {
+				source: "compaction",
+			});
+			queued.push({ ...message, queuedInputId });
+		}
 		return createInteractiveModeContext({
 			session: live,
-			compactionQueuedMessages: [...queue],
+			compactionQueuedMessages: queued,
 			skillCommands,
 			fileSlashCommands: new Set<string>(),
 			isKnownSlashCommand: () => false,
@@ -144,12 +158,12 @@ describe("flushCompactionQueue failure", () => {
 		if (!during) await fromExtension(live);
 		failNthSteer(live, 2, during ? () => fromExtension(live) : undefined);
 		const queue = typed("typed one", "typed two");
-		const ctx = flushContext(live, queue);
+		const ctx = await flushContext(live, queue);
 
 		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: true });
 
-		// The failed batch is held for retry; the flush takes back only what it queued itself.
-		expect(ctx.compactionQueuedMessages).toEqual(queue);
+		// The failed batch needs explicit confirmation; the flush takes back only what it queued itself.
+		expectRecovery(ctx, live, queue);
 		expectQueues(live, [], ["from the extension"]);
 	});
 
@@ -164,9 +178,9 @@ describe("flushCompactionQueue failure", () => {
 			throw new Error("No API key found");
 		});
 		const queue = typed("typed first", "typed second");
-		// The restore reports the failure last, once the queues are settled.
+		// Quarantine reports the failure last, once the queues are settled.
 		const reported = Promise.withResolvers<void>();
-		const ctx = flushContext(live, queue, () => reported.resolve());
+		const ctx = await flushContext(live, queue, () => reported.resolve());
 
 		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
 		await prompted.promise;
@@ -175,7 +189,7 @@ describe("flushCompactionQueue failure", () => {
 		await live.sendUserMessage("queued afterwards", { deliverAs: "followUp" });
 		setupFails.resolve();
 		await reported.promise;
-		expect(ctx.compactionQueuedMessages).toEqual(queue);
+		expectRecovery(ctx, live, queue);
 		// The flush took back its own delivered message, not the one queued after it.
 		expectQueues(live, [], ["queued afterwards"]);
 	});
@@ -186,7 +200,7 @@ describe("flushCompactionQueue failure", () => {
 		const gate = gateSteer(live);
 		const queue = typed("typed first", "typed second", "typed third");
 		const reported = Promise.withResolvers<void>();
-		const ctx = flushContext(live, queue, () => reported.resolve());
+		const ctx = await flushContext(live, queue, () => reported.resolve());
 
 		const flushing = new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
 		await gate.started;
@@ -196,8 +210,8 @@ describe("flushCompactionQueue failure", () => {
 		gate.release();
 		await flushing;
 
-		// The batch is back in the compaction queue once, and none of it stays in the session queue.
-		expect(ctx.compactionQueuedMessages).toEqual(queue);
+		// The batch is quarantined once, and none of it stays in the session queue.
+		expectRecovery(ctx, live, queue);
 		expectQueues(live, [], ["from the extension"]);
 	});
 
@@ -209,15 +223,16 @@ describe("flushCompactionQueue failure", () => {
 			throw new Error("delivery failed");
 		});
 		const queue = typed("typed first", "typed second");
-		const ctx = flushContext(live, queue);
+		const ctx = await flushContext(live, queue);
 
 		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
 
+		// The session owns the first prompt and still delivers it; only the failed message needs confirmation.
 		expect(live.getQueuedMessages().steering).toEqual(["typed first"]);
-		expect(ctx.compactionQueuedMessages).toEqual([queue[1]]);
+		expectRecovery(ctx, live, [queue[1]]);
 	});
 
-	it("puts the first prompt back when it fails after a later message's failure left it out", async () => {
+	it("quarantines the first prompt when it fails after a later message's failure left it admitted", async () => {
 		const live = await startStreamingSession();
 		const setupFails = Promise.withResolvers<void>();
 		vi.spyOn(live, "prompt").mockImplementation(async (_text, options) => {
@@ -229,20 +244,20 @@ describe("flushCompactionQueue failure", () => {
 		const queue = typed("typed first", "typed second");
 		let reports = 0;
 		const secondReport = Promise.withResolvers<void>();
-		const ctx = flushContext(live, queue, () => {
+		const ctx = await flushContext(live, queue, () => {
 			if (++reports === 2) secondReport.resolve();
 		});
 
 		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
-		expect(ctx.compactionQueuedMessages).toEqual([queue[1]]);
+		expectRecovery(ctx, live, [queue[1]]);
 
 		setupFails.resolve();
 		await secondReport.promise;
-		// Nothing is lost: the failed first prompt returns ahead of the message after it.
-		expect(ctx.compactionQueuedMessages).toEqual(queue);
+		// Nothing is lost: both failed inputs remain recoverable in original order.
+		expectRecovery(ctx, live, queue);
 	});
 
-	it("puts a skill first prompt back when the session drops it after a later message's failure left it out", async () => {
+	it("quarantines a skill first prompt when the session drops it after a later message's failure", async () => {
 		const live = await startStreamingSession();
 		const skillPath = tempDir.join("ship.md");
 		await Bun.write(skillPath, "---\nname: ship\n---\nShip it.\n");
@@ -264,15 +279,17 @@ describe("flushCompactionQueue failure", () => {
 			});
 		failNthSteer(live, 1);
 		const queue = typed("/skill:ship now", "typed second");
-		const ctx = flushContext(live, queue, undefined, skills);
+		const ctx = await flushContext(live, queue, undefined, skills);
 
 		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
-		expect(ctx.compactionQueuedMessages).toEqual([queue[1]]);
+		// The later failure left the admitted skill prompt with the session.
+		expectRecovery(ctx, live, [queue[1]]);
 
 		dropped.resolve();
 		// The flush reacts to the dispatch result before this await resumes.
 		await promptCustomMessage.mock.results[0]?.value;
-		expect(ctx.compactionQueuedMessages).toEqual(queue);
+		// The skill invocation was never sent, so it is recoverable rather than lost.
+		expectRecovery(ctx, live, queue);
 	});
 });
 
@@ -285,7 +302,7 @@ describe("flushCompactionQueue delivery against a streaming session", () => {
 		initTheme();
 	});
 
-	type PromptOpts = { streamingBehavior?: "steer" | "followUp" } | undefined;
+	type PromptOpts = { streamingBehavior?: "steer" | "followUp"; queuedInputId?: string } | undefined;
 	const fail = () =>
 		mock(async () => {
 			throw new Error("delivery failed");
@@ -313,11 +330,14 @@ describe("flushCompactionQueue delivery against a streaming session", () => {
 			}),
 			steer: mock(async (text: string) => void steering.push({ text })),
 			followUp: mock(async (text: string) => void followUp.push({ text })),
+			markPendingInputInFlight: mock(async (_id: string) => {}),
+			completePendingInput: mock(async (_id: string) => {}),
+			releasePendingInput: mock((_id: string) => {}),
 		};
 		const signatures = new Set<string>();
 		const ctx = {
 			session,
-			compactionQueuedMessages: [{ text, mode }],
+			compactionQueuedMessages: [{ queuedInputId: `${text}-input`, text, mode }],
 			pendingMessagesContainer: { clear: () => {}, addChild: () => {}, removeChild: () => {} },
 			editor: { addToHistory: () => {}, setText: () => {}, getText: () => "" },
 			keybindings: { getKeys: () => ["alt+up"] },
@@ -371,7 +391,9 @@ describe("flushCompactionQueue delivery against a streaming session", () => {
 		session.followUp = fail();
 		await flush(true);
 		expect(signed()).toBe(false);
-		expect(ctx.compactionQueuedMessages).toEqual([{ text: "willRetry boom", mode: "followUp" }]);
+		// A failed delivery leaves the durable input quarantined for explicit recovery, never in an automatic retry queue.
+		expect(ctx.compactionQueuedMessages).toEqual([]);
+		expect(session.releasePendingInput).toHaveBeenCalledWith("willRetry boom-input");
 	});
 
 	it("removes the local-submission signature when the fire-and-forget firstPrompt rejects", async () => {

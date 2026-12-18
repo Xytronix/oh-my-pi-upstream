@@ -229,6 +229,7 @@ async function runSmokeTest(): Promise<void> {
 const TINY_WORKER_ARG = "__omp_worker_tiny_inference";
 const STATS_SYNC_WORKER_ARG = "__omp_worker_stats_sync";
 const STATS_SPOTLIGHT_WORKER_ARG = "__omp_worker_stats_spotlight";
+const STATS_INGEST_WORKER_ARG = "__omp_worker_stats_ingest";
 const TAB_WORKER_ARG = "__omp_worker_tab";
 const JS_EVAL_WORKER_ARG = "__omp_worker_js_eval";
 const JS_EVAL_PROCESS_ARG = "__omp_worker_js_eval_process";
@@ -240,7 +241,7 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		await runTinyWorker();
 		return true;
 	}
-	if (arg === STATS_SYNC_WORKER_ARG || arg === STATS_SPOTLIGHT_WORKER_ARG) {
+	if (arg === STATS_SYNC_WORKER_ARG || arg === STATS_SPOTLIGHT_WORKER_ARG || arg === STATS_INGEST_WORKER_ARG) {
 		// The stats workers handle messages via `self.onmessage`, assigned during
 		// this *async* dynamic import. Bun flushes the worker's initial message
 		// buffer when the entry module's top-level evaluation finishes — before
@@ -256,6 +257,7 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		};
 		scope.onmessage = buffer;
 		if (arg === STATS_SYNC_WORKER_ARG) await import("@oh-my-pi/omp-stats/sync-worker");
+		else if (arg === STATS_INGEST_WORKER_ARG) await import("@oh-my-pi/omp-stats/ingest-worker");
 		else await import("@oh-my-pi/omp-stats/spotlight-worker");
 		const handler = scope.onmessage;
 		if (handler && handler !== buffer) {

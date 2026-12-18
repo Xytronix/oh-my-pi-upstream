@@ -54,13 +54,21 @@ function noteRows(theme: Theme, note: AdvisorNote, width: number): string[] {
 
 function paintAdvisor(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
-	const term = termOf<{ notes: readonly AdvisorNote[]; expanded: boolean; collapsedLines?: number }>(node);
+	const term = termOf<{
+		notes: readonly AdvisorNote[];
+		expanded: boolean;
+		collapsedLines?: number;
+		title?: string;
+	}>(node);
 	const notes = term.notes ?? [];
 	const inner = Math.max(1, cx.width - 2);
 	const blockers = notes.filter(note => note.severity === "blocker").length;
 	const meta = [`${notes.length} ${notes.length === 1 ? "note" : "notes"}`];
 	if (blockers > 0) meta.push(theme.fg("error", `${blockers} blocker${blockers === 1 ? "" : "s"}`));
-	const tag = theme.fg("customMessageLabel", `\x1b[1m${theme.symbols.symbol("status.info")} Advisor\x1b[22m`);
+	const tag = theme.fg(
+		"customMessageLabel",
+		`\x1b[1m${theme.symbols.symbol("status.info")} ${replaceTabs(term.title ?? "Advisor")}\x1b[22m`,
+	);
 	const rows = [truncate(`${tag} ${theme.fg("dim", meta.join(" · "))}`, inner)];
 	const shown = term.expanded ? notes : notes.slice(0, COLLAPSED_ADVISOR_NOTES);
 	const body: string[] = [];

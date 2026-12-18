@@ -239,6 +239,10 @@ const MAX_ROOTS = 8;
  */
 export class DateCwdReminderInjector {
 	#states = new Map<string, RootState>();
+	#revision = 0;
+	#preview:
+		| { context: Context; reminder: string; revision: number; scope: string | undefined; result: Context }
+		| undefined;
 	readonly #journal: DateCwdReminderJournal | undefined;
 	#scope: string | undefined;
 
@@ -257,7 +261,43 @@ export class DateCwdReminderInjector {
 		}
 		const reminder = renderDateCwdReminder(date, cwd);
 		const messages = this.#inject(context.messages, reminder);
+		this.#revision++;
 		return messages === context.messages ? context : { ...context, messages };
+	}
+
+	/** Preview the next wire composition without recording an unsent reminder. */
+	preview(context: Context, date: string, cwd: string): Context {
+		if (!context.systemPrompt?.length || !context.messages.length) return context;
+		const reminder = renderDateCwdReminder(date, cwd);
+		const scope = this.#journal?.scope?.();
+		const cached = this.#preview;
+		if (
+			cached?.context === context &&
+			cached.reminder === reminder &&
+			cached.revision === this.#revision &&
+			cached.scope === scope
+		)
+			return cached.result;
+		// Restore sent reminders, but never journal a placement for an estimate.
+		const shadow = new DateCwdReminderInjector(
+			this.#journal ? { load: () => this.#journal!.load(), record: () => undefined } : undefined,
+		);
+		if (scope === this.#scope) {
+			for (const [root, state] of this.#states) {
+				const injections = new Map<string, Injection>();
+				for (const [key, injection] of state.injections) injections.set(key, { ...injection });
+				shadow.#states.set(root, {
+					...state,
+					injections,
+					controls: [...state.controls],
+					seen: new Set(state.seen),
+				});
+			}
+		}
+		const messages = shadow.#inject(context.messages, reminder);
+		const result = messages === context.messages ? context : { ...context, messages };
+		this.#preview = { context, reminder, revision: this.#revision, scope, result };
+		return result;
 	}
 
 	/**

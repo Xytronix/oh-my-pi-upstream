@@ -40,16 +40,26 @@ import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
 import { type GeneratedProvider, getBundledModels, getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
-import { getConfigRootDir, logger, VERSION } from "@oh-my-pi/pi-utils";
+import { isBifrostGateway } from "@oh-my-pi/pi-catalog/wire/bifrost";
+import { setClientVersionChannel } from "@oh-my-pi/pi-catalog/wire/client-version-lookup";
+import { refreshCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex";
+import { getConfigRootDir, isEnoent, logger, VERSION } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { cfgProvidersClientVersionChannel } from "../config/fork-settings";
 import { ModelRegistry } from "../config/model-registry";
 import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
 import { resolveExplicitModelRole, resolveProviderModelReference, resolveRoleChain } from "../config/model-resolver";
-import type { Settings } from "../config/settings";
+import { Settings } from "../config/settings";
 import { installDaemonProviderSlotBroker } from "../daemon/modules/provider-slots";
+import { createJudgmentRankHandler } from "../judgment/rank";
+import {
+	createJudgmentLimitsHandler,
+	createToolDiscoveryRankHandler,
+	type DiscoveryLimitsOptions,
+} from "../judgment/tool-discovery";
 import {
 	type AuthBrokerClientConfig,
-	applyUnpausedProviders,
+	applyOperatorAuthSettings,
 	loadEffectiveAuthAccountPolicyConfig,
 	resolveAuthBrokerConfig,
 	resolveEffectiveSettings,
@@ -67,6 +77,11 @@ export interface AuthGatewayCommandArgs {
 		bind?: string;
 		regenerate?: boolean;
 		trustProxyHeaders?: boolean;
+		/**
+		 * Explicitly trusted local-config upstreams for HTTP serve (currently only bifrost). They feed the
+		 * gateway's own judgment calls and are never listed or routed for clients.
+		 */
+		configProviders?: readonly string[];
 		/**
 		 * Disable bearer-token auth on inbound requests. Useful when the gateway
 		 * is bound to loopback (the default `127.0.0.1:4000`) and you don't want
@@ -152,10 +167,10 @@ async function openGatewayAuthStorage(
 	brokerConfig: AuthBrokerClientConfig,
 ): Promise<{ storage: AuthStorage; settings: Settings }> {
 	const settings = await resolveEffectiveSettings();
-	applyUnpausedProviders(settings);
-	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({ settings });
+	applyOperatorAuthSettings(settings);
+	const { accountPolicies, defaultReservePct, paidOverage } = await loadEffectiveAuthAccountPolicyConfig({ settings });
 	const { store, sourceLabel } = await openAuthCredentialStore({ brokerConfig });
-	const storage = new AuthStorage(store, { sourceLabel, accountPolicies, defaultReservePct });
+	const storage = new AuthStorage(store, { sourceLabel, accountPolicies, defaultReservePct, paidOverage });
 	return { storage, settings };
 }
 
@@ -232,16 +247,51 @@ export function gatewayRoutableModels(registry: ModelRegistry): Model<Api>[] {
 }
 
 /**
- * Providers the broker holds a credential for, minus `disabledProviders`. Recomputed on
- * every rebuild so a later login or logout reaches the served catalog.
+ * Broker credential providers, minus `disabledProviders` and minus trusted
+ * config upstreams (`--config-provider`): those stay internal to the gateway's
+ * own judgment calls. Recomputed on rebuilds and request admission.
  */
-export function gatewayRoutableProviders(storage: AuthStorage, settings: Settings): Set<string> {
+export function gatewayRoutableProviders(
+	storage: AuthStorage,
+	settings: Settings,
+	configProviders: readonly string[] = [],
+): Set<string> {
 	const disabled = new Set(cfgDisabledProviders.get(settings));
 	const providers = new Set<string>();
 	for (const entry of storage.credentials.snapshot().credentials) {
-		if (!disabled.has(entry.provider)) providers.add(entry.provider);
+		if (!disabled.has(entry.provider) && !configProviders.includes(entry.provider)) providers.add(entry.provider);
 	}
 	return providers;
+}
+
+function urlOrigin(url: string | undefined): string | undefined {
+	if (!url) return undefined;
+	try {
+		return new URL(url).origin;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * A predicate for models that route into Bifrost: Bifrost's own models, and any
+ * model whose endpoint shares an origin with one (a provider whose base URL points
+ * at the Bifrost deployment, e.g. through an env override). The gateway never lists or
+ * routes these for clients: Bifrost reaches the gateway as its `team-gateway` provider,
+ * so serving them would loop Bifrost back into itself.
+ */
+export function createBifrostRouteFilter(models: readonly Model<Api>[]): (model: Model<Api>) => boolean {
+	const origins = new Set<string>();
+	for (const model of models) {
+		if (!isBifrostGateway(model)) continue;
+		const origin = urlOrigin(model.baseUrl);
+		if (origin) origins.add(origin);
+	}
+	return model => {
+		if (isBifrostGateway(model)) return true;
+		const origin = urlOrigin(model.baseUrl);
+		return origin !== undefined && origins.has(origin);
+	};
 }
 
 /**
@@ -271,14 +321,17 @@ export interface GatewayModelIndex {
  * id. Bare ids rank by provider priority (`providerOrder`, the
  * `modelProviderOrder` setting, ahead of the built-in native-before-mirror
  * order), then provider id — never catalog position, which every discovery
- * refresh reshuffles.
+ * refresh reshuffles. Models that route into Bifrost are never indexed
+ * ({@link createBifrostRouteFilter}); `models` must therefore be the whole
+ * catalog, Bifrost's own rows included, so their origins are known.
  */
 export function indexModelsByRequestId(
 	models: readonly Model<Api>[],
 	providersWithCreds: ReadonlySet<string>,
 	providerOrder?: readonly string[],
 ): GatewayModelIndex {
-	const served = models.filter(model => providersWithCreds.has(model.provider));
+	const routesIntoBifrost = createBifrostRouteFilter(models);
+	const served = models.filter(model => providersWithCreds.has(model.provider) && !routesIntoBifrost(model));
 	const priority = buildModelProviderPriorityRank(providerOrder);
 	const rankOf = (model: Model<Api>): number => priority.get(model.provider.toLowerCase()) ?? Number.POSITIVE_INFINITY;
 	const qualified = new Map<string, Model<Api>>();
@@ -406,7 +459,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		}
 	}
 
-	const { storage, settings } = await openGatewayAuthStorage(brokerConfig);
+	const { storage } = await openGatewayAuthStorage(brokerConfig);
 	await storage.credentials.reload();
 
 	// Build the model resolver + catalog from the ModelRegistry — the same
@@ -414,14 +467,16 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// `getAll()` is a superset of the bundled catalog (bundled first, then
 	// cached + broker-discovered), so the discovery-only models omp itself
 	// reaches become routable through the gateway instead of freezing on the
-	// compiled snapshot. `ignoreLocalModelConfig` keeps the host's `models.yml`
-	// out of the picture: client-side provider overrides (baseUrl/apiKey/headers/
-	// transport) and custom models must never route a broker-backed gateway or
-	// shadow broker credentials. Format handlers ask `resolveModel` to translate
-	// a client-requested `model` field into a pi-ai `Model<Api>` before dispatch;
-	// `listModels` powers `/v1/models`. `settings` carries `disabledProviders`, so
-	// discovery skips disabled providers too.
-	const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+	// compiled snapshot. Local native-provider overrides must never redirect
+	// broker credentials. Explicitly trusted upstream provider sections load for
+	// the gateway's own judgment calls only; they are never served to clients.
+	// Read-only settings retain the host's context and disabled-provider policies.
+	const settings = await Settings.loadReadOnly();
+	const registry = new ModelRegistry(storage, undefined, {
+		ignoreLocalModelConfig: true,
+		allowedLocalConfigProviders: flags.configProviders,
+		settings,
+	});
 	let index = indexModelsByRequestId([], new Set());
 	// Rebuild the served catalog (a `registry.refresh()` pass, then re-index
 	// against the current credential set). Credential-triggered rebuilds force
@@ -432,14 +487,39 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// for up to a cache TTL. Periodic rebuilds stay cached.
 	const rebuildCatalog = createSerializedRebuilder(async force => {
 		await registry.refresh(force ? "online" : "online-if-uncached");
+		const configError = registry.getError();
+		if (configError) {
+			logger.warn("auth-gateway upstream configuration rejected", { error: configError.message });
+		}
 		index = indexModelsByRequestId(
 			gatewayRoutableModels(registry),
-			gatewayRoutableProviders(storage, settings),
+			gatewayRoutableProviders(storage, settings, flags.configProviders),
 			cfgModelProviderOrder.get(settings),
 		);
 	});
+	// Codex gates its roster (and cache namespace) on the client version; the
+	// registry resolves the published one only in the background, so the first
+	// served catalog would be the pinned build's roster until the next rebuild.
+	if (gatewayRoutableProviders(storage, settings, flags.configProviders).has("openai-codex")) {
+		setClientVersionChannel(cfgProvidersClientVersionChannel.get(settings));
+		await refreshCodexClientVersion();
+	}
 	await rebuildCatalog();
 
+	// The gateway has no session: rankings share the process answer cache, and there is no
+	// session ledger, cost gate or telemetry to attribute them to.
+	const discoveryOptions: DiscoveryLimitsOptions = {
+		registry,
+		loadSettings: () => Settings.loadReadOnly(),
+		loadToken: async () => {
+			try {
+				return (await Bun.file(path.join(getConfigRootDir(), "judgment-rank.token")).text()).trim();
+			} catch (error) {
+				if (isEnoent(error)) return undefined;
+				throw error;
+			}
+		},
+	};
 	const handle = startAuthGateway({
 		storage,
 		bind,
@@ -447,8 +527,24 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		trustProxyHeaders: flags.trustProxyHeaders,
 		version: VERSION,
 		// `@role` ids read `modelRoles` / `retry.fallbackChains` from `settings` per request.
-		resolveModel: (id, options) => resolveGatewayModel(id, index, options, settings),
-		listModels: () => index.qualified.values(),
+		resolveModel: (id, options) => {
+			const providers = gatewayRoutableProviders(storage, settings, flags.configProviders);
+			return resolveGatewayModel(
+				id,
+				index,
+				{ ...options, accepts: model => providers.has(model.provider) && (options?.accepts?.(model) ?? true) },
+				settings,
+			);
+		},
+		listModels: function* () {
+			const providers = gatewayRoutableProviders(storage, settings, flags.configProviders);
+			for (const model of index.qualified.values()) {
+				if (providers.has(model.provider)) yield model;
+			}
+		},
+		handleToolDiscoveryRank: createToolDiscoveryRankHandler(discoveryOptions),
+		handleJudgmentLimits: createJudgmentLimitsHandler(discoveryOptions),
+		handleJudgmentRank: createJudgmentRankHandler(discoveryOptions),
 		excludeProviders: new Set(cfgDisabledProviders.get(settings)),
 		clients,
 	});

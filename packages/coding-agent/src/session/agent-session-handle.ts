@@ -51,6 +51,7 @@ import type { BlobPutOptions, BlobPutResult } from "./blob-store";
 import type { PendingColdCompaction } from "./compaction/types";
 import type { IdleMaintenanceOptions } from "./idle-maintenance";
 import type { CustomMessage } from "./messages";
+import type { ModelSwitchEffortOptions, ModelSwitchEffortResolution } from "./model-controls";
 import type { ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
@@ -248,6 +249,8 @@ export type AgentViewToolSchema = Pick<AgentTool, "name" | "description" | "para
 export interface AgentViewLoopState extends AgentSessionLoopStateHandle {
 	/** Schemas of the tools registered on the loop (the status line sizes them). */
 	readonly tools: readonly AgentViewToolSchema[];
+	/** Whether the agent loop itself runs; unlike the session's `isStreaming`, false while a finished turn unwinds. */
+	readonly isStreaming: boolean;
 }
 
 /** Agent-loop surface the TUI reads on the session it shows. */
@@ -346,6 +349,10 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly isTtsrAbortPending: boolean;
 	/** Whether input is queued that an interrupt would act on. */
 	readonly hasInterruptibleInput: boolean;
+	/** Whether an abort of the current run is in progress. */
+	readonly isAborting: boolean;
+	/** Models the session cycles through and prefers when resolving a selector (its `--models` scope). */
+	readonly scopedModels: ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	/** Tool execution updates of tools still running, for mid-tool attach. */
 	activeToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[];
 	/** Await persistence of messages already emitted. */
@@ -364,11 +371,19 @@ export interface AgentViewSession extends AgentSessionHandle {
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist?: boolean): void;
 	/** Advance to the next thinking level. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined;
+	/** Thinking level a temporary switch to `model` would use. */
+	resolveTemporaryModelThinkingLevel(model: Model): ConfiguredThinkingLevel | undefined;
+	/** Effort a switch to `model` would apply, without changing the session; a worker-homed session answers asynchronously. */
+	resolveModelSwitchEffort(
+		model: Model,
+		requested?: ConfiguredThinkingLevel,
+		options?: ModelSwitchEffortOptions,
+	): ModelSwitchEffortResolution | Promise<ModelSwitchEffortResolution>;
 	/** Switch model without persisting it as the default. */
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: { ephemeral?: boolean; allowExhaustedUsage?: boolean },
 	): Promise<void>;
 	/** Model-role cycle for the given role order. */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined;
@@ -383,6 +398,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	effectiveServiceTier(model: Model): ServiceTier | undefined;
 	/** Whether fast mode is active. */
 	isFastModeActive(): boolean;
+	/** Open the provider connection for the current model ahead of the next request. */
+	prewarmModelConnection(): void;
 	/** Anthropic usage-limit label, when one applies. */
 	getAnthropicSlowModeLabel(): string | undefined;
 	/** Active prewalk state. */

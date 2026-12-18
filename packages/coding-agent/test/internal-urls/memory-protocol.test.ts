@@ -153,6 +153,7 @@ describe("MemoryProtocolHandler", () => {
 			const manager = SessionManager.inMemory(cwd);
 			const journal = {
 				appendCustomEntry: manager.appendCustomEntry.bind(manager),
+				appendCustomEntryForSession: manager.appendCustomEntryForSession.bind(manager),
 				ensureOnDisk: manager.ensureOnDisk.bind(manager),
 				flush: manager.flush.bind(manager),
 				getBranch: manager.getBranch.bind(manager),

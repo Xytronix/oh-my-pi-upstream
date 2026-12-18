@@ -212,13 +212,21 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 	);
 }
 
-/** The idle row offering to retry a turn that died on a tool call (`F5 to retry`). */
-export function RetryHint(props: { readonly retryKey: string; readonly nodeKey?: string }): JSXNode {
+/** What the idle hint's key does: retry the viewed turn, or resume a detached worker. */
+export type RetryAction = "retry" | "resume";
+
+/** The idle row offering to retry a turn that died on a tool call (`F5 to retry`), or to resume a detached worker. */
+export function RetryHint(props: {
+	readonly retryKey: string;
+	readonly action?: RetryAction;
+	readonly nodeKey?: string;
+}): JSXNode {
+	const action = props.action ?? "retry";
 	return (
-		<row key={props.nodeKey} role="omp.hint.retry" gap="sm" align="center" term={{ key: props.retryKey }}>
+		<row key={props.nodeKey} role="omp.hint.retry" gap="sm" align="center" term={{ key: props.retryKey, action }}>
 			<icon name="loop" tone="muted" />
 			<kbd key="key" keys={kbdKeys(props.retryKey)} />
-			<text spans={[{ t: "to retry", s: "muted" }]} />
+			<text spans={[{ t: `to ${action}`, s: "muted" }]} />
 		</row>
 	);
 }

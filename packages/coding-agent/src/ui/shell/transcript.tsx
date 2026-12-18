@@ -113,6 +113,8 @@ export interface TranscriptHost {
 	contentInHistory(node: UiNode): boolean;
 	/** Rebuild terminal scrollback from the current main region. */
 	replayHistory(options?: ReplayOptions): void;
+	/** The main region is about to present view `to` in place of `from`, keeping terminal scrollback as it is. */
+	handoff(from: string | undefined, to: string | undefined): void;
 	/** Describe again the settled block holding `node` (Tern dropped its description). */
 	redescribe(node: UiNode): void;
 	/** The main region shows another document from the next frame on (Tern starts the view at its end). */
@@ -177,6 +179,40 @@ export class Transcript {
 	);
 	#host: TranscriptHost | undefined;
 	#insertionPoint: TranscriptBlock | undefined;
+	/** The view the shown blocks present (`undefined`: the main one); see {@link handoff}. */
+	#view: string | undefined;
+	/** The view the next {@link commit} hands the transcript to, once asked. */
+	#handoffTo: { readonly view: string | undefined } | undefined;
+	/**
+	 * What a live fold group does when an operation is about to drop a block
+	 * ({@link unfoldBeforeDrop}): a group's row reinserts its stowed members
+	 * before it, so the drop takes them too; a member leaves its group and a
+	 * stowed one returns to the list, so its removal disposes it. A member never
+	 * outlives the transcript entry it belongs to this way.
+	 */
+	#dropHandler: ((block: TranscriptBlock) => void) | undefined;
+
+	/** Whether a block is a live fold group's row; registered with {@link setDropHandler}. */
+	#isFoldRow: ((block: TranscriptBlock) => boolean) | undefined;
+
+	/** The handler fold groups register (one transcript has one presenter folding it), and how it tells its rows. */
+	setDropHandler(
+		handler: ((block: TranscriptBlock) => void) | undefined,
+		isFoldRow?: (block: TranscriptBlock) => boolean,
+	): void {
+		this.#dropHandler = handler;
+		this.#isFoldRow = isFoldRow;
+	}
+
+	/**
+	 * Whether a fold group stands among the shown blocks. Its stowed members are in no list and
+	 * only the shown or staged list is ever folded, so such a view is not parked ({@link commit}'s
+	 * `parkExcept`): it is dropped and rebuilt instead.
+	 */
+	get foldsShown(): boolean {
+		const isFoldRow = this.#isFoldRow;
+		return isFoldRow !== undefined && this.#shown.peek().some(isFoldRow);
+	}
 
 	/** A `select` no handler inside its block took: an extension link label clicked in Markdown (its href). */
 	onSelect: ((item: string) => void) | undefined;
@@ -267,11 +303,23 @@ export class Transcript {
 	}
 
 	/**
+	 * Make the next {@link commit} a view handoff to `view` (`undefined`: the main one; the shown
+	 * view again when it is rebuilt), as a focus switch between sessions does: terminal scrollback
+	 * keeps the rows the shown blocks put there instead of being erased and rebuilt, and blocks of
+	 * `view` already in scrollback since it was last shown are not written again. A commit that asks
+	 * for `history` still rebuilds scrollback; one that `preserve`s the shown blocks keeps them live.
+	 */
+	handoff(view: string | undefined): void {
+		this.#handoffTo = { view };
+	}
+
+	/**
 	 * Show the staged blocks in place of the shown ones, which are disposed (`preserve`: kept,
 	 * after the staged ones; `parkExcept`: keep all but the supplied transient blocks for {@link unpark}, in place of any parked
 	 * before). Head blocks ({@link BlockOptions.head}) stay above the staged ones. Scrollback is
-	 * rebuilt when `history` asks or a removed block had rows there. `renew`: the staged blocks
-	 * are another chat (another agent's), which Tern shows from its end.
+	 * rebuilt when `history` asks or a removed block had rows there, unless the commit is a view
+	 * {@link handoff}. `renew`: the staged blocks are another chat (another agent's), which Tern
+	 * shows from its end.
 	 */
 	commit(options?: {
 		preserve?: boolean;
@@ -281,7 +329,15 @@ export class Transcript {
 	}): void {
 		const staged = this.#target.peek();
 		if (staged === this.#shown) return;
+		const swap = this.#takeHandoff(options);
 		batch(() => {
+			if (!options?.preserve && !options?.parkExcept) {
+				// The members of a dropped fold group return before the drop reads the list: they
+				// reinsert into the shown blocks, so the retargeting comes first (while staged, edits
+				// would land in the staged list). After it every edit is the commit's own.
+				this.#target.set(this.#shown);
+				this.#unfoldBeforeDropping(block => !block.head);
+			}
 			const built = staged.take();
 			this.#target.set(this.#shown);
 			if (this.#repair) {
@@ -297,7 +353,8 @@ export class Transcript {
 			}
 			const retired = this.#swap(built, options?.preserve ? "keep" : (options?.parkExcept ?? "dispose"));
 			if (options?.renew) this.#host?.renew();
-			if (options?.history || retired) this.#host?.replayHistory();
+			// A view handoff keeps the rows the outgoing blocks put in scrollback.
+			if (options?.history || (retired && !swap)) this.#host?.replayHistory();
 		});
 	}
 
@@ -306,18 +363,33 @@ export class Transcript {
 	 * on top), which are disposed. `history` and `renew` as for {@link commit}.
 	 */
 	unpark(options?: { history?: boolean; renew?: boolean }): void {
+		const swap = this.#takeHandoff(options);
 		batch(() => {
 			const parked = this.#parked.take();
 			this.#cover.set(false);
 			// A focus catch-up stages only the new suffix. Keep the inline document covered until both are ready.
 			const tail = this.staged ? this.#blocks.take() : [];
 			this.#target.set(this.#shown);
+			// The shown blocks drop: their fold groups hand their stowed members back first.
+			this.#unfoldBeforeDropping(block => !block.head);
 			for (const [first, wrapper] of this.#parkedWrappers) this.#wrappers.set(first, wrapper);
 			this.#parkedWrappers = new Map();
 			const retired = this.#swap(parked, "dispose", tail);
 			if (options?.renew) this.#host?.renew();
-			if (options?.history || retired) this.#host?.replayHistory();
+			// A view handoff keeps the rows the outgoing blocks put in scrollback.
+			if (options?.history || (retired && !swap)) this.#host?.replayHistory();
 		});
+	}
+
+	/** Consume a pending view {@link handoff}: whether this switch keeps the rows terminal scrollback holds. */
+	#takeHandoff(options?: { preserve?: boolean; history?: boolean }): boolean {
+		const handoff = this.#handoffTo;
+		this.#handoffTo = undefined;
+		const swap = handoff !== undefined && !options?.preserve && !options?.history;
+		// The outgoing blocks are still mounted: their rows in scrollback are read now.
+		if (swap) this.#host?.handoff(this.#view, handoff.view);
+		if (handoff) this.#view = handoff.view;
+		return swap;
 	}
 
 	/** Dispose the parked blocks. */
@@ -373,6 +445,8 @@ export class Transcript {
 	abort(): void {
 		const staged = this.#target.peek();
 		if (staged === this.#shown) return;
+		// A fold group in the staged list hands its members back first, so the drop takes them too.
+		this.#unfoldBeforeDropping(() => true);
 		this.#target.set(this.#shown);
 		staged.clear();
 		this.#repair = undefined;
@@ -410,14 +484,70 @@ export class Transcript {
 	}
 
 	/**
+	 * Mount a block without listing it: the caller places it with {@link insertAt}
+	 * (a fold group's row mounts before its members make room for it). `factory`
+	 * must build exactly one node.
+	 */
+	mount(factory: () => JSXNode, options?: BlockOptions): TranscriptBlock {
+		return this.#mount(factory, options);
+	}
+
+	/**
 	 * Remove every block but `keep`, in one pass; scrollback is rebuilt once when any removed
 	 * block had rows there.
 	 */
 	retain(keep: ReadonlySet<TranscriptBlock>): void {
+		this.#unfoldBeforeDropping(block => !keep.has(block));
 		// Asked before the removed blocks are disposed.
 		const retired = this.#blocks.peek().some(block => !keep.has(block) && this.retired(block));
 		this.#blocks.retain(block => keep.has(block));
 		if (retired) this.#host?.replayHistory({ preserveDock: true });
+	}
+
+	/**
+	 * Take `block` out of the list without disposing it: its node leaves the
+	 * terminal and Tern while the block itself stays live ({@link insertAt}
+	 * returns it). A fold group stows its members this way. False when the
+	 * block is not listed.
+	 */
+	detach(block: TranscriptBlock): boolean {
+		return this.#blocks.detach(block);
+	}
+
+	/** Return a detached block at `index`, before whatever holds it now. */
+	insertAt(index: number, block: TranscriptBlock): void {
+		this.#blocks.insertAt(index, block);
+	}
+
+	/** `block`'s position in the list, -1 when it is not listed (a stowed fold member). */
+	indexOf(block: TranscriptBlock): number {
+		return this.#blocks.peek().indexOf(block);
+	}
+
+	/**
+	 * Let a fold group hand its stowed members back before an operation drops
+	 * its row ({@link retain}, {@link truncate}, {@link commit}, {@link clear},
+	 * {@link remove}), so the members go or stay with it instead of leaking
+	 * live blocks nothing draws; a member about to go ({@link remove}) leaves
+	 * its group first, stowed or not. No-op for any other block.
+	 */
+	unfoldBeforeDrop(block: TranscriptBlock): void {
+		this.#dropHandler?.(block);
+	}
+
+	/**
+	 * {@link unfoldBeforeDrop} every listed block `drops` selects. The list is read again
+	 * after each one: a group stowed among another group's members (a span row inside
+	 * a folded-turns row) returns right under that row, so the walk reaches it and it hands
+	 * back its own members in turn.
+	 */
+	#unfoldBeforeDropping(drops: (block: TranscriptBlock, index: number) => boolean): void {
+		const handler = this.#dropHandler;
+		if (handler === undefined) return;
+		for (let i = 0; i < this.#blocks.length; i++) {
+			const block = this.#blocks.peek()[i]!;
+			if (drops(block, i)) handler(block);
+		}
 	}
 
 	/** Mount a block before `anchor` (at the end when it is gone). */
@@ -463,6 +593,7 @@ export class Transcript {
 
 	/** Remove `block`; scrollback is rebuilt when it had rows there. */
 	remove(block: TranscriptBlock): void {
+		this.unfoldBeforeDrop(block);
 		if (this.staged && this.#blocks.remove(block)) return;
 		const retired = this.retired(block);
 		// A shown block may go while a rebuild is staged (a notice, a displaced card).
@@ -473,7 +604,8 @@ export class Transcript {
 	/**
 	 * Remove `block` and every block after it. Scrollback is rebuilt when any
 	 * of them had rows there; `replay: false` reports that instead (returns
-	 * false) so the caller can choose a full rebuild.
+	 * false) so the caller can choose a full rebuild. Fold groups stowed under
+	 * `block` hand their members back first, so the cut drops them too.
 	 */
 	truncate(block: TranscriptBlock, options?: { replay?: boolean }): boolean {
 		const index = this.#blocks.peek().indexOf(block);
@@ -483,6 +615,7 @@ export class Transcript {
 			.slice(index)
 			.some(entry => this.retired(entry));
 		if (retired && options?.replay === false) return false;
+		this.#unfoldBeforeDropping((_, at) => at >= index);
 		this.#blocks.truncate(index);
 		if (retired) this.#host?.replayHistory();
 		return true;
@@ -502,6 +635,7 @@ export class Transcript {
 	/** Remove every block; `history` also clears terminal scrollback (session switch, `/clear`). */
 	clear(options?: { history?: boolean }): void {
 		this.abort();
+		this.#unfoldBeforeDropping(() => true);
 		this.#blocks.clear();
 		for (const run of this.#wrappers.values()) run.dispose();
 		this.#wrappers.clear();
@@ -703,24 +837,24 @@ class NativeRuns {
 				// counted, so the pass disposes only those nothing holds.
 				runs: computed(() => {
 					let head = 0;
-					while (head < blocks.length && blocks[head]!.compact()) head++;
+					while (head < blocks.length && joinsCompactRun(blocks[head]!)) head++;
 					if (head === blocks.length) {
 						this.#hold(chunk.wrappers, NO_WRAPPERS);
 						chunk.wrappers = NO_WRAPPERS;
 						return { head, tail: 0, nodes: [] };
 					}
 					let last = blocks.length;
-					while (blocks[last - 1]!.compact()) last--;
+					while (joinsCompactRun(blocks[last - 1]!)) last--;
 					const nodes: UiNode[] = [];
 					const wrappers: CompactRun[] = [];
 					let end = head;
 					for (let start = head; start < last; start = end) {
 						end = start + 1;
-						if (!blocks[start]!.compact()) {
+						if (!joinsCompactRun(blocks[start]!)) {
 							pushAll(nodes, blocks[start]!.native());
 							continue;
 						}
-						while (blocks[end]!.compact()) end++;
+						while (joinsCompactRun(blocks[end]!)) end++;
 						this.#run(blocks, start, end, nodes, wrappers);
 					}
 					this.#hold(chunk.wrappers, wrappers);
@@ -766,6 +900,22 @@ class NativeRuns {
 		used.push(wrapper);
 		nodes.push(wrapper.node);
 	}
+}
+
+/**
+ * Whether `block` joins a compact run: compact and not a call (a `tool` node, or a block in a call's
+ * role: `omp.tool.read`, a read group's column). Tern's work fold reads only main's own children, so a
+ * call nested in a run's wrapper would never fold.
+ */
+function joinsCompactRun(block: TranscriptBlock): boolean {
+	if (!block.compact()) return false;
+	return !block.native().some(node => {
+		const props: object = node.props();
+		return (
+			node.kind === "tool" ||
+			("role" in props && typeof props.role === "string" && props.role.startsWith("omp.tool."))
+		);
+	});
 }
 
 function pushAll<T>(out: T[], items: readonly T[]): void {

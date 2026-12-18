@@ -9,13 +9,13 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import {
 	mockPrewalkModels,
 	prewalkPlanner,
-	prewalkTarget,
 	prewalkThinking,
 	quietWorkerSettings,
 	useMockWorkspace,
@@ -116,73 +116,141 @@ it.each([false, true])(
 	30_000,
 );
 
-it("revives a parked per-call worker on its exact model, not on a session-local switch", async () => {
-	const cwd = workspace.join("home", "work");
-	const artifactsDir = workspace.join("artifacts");
+it.each(
+	["backup", "backup:low"].flatMap(backupId =>
+		[
+			{
+				change: "a manual switch",
+				ephemeral: false,
+				afterRevival: "none",
+				revivedOn: prewalkPlanner,
+				revivedAgainOn: prewalkPlanner,
+			},
+			{
+				change: "a runtime fallback",
+				ephemeral: true,
+				afterRevival: "none",
+				revivedOn: backupId,
+				revivedAgainOn: backupId,
+			},
+			{
+				change: "a runtime fallback then /model",
+				ephemeral: true,
+				afterRevival: "model",
+				revivedOn: backupId,
+				revivedAgainOn: prewalkPlanner,
+			},
+			{
+				change: "a runtime fallback then /switch",
+				ephemeral: true,
+				afterRevival: "switch",
+				revivedOn: backupId,
+				revivedAgainOn: prewalkPlanner,
+			},
+			{
+				change: "a fallback back to primary",
+				ephemeral: true,
+				afterRevival: "primary",
+				revivedOn: backupId,
+				revivedAgainOn: prewalkPlanner,
+			},
+		].map(testCase => ({ ...testCase, backupId })),
+	),
+)(
+	"revives a parked per-call worker twice with $backupId after $change",
+	async ({ backupId, ephemeral, afterRevival, revivedOn, revivedAgainOn }) => {
+		const cwd = workspace.join("home", "work");
+		const artifactsDir = workspace.join("artifacts");
 
-	const authStorage = createInMemoryAuthStorage();
-	authStorage.keys.setRuntime("mock", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage);
-	const [exact, switched] = [prewalkPlanner, prewalkTarget].map(id =>
-		Object.assign(
-			createMockModel({
-				id,
-				reasoning: true,
-				handler: context =>
-					(context.tools ?? []).some(tool => tool.name === "yield")
-						? { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] }
-						: { content: ["label"] },
-			}),
-			{ thinking: prewalkThinking },
-		),
-	);
-	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
-	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [exact, switched, ...catalogAvailable(kind)]);
-	vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockResolvedValue(undefined);
-	// Both models are operator-approved, so only the revive's model choice can move the worker.
-	const settings = quietWorkerSettings({
-		"task.perCallModel": "on",
-		modelRoles: {
-			default: `mock/${prewalkPlanner}`,
-			review: `mock/${prewalkPlanner}`,
-			smol: `mock/${prewalkTarget}`,
-		},
-	});
-
-	try {
-		const result = await runSubprocess({
-			outputSchema: {},
-			cwd,
-			artifactsDir,
-			agent: { name: "task", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
-			task: "answer",
-			index: 0,
-			id: AGENT_ID,
-			modelOverride: `mock/${prewalkPlanner}:medium`,
-			perCallModelGrants: { settings, agentName: "task", agentSource: "bundled" },
-			authStorage,
-			modelRegistry,
-			settings,
-			enableLsp: false,
-			enableMCP: false,
-			enableIrc: false,
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("mock", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage);
+		const [exact, switched, manual] = [prewalkPlanner, backupId, "mock-manual"].map(id =>
+			Object.assign(
+				createMockModel({
+					id,
+					reasoning: true,
+					handler: context =>
+						(context.tools ?? []).some(tool => tool.name === "yield")
+							? { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] }
+							: { content: ["label"] },
+				}),
+				{ thinking: prewalkThinking },
+			),
+		);
+		const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [
+			exact,
+			switched,
+			manual,
+			...catalogAvailable(kind),
+		]);
+		const catalogAll = modelRegistry.getAll.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [exact, switched, manual, ...catalogAll()]);
+		vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockResolvedValue(undefined);
+		// All models are operator-approved, so only the revive's model choice can move the worker.
+		const settings = quietWorkerSettings({
+			"modelPolicy.select": "on",
+			"modelPolicy.fallback": "within-policy",
+			modelRoles: { default: `mock/${prewalkPlanner}`, review: "mock/mock-manual", smol: `mock/${backupId}` },
 		});
-		expect(result.exitCode).toBe(0);
 
-		const handle = AgentRegistry.global().get(AGENT_ID)?.session;
-		if (!handle) throw new Error("Expected a kept-alive subagent session");
-		const live = localSession(handle);
-		expect(live.model?.id).toBe(prewalkPlanner);
-		// A focused worker can still be switched by hand; that persists a session-local model change.
-		await live.setModelTemporary(switched);
-		expect(live.sessionManager.getSessionLocalModelChange()?.model).toBe(`mock/${prewalkTarget}`);
+		try {
+			const result = await runSubprocess({
+				outputSchema: {},
+				cwd,
+				artifactsDir,
+				agent: { name: "task", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
+				task: "answer",
+				index: 0,
+				id: AGENT_ID,
+				modelOverride: `mock/${prewalkPlanner}:medium`,
+				perCallModelGrants: { settings, agentName: "task", agentSource: "bundled" },
+				authStorage,
+				modelRegistry,
+				settings,
+				enableLsp: false,
+				enableMCP: false,
+				enableIrc: false,
+			});
+			expect(result.exitCode).toBe(0);
 
-		await AgentLifecycleManager.global().park(AGENT_ID);
-		const revived = localSession(await AgentLifecycleManager.global().ensureLive(AGENT_ID));
+			const handle = AgentRegistry.global().get(AGENT_ID)?.session;
+			if (!handle) throw new Error("Expected a kept-alive subagent session");
+			const live = localSession(handle);
+			expect(live.model?.id).toBe(prewalkPlanner);
+			// A manual switch is session-local and never moves a per-call worker; a runtime fallback
+			// records an ephemeral change, the model the worker then actually runs.
+			await live.setModelTemporary(switched, undefined, { ephemeral });
+			expect(live.sessionManager.getBranch().findLast(entry => entry.type === "model_change")).toMatchObject({
+				model: `mock/${backupId}`,
+				role: ephemeral ? EPHEMERAL_MODEL_CHANGE_ROLE : "temporary",
+			});
 
-		expect(revived.model?.id).toBe(prewalkPlanner);
-		expect(revived.configuredThinkingLevel()).toBe(Effort.Medium);
-	} finally {
-		authStorage.close();
-	}
-}, 30_000);
+			await AgentLifecycleManager.global().park(AGENT_ID);
+			const revived = localSession(await AgentLifecycleManager.global().ensureLive(AGENT_ID));
+
+			expect(revived.model?.id).toBe(revivedOn);
+			expect(revived.configuredThinkingLevel()).toBe(Effort.Medium);
+
+			if (afterRevival === "model") await revived.setModel(manual);
+			else if (afterRevival === "switch") await revived.setModelTemporary(manual);
+			else if (afterRevival === "primary") await revived.setModelTemporary(exact, undefined, { ephemeral: true });
+
+			await AgentLifecycleManager.global().park(AGENT_ID);
+			const revivedAgain = localSession(await AgentLifecycleManager.global().ensureLive(AGENT_ID));
+
+			expect(revivedAgain.model?.id).toBe(revivedAgainOn);
+			expect(revivedAgain.configuredThinkingLevel()).toBe(Effort.Medium);
+			expect(revivedAgain.sessionManager.getBranch().findLast(entry => entry.type === "model_change")).toMatchObject(
+				{
+					model: `mock/${revivedAgainOn}`,
+					role: EPHEMERAL_MODEL_CHANGE_ROLE,
+				},
+			);
+		} finally {
+			authStorage.close();
+		}
+	},
+	30_000,
+);

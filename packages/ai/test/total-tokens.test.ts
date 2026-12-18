@@ -5,9 +5,10 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { e2eApiKey, resolveApiKey } from "./oauth";
 
 // Resolve OAuth tokens at module level (async, runs before tests)
-const [anthropicOAuthToken, githubCopilotToken, openaiCodexToken] = await Promise.all([
+const [anthropicOAuthToken, githubCopilotToken, antigravityToken, openaiCodexToken] = await Promise.all([
 	resolveApiKey("anthropic"),
 	resolveApiKey("github-copilot"),
+	resolveApiKey("google-antigravity"),
 	resolveApiKey("openai-codex"),
 ]);
 
@@ -114,6 +115,9 @@ describe("totalTokens equals the sum of usage components", () => {
 		["anthropic", "claude-sonnet-4-5-20250929", anthropicOAuthToken],
 		["github-copilot", "gpt-4o", githubCopilotToken],
 		["github-copilot", "claude-sonnet-4", githubCopilotToken],
+		["google-antigravity", "gemini-3.8-flash", antigravityToken],
+		["google-antigravity", "claude-sonnet-4-5", antigravityToken],
+		["google-antigravity", "gpt-oss-120b-medium", antigravityToken],
 		["openai-codex", "gpt-5.2-codex", openaiCodexToken],
 	] as const;
 	for (const [provider, id, token] of oauth) {

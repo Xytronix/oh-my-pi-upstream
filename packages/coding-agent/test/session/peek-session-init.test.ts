@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { Effort } from "@oh-my-pi/pi-ai";
 import type { PersistedSessionInit } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -70,6 +71,7 @@ describe("SessionManager.peekSessionInit", () => {
 			spawns: "task",
 			readSummarize: false,
 			restrictToolNames: true,
+			requiredThinkingLevel: Effort.High,
 		};
 		const first = { systemPrompt: ["first"], task: "t1", tools: ["read"], spawns: "" };
 		const { cwd, file } = persistedSession([first, latest], owns ? storage : undefined);

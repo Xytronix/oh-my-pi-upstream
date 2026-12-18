@@ -10,7 +10,7 @@ const kimi = "kimi-k2.7-code";
 const kimiWire = "kimi-k2p7-code";
 const flash = "deepseek-v4-flash";
 const flux = "flux-1-schnell-fp8";
-const catalogUrl = "https://catalog.stencil.so/models.json.zstd";
+const catalogUrl = "https://models.dev/api.json";
 
 function row(id: string, details: Record<string, unknown> = {}) {
 	return {

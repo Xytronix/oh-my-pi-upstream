@@ -1,5 +1,10 @@
 # {{id}} ({{status}})
 
+{% if meta %}
+
+{{ meta }}
+{% endif %}
+
 {% if publishedEmpty %}
 Published output is empty.{% if transcript %} Concise transcript: `history://{{id}}`.{% endif %}
 {% elif main %}

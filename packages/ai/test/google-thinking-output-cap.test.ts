@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, Model, ThinkingBudgets } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -25,27 +26,42 @@ function bundled(provider: GeneratedProvider, id: string): Model<Api> {
 async function captureGenerationConfig(
 	model: Model<Api>,
 	maxTokens: number | undefined,
-	options: { thinkingBudgets?: ThinkingBudgets; reasoning?: Effort } = {},
+	options: { apiKey?: string; thinkingBudgets?: ThinkingBudgets; reasoning?: Effort } = {},
 ): Promise<GenerationConfig | undefined> {
 	const { fetch, requests } = captureRequests(() =>
 		Response.json({ error: { message: "bad request" } }, { status: 400 }),
 	);
 	await streamSimple(model, ctx, {
-		apiKey: "k",
+		apiKey: options.apiKey ?? "k",
 		maxTokens,
 		reasoning: options.reasoning ?? Effort.High,
 		thinkingBudgets: options.thinkingBudgets,
 		fetch,
 	}).result();
-	return (JSON.parse(String(requests[0]?.body)) as { generationConfig?: GenerationConfig }).generationConfig;
+	const body = JSON.parse(String(requests[0]?.body)) as {
+		generationConfig?: GenerationConfig;
+		request?: { generationConfig?: GenerationConfig };
+	};
+	// Cloud Code Assist (google-gemini-cli) nests the Gemini request under `request`.
+	return body.request?.generationConfig ?? body.generationConfig;
 }
 
 describe("Google thinking headroom in maxOutputTokens", () => {
+	// Antigravity is paused in its auth rules; its transport stays for when it is turned back on.
+	beforeEach(() => vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined));
+	afterEach(() => vi.restoreAllMocks());
+
 	it.each([
-		["google-generative-ai level", bundled("google", "gemini-3.1-pro-preview")],
-		["google-vertex level", bundled("google-vertex", "gemini-3.1-pro-preview")],
-	])("%s adds the effort's thinking estimate on top of the caller budget", async (_name, model) => {
-		const config = await captureGenerationConfig(model, 512);
+		["google-generative-ai level", bundled("google", "gemini-3.1-pro-preview"), "k"],
+		["google-vertex level", bundled("google-vertex", "gemini-3.1-pro-preview"), "k"],
+		[
+			// Without a discovered wire profile: a profiled SKU sends its roster's fixed cap instead.
+			"google-gemini-cli level (Antigravity argon)",
+			{ ...bundled("google-antigravity", "gemini-4-argon"), antigravityWireProfiles: undefined },
+			JSON.stringify({ token: "t", projectId: "p" }),
+		],
+	])("%s adds the effort's thinking estimate on top of the caller budget", async (_name, model, apiKey) => {
+		const config = await captureGenerationConfig(model, 512, { apiKey });
 
 		expect(config?.maxOutputTokens).toBe(512 + 16384);
 		expect(config?.thinkingConfig?.thinkingLevel).toBe("HIGH");

@@ -6,6 +6,7 @@ import {
 	isJsonObject,
 	mergeCompatibleEnumSchemas,
 	mergePropertySchemas,
+	stripResidualCombiners,
 } from "@oh-my-pi/pi-ai/utils/schema";
 
 it.each([
@@ -75,6 +76,48 @@ it("copies without mutating the input whether or not the key exists", () => {
 	const copy = copySchemaWithout(str, "anyOf");
 	expect(copy).toEqual(str);
 	expect(copy).not.toBe(str);
+});
+
+describe("stripResidualCombiners", () => {
+	it("collapses same-type anyOf into single schema", () => {
+		const input = {
+			anyOf: [
+				{ type: "string", description: "A" },
+				{ type: "string", description: "B" },
+			],
+		};
+		const result = stripResidualCombiners(input) as Record<string, unknown>;
+		expect(result.type).toBe("string");
+		expect(result.anyOf).toBeUndefined();
+	});
+
+	it("collapses nested residual combiners", () => {
+		const input = {
+			type: "object",
+			properties: {
+				field: {
+					anyOf: [
+						{ type: "string", description: "A" },
+						{ type: "string", description: "B" },
+					],
+				},
+			},
+		};
+		const result = stripResidualCombiners(input) as Record<string, unknown>;
+		const props = result.properties as Record<string, Record<string, unknown>>;
+		expect(props.field.type).toBe("string");
+		expect(props.field.anyOf).toBeUndefined();
+	});
+
+	it("preserves non-collapsible combiners", () => {
+		const input = {
+			anyOf: [{ type: "string" }, { type: "number" }, { type: "boolean" }],
+		};
+		// This has 3 variants of different types but all are distinct non-null.
+		// collapseMixedTypeCombinerVariants should collapse this to first non-null type.
+		const result = stripResidualCombiners(input) as Record<string, unknown>;
+		expect(result.type).toBe("string");
+	});
 });
 
 describe("adaptSchemaForStrict", () => {

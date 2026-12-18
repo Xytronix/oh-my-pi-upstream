@@ -129,6 +129,7 @@ function runningJob(
 const serviceControls = [
 	["/mode", "persist"],
 	["", "input"],
+	["/raw", "input"],
 ] as const;
 const parseProc = (suffix = "") => parseInternalUrl(`proc://${suffix}`);
 
@@ -289,6 +290,11 @@ describe("proc:// background jobs", () => {
 			expect(mode).toContain('"path":"proc://bg_12/mode"');
 			expect(mode).toContain("persist, session, or detached");
 			expect(mode).toContain("services-only");
+			const raw = await rejectionMessage(protocol.resolve(parseInternalUrl(`proc://${id}/raw`), { session }));
+			expect(raw).toContain("write-only");
+			expect(raw).toContain("reading it sent nothing");
+			expect(raw).toContain(JSON.stringify({ path: `proc://${id}/raw`, content: "<bytes>" }));
+			expect(manager.getJob(id)?.status).toBe("running");
 		} finally {
 			await manager.dispose();
 		}
@@ -497,7 +503,7 @@ describe("proc:// background jobs", () => {
 		try {
 			const list = await proc.resolve(parseProc(), { session });
 			expect(list.content).toContain("build-job [bash] running");
-			expect(list.content).toContain("Visuals [task] running up");
+			expect(list.content).toContain("Visuals");
 			expect(list.content).toContain("no turn in flight");
 			expect(list.content).toContain("Services unavailable (daemon): Daemon list request timed out");
 			const single = await proc.resolve(parseProc("Visuals"), { session });

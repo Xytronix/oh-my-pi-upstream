@@ -1,5 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import type { Extension, TodoBackendDefinition } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
@@ -88,6 +90,32 @@ const pickerSession = {
 		refreshIfStale: async () => false,
 	},
 };
+
+/** A session stub whose model picker reads a supplied current catalog. */
+function modelSession(models: Model[], current: Model) {
+	return {
+		...pickerSession,
+		model: current,
+		scopedModels: [] as { model: Model }[],
+		resolveTemporaryModelThinkingLevel: () => undefined,
+		hasInterruptedWork: () => false,
+		resolveModelSwitchEffort: () => ({
+			effort: undefined,
+			configured: undefined,
+			reason: "unchanged",
+			cacheStable: true,
+		}),
+		setModelTemporary: vi.fn(async (_model: Model, _level?: unknown) => {}),
+		applyRoleModel: vi.fn(async () => {}),
+		modelRegistry: {
+			...pickerSession.modelRegistry,
+			assertModelUsageAvailable: vi.fn(),
+			getModelUsageBlock: () => undefined,
+			getAvailable: () => models,
+			getAll: () => models,
+		},
+	};
+}
 
 describe("single-instance menus", () => {
 	beforeAll(async () => {
@@ -243,6 +271,50 @@ describe("single-instance menus", () => {
 		root.handlers.onKey?.({ id: "p", text: "p", kind: "press", raw: "p" });
 		expect(root.props()).toMatchObject({ anchor: "composer", query: "p" });
 		overlays.closeAll();
+	});
+
+	it("uses the focused native session's picker scope without changing Main or saved roles", async () => {
+		const pickers: modelPickerModule.ModelPickerProps[] = [];
+		spyOn(modelPickerModule, "ModelPicker").mockImplementation(props => {
+			pickers.push(props);
+			return screen();
+		});
+		const mainModel = createMockModel({ provider: "anthropic", id: "main-model" }).model;
+		const workerModel = createMockModel({ provider: "openai", id: "worker-model" }).model;
+		const settings = Settings.isolated({
+			modelRoles: { default: "anthropic/main-model" },
+			"model.persistQuickSwitch": true,
+		});
+		const main = modelSession([mainModel], mainModel);
+		const focusedSession = modelSession([workerModel], workerModel);
+		focusedSession.scopedModels = [{ model: workerModel }];
+		const switched = Promise.withResolvers<void>();
+		focusedSession.setModelTemporary = vi.fn(async () => switched.resolve());
+		const showError = vi.fn();
+		const { ctx } = shellContext({
+			settings,
+			session: main,
+			viewSession: focusedSession,
+			focusedAgentId: "Worker",
+			focusedWorker: { backend: "native" },
+			statusLine: { previewSettings: vi.fn(), refresh: vi.fn() },
+			updateEditorBorderColor: vi.fn(),
+			showStatus: vi.fn(),
+			showError,
+		});
+		const controller = new SelectorController(ctx);
+
+		controller.showModelSelector();
+		expect(pickers).toHaveLength(1);
+		expect(pickers[0]!.scopedModels).toEqual([{ model: workerModel }]);
+		void pickers[0]!.callbacks.onPick(workerModel, "openai/worker-model", {});
+		await switched.promise;
+
+		expect(focusedSession.setModelTemporary).toHaveBeenCalledWith(workerModel, undefined);
+		expect(main.setModelTemporary).not.toHaveBeenCalled();
+		expect(main.model).toBe(mainModel);
+		expect(settings.getModelRole("default")).toBe("anthropic/main-model");
+		expect(showError).not.toHaveBeenCalled();
 	});
 
 	it("raises an open model picker another overlay covers instead of focusing it hidden", () => {

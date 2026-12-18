@@ -430,6 +430,9 @@ export interface AdvisorMessageDetails {
 /** Custom message type for supervised process completions. */
 export const LAUNCH_COMPLETION_MESSAGE_TYPE = "launch-completion";
 
+/** Custom message type for progress/stop screens. */
+export const STOP_SCREEN_CUSTOM_TYPE = "progress-screen";
+
 /** Custom message type for output a running background job or service was asked to report (`notify` on `bash`). */
 export const ASYNC_NOTIFY_MESSAGE_TYPE = "async-notify";
 
@@ -453,4 +456,26 @@ export interface AsyncNotifyReport {
 /** Details payload on the `async-notify` custom message drawn in the transcript. */
 export interface AsyncNotifyDetails {
 	reports: AsyncNotifyReport[];
+}
+
+/** Custom message type for running background jobs the judge flagged (`async.processWatch`). */
+export const PROCESS_WATCH_MESSAGE_TYPE = "process-watch";
+
+/** One job a process-watch look flagged, as the notice tells it. */
+export interface ProcessWatchFlag {
+	jobId: string;
+	command: string;
+	ageMs: number;
+	/** Time since the job last reported something new. */
+	quietMs?: number;
+	/** Its last output lines, newline-joined. */
+	lastOutput?: string;
+	verdict: "stalled" | "failing" | "ready";
+}
+
+/** Details payload on the `process-watch` custom message drawn in the transcript. */
+export interface ProcessWatchNotice {
+	jobs: ProcessWatchFlag[];
+	/** Host strain the look's snapshot showed, when a flagged job looks stalled. */
+	hostStrain?: string[];
 }

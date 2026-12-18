@@ -31,7 +31,7 @@ describe("OpenAI Daybreak and GPT-5.6 models", () => {
 		for (const [id, longContext] of Object.entries({ ...longContextCosts, ...flat })) {
 			const model = getBundledModel<"openai-responses">("openai", id);
 			expect(model.compat.reasoningDisableMode).toBe("none-effort");
-			expect(model.cost.longContext).toEqual(longContext && { inputThreshold: 272_000, ...longContext });
+			expect(model.cost.longContext).toEqual(longContext && [{ inputThreshold: 272_000, ...longContext }]);
 		}
 	});
 

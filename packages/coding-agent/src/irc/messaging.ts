@@ -1,7 +1,8 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { formatAgentPeer } from "./irc-types";
 import type { CoordinationDetails } from "../tools/details/wait";
 import type { Settings } from "../config/settings";
-import { IrcBus } from "./bus";
+import { IrcBus, snapshotAgentPeer } from "./bus";
 import { type AgentRegistryApi, agentTranscriptStorage } from "../registry/agent-registry";
 import type { ToolSession } from "../tools/registry";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
@@ -66,12 +67,16 @@ export async function executeSend(
 	}
 
 	const targets = isBroadcast ? registry.listVisibleTo(senderId).map(ref => ref.id) : [to];
+	const fromPeer = snapshotAgentPeer(registry.get(senderId));
+	const toPeer = isBroadcast ? undefined : snapshotAgentPeer(registry.get(to));
 	const bus = IrcBus.global();
 	const receipts = await Promise.all(
 		targets.map(target =>
 			bus.send({
 				from: senderId,
+				fromPeer,
 				to: target,
+				toPeer: snapshotAgentPeer(registry.get(target)),
 				body: message,
 				localOnly: !params.remote,
 				...(isBroadcast ? { broadcast: true } : {}),
@@ -90,8 +95,8 @@ export async function executeSend(
 			text += `\n${receipts
 				.map(receipt =>
 					receipt.outcome === "failed"
-						? `- ${receipt.to}: failed — ${receipt.error ?? "not running"}`
-						: `- ${receipt.to}: ${receipt.outcome}`,
+						? `- ${formatAgentPeer(receipt.to, receipt.toPeer)}: failed — ${receipt.error ?? "not running"}`
+						: `- ${formatAgentPeer(receipt.to, receipt.toPeer)}: ${receipt.outcome}`,
 				)
 				.join("\n")}`;
 		}
@@ -100,16 +105,24 @@ export async function executeSend(
 		const recipient = registry.get(to);
 		const unavailable =
 			!recipient || recipient.status === "aborted" || (!recipient.session && !IrcBus.global().hasReceiver(to));
+		const recipientLabel = formatAgentPeer(to, receipt.toPeer ?? toPeer);
 		text =
 			receipt.outcome === "failed"
-				? `Failed: ${to} ${unavailable ? "is not running" : "could not receive the message"}. ${receipt.error ?? ""}`.trimEnd()
+				? `Failed: ${recipientLabel} ${unavailable ? "is not running" : "could not receive the message"}. ${receipt.error ?? ""}`.trimEnd()
 				: receipt.outcome === "revived"
-					? `Queued for ${to} (was parked; revived).`
-					: `Delivered to ${to}.`;
+					? `Queued for ${recipientLabel} (was parked; revived).`
+					: `Delivered to ${recipientLabel}.`;
 	}
 	return {
 		content: [{ type: "text", text }],
-		details: { op: "send", from: senderId, to, receipts },
+		details: {
+			op: "send",
+			from: senderId,
+			fromPeer,
+			to,
+			toPeer: isBroadcast ? undefined : (receipts[0]?.toPeer ?? toPeer),
+			receipts,
+		},
 		isError: delivered.length === 0 && targets.length > 0,
 	};
 }

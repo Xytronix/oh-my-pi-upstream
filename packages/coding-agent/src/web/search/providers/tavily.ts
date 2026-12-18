@@ -1,10 +1,19 @@
 /**
  * Tavily Web Search Provider
  *
- * Uses Tavily's agent-focused search API to return structured results with an
- * optional synthesized answer.
+ * Uses Tavily's agent-focused search API (`search_depth: "fast"`) to return ranked
+ * results with query-relevant snippets; omp's model writes the answer, so no
+ * Tavily answer is requested. Without a configured key, requests run in
+ * Tavily's rate-limited keyless mode (`X-Tavily-Access-Mode: keyless`).
  */
-import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
+import {
+	type ApiKey,
+	type AuthStorage,
+	type FetchImpl,
+	resolveApiKeyOnce,
+	seedApiKeyResolver,
+	withAuth,
+} from "@oh-my-pi/pi-ai";
 import { asRecord } from "@oh-my-pi/pi-utils";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
@@ -36,7 +45,6 @@ export interface TavilySearchParams {
 }
 
 interface TavilySearchResponse {
-	answer?: unknown;
 	results?: unknown;
 	request_id?: unknown;
 }
@@ -68,9 +76,8 @@ export function buildRequestBody(params: TavilySearchParams): Record<string, unk
 	// the default "general" topic and only send `time_range` when recency is set.
 	const body: Record<string, unknown> = {
 		query: params.query,
-		search_depth: "basic",
+		search_depth: "fast",
 		max_results: numResults,
-		include_answer: "advanced",
 		include_raw_content: false,
 	};
 	if (params.include_domains?.length) {
@@ -93,12 +100,13 @@ export function buildRequestBody(params: TavilySearchParams): Record<string, unk
 	return body;
 }
 
-async function callTavilySearch(apiKey: string, params: TavilySearchParams): Promise<TavilySearchResponse> {
+/** POST one search: with `apiKey` as a bearer, or in keyless mode when it is `undefined`. */
+async function callTavilySearch(apiKey: string | undefined, params: TavilySearchParams): Promise<TavilySearchResponse> {
 	const response = await (params.fetch ?? fetch)(TAVILY_SEARCH_URL, {
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
-			Authorization: `Bearer ${apiKey}`,
+			...(apiKey ? { Authorization: `Bearer ${apiKey}` } : { "X-Tavily-Access-Mode": "keyless" }),
 		},
 		body: JSON.stringify(buildRequestBody(params)),
 		signal: withHardTimeout(params.signal, params.timeoutMs),
@@ -125,7 +133,11 @@ async function callTavilySearch(apiKey: string, params: TavilySearchParams): Pro
 	return asRecord(payload) ?? {};
 }
 
-function toSearchResponse(response: TavilySearchResponse, numResults: number): SearchResponse {
+function toSearchResponse(
+	response: TavilySearchResponse,
+	numResults: number,
+	authMode: SearchResponse["authMode"],
+): SearchResponse {
 	const sources: SearchSource[] = [];
 
 	if (Array.isArray(response.results)) {
@@ -145,19 +157,12 @@ function toSearchResponse(response: TavilySearchResponse, numResults: number): S
 		}
 	}
 
-	const answer = typeof response.answer === "string" ? response.answer.trim() || undefined : undefined;
 	return {
 		provider: "tavily",
-		answer,
 		sources: sources.slice(0, numResults),
 		requestId: typeof response.request_id === "string" ? response.request_id : undefined,
-		authMode: "api_key",
+		authMode,
 	};
-}
-
-function hasRenderableResponse(response: SearchResponse): boolean {
-	if (response.answer?.trim()) return true;
-	return response.sources.length > 0;
 }
 
 /** Execute Tavily web search. */
@@ -181,29 +186,38 @@ export async function searchTavily(params: SearchParams): Promise<SearchResponse
 		if (parsed.after) tavilyParams.start_date = parsed.after;
 		if (parsed.before) tavilyParams.end_date = parsed.before;
 	}
-	const keyOrResolver: ApiKey = params.authStorage.keys.resolver("tavily", {
+	const keyResolver: ApiKey = params.authStorage.keys.resolver("tavily", {
 		sessionId: params.sessionId,
 	});
 
 	const numResults = clampNumResults(tavilyParams.num_results, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
-	const authOptions = {
-		signal: params.signal,
-		missingKeyMessage:
-			'Tavily credentials not found. Set TAVILY_API_KEY or configure an API key for provider "tavily".',
-	};
-	const callWithAuth = (searchParams: TavilySearchParams) =>
-		withAuth(keyOrResolver, key => callTavilySearch(key, searchParams), authOptions);
+	const resolvedKey = await resolveApiKeyOnce(keyResolver, params.signal);
+	if (!resolvedKey && params.authStorage.keys.source("tavily") !== undefined) {
+		// A failed credential lookup must not downgrade a configured user to keyless mode.
+		throw new SearchProviderError(
+			"tavily",
+			"Tavily credentials could not be resolved. Check your configured API key or credential helper.",
+		);
+	}
+	// Reuse the preflight credential for the initial authenticated attempt.
+	const seededResolver = resolvedKey ? seedApiKeyResolver(resolvedKey, keyResolver) : undefined;
+	const authMode = seededResolver ? "api_key" : "keyless";
+	const call = (searchParams: TavilySearchParams) =>
+		seededResolver
+			? withAuth(seededResolver, key => callTavilySearch(key, searchParams), { signal: params.signal })
+			: callTavilySearch(undefined, searchParams);
 
-	const response = toSearchResponse(await callWithAuth(tavilyParams), numResults);
+	const response = toSearchResponse(await call(tavilyParams), numResults, authMode);
 	const hasTimeFilter = Boolean(tavilyParams.recency || tavilyParams.start_date || tavilyParams.end_date);
-	if (!hasTimeFilter || hasRenderableResponse(response)) {
+	if (!hasTimeFilter || response.sources.length > 0) {
 		return response;
 	}
 
 	// Time filters commonly zero out results; retry once without them.
 	return toSearchResponse(
-		await callWithAuth({ ...tavilyParams, recency: undefined, start_date: undefined, end_date: undefined }),
+		await call({ ...tavilyParams, recency: undefined, start_date: undefined, end_date: undefined }),
 		numResults,
+		authMode,
 	);
 }
 
@@ -212,8 +226,13 @@ export class TavilyProvider extends SearchProvider {
 	readonly id = "tavily";
 	readonly label = "Tavily";
 
-	isAvailable(authStorage: AuthStorage): boolean {
-		return authStorage.keys.source("tavily") !== undefined || !!getEnvApiKey("tavily");
+	/** Always available: without a credential, search runs in Tavily's keyless mode. */
+	isAvailable(_authStorage: AuthStorage): boolean {
+		return true;
+	}
+
+	override isKeyless(authStorage: AuthStorage): boolean {
+		return authStorage.keys.source("tavily") === undefined;
 	}
 
 	search(params: SearchParams): Promise<SearchResponse> {

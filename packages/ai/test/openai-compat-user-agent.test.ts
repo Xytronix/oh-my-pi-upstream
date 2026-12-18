@@ -3,7 +3,7 @@ import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-comple
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { Api, Context, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { USER_AGENT } from "@oh-my-pi/pi-utils";
+import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
 import { resolveOpenAIRequestSetup } from "../src/providers/openai-shared";
 
 const context: Context = { messages: [{ role: "user", content: "ping", timestamp: 0 }] };
@@ -81,7 +81,7 @@ describe("resolveOpenAIRequestSetup headers", () => {
 });
 
 describe("stream User-Agent", () => {
-	test.each(["xai", "xai-oauth"])("%s Responses POST sends omp User-Agent", async provider => {
+	test.each(["xai", "xai-oauth"])("%s Responses POST uses the common CLI identity", async provider => {
 		const captured = await captureStreamHeaders(
 			fetch =>
 				streamOpenAIResponses(model("openai-responses", provider, "https://api.x.ai/v1"), context, {
@@ -97,11 +97,10 @@ describe("stream User-Agent", () => {
 			]),
 		);
 		expect(captured.url).toBe("https://api.x.ai/v1/responses");
-		expect(captured.userAgent).toBe(USER_AGENT);
-		expect(captured.userAgent).toMatch(/^omp\/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
+		expect(captured.userAgent).toBe(CLIENT_IDENTITY);
 	});
 
-	test("OpenAI Completions POST does not send omp User-Agent", async () => {
+	test("OpenAI Completions POST shares the CLI identity", async () => {
 		const captured = await captureStreamHeaders(
 			fetch =>
 				streamOpenAICompletions(model("openai-completions", "openai", "https://api.openai.com/v1"), context, {
@@ -111,6 +110,6 @@ describe("stream User-Agent", () => {
 			sse([{ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] }]),
 		);
 		expect(captured.url).toBe("https://api.openai.com/v1/chat/completions");
-		expect(captured.userAgent).toBeNull();
+		expect(captured.userAgent).toBe(CLIENT_IDENTITY);
 	});
 });

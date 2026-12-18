@@ -1,0 +1,35 @@
+// Public reference rows for Bifrost's case-sensitive custom provider id.
+// No discovery/manager is enrolled here; configured routes own authentication.
+provider "Drex" {
+	default-model "drex-latest"
+	automatic-default #false
+	skip-cross-provider-reference-fills #true
+
+	seed api="typesafe" base-url="https://console.nace.ai" bundle="always" {
+		// https://console.nace.ai/docs/drex/reference/models and
+		// https://console.nace.ai/docs/drex/reference/pricing (retrieved 2026-10-28):
+		// drex-latest currently names Drex 2.0, $0.06/M input; output is not billed.
+		// Unpublished cache tariffs remain unknown, not free.
+		model "drex-latest" name="Drex (latest)" {
+			reasoning #false
+			input "text"
+			supports-tools #false
+			cost input=0.06 output=0 cache-read=#null cache-write=#null
+			limits context=262144
+		}
+		// https://console.nace.ai/docs/drex/reference/models and
+		// https://console.nace.ai/docs/drex/reference/pricing (retrieved 2026-10-28):
+		// Drex 1.5 is $0.05/M input; output is not billed.
+		model "drex-v1.5" name="Drex 1.5" {
+			reasoning #false
+			input "text"
+			supports-tools #false
+			cost input=0.05 output=0 cache-read=#null cache-write=#null
+			limits context=139264
+		}
+	}
+
+	models "*" {
+		kind "judge"
+	}
+}

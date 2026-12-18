@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it, spyOn } from "bun:test";
-import { closeDb, getRecentRequests, initDb, insertMessageStats } from "@oh-my-pi/omp-stats/db";
+import { closeDb, getRecentRequests, initDb, insertMessageStats, repriceRequestCosts } from "@oh-my-pi/omp-stats/db";
 import {
 	getCostTimeSeries,
 	getOverallStats,
@@ -10,7 +10,7 @@ import {
 } from "@oh-my-pi/omp-stats/rollup";
 import type { MessageStats } from "@oh-my-pi/omp-stats/types";
 import * as catalogModels from "@oh-my-pi/pi-catalog/models";
-import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { calculateUsageCost, getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
@@ -26,9 +26,7 @@ const codexModel = getBundledModels("openai")
 			getBundledModel("openai-codex", model.id) !== undefined,
 	);
 if (!codexModel) throw new Error("Expected a shared, priced OpenAI/Codex GPT model");
-const freeModel = getBundledModels("ollama-cloud").find(
-	({ cost }) => cost.input === 0 && cost.output === 0 && cost.cacheRead === 0 && cost.cacheWrite === 0,
-);
+const freeModel = getBundledModel("opencode-zen", "jev-1.13-free");
 if (!freeModel) throw new Error("Expected a bundled zero-cost model");
 
 const ZERO = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
@@ -148,11 +146,12 @@ describe("stats subscription cost correction", () => {
 		expect(getCostTimeSeries()[0]).toMatchObject({ cost: 0, unpricedRequests: 1 });
 	});
 
+	// Ongoing catalog repricing ignores legacy release gates: every mark reprices.
 	it.each([
-		["has not run", null, true],
-		["last ran for an older release", "0.0.0-older", true],
-		["already ran for this release", VERSION, false],
-	])("gates the zero-cost backfill on init per release: %s", async (_, mark, repriced) => {
+		["has not run", null],
+		["last ran for an older release", "0.0.0-older"],
+		["already ran for this release", VERSION],
+	])("reprices zero-cost rows whatever the legacy backfill mark: %s", async (_, mark) => {
 		await seedZeroCostRows(
 			[
 				{ entryId: "codex-backfilled", ...CODEX },
@@ -163,9 +162,11 @@ describe("stats subscription cost correction", () => {
 					? database.run("DELETE FROM meta WHERE key = 'catalog_cost_backfill'")
 					: database.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('catalog_cost_backfill', ?)", [mark]),
 		);
+		// Opening repairs nothing; the next sync reprices every stored request.
+		await repriceRequestCosts(await initDb());
 
-		expect(costOf("codex-backfilled")?.usage.cost.total).toBeCloseTo(repriced ? codexCost.total : 0, 8);
-		expect(costOf("xai-backfilled")?.usage.cost.total).toBeCloseTo(repriced ? grokCost.total : 0, 8);
+		expect(costOf("codex-backfilled")?.usage.cost.total).toBeCloseTo(codexCost.total, 8);
+		expect(costOf("xai-backfilled")?.usage.cost.total).toBeCloseTo(grokCost.total, 8);
 	});
 
 	it("refreshes a historically zero-cost multi-agent row with orchestration usage on re-ingest", async () => {
@@ -217,12 +218,13 @@ describe("stats subscription cost correction", () => {
 });
 
 describe("stats scheduled response costs", () => {
-	it("prices missing legacy costs at each response timestamp and retains the resulting history", async () => {
+	it("prices missing costs at each response timestamp across the canceled Pro rate change", async () => {
 		const database = await initDb();
 		insertMessageStats(
 			[
 				["peak", "2026-09-10T03:00:00Z"],
 				["off-peak", "2026-09-10T04:00:00Z"],
+				["after-canceled-change", "2026-09-14T04:00:00Z"],
 			].map(([entryId, timestamp]) =>
 				costless(
 					entryId,
@@ -233,10 +235,12 @@ describe("stats scheduled response costs", () => {
 		);
 		expect(costOf("peak")?.usage.cost.total).toBeCloseTo(0.044, 8);
 		expect(costOf("off-peak")?.usage.cost.total).toBeCloseTo(0.022, 8);
+		// Pro retained its own card after September 14; only Flash uses the lower tariff.
+		expect(costOf("after-canceled-change")?.usage.cost.total).toBeCloseTo(0.022, 8);
 		// The no-cache estimate prices the cached tokens at each request's input rate: 1.32 peak, 0.66 off-peak.
 		const expectOverall = () => {
-			expect(getOverallStats().totalCost).toBeCloseTo(0.066, 8);
-			expect(getOverallStats().cacheSavings).toBeCloseTo(1 - 0.066 / 1.98, 8);
+			expect(getOverallStats().totalCost).toBeCloseTo(0.088, 8);
+			expect(getOverallStats().cacheSavings).toBeCloseTo(1 - 0.088 / 2.64, 8);
 		};
 		expectOverall();
 
@@ -244,18 +248,19 @@ describe("stats scheduled response costs", () => {
 		database.run("UPDATE messages SET cost_no_cache_input = NULL");
 		database.run("DELETE FROM meta WHERE key = 'cost_no_cache_input_v1'");
 		closeDb();
-		await initDb();
+		// Opening repairs nothing; the next sync reprices every stored request.
+		await repriceRequestCosts(await initDb());
 		expectOverall();
 	});
 
 	it("reprices recorded zeros on a dated rate card at the card in force for each request", async () => {
-		// A dated list-price change, not a recurring tariff: zero usage recorded before its price existed is legacy
-		// absence, so it gets priced like any other unscheduled model's.
+		// A dated list-price change (Gemini 4 Argon's), not a recurring tariff: zero usage recorded before its price
+		// existed is legacy absence, so it gets priced like any other unscheduled model's.
 		const switchAt = Date.parse("2026-12-01T08:00:00Z");
 		const dated = {
 			...codexModel,
 			id: "dated-card-model",
-			provider: "google",
+			provider: "google-antigravity",
 			cost: {
 				input: 2,
 				output: 10,
@@ -275,7 +280,7 @@ describe("stats scheduled response costs", () => {
 		const lookup = spyOn(catalogModels, "getBundledModel").mockReturnValue(dated);
 		try {
 			const database = await initDb();
-			const fields = { provider: dated.provider, model: dated.id, api: "google-generative-ai" };
+			const fields = { provider: dated.provider, model: dated.id, api: "google-gemini-cli" };
 			insertMessageStats([
 				row("intro", { ...fields, timestamp: switchAt - 1 }, MILLION_INPUT),
 				row("list", { ...fields, timestamp: switchAt }, MILLION_INPUT),
@@ -284,11 +289,12 @@ describe("stats scheduled response costs", () => {
 				Object.fromEntries(getRecentRequests(2).map(request => [request.entryId, request.usage.cost.total]));
 			expect(totals()).toEqual({ intro: 2, list: 4 });
 
-			// Rows ingested at $0 before the card existed are repaired by the release's catalog backfill.
+			// Rows ingested at $0 before the card existed are repaired by catalog repricing.
 			database.run("UPDATE messages SET cost_input = 0, cost_total = 0");
 			database.run("DELETE FROM meta WHERE key = 'catalog_cost_backfill'");
 			closeDb();
-			await initDb();
+			// Opening repairs nothing; the next sync reprices every stored request.
+			await repriceRequestCosts(await initDb());
 			expect(totals()).toEqual({ intro: 2, list: 4 });
 		} finally {
 			lookup.mockRestore();
@@ -299,13 +305,14 @@ describe("stats scheduled response costs", () => {
 		await initDb();
 		const freeFlat = { provider: freeModel.provider, model: freeModel.id, api: freeModel.api };
 		insertMessageStats([
-			// `timestamp: 0` is what the parser stores when no timestamp parsed: no tariff of a scheduled card applies.
+			// `timestamp: 0` is what the parser stores when no timestamp parsed: the shared resolver cannot select a
+			// tariff from a scheduled card.
 			costless("undated-scheduled", { ...DEEPSEEK, timestamp: 0 }, MILLION_INPUT),
-			// A dated explicit zero is genuinely free.
+			// A paid route's recorded zero is missing spend, so the timestamp selects its public API-equivalent tariff.
 			row("dated-explicit-zero", { ...DEEPSEEK, timestamp: Date.parse("2026-09-10T03:00:00Z") }, MILLION_INPUT),
 			// A free flat card stores no billable price: the timestamp sentinel must not turn it into unknown spend.
 			costless("undated-free-flat", { ...freeFlat, timestamp: 0 }, MILLION_INPUT),
-			// A recorded zero is a charge, not absent pricing, even on a scheduled card whose timestamp never resolved.
+			// Without a timestamp even a recorded subscription zero cannot select the paid card's tariff: unpriced.
 			row("undated-recorded-zero", { ...DEEPSEEK, timestamp: 0 }, MILLION_INPUT),
 			row(
 				"priced",
@@ -314,18 +321,28 @@ describe("stats scheduled response costs", () => {
 			),
 		]);
 
-		const unpriced: Record<string, boolean> = { "undated-scheduled": true, "undated-free-flat": false };
-		const zeros = { ...unpriced, "dated-explicit-zero": false, "undated-recorded-zero": false };
-		for (const entryId in zeros) {
-			expect(costOf(entryId)).toMatchObject({ costUnpriced: zeros[entryId], usage: { cost: { total: 0 } } });
+		const expectedScheduledCost = calculateUsageCost(
+			getBundledModel("deepseek", "deepseek-v4-flash").cost,
+			{ ...MILLION_INPUT, cost: { ...ZERO } },
+			Date.parse("2026-09-10T03:00:00Z"),
+		).total;
+		const unpriced: Record<string, boolean> = {
+			"undated-scheduled": true,
+			"undated-free-flat": false,
+			"undated-recorded-zero": true,
+		};
+		for (const entryId in unpriced) {
+			expect(costOf(entryId)).toMatchObject({ costUnpriced: unpriced[entryId], usage: { cost: { total: 0 } } });
 		}
+		expect(costOf("dated-explicit-zero")?.costUnpriced).toBe(false);
+		expect(costOf("dated-explicit-zero")?.usage.cost.total).toBeCloseTo(expectedScheduledCost, 8);
 		expect(costOf("priced")?.usage.cost.total).toBeCloseTo(1.25, 8);
 
-		expect(getOverallStats()).toMatchObject({ unpricedRequests: 1, totalRequests: 5 });
-		expect(getOverallStats().totalCost).toBeCloseTo(1.25, 8);
+		expect(getOverallStats()).toMatchObject({ unpricedRequests: 2, totalRequests: 5 });
+		expect(getOverallStats().totalCost).toBeCloseTo(1.25 + expectedScheduledCost, 8);
 		expect(getStatsByModel().find(m => m.model === DEEPSEEK.model)).toMatchObject({
-			totalCost: 0,
-			unpricedRequests: 1,
+			totalCost: expectedScheduledCost,
+			unpricedRequests: 2,
 		});
 		expect(getStatsByModel().find(m => m.model === freeModel.id)).toMatchObject({
 			totalCost: 0,
@@ -337,18 +354,19 @@ describe("stats scheduled response costs", () => {
 		});
 		// The undated rows bucket at the epoch, so ask for the uncut series.
 		const series = getCostTimeSeries(null);
-		expect(series.reduce((sum, point) => sum + point.unpricedRequests, 0)).toBe(1);
-		expect(series.reduce((sum, point) => sum + point.cost, 0)).toBeCloseTo(1.25, 8);
+		expect(series.reduce((sum, point) => sum + point.unpricedRequests, 0)).toBe(2);
+		expect(series.reduce((sum, point) => sum + point.cost, 0)).toBeCloseTo(1.25 + expectedScheduledCost, 8);
 		// The Traces session list reads the same marker through the rollup.
-		expect(getSessionRollups()).toMatchObject([{ unpricedRequests: 1, requests: 5 }]);
+		expect(getSessionRollups()).toMatchObject([{ unpricedRequests: 2, requests: 5 }]);
 
 		closeDb();
 		await initDb();
-		expect(getOverallStats()).toMatchObject({ unpricedRequests: 1, totalCost: 1.25 });
+		expect(getOverallStats()).toMatchObject({ unpricedRequests: 2 });
+		expect(getOverallStats().totalCost).toBeCloseTo(1.25 + expectedScheduledCost, 8);
 		for (const entryId in unpriced) expect(costOf(entryId)?.costUnpriced).toBe(unpriced[entryId]);
 	});
 
-	it("preserves recorded scheduled charges, including explicit zero, on ingest and reopen", async () => {
+	it("preserves positive scheduled charges and reprices paid zeros on ingest and reopen", async () => {
 		await initDb();
 		insertMessageStats(
 			[0, 0.75, 1.5].map((total, index) =>
@@ -359,13 +377,18 @@ describe("stats scheduled response costs", () => {
 				),
 			),
 		);
+		const expectedZero = calculateUsageCost(
+			getBundledModel("deepseek", "deepseek-v4-flash").cost,
+			{ input: 1000, output: 500, cacheRead: 200, cacheWrite: 0, totalTokens: 1700, cost: { ...ZERO } },
+			Date.parse("2026-09-10T03:00:00Z"),
+		).total;
 		for (let pass = 0; pass < 2; pass++) {
 			if (pass) {
 				closeDb();
 				await initDb();
 			}
-			expect(getOverallStats().totalCost).toBeCloseTo(2.25, 8);
-			expect(costOf("recorded-0")?.usage.cost.total).toBe(0);
+			expect(getOverallStats().totalCost).toBeCloseTo(2.25 + expectedZero, 8);
+			expect(costOf("recorded-0")?.usage.cost.total).toBeCloseTo(expectedZero, 8);
 		}
 	});
 });

@@ -273,6 +273,11 @@ export interface ExtensionUIDialogOptions {
 	secret?: boolean;
 	/** Initial cursor position for select dialogs (0-indexed) */
 	initialIndex?: number;
+	/**
+	 * `confirm` only: the confirmed action is irreversible (deletes, spends), so the
+	 * dialog opens on "No" and a stray Enter cancels. Ignored when `initialIndex` is set.
+	 */
+	destructive?: boolean;
 	/** Render an outlined list for select dialogs */
 	outline?: boolean;
 	/** Invoked when user presses left arrow in select dialogs */
@@ -682,6 +687,8 @@ export interface ExtensionModelQuery {
 	list(): Model[];
 	/** The current session model, if one is set. */
 	current(): Model | undefined;
+	/** The explicitly selected conversation role, independent of the concrete model. */
+	currentRole(): string | undefined;
 	/**
 	 * Resolve a model string (`provider/id`, bare id) or role alias (`@slow`, a
 	 * configured role) to a Model, using the same settings-backed aliases and match
@@ -702,18 +709,18 @@ export type ExtensionMode = "tui" | "rpc" | "json" | "print";
 
 /**
  * Host wiring for the owning session's async jobs, backing `ctx.getAsyncJobSnapshot`/`ctx.cancelAsyncJob`, and
- * `ctx.startAsyncJob`/`ctx.startAgent` when the session has a job manager.
+ * `ctx.asyncJobs`/`ctx.startAsyncJob`/`ctx.startAgent` when the session has a job manager.
  */
 export interface ExtensionAsyncJobAccess {
 	getSnapshot(): AsyncJobSnapshot | null;
 	cancel(id: string): boolean;
-	/** The session's job manager; without it `ctx.startAsyncJob` and `ctx.startAgent` are absent. */
+	/** The session's job manager; without it `ctx.asyncJobs`, `ctx.startAsyncJob` and `ctx.startAgent` are absent. */
 	manager?: AsyncJobManagerApi;
 	/** Agent registry, bus and output naming `ctx.startAgent` uses; without it `ctx.startAgent` is absent. */
 	agents?: ExtensionAgentAccess;
 }
 
-/** What a job body started by {@link ExtensionContext.startAsyncJob} receives. */
+/** What a job body started by {@link ExtensionContext.startAsyncJob} or {@link ExtensionAsyncJobs.register} receives. */
 export interface ExtensionAsyncJobRunContext {
 	/** Id of the job, as `wait`, `cancel`, and job listings show it. */
 	jobId: string;
@@ -974,7 +981,7 @@ export interface ExtensionLiveStartOptions {
 	 * the host opens no microphone or speaker.
 	 */
 	sdpOffer: string;
-	/** Realtime voice; defaults to the `live.voice` setting. */
+	/** Codex realtime voice; defaults to the `live.voice` setting. Requires `live.model: openai-codex/live`. */
 	voice?: string;
 	/**
 	 * Template replacing the bundled live instructions, rendered with
@@ -1008,6 +1015,34 @@ export interface ExtensionLiveSession {
 	 * call stays open and the TUI keeps its live visualizer up.
 	 */
 	stop(): Promise<void>;
+}
+
+/** Background jobs an extension runs in this session's job manager; see {@link ExtensionContext.asyncJobs}. */
+export interface ExtensionAsyncJobs {
+	/**
+	 * Start `run` as a background job owned by this session's agent and return its id at once.
+	 * The job appears in `wait`, `proc://`, and the job list like a native background job,
+	 * cancelling it aborts `signal`, and the string `run` resolves to is delivered to the agent
+	 * as the job's result. A rejection fails the job with its message. A result or message larger than
+	 * `tools.artifactSpillThreshold` (50 KB by default) keeps its head and tail and links the full text
+	 * saved as a session artifact, as a `bash` result does. `label` and `options.intent` are
+	 * each stripped of terminal escapes, collapsed to one line, and cut to 120 characters.
+	 * Throws when the session's running-job limit is reached.
+	 *
+	 * `options.deliveryGroup` holds the job's result for a window while another job registered
+	 * through `asyncJobs` under the same key is still running; each later result restarts it, and
+	 * the held results deliver as one wake when the window ends or none of them runs (as a `task`
+	 * call with `wake: "all"` does). A job settling after a release starts a new batch.
+	 *
+	 * `options.deliver: "idle"` never wakes the agent for the result: it arrives with the next turn
+	 * that runs anyway, or `wait` returns it (as a `task` call with `deliver: "idle"` does). In a
+	 * subagent session it delivers now.
+	 */
+	register(
+		label: string,
+		run: (job: ExtensionAsyncJobRunContext) => Promise<string>,
+		options?: { intent?: string; deliveryGroup?: string; deliver?: "now" | "idle" },
+	): string;
 }
 
 export interface ExtensionContext {
@@ -1146,6 +1181,11 @@ export interface ExtensionContext {
 	 * Optional: present only in hosts that run live sessions (currently interactive mode).
 	 */
 	startLive?(options: ExtensionLiveStartOptions): Promise<ExtensionLiveSession>;
+	/**
+	 * Run extension work as background jobs that `wait`, cancellation, and result delivery treat like
+	 * native ones. Optional: absent when the session has no async job manager.
+	 */
+	asyncJobs?: ExtensionAsyncJobs;
 	/**
 	 * Run `run` as a background job of this session's agent and return its id at once. `wait`, `cancel`,
 	 * `proc://` and the job list treat it like a native job: cancelling aborts `signal`, the string `run`
@@ -1406,7 +1446,7 @@ export interface ToolInfo {
 	sourceInfo: SourceInfo;
 	/** MCP server name (as configured) when this tool fronts an MCP server. */
 	mcpServerName?: string;
-	/** Original MCP tool name, before `mcp__<server>_<tool>` minting. */
+	/** Original MCP tool name, before `mcp__<server>__<tool>` minting. */
 	mcpToolName?: string;
 	/** The MCP tool's `annotations.readOnlyHint`, when it declared one. Lets an
 	 *  extension tell a read-only MCP call from one that changes things (e.g.
@@ -1643,7 +1683,7 @@ export interface McpNotificationEvent {
 	type: "mcp_notification";
 	/**
 	 * Server name as declared in the MCP config (raw, unsanitized). Note this
-	 * differs from the sanitized prefix used in `mcp__<sanitized_server>_<tool>`
+	 * differs from the sanitized prefix used in `mcp__<sanitized_server>__<tool>`
 	 * tool names — filter by this raw name, not by tool-name prefix matching.
 	 */
 	server: string;
@@ -2523,6 +2563,13 @@ export interface ExtensionAPI {
 	 *  batch while streaming, except that it ends a running interruptible `wait`; idle still starts a turn.
 	 *  Rejects with `PromptDroppedError` if the message was not admitted (e.g. abort or cost cap). */
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void>;
+	/** Send an IRC message to a live peer (or `all`) via the process-global bus.
+	 *  Fire-and-forget: delivery failures surface through `reportSendError`, never
+	 *  throw. `from` defaults to this session's agent id. The sender need not be
+	 *  registered; recipients replying to a virtual sender fail as usual — prefer
+	 *  a real agent id when a reply is expected. Powers Supervisor-style bridges
+	 *  that relay external inboxes (which own their own ack path) into IRC. */
+	sendIrc(to: string, body: string, options?: { from?: string; replyTo?: string }): void;
 
 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
 	appendEntry<T = unknown>(customType: string, data?: T): void;
@@ -2656,6 +2703,10 @@ export interface ProviderConfig extends Pick<
 > {
 	/** Base URL for the API endpoint. Required when defining models. */
 	baseUrl?: string;
+	/** Catalog/discovery backend identity when the credential-bearing provider is an alias. */
+	providerType?: string;
+	/** Explicitly route correlation metadata to the configured Bifrost gateway. */
+	gateway?: Model["gateway"];
 	/**
 	 * API key or environment variable name. Required when defining models unless oauth is provided.
 	 *
@@ -2704,6 +2755,10 @@ export interface ProviderConfig extends Pick<
 export interface ProviderModelConfig {
 	/** Model ID (e.g., "claude-sonnet-4@20250514"). */
 	id: string;
+	/** Model ID sent on the wire when it differs from the catalog ID. */
+	requestModelId?: string;
+	/** Expected native-judgment producer when a proxy's wire selector differs; never rewrites response provenance. */
+	expectedResponseModelId?: string;
 	/** Display name (e.g., "Claude Sonnet 4 (Vertex)"). */
 	name: string;
 	/** API type override for this model. */
@@ -2713,6 +2768,8 @@ export interface ProviderModelConfig {
 	 * Must be a kind the api serves, as in `models.yml`.
 	 */
 	kind?: Model["kind"];
+	providerType?: string;
+	gateway?: Model["gateway"];
 	/** Reviewed thinking capability; omitted when request-time discovery should determine support. */
 	reasoning?: boolean;
 	/** Optional canonical thinking capability metadata for per-model effort support. */
@@ -2796,6 +2853,8 @@ export type SendUserMessageHandler = (
 	content: string | (TextContent | ImageContent)[],
 	options?: SendUserMessageOptions,
 ) => Promise<void>;
+/** Send an IRC message via the process-global bus (see ExtensionAPI.sendIrc). */
+export type SendIrcHandler = (to: string, body: string, options?: { from?: string; replyTo?: string }) => void;
 
 export type AppendEntryHandler = <T = unknown>(customType: string, data?: T) => void;
 
@@ -2834,6 +2893,8 @@ export interface ExtensionRuntimeState {
 export interface ExtensionActions {
 	sendMessage: SendMessageHandler;
 	sendUserMessage: SendUserMessageHandler;
+	/** IRC send; absent in hosts that do not wire it (runtime keeps the throwing stub). */
+	sendIrc?: SendIrcHandler;
 	appendEntry: AppendEntryHandler;
 	setLabel: (targetId: string, label: string | undefined) => void;
 	getActiveTools: GetActiveToolsHandler;

@@ -4,16 +4,20 @@ import {
 	classify,
 	Flag,
 	is,
-	isAccountPolicyError,
 	isClinePassSurfaceGateMessage,
 	isClientAccessDisabledMessage,
 	isOAuthExpiry,
 	isOpenCodeFreeTierGateMessage,
-	isUsageLimit,
+	isPromptPolicyRefusalError,
 	status,
 } from "./flags";
 import { OAuthError } from "./oauth";
-import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./rate-limit";
+import {
+	isConcurrencyCapExclusion,
+	isUnattributedRejection,
+	isUsageLimitOutcome,
+	parseRateLimitReason,
+} from "./rate-limit";
 
 /**
  * Whether an OAuth refresh failure is definitive (the credential must be
@@ -97,18 +101,27 @@ export function isAnthropicOAuthOrganizationDenial(provider: string, error: unkn
  * denied — plan, model policy, or org restriction a sibling account may not
  * share), an account-scoped policy denial such as Codex `cyber_policy`, a
  * body-classified usage limit (Codex `usage_limit_reached`, Anthropic account
- * rate-limit, Google `resource_exhausted`, OpenAI `insufficient_quota`, …), or
- * a bare `429` whose payload did not preserve a richer quota code. Transient
- * 429s (`Too many requests`, per-minute caps) stay in the upstream-backoff lane.
+ * rate-limit, Google `resource_exhausted`, OpenAI `insufficient_quota`, …), a
+ * bare `429` whose payload did not preserve a richer quota code, or a transient
+ * capacity refusal (`MODEL_CAPACITY_EXHAUSTED` — bare gRPC `resource_exhausted`
+ * is also how Cursor reports an account whose plan lost named-model access, so
+ * a sibling account may serve the request). Transient 429s (`Too many requests`,
+ * per-minute caps) stay in the upstream-backoff lane.
  */
 export function isAuthRetryableError(error: unknown): boolean {
+	const id = classify(error);
 	if (error instanceof OAuthError && error.kind === "token-refresh") return true;
+	// An explicit prompt-policy refusal is refused on every credential, whatever
+	// 403 or account marker rides along: neither refresh nor rotation may resend it.
+	if (isPromptPolicyRefusalError(error)) return false;
 	const { status, message } = upstreamFailure(error);
 	// The provider switched off omp's own client: every account and every fresh
 	// token fails identically, so refresh and rotation only burn requests.
 	if (isClientAccessDisabledMessage(message)) return false;
-	if (isUsageLimit(error)) return true;
-	if (isAccountPolicyError(error)) return true;
+	// An unattributed Antigravity refusal enters the auth-retry driver only so
+	// the rotation layer can pause the provider; the driver never replays it.
+	if (isUnattributedRejection(error)) return true;
+	if (is(id, Flag.UsageLimit) || is(id, Flag.AccountPolicy)) return true;
 	if (isInvalidatedOAuthTokenError(error)) return true;
 	if (isConcurrencyCapExclusion(status, message)) return false;
 	// A Cline surface-gate 403 is per-model client policy, not a credential
@@ -117,5 +130,6 @@ export function isAuthRetryableError(error: unknown): boolean {
 	// Zen's free tier is likewise reserved to the OpenCode app (#12306).
 	if (isOpenCodeFreeTierGateMessage(message)) return false;
 	if (status === 401 || status === 403) return true;
+	if (message !== undefined && parseRateLimitReason(message) === "MODEL_CAPACITY_EXHAUSTED") return true;
 	return isUsageLimitOutcome(status, message);
 }

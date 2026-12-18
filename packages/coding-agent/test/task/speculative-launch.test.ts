@@ -6,6 +6,7 @@ import { createSpeculativeToolExecutionConfig } from "@oh-my-pi/pi-coding-agent/
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { BatchArgsScanner, type TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
+import { configureTaskRoleFixture } from "../helpers/task-role-fixture";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { mockDiscovery, taskResult, taskSession, testAgent, useJobManagers } from "../helpers/Ucodingagen10";
@@ -93,12 +94,14 @@ describe("task speculative launch", () => {
 	async function openSession(): Promise<{ tool: TaskTool; manager: AsyncJobManager; session: TaskLaunchSession }> {
 		const manager = createManager();
 		const tool = await TaskTool.create(
-			taskSession(
-				{ "task.batch": true },
-				{
-					asyncJobManager: manager,
-					getAgentId: () => null,
-				},
+			configureTaskRoleFixture(
+				taskSession(
+					{ "task.batch": true },
+					{
+						asyncJobManager: manager,
+						getAgentId: () => null,
+					},
+				),
 			),
 		);
 		const session = await tool.speculation.stream.open({ coordinator: authorizer, parentToolCallId: toolCall.id });

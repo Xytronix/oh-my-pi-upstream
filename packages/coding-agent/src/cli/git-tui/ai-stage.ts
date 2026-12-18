@@ -12,7 +12,7 @@
  * via one `git apply --cached`.
  */
 import * as path from "node:path";
-import { judgeQuestions } from "@oh-my-pi/pi-ai";
+import { type ChoiceQuestion, judgeQuestions } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { VcsHunkSelection } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -184,7 +184,7 @@ export async function aiStage(options: AiStageOptions): Promise<AiStageOutcome> 
 			.slice(0, VERIFY_CANDIDATES);
 		if (ranked.length > 0) {
 			onProgress?.("Verifying…");
-			const criteria: Record<string, string | null> = { ...QUESTIONS.pick.criteria };
+			const criteria: ChoiceQuestion["criteria"] = { ...QUESTIONS.pick.criteria };
 			const candidates = ranked.map(({ unit }, index) => {
 				criteria[`c${index}`] = null;
 				return {

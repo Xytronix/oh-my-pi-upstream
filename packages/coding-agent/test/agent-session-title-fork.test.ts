@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, it, vi } from "bun:test";
 import * as ai from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -105,6 +106,12 @@ describe("AgentSession auto-titling", () => {
 		expect(sideCall.context.messages.slice(0, mainCall.context.messages.length)).toEqual(mainCall.context.messages);
 		// Providers key the prompt cache on `promptCacheKey`, else the session id.
 		expect(sideCall.options?.promptCacheKey).toBe(mainCall.options?.promptCacheKey ?? mainCall.options?.sessionId);
+		// Gateway correlation: the fork is tagged as a title request of this session and journaled as such.
+		expect(sideCall.options?.requestPurpose).toBe("title");
+		expect(sideCall.options?.inferenceSession?.id).toBe(target.sessionManager.getSessionId());
+		expect(target.sessionManager.getEntries().find(entry => entry.type === "model_usage")).toMatchObject({
+			purpose: "title-fork",
+		});
 		// The fork runs beside the main turn, which finishes on its own.
 		expect(target.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
 	});
@@ -246,6 +253,66 @@ describe("AgentSession auto-titling", () => {
 		expect(target.sessionName).toBe(CARD_TITLE);
 		expect(side.calls).toHaveLength(2);
 		expect(titleModel).not.toHaveBeenCalled();
+	});
+
+	it("journals gateway ids from a failed named side turn without advancing its conversation", async () => {
+		const failure: ai.AssistantMessage = {
+			...assistantMessage(""),
+			stopReason: "error",
+			errorMessage: "Gateway unavailable",
+			gatewayRequestId: "probe-failed",
+			gatewayRequestIds: ["probe-first", "probe-failed"],
+		};
+		const sideStreamFn = () => {
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => stream.push({ type: "error", reason: "error", error: failure }));
+			return stream;
+		};
+		const { target } = createSession({ config: { autoTitle: false, sideStreamFn } });
+		const leafId = target.sessionManager.getLeafId();
+
+		await expect(
+			target.runEphemeralTurn({ promptText: "Estimate completion", requestPurpose: "probe" }),
+		).rejects.toThrow("Gateway unavailable");
+		expect(target.sessionManager.getLeafId()).toBe(leafId);
+		expect(target.sessionManager.getEntries().find(entry => entry.type === "model_usage")).toMatchObject({
+			purpose: "probe",
+			stopReason: "error",
+			gatewayRequestId: "probe-failed",
+			gatewayRequestIds: ["probe-first", "probe-failed"],
+		});
+	});
+
+	it("journals title gateway ids using the real requester rather than its provider side session", async () => {
+		const { target } = createSession({
+			settings: { "title.icons": "boring" },
+			config: { autoTitle: false, providerSessionId: "provider-affinity" },
+		});
+		const inferenceSession = {
+			id: target.sessionManager.getSessionId(),
+			parentId: "parent",
+			projectId: "project",
+			agent: "reviewer",
+		};
+		// The harness session has no requester context of its own; supply the one a subagent would carry.
+		vi.spyOn(target, "getInferenceSessionContext").mockResolvedValue(inferenceSession);
+		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue({
+			...assistantMessage("<title>Correlate Title Requests</title>"),
+			gatewayRequestId: "title-final",
+			gatewayRequestIds: ["title-first", "title-final"],
+		});
+
+		expect(await target.generateTitle("Correlate title requests")).toBe("Correlate Title Requests");
+		expect(complete.mock.calls[0]?.[2]).toMatchObject({
+			inferenceSession: { ...inferenceSession, purpose: "title" },
+			requestPurpose: "title",
+		});
+		expect(complete.mock.calls[0]?.[2]?.sessionId).not.toBe(inferenceSession.id);
+		expect(target.sessionManager.getEntries().find(entry => entry.type === "model_usage")).toMatchObject({
+			purpose: "title",
+			gatewayRequestId: "title-final",
+			gatewayRequestIds: ["title-first", "title-final"],
+		});
 	});
 
 	it("leaves sessions without autoTitle unnamed", async () => {

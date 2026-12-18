@@ -6,7 +6,7 @@ import type {
 } from "@oh-my-pi/pi-wire";
 import type { ReactNode } from "react";
 import { memo, useEffect, useMemo, useState } from "react";
-import { fmtCost, fmtDuration, fmtTokens, relTime } from "../../lib/format";
+import { fmtAgentExecution, fmtCost, fmtDuration, fmtTokens, relTime } from "../../lib/format";
 import "./agents.css";
 
 /** Re-render tick so running-tool durations and relative times stay live. */
@@ -57,6 +57,7 @@ const AgentRow = memo(function AgentRow(props: {
 }): ReactNode {
 	const { agent, payload, lifecycle, selected, now, onSelect } = props;
 	const p = payload?.progress;
+	const execution = agent.execution ?? payload?.execution ?? lifecycle?.execution;
 	return (
 		<button
 			type="button"
@@ -66,9 +67,10 @@ const AgentRow = memo(function AgentRow(props: {
 			<span className="ag-row-head">
 				<span className={`ag-dot ag-dot--${agent.status}`} />
 				<span className="ag-row-name">{agent.displayName}</span>
-				<span className="ag-chip">{agent.kind}</span>
+				<span className="ag-chip">{agent.kind === "external" ? "Supervisor" : agent.kind}</span>
 			</span>
 			<span className="ag-row-activity">{activityLine(agent, p, lifecycle, now)}</span>
+			{execution ? <span className="ag-row-activity">{fmtAgentExecution(execution)}</span> : null}
 			<span className="ag-row-meta">
 				{p ? <span>{fmtTokens(p.tokens)} tok</span> : null}
 				{p ? <span>{fmtCost(p.cost)}</span> : null}

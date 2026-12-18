@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
 import {
 	PerplexityProvider,
@@ -6,18 +7,33 @@ import {
 	searchPerplexity,
 } from "@oh-my-pi/pi-coding-agent/web/search/providers/perplexity";
 import { getAvailableAuthMethods } from "@oh-my-pi/pi-coding-agent/web/search/providers/perplexity-auth";
+import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
-const API_URL = "https://api.perplexity.ai/chat/completions";
-const RESPONSES_URL = "https://api.perplexity.ai/v1/responses";
+// Gateway resolution falls back to the user mcp.json; keep the developer's own out of these tests.
+const isolatedAgentDir = TempDir.createSync("@pi-perplexity-");
+const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+beforeAll(() => setAgentDir(isolatedAgentDir.path()));
+afterAll(async () => {
+	if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+	__resetDirsFromEnvForTests();
+	await isolatedAgentDir.remove();
+});
+
+const AGENT_URL = "https://api.perplexity.ai/v1/agent";
+const SEARCH_URL = "https://api.perplexity.ai/search";
 const ASK_URL = "https://www.perplexity.ai/rest/sse/perplexity_ask";
 const ENV_KEYS = [
 	"PERPLEXITY_API_KEY",
 	"PPLX_API_KEY",
 	"OPENROUTER_API_KEY",
 	"PERPLEXITY_COOKIES",
-	"PI_PERPLEXITY_RESPONSES",
 	"PI_PERPLEXITY_API_MODEL",
 	"PI_PERPLEXITY_MODEL",
+	"BIFROST_MCP_ENDPOINT",
+	"BIFROST_MCP_URL",
+	"BIFROST_MCP_API_KEY",
+	"BIFROST_API_KEY",
 ] as const;
 const savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
 
@@ -89,27 +105,62 @@ function route(routes: Record<string, () => Response | Promise<Response>>): { fe
 	return { fetch, seen };
 }
 
-function chatEvents(extra: Record<string, unknown> = {}) {
-	return [
-		{
-			id: "req-1",
-			model: "sonar-pro",
-			choices: [{ index: 0, delta: { role: "assistant", content: "answer" }, finish_reason: null }],
+/** A non-streaming Agent API response, shaped after the documented `web_search` output. */
+function agentResponse(overrides: Record<string, unknown> = {}) {
+	return {
+		id: "resp_8f2c",
+		object: "response",
+		created_at: 1_795_000_000,
+		status: "completed",
+		model: "perplexity/sonar",
+		effort: "low@2026-11-18.0",
+		output: [
+			{
+				type: "search_results",
+				queries: ["quic vs tcp latency"],
+				results: [
+					{
+						id: 1,
+						url: "https://example.com/quic",
+						title: "QUIC explained",
+						snippet: "QUIC runs over UDP.",
+						date: "2026-05-01",
+						last_updated: "2026-05-01",
+						source: "web",
+					},
+					{ id: 2, url: "https://example.org/tcp", title: "", snippet: "", date: null, source: "web" },
+				],
+			},
+			{
+				type: "message",
+				id: "msg_1",
+				status: "completed",
+				role: "assistant",
+				content: [
+					{
+						type: "output_text",
+						text: "QUIC avoids head-of-line blocking [1].",
+						annotations: [
+							{
+								type: "url_citation",
+								url: "https://example.com/quic",
+								title: "QUIC explained",
+								start_index: 0,
+								end_index: 37,
+							},
+						],
+					},
+				],
+			},
+		],
+		usage: {
+			input_tokens: 1200,
+			output_tokens: 300,
+			total_tokens: 1500,
+			tool_calls_details: { search_web: { invocation: 1 } },
 		},
-		{
-			id: "req-1",
-			model: "sonar-pro",
-			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-			search_results: [{ title: "T", url: "https://example.com", snippet: "s" }],
-			...extra,
-		},
-		{
-			id: "req-1",
-			model: "sonar-pro",
-			choices: [],
-			usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 },
-		},
-	];
+		...overrides,
+	};
 }
 
 /** The ask endpoint's final event: an answer plus web results. */
@@ -142,116 +193,248 @@ function anonymousEvent(payload: Record<string, unknown>) {
 	};
 }
 
-describe("Perplexity API-key request shape", () => {
+describe("Perplexity API-key agent mode request shape", () => {
 	beforeEach(() => {
 		process.env.PERPLEXITY_API_KEY = "test-key";
 	});
 
-	async function apiSearch(params: Partial<PerplexitySearchParams> = {}, extra?: Record<string, unknown>) {
-		const { fetch, seen } = route({ [API_URL]: () => sse(chatEvents(extra)) });
-		const response = await searchPerplexity({ query: "quic vs tcp", authStorage: apiKeyAuth(), fetch, ...params });
-		return { response, body: seen.body };
+	async function apiSearch(params: Partial<PerplexitySearchParams> = {}, body: unknown = agentResponse()) {
+		const { fetch, seen } = route({ [AGENT_URL]: () => Response.json(body) });
+		const response = await searchPerplexity({
+			query: "quic vs tcp",
+			authStorage: apiKeyAuth(),
+			fetch,
+			search_mode: "agent",
+			...params,
+		});
+		return { response, body: seen.body, seen };
 	}
 
-	it("requests comprehensive defaults: 20 results, high context, related questions", async () => {
-		const { body, response } = await apiSearch();
-		expect(body?.num_search_results).toBe(20);
-		expect(body?.web_search_options).toMatchObject({ search_type: "pro", search_context_size: "high" });
-		expect(body?.return_related_questions).toBe(true);
-		expect(response.relatedQuestions).toBeUndefined();
+	it("posts the default request to the Agent API with the low effort level, never a Sonar model", async () => {
+		const { body, seen } = await apiSearch();
+		expect(seen.urls).toEqual([AGENT_URL]);
+		expect(seen.headers?.get("authorization")).toBe("Bearer test-key");
+		expect(body).toEqual({
+			effort: "low",
+			input: "quic vs tcp",
+			tools: [{ type: "web_search", max_results: 20 }],
+			max_output_tokens: 8192,
+			temperature: 0.2,
+			language_preference: "en",
+		});
 	});
 
-	it("honors a configured direct API model and a caller-supplied result count", async () => {
-		process.env.PI_PERPLEXITY_API_MODEL = "sonar-deep-research";
-		const { body } = await apiSearch({ num_search_results: 5 });
-		expect(body?.model).toBe("sonar-deep-research");
-		expect(body?.num_search_results).toBe(5);
+	it("maps a configured legacy Sonar model onto its effort level and caps max_results", async () => {
+		process.env.PI_PERPLEXITY_API_MODEL = "sonar-pro";
+		const { body } = await apiSearch({ num_search_results: 80 });
+		expect(body?.effort).toBe("fast");
+		expect(body).not.toHaveProperty("model");
+		expect(body?.tools).toEqual([{ type: "web_search", max_results: 50 }]);
 	});
 
-	it("maps site:/-site:/after: directives onto native filters and strips them from the query", async () => {
-		const { body } = await apiSearch({ query: "rust site:docs.rs -site:reddit.com after:2024-06-01" });
-		expect(body?.search_domain_filter).toEqual(["docs.rs", "-reddit.com"]);
-		expect(body?.search_after_date_filter).toBe("6/1/2024");
-		expect((body!.messages as { content: string }[]).at(-1)?.content).toBe("rust");
+	it("sends a provider/model id as model with the web_search tool and the system prompt as instructions", async () => {
+		const { body } = await apiSearch({ api_model: "openai/gpt-5.6-terra", system_prompt: "Cite sources." });
+		expect(body).toMatchObject({
+			model: "openai/gpt-5.6-terra",
+			instructions: "Cite sources.",
+			tools: [{ type: "web_search" }],
+		});
+		expect(body).not.toHaveProperty("effort");
 	});
 
-	it("parses related_questions into relatedQuestions, preserving order and dropping blanks", async () => {
-		const { response } = await apiSearch(
-			{},
-			{ related_questions: ["How does QUIC handle loss?", "  ", "What is 0-RTT?"] },
-		);
-		expect(response.relatedQuestions).toEqual(["How does QUIC handle loss?", "What is 0-RTT?"]);
+	it("rejects an unrecognized model name before calling the API", async () => {
+		const { fetch, seen } = route({ [AGENT_URL]: () => Response.json(agentResponse()) });
+		await expect(
+			searchPerplexity({ query: "q", api_model: "gpt-4o", authStorage: apiKeyAuth(), fetch, search_mode: "agent" }),
+		).rejects.toThrow(/Unsupported Perplexity API model "gpt-4o"/);
+		expect(seen.urls).toEqual([]);
+	});
+
+	it("maps site:/-site:/after: directives onto web_search filters and strips them from the input", async () => {
+		const { body } = await apiSearch({
+			query: "rust site:docs.rs -site:reddit.com after:2024-06-01",
+			search_recency_filter: "month",
+		});
+		expect(body?.input).toBe("rust");
+		// Absolute date bounds take precedence over recency.
+		expect(body?.tools).toEqual([
+			{
+				type: "web_search",
+				max_results: 20,
+				filters: { search_domain_filter: ["docs.rs", "-reddit.com"], search_after_date_filter: "6/1/2024" },
+			},
+		]);
+	});
+
+	it("parses the answer, search results, citations, queries, and usage from the response", async () => {
+		const { response } = await apiSearch();
+		expect(response).toEqual({
+			provider: "perplexity",
+			authMode: "api_key",
+			answer: "QUIC avoids head-of-line blocking [1].",
+			sources: [
+				{
+					title: "QUIC explained",
+					url: "https://example.com/quic",
+					snippet: "QUIC runs over UDP.",
+					publishedDate: "2026-05-01",
+					ageSeconds: expect.any(Number),
+				},
+				{ title: "https://example.org/tcp", url: "https://example.org/tcp" },
+			],
+			citations: [{ url: "https://example.com/quic", title: "QUIC explained" }],
+			searchQueries: ["quic vs tcp latency"],
+			usage: { inputTokens: 1200, outputTokens: 300, totalTokens: 1500, searchRequests: 1 },
+			model: "perplexity/sonar",
+			requestId: "resp_8f2c",
+		});
+	});
+
+	it("fails a response with neither an answer nor sources instead of returning an empty success", async () => {
+		await expect(apiSearch({}, agentResponse({ output: [] }))).rejects.toThrow(/no answer and no sources/);
 	});
 
 	it("never bills an OpenRouter key when the direct Perplexity call fails", async () => {
 		process.env.OPENROUTER_API_KEY = "openrouter-test-key";
-		const { fetch, seen } = route({ [API_URL]: () => new Response("direct failed", { status: 400 }) });
+		const { fetch, seen } = route({ [AGENT_URL]: () => new Response("direct failed", { status: 400 }) });
 		await expect(
-			searchPerplexity({ query: "q", authStorage: apiKeyAuth(), fetch, explicit: true }),
+			searchPerplexity({ query: "q", authStorage: apiKeyAuth(), fetch, explicit: true, search_mode: "agent" }),
 		).rejects.toThrow();
-		expect(seen.urls).toEqual([API_URL]);
+		expect(seen.urls).toEqual([AGENT_URL]);
 	});
 
 	it("rejects with the classified upstream error instead of a generic 401 when the only method fails", async () => {
 		const { fetch } = route({
-			[API_URL]: () => Response.json({ error: { message: "credits exhausted" } }, { status: 402 }),
+			[AGENT_URL]: () => Response.json({ error: { message: "credits exhausted" } }, { status: 402 }),
 		});
-		await expect(searchPerplexity({ query: "q", authStorage: apiKeyAuth(), fetch })).rejects.toThrow(
-			/credits exhausted/,
-		);
+		await expect(
+			searchPerplexity({ query: "q", authStorage: apiKeyAuth(), fetch, search_mode: "agent" }),
+		).rejects.toThrow(/credits exhausted/);
+	});
+});
+
+/** A Search API response shaped after the documented `POST /search` schema. */
+function searchApiResponse(overrides: Record<string, unknown> = {}) {
+	return {
+		id: "f5b2dc0f-0b81-4a70-b8b0-10be52b8ce08",
+		results: [
+			{
+				title: "QUIC explained",
+				url: "https://example.com/quic",
+				snippet: "QUIC runs over UDP.",
+				date: "2026-05-01",
+				last_updated: "2026-05-02",
+			},
+			{ title: "", url: "https://example.org/tcp", snippet: "", last_updated: "2026-04-01" },
+			{ title: "Duplicate", url: "https://example.com/quic", snippet: "again" },
+			{ title: "No URL", snippet: "dropped" },
+		],
+		...overrides,
+	};
+}
+
+describe("Perplexity API-key Search API modes", () => {
+	beforeEach(() => {
+		process.env.PERPLEXITY_API_KEY = "test-key";
 	});
 
-	it("streams the Responses API and captures Perplexity search result events", async () => {
-		process.env.PI_PERPLEXITY_RESPONSES = "1";
-		const message = { id: "msg-1", type: "message", role: "assistant" };
-		const { fetch, seen } = route({
-			[RESPONSES_URL]: () =>
-				sse([
-					{ type: "response.created", response: { id: "resp-1", status: "in_progress" } },
-					{
-						type: "response.reasoning.search_results",
-						results: [{ title: "Responses source", url: "https://example.org", snippet: "rs" }],
-					},
-					{
-						type: "response.output_item.added",
-						output_index: 0,
-						item: { ...message, content: [], status: "in_progress" },
-					},
-					{
-						type: "response.output_text.delta",
-						output_index: 0,
-						item_id: "msg-1",
-						content_index: 0,
-						delta: "answer",
-					},
-					{
-						type: "response.output_item.done",
-						output_index: 0,
-						item: {
-							...message,
-							status: "completed",
-							content: [{ type: "output_text", text: "answer", annotations: [] }],
-						},
-					},
-					{
-						type: "response.completed",
-						response: {
-							id: "resp-1",
-							model: "sonar-pro",
-							status: "completed",
-							output: [],
-							usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
-						},
-					},
-				]),
+	async function search(params: Partial<PerplexitySearchParams> = {}, body: unknown = searchApiResponse()) {
+		const { fetch, seen } = route({ [SEARCH_URL]: () => Response.json(body) });
+		const response = await searchPerplexity({ query: "quic vs tcp", authStorage: apiKeyAuth(), fetch, ...params });
+		return { response, body: seen.body, seen };
+	}
+
+	it("defaults to a fast Search API request and returns ranked sources without a synthesized answer", async () => {
+		const { response, body, seen } = await search();
+		expect(seen.urls).toEqual([SEARCH_URL]);
+		expect(seen.headers?.get("authorization")).toBe("Bearer test-key");
+		expect(body).toEqual({ query: "quic vs tcp", max_results: 10, search_type: "fast" });
+		expect(response).toEqual({
+			provider: "perplexity",
+			authMode: "api_key",
+			requestId: "f5b2dc0f-0b81-4a70-b8b0-10be52b8ce08",
+			sources: [
+				{
+					title: "QUIC explained",
+					url: "https://example.com/quic",
+					snippet: "QUIC runs over UDP.",
+					publishedDate: "2026-05-01",
+					ageSeconds: expect.any(Number),
+				},
+				{ title: "https://example.org/tcp", url: "https://example.org/tcp", ageSeconds: expect.any(Number) },
+			],
 		});
-		const response = await searchPerplexity({ query: "q", authStorage: apiKeyAuth(), fetch });
-		expect(seen.body).toMatchObject({ num_search_results: 20, max_output_tokens: 8192 });
-		expect(response).toMatchObject({
-			answer: "answer",
-			requestId: "resp-1",
-			sources: [{ title: "Responses source", url: "https://example.org", snippet: "rs" }],
+	});
+
+	it("sends standard mode as the default web search with directives, recency, language and a capped count", async () => {
+		const { body } = await search({
+			search_mode: "standard",
+			query: "rust lang:de site:docs.rs -site:reddit.com",
+			search_recency_filter: "week",
+			num_results: 5,
+			num_search_results: 40,
 		});
+		expect(body).toEqual({
+			query: "rust",
+			max_results: 20,
+			search_domain_filter: ["docs.rs", "-reddit.com"],
+			search_recency_filter: "week",
+			search_language_filter: ["de"],
+		});
+	});
+
+	it("prefers absolute date bounds over recency and sizes max_results from the result limit", async () => {
+		const { body, response } = await search({
+			query: "rust after:2024-06-01",
+			search_recency_filter: "month",
+			num_results: 1,
+		});
+		expect(body).toEqual({
+			query: "rust",
+			max_results: 1,
+			search_type: "fast",
+			search_after_date_filter: "6/1/2024",
+		});
+		expect(response.sources.map(source => source.url)).toEqual(["https://example.com/quic"]);
+	});
+
+	it("fails an empty result list so the chain advances instead of returning an empty success", async () => {
+		await expect(search({}, searchApiResponse({ results: [] }))).rejects.toThrow(/no results/);
+	});
+
+	it("routes provider searches by the perplexity.searchMode setting", async () => {
+		const provider = new PerplexityProvider();
+		const searchWith = async (overrides: Record<string, unknown>) => {
+			resetSettingsForTest();
+			await Settings.init({ inMemory: true, overrides });
+			const { fetch, seen } = route({
+				[SEARCH_URL]: () => Response.json(searchApiResponse()),
+				[AGENT_URL]: () => Response.json(agentResponse()),
+			});
+			const response = await provider.search({
+				query: "quic vs tcp",
+				systemPrompt: "",
+				authStorage: apiKeyAuth(),
+				fetch,
+			} as unknown as Parameters<PerplexityProvider["search"]>[0]);
+			return { response, seen };
+		};
+		try {
+			const fast = await searchWith({});
+			expect(fast.seen.urls).toEqual([SEARCH_URL]);
+			expect(fast.seen.body?.search_type).toBe("fast");
+			expect(fast.response.answer).toBeUndefined();
+
+			const standard = await searchWith({ "perplexity.searchMode": "standard" });
+			expect(standard.seen.urls).toEqual([SEARCH_URL]);
+			expect(standard.seen.body).not.toHaveProperty("search_type");
+
+			const agent = await searchWith({ "perplexity.searchMode": "agent" });
+			expect(agent.seen.urls).toEqual([AGENT_URL]);
+			expect(agent.response.answer).toBe("QUIC avoids head-of-line blocking [1].");
+		} finally {
+			resetSettingsForTest();
+		}
 	});
 });
 
@@ -333,14 +516,14 @@ describe("Perplexity OAuth transport failure (issue #5315)", () => {
 		expect(methods.some(m => m.type === "api_key")).toBe(false);
 	});
 
-	it("retries the ask endpoint once on transport failure and never falls through to /chat/completions", async () => {
+	it("retries the ask endpoint once on transport failure and never falls through to the API-key endpoint", async () => {
 		let askCalls = 0;
 		const { fetch, seen } = route({
 			[ASK_URL]: () => {
 				if (++askCalls === 1) throw new TypeError("socket connection closed before an HTTP response");
 				return sse([askEvent({ display_model: "pplx_pro" })], false);
 			},
-			[API_URL]: () => Response.json({ error: { message: "Unauthorized" } }, { status: 401 }),
+			[AGENT_URL]: () => Response.json({ error: { message: "Unauthorized" } }, { status: 401 }),
 		});
 		const response = await searchPerplexity({
 			query: "OpenAI official website",
@@ -401,6 +584,73 @@ describe("Perplexity anonymous fallback", () => {
 			"No authentication method available.",
 		);
 		expect(fetch).not.toHaveBeenCalled();
+	});
+});
+
+describe("Perplexity gateway fallback", () => {
+	function gatewayReply(value: unknown): Response {
+		const transcript = `Execution completed successfully.\nReturn value: ${JSON.stringify(value)}`;
+		return new Response(
+			JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: transcript }] } }),
+		);
+	}
+	const searchParams = (fetch: FetchImpl, authStorage: AuthStorage) =>
+		({
+			query: "bun runtime",
+			limit: 5,
+			authStorage,
+			systemPrompt: "",
+			fetch,
+			explicit: true,
+		}) as unknown as Parameters<PerplexityProvider["search"]>[0];
+
+	beforeEach(() => {
+		process.env.BIFROST_MCP_ENDPOINT = "https://gateway.test/mcp";
+		process.env.BIFROST_MCP_API_KEY = "sk-bf-test";
+	});
+
+	it("searches through the gateway's Perplexity_Search server instead of the anonymous endpoint", async () => {
+		const calls: string[] = [];
+		const fetch: FetchImpl = async (url, init) => {
+			calls.push(String(url));
+			const code = JSON.parse(String(init?.body)).params.arguments.code as string;
+			expect(code).toStartWith('result = Perplexity_Search.perplexity_search(query="bun runtime"');
+			return gatewayReply({
+				web_results: [
+					{ title: "Bun", url: "https://bun.com/", snippet: "A fast runtime", date: "2026-11-01" },
+					{ name: "Dup", url: "https://bun.com/" },
+				],
+			});
+		};
+		const provider = new PerplexityProvider();
+		expect(provider.isKeyless(anonymousAuth)).toBe(false);
+		const response = await provider.search(searchParams(fetch, anonymousAuth));
+		expect(calls).toEqual(["https://gateway.test/mcp"]);
+		expect(response).toMatchObject({ provider: "perplexity", authMode: "bifrost-gateway" });
+		expect(response.sources).toEqual([
+			expect.objectContaining({ title: "Bun", url: "https://bun.com/", snippet: "A fast runtime" }),
+		]);
+	});
+
+	it("fails a signed-out gateway session with an auth error so the chain advances", async () => {
+		const fetch: FetchImpl = async () =>
+			gatewayReply({ answer: "Sign up and repeat your request.", web_results: [] });
+		const failure = await new PerplexityProvider().search(searchParams(fetch, anonymousAuth)).catch(e => e);
+		expect(failure).toMatchObject({ provider: "perplexity", status: 401 });
+		expect((failure as Error).message).toContain("signed out");
+	});
+
+	it("keeps a direct credential on the native API and stays keyless without a gateway", async () => {
+		const provider = new PerplexityProvider();
+		const fetch = vi.fn<FetchImpl>(async () => new Response("{}"));
+		await provider
+			.search(searchParams(fetch, auth({ keys: { perplexity: "pplx-key" }, sources: { perplexity: "env" } })))
+			.catch(() => undefined);
+		expect(fetch.mock.calls.map(([url]) => new URL(String(url)).host)).toContain("api.perplexity.ai");
+		expect(fetch.mock.calls.some(([url]) => String(url).includes("gateway.test"))).toBe(false);
+
+		delete process.env.BIFROST_MCP_ENDPOINT;
+		expect(provider.isKeyless(anonymousAuth)).toBe(true);
 	});
 });
 

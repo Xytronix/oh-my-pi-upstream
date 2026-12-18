@@ -22,6 +22,7 @@ import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
 import type { Settings } from "../config/settings";
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "./settings";
 import { type Skill as CapabilitySkill, loadCapability, type SkillFrontmatter } from "../discovery";
+import { resolveContainedPath } from "../discovery/contained-path";
 import {
 	clearPluginRootsAndCaches,
 	compareSkillOrder,
@@ -48,6 +49,11 @@ export interface Skill {
 	filePath: string;
 	baseDir: string;
 	source: string;
+	/** Reviewed unconditional policy declaration, active only in progressive sessions. */
+	alwaysApply?: boolean;
+	/** Exact loaded skill names, validated before progressive projection. */
+	requiresSkills?: string[];
+	categories?: string[];
 	/**
 	 * When `true`, the skill is loaded and reachable via `skill://<name>` and
 	 * (when enabled) `/skill:<name>`, but is excluded from the rendered system
@@ -342,6 +348,9 @@ export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Prom
 			...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
 			...(capSkill._source?.pluginRoot !== undefined && { pluginRoot: capSkill._source.pluginRoot }),
 			hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
+			alwaysApply: capSkill.frontmatter?.alwaysApply,
+			requiresSkills: capSkill.frontmatter?.requiresSkills,
+			categories: capSkill.frontmatter?.categories,
 			_source: capSkill._source,
 		})),
 		warnings: (result.warnings ?? []).map(message => ({ skillPath: options.dir, message })),
@@ -530,6 +539,9 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
 			...(capSkill._source?.pluginRoot !== undefined && { pluginRoot: capSkill._source.pluginRoot }),
 			hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
+			alwaysApply: capSkill.frontmatter?.alwaysApply,
+			requiresSkills: capSkill.frontmatter?.requiresSkills,
+			categories: capSkill.frontmatter?.categories,
 			_source: capSkill._source,
 		};
 		if (admit(skill, capSkill.content, capSkill.frontmatter, skillNamespace(capSkill)) !== undefined)
@@ -658,6 +670,9 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
 			...(capSkill._source?.pluginRoot !== undefined && { pluginRoot: capSkill._source.pluginRoot }),
 			hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
+			alwaysApply: capSkill.frontmatter?.alwaysApply,
+			requiresSkills: capSkill.frontmatter?.requiresSkills,
+			categories: capSkill.frontmatter?.categories,
 			_source: capSkill._source,
 		});
 		realPathSet.add(resolvedPath);
@@ -1005,9 +1020,27 @@ export type SkillPromptInput = Pick<ParsedSkillInvocation, "args"> &
 		argsRichText?: readonly RichTextPart[];
 	};
 
-/** Read a skill's instruction body before rendering user-provided arguments. */
-export async function loadSkillPromptBody(skill: Pick<Skill, "filePath" | "pluginRoot">): Promise<string> {
-	const content = await Bun.file(skill.filePath).text();
+/** Read a skill's instruction body within its plugin root before rendering user-provided arguments. */
+export async function loadSkillPromptBody(
+	skill: Pick<Skill, "filePath" | "containRoot" | "pluginRoot">,
+	options: { maxBytes?: number } = {},
+): Promise<string> {
+	let filePath = skill.filePath;
+	if (skill.containRoot) {
+		const contained = await resolveContainedPath(skill.containRoot, filePath);
+		if (contained.status === "outside") {
+			throw new Error(`Skill path resolves outside the plugin root: ${filePath}`);
+		}
+		if (contained.status === "missing") {
+			throw Object.assign(new Error(`Skill file not found: ${filePath}`), { code: "ENOENT" });
+		}
+		filePath = contained.realPath;
+	}
+	const file = Bun.file(filePath);
+	const content = await (options.maxBytes === undefined ? file : file.slice(0, options.maxBytes + 1)).text();
+	if (options.maxBytes !== undefined && Buffer.byteLength(content) > options.maxBytes) {
+		throw new Error("Skill exceeds the automatic loading budget");
+	}
 	// Only the body is used: keep HTML comments (`repair: false`) and leave YAML
 	// diagnostics to the loader, which already parsed this frontmatter.
 	let body = parseFrontmatter(content, { source: skill.filePath, repair: false, level: "off" }).body.trim();
@@ -1019,7 +1052,7 @@ export async function loadSkillPromptBody(skill: Pick<Skill, "filePath" | "plugi
 
 /** A skill's instruction body and the skill it was read from. */
 export interface LoadedSkillPrompt {
-	skill: Pick<Skill, "name" | "filePath" | "baseDir">;
+	skill: Pick<Skill, "name" | "filePath" | "baseDir" | "containRoot">;
 	body: string;
 }
 
@@ -1031,8 +1064,9 @@ export interface LoadedSkillPrompt {
  * with it.
  */
 export async function loadSkillPrompt(
-	skill: Pick<Skill, "name" | "filePath" | "baseDir">,
+	skill: Pick<Skill, "name" | "filePath" | "baseDir" | "containRoot">,
 	source?: SkillRediscoverySource,
+	options: { maxBytes?: number } = {},
 ): Promise<LoadedSkillPrompt> {
 	const host = source?.skillRediscoveryHost?.();
 	if (host && (await isSkillSuperseded(skill, host))) {
@@ -1044,12 +1078,12 @@ export async function loadSkillPrompt(
 		skill = current;
 	}
 	try {
-		return { skill, body: await loadSkillPromptBody(skill) };
+		return { skill, body: await loadSkillPromptBody(skill, options) };
 	} catch (error) {
 		if (!host || !isEnoent(error)) throw error;
 		const fresh = await findRediscoveredSkill(skill, host);
 		if (!fresh || fresh.filePath === skill.filePath) throw error;
-		return { skill: fresh, body: await loadSkillPromptBody(fresh) };
+		return { skill: fresh, body: await loadSkillPromptBody(fresh, options) };
 	}
 }
 
@@ -1120,16 +1154,16 @@ export function renderSkillPromptMessage(
 }
 
 /**
- * Load and render a skill prompt without authorizing session-specific model mentions. With
- * `source`, a stale skill is read from its rediscovered replacement ({@link loadSkillPrompt});
- * `details.path` names the file actually read.
+ * Load and render a skill prompt without authorizing session-specific model mentions. A rediscovery
+ * source in `options` replaces stale skills ({@link loadSkillPrompt}); `details.path` names the file
+ * actually read. `maxBytes` bounds that read, including a rediscovered replacement.
  */
 export async function buildSkillPromptMessage(
-	skill: Pick<Skill, "name" | "filePath" | "baseDir">,
+	skill: Pick<Skill, "name" | "filePath" | "baseDir" | "containRoot">,
 	input: SkillPromptInput,
 	invocation: SkillInvocationKind = "user",
-	source?: SkillRediscoverySource,
+	options: SkillRediscoverySource & { maxBytes?: number } = {},
 ): Promise<BuiltSkillPromptMessage> {
-	const loaded = await loadSkillPrompt(skill, source);
+	const loaded = await loadSkillPrompt(skill, options, options);
 	return renderSkillPromptMessage(loaded.skill, input, loaded.body, invocation);
 }

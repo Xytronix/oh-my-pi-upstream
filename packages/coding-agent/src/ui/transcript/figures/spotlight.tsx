@@ -6,11 +6,21 @@
  * that was held back (held out, or kept whole for editing) or carries no
  * original, accent with a pulsing star for an applied one. The terminal
  * shows nothing.
+ *
+ * A grouped read's files share one {@link GroupedSpotlightNotice}: the
+ * applied savings summed apart from what held-back files would save, its
+ * click opening the only file with an original directly or asking the host
+ * to choose among several.
  */
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import type { TspPropNode, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
-import type { SpotlightDetails, SpotlightOriginal, SpotlightReason } from "../../../tools/details/spotlight";
+import {
+	type SpotlightDetails,
+	type SpotlightOriginal,
+	type SpotlightReason,
+	spotlightDetails,
+} from "../../../tools/details/spotlight";
 
 /** The notice's action: open the result's Spotlight sheet. */
 const SPOTLIGHT_ACT = "spotlight";
@@ -90,20 +100,38 @@ function heatCard(original: SpotlightOriginal, heldBack: boolean): TspPropNode {
 	};
 }
 
-/** The notice line. */
-function noticeSpans(spotlight: SpotlightDetails, saving: number): TspSpan[] {
-	if (spotlight.holdout || spotlight.gated) {
+/** Tokens saved against the plain result (negative: it cost more). */
+function savingOf(spotlight: SpotlightDetails): number {
+	return spotlight.plainTokens === undefined ? spotlight.savedTokens : spotlight.plainTokens - spotlight.outTokens;
+}
+
+/** Whether shaping was held back (held out, or kept whole for editing): the model saw the original. */
+function heldBackOf(spotlight: SpotlightDetails): boolean {
+	return spotlight.holdout === true || spotlight.gated === true;
+}
+
+/** Tokens shaping actually kept from the model: zero for a held-back cut, one without an original, or one that cost more. */
+export function appliedSpotlightSavings(spotlight: SpotlightDetails): number {
+	if (!spotlight.original || heldBackOf(spotlight)) return 0;
+	return Math.max(0, savingOf(spotlight));
+}
+
+/** One result's outcome in words (`saved 1.2K toks`, `held out · would save 300 toks`, …). */
+export function spotlightOutcome(spotlight: SpotlightDetails): string {
+	const saving = savingOf(spotlight);
+	if (heldBackOf(spotlight)) {
 		const why = spotlight.gated ? "kept whole for editing" : "held out";
-		return [{ t: `spotlight: ${why} · would save ${formatNumber(Math.max(0, saving))} toks` }];
+		return `${why} · would save ${formatNumber(Math.max(0, saving))} toks`;
 	}
+	return saving > 0 ? `saved ${formatNumber(saving)} toks` : `reshaped, +${formatNumber(-saving)} toks`;
+}
+
+/** The notice line. */
+function noticeSpans(spotlight: SpotlightDetails): TspSpan[] {
+	if (heldBackOf(spotlight)) return [{ t: `spotlight: ${spotlightOutcome(spotlight)}` }];
 	return [
-		{ t: saving > SHOOTING_STAR_TOKENS ? SHOOTING_STAR : STAR, s: "icon", fx: "pulse" },
-		{
-			t:
-				saving > 0
-					? `spotlight: saved ${formatNumber(saving)} toks`
-					: `spotlight: reshaped, +${formatNumber(-saving)} toks`,
-		},
+		{ t: savingOf(spotlight) > SHOOTING_STAR_TOKENS ? SHOOTING_STAR : STAR, s: "icon", fx: "pulse" },
+		{ t: `spotlight: ${spotlightOutcome(spotlight)}` },
 	];
 }
 
@@ -116,15 +144,13 @@ export function SpotlightNotice(props: {
 	readonly onOpen?: () => void;
 }): JSXNode {
 	const spotlight = props.spotlight;
-	const heldBack = spotlight.holdout === true || spotlight.gated === true;
-	const saving =
-		spotlight.plainTokens === undefined ? spotlight.savedTokens : spotlight.plainTokens - spotlight.outTokens;
+	const heldBack = heldBackOf(spotlight);
 	return (
 		<text
 			role="omp.tool.spotlight"
 			propKey={`spotlight:${props.toolCallId}`}
 			tone={spotlight.original && !heldBack ? "accent" : "muted"}
-			spans={noticeSpans(spotlight, saving)}
+			spans={noticeSpans(spotlight)}
 			hovercard={spotlight.original ? heatCard(spotlight.original, heldBack) : undefined}
 			hidden={() => (read(props.hidden) ? true : undefined)}
 			actions={spotlight.original && props.onOpen ? { click: SPOTLIGHT_ACT } : undefined}
@@ -133,4 +159,140 @@ export function SpotlightNotice(props: {
 			}}
 		/>
 	);
+}
+
+/** One file of a grouped read: its call, how the group names it, its trace and the text the model saw. */
+export interface SpotlightGroupItem {
+	readonly toolCallId: string;
+	readonly label: string;
+	readonly spotlight: SpotlightDetails;
+	readonly reduced: string;
+}
+
+/** Results as Spotlight items: those shaping cut (with an original) or held back. */
+function shapedItems(items: readonly SpotlightGroupItem[]): SpotlightGroupItem[] {
+	return items.filter(item => item.spotlight.original !== undefined || heldBackOf(item.spotlight));
+}
+
+/** The totals of shaped `items`: the applied ones' savings (and net, negative when they cost more) apart from the held-back ones'. */
+function totalsOf(items: readonly SpotlightGroupItem[]): {
+	readonly applied: number;
+	readonly held: number;
+	readonly saved: number;
+	readonly net: number;
+	readonly wouldSave: number;
+} {
+	let applied = 0;
+	let held = 0;
+	let saved = 0;
+	let net = 0;
+	let wouldSave = 0;
+	for (const { spotlight } of items) {
+		if (heldBackOf(spotlight)) {
+			held++;
+			wouldSave += Math.max(0, savingOf(spotlight));
+		} else {
+			applied++;
+			saved += appliedSpotlightSavings(spotlight);
+			net += savingOf(spotlight);
+		}
+	}
+	return { applied, held, saved, net, wouldSave };
+}
+
+/** The star of `saved` tokens: a shooting star past {@link SHOOTING_STAR_TOKENS}. */
+function starSpan(saved: number): TspSpan {
+	return { t: saved > SHOOTING_STAR_TOKENS ? SHOOTING_STAR : STAR, s: "icon", fx: "pulse" };
+}
+
+/** The grouped notice line: the applied savings first, then what the held-back files would save. */
+function groupSpans(items: readonly SpotlightGroupItem[]): TspSpan[] {
+	const files = (n: number): string => `${n.toLocaleString("en-US")} ${n === 1 ? "file" : "files"}`;
+	const { applied, held, saved, net, wouldSave } = totalsOf(items);
+	const heldText = `${files(held)} held back · would save ${formatNumber(wouldSave)} toks`;
+	if (applied === 0) return [{ t: `spotlight: ${heldText}` }];
+	const outcome =
+		saved > 0 || net >= 0 ? `saved ${formatNumber(saved)} toks` : `reshaped, +${formatNumber(-net)} toks`;
+	return [starSpan(saved), { t: `spotlight: ${outcome} in ${files(applied)}${held > 0 ? ` · ${heldText}` : ""}` }];
+}
+
+/** Where activating a Spotlight indicator goes. */
+export interface SpotlightOpeners {
+	/** Open one file's Spotlight sheet. */
+	readonly onOpen?: (spotlight: SpotlightDetails, reduced: string) => void;
+	/** Choose among several files with an original, then open the chosen one's sheet. */
+	readonly onChoose?: (items: readonly SpotlightGroupItem[]) => void;
+}
+
+/** What activating shaped `items` does: open the only one with an original, or choose among several; none: nothing to open. */
+function openerOf(items: readonly SpotlightGroupItem[], openers: SpotlightOpeners): (() => void) | undefined {
+	const openable = items.filter(item => item.spotlight.original !== undefined);
+	const only = openable.length === 1 ? openable[0] : undefined;
+	if (only) return openers.onOpen && (() => openers.onOpen?.(only.spotlight, only.reduced));
+	return openable.length > 1 && openers.onChoose ? () => openers.onChoose?.(openable) : undefined;
+}
+
+/** Each file's outcome, a line each. */
+function filesCard(items: readonly SpotlightGroupItem[]): TspPropNode {
+	return {
+		k: "col",
+		p: { gap: "xs" },
+		c: items.map(item => ({
+			k: "text",
+			p: { spans: [{ t: item.label }, { t: ` · ${spotlightOutcome(item.spotlight)}`, s: "muted" }] },
+		})),
+	};
+}
+
+/**
+ * The notice of a grouped read's shaped files (those with an original or held back; none: nothing).
+ * One such file draws its own {@link SpotlightNotice}; several share one line keyed by the first, its
+ * hover card listing each file's outcome. Activating it opens the only file with an original through
+ * `onOpen`, or hands several to `onChoose`.
+ */
+export function GroupedSpotlightNotice(
+	props: SpotlightOpeners & {
+		readonly items: readonly SpotlightGroupItem[];
+		readonly hidden?: Reactive<boolean | undefined>;
+	},
+): JSXNode {
+	const items = shapedItems(props.items);
+	const first = items[0];
+	if (!first) return undefined;
+	const open = openerOf(items, props);
+	if (items.length === 1) {
+		return (
+			<SpotlightNotice
+				toolCallId={first.toolCallId}
+				spotlight={first.spotlight}
+				hidden={props.hidden}
+				onOpen={open}
+			/>
+		);
+	}
+	return (
+		<text
+			role="omp.tool.spotlight"
+			propKey={`spotlight:${first.toolCallId}`}
+			tone={items.some(item => !heldBackOf(item.spotlight)) ? "accent" : "muted"}
+			spans={groupSpans(items)}
+			hovercard={filesCard(items)}
+			hidden={() => (read(props.hidden) ? true : undefined)}
+			actions={open ? { click: SPOTLIGHT_ACT } : undefined}
+			onAction={act => {
+				if (act === SPOTLIGHT_ACT) open?.();
+			}}
+		/>
+	);
+}
+
+/** A tool result as a Spotlight item when shaping cut it (it carries an original) or held it back; else undefined. */
+export function spotlightItem(
+	toolCallId: string,
+	label: string,
+	result: { readonly content: readonly { readonly text?: string }[]; readonly details?: unknown },
+): SpotlightGroupItem | undefined {
+	const spotlight = spotlightDetails(result.details);
+	if (!spotlight || !(spotlight.original || heldBackOf(spotlight))) return undefined;
+	return { toolCallId, label, spotlight, reduced: result.content.map(part => part.text ?? "").join("") };
 }

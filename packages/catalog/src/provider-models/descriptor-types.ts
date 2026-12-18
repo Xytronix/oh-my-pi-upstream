@@ -7,6 +7,8 @@ import type { AccountScope } from "../wire/factory-droid";
 export type ModelManagerConfig = AccountScope & {
 	apiKey?: string;
 	baseUrl?: string;
+	providerType?: string;
+	gateway?: "bifrost";
 	fetch?: FetchImpl;
 	/** The supplied fetch already applies provider-specific authentication. */
 	authenticated?: boolean;

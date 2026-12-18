@@ -17,6 +17,24 @@ const JSON_OBJECT = "Record<string, unknown>";
 export const messageDefs = {
 	Attribution: doc("'user' | 'agent'", "Who initiated a message, for billing and attribution."),
 	StopReason: "'stop' | 'length' | 'toolUse' | 'error' | 'aborted'",
+	AgentPeerMetadata: {
+		"name?": "string",
+		"title?": "string",
+		"route?": "'omp' | 'supervisor' | 'grok-webhook'",
+	},
+	AgentCommunication: {
+		kind: "'irc'",
+		from: "string",
+		"fromPeer?": "AgentPeerMetadata",
+		body: "string",
+	},
+	PromptSource: {
+		kind: "'agent'",
+		from: "string",
+		"name?": "string",
+		"title?": "string",
+		"route?": "'omp' | 'supervisor' | 'grok-webhook'",
+	},
 
 	TextContent: { type: "'text'", text: "string", "textSignature?": "string" },
 	ThinkingContent: {
@@ -64,6 +82,15 @@ export const messageDefs = {
 		"customWireName?": "string",
 		"providerMetadata?": JSON_OBJECT,
 	},
+	ToolCallMetadata: doc(
+		{
+			id: "string",
+			name: "string",
+			"intent?": "string",
+			"customWireName?": "string",
+		},
+		"Tool-call identity on a delta toolcall_start or toolcall_delta, so a card can render without the accumulated partial snapshot.",
+	),
 	FallbackContent: doc(
 		{ type: "'fallback'", from: JSON_OBJECT, to: JSON_OBJECT },
 		"Anthropic server-side fallback boundary marker; consumers other than Anthropic ignore it.",
@@ -113,6 +140,7 @@ export const messageDefs = {
 		"liveSteered?": "boolean",
 		"historyRewriteAt?": "number",
 		"attribution?": "Attribution",
+		"agentCommunication?": "AgentCommunication",
 		"providerPayload?": JSON_OBJECT,
 		timestamp: "number",
 	},
@@ -266,12 +294,14 @@ export const messageDefs = {
 		type: "'toolcall_start'",
 		contentIndex: "number.integer",
 		partial: "AssistantMessage",
+		"toolCallMetadata?": "ToolCallMetadata",
 	},
 	AssistantToolCallDeltaEvent: {
 		type: "'toolcall_delta'",
 		contentIndex: "number.integer",
 		delta: "string",
 		partial: "AssistantMessage",
+		"toolCallMetadata?": "ToolCallMetadata",
 	},
 	AssistantToolCallEndEvent: {
 		type: "'toolcall_end'",

@@ -5,12 +5,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type {
 	ImageContent,
+	InferenceSessionContext,
 	Message,
 	MessageAttribution,
 	ServiceTierByFamily,
 	TextContent,
 	Usage,
 } from "@oh-my-pi/pi-ai";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import {
 	$env,
 	directoryIsEnterable,
@@ -38,6 +40,7 @@ import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
+import { resolveInferenceProjectId } from "./inference-project";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
@@ -57,6 +60,7 @@ import {
 	sanitizeRehydratedOpenAIResponsesAssistantMessage,
 	stripInternalDetailsFields,
 } from "./messages";
+import type { ModelSwitch } from "./model-report";
 import {
 	createInterruptedToolResults,
 	SESSION_ACTIVATION_CUSTOM_TYPE,
@@ -76,16 +80,18 @@ import {
 	type CompactionEntry,
 	type CredentialPinEntry,
 	CURRENT_SESSION_VERSION,
+	EPHEMERAL_MODEL_CHANGE_ROLE,
 	type CustomEntry,
 	type CustomMessageEntry,
-	EPHEMERAL_MODEL_CHANGE_ROLE,
 	PREWALK_MODEL_CHANGE_ROLE,
 	TEMPORARY_MODEL_CHANGE_ROLE,
 	type FileEntry,
 	type LabelEntry,
 	type ModeChangeEntry,
 	type ModelChangeEntry,
+	type ModelChangeRetryFallback,
 	type ModelFallbackCause,
+	type ModelSwitchEntry,
 	type ModelUsageEntry,
 	type ModelUsageRecord,
 	lastSelfSelectedLeafId,
@@ -98,11 +104,12 @@ import {
 	type SamplingOverrides,
 	type ServiceTierChangeEntry,
 	sessionEntryLeafId,
-	type SessionEntry,
 	type SessionHeader,
 	type PersistedSessionInit,
 	type SessionInitEntry,
+	type SessionEntry,
 	type SessionMessageEntry,
+	type QueuedInputReceipt,
 	type SessionOrigin,
 	type SessionTitleSource,
 	type SessionSpend,
@@ -153,7 +160,13 @@ import {
 	worktreeSessionDirs,
 	writeTerminalBreadcrumb,
 } from "./session-paths";
-import { forgetExternalizedBlobs, prepareEntryForPersistence } from "./session-persistence";
+import {
+	forgetExternalizedBlobs,
+	holdsInlinePackPayloads,
+	isUnreadShellTrace,
+	prepareEntryForPersistence,
+} from "./session-persistence";
+import { collapseSupervisorCursorRuns } from "./supervisor-journal-legacy";
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
 	customSessionStorage,
@@ -221,6 +234,28 @@ function nowIso(): string {
 
 function fileSafeTimestamp(iso: string): string {
 	return iso.replace(/[:.]/g, "-");
+}
+
+/**
+ * Branch of `cwd`'s checkout, resolved synchronously through the native VCS
+ * layer — never a `git` subprocess, so it is safe on the synchronous header
+ * construction paths.
+ *
+ * `undefined` outside a checkout, on a detached HEAD, and in a pure-jj
+ * workspace; the header then omits the field exactly as it omits any other
+ * absent metadata.
+ */
+function resolveGitBranch(cwd: string): string | undefined {
+	try {
+		// `vcs.git` walks upward, so a pure-jj workspace nested inside a git
+		// checkout would otherwise be stamped with the *parent* repository's
+		// branch — a branch the session never runs on.
+		if (vcs.isPureJj(cwd)) return undefined;
+		const head = vcs.git(cwd)?.headSync();
+		return head?.kind === "ref" ? (head.branch ?? undefined) : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
@@ -616,6 +651,7 @@ function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 		case "model_preset":
 		case "mode_change":
 		case "credential_pin":
+		case "model_switch":
 			return true;
 		case "custom":
 			// A process start or session switch (`--restore` boundary), not conversation state.
@@ -639,24 +675,28 @@ function sameTreePosition(a: SessionTreePosition | undefined, b: SessionTreePosi
 }
 
 /**
- * The most recent model role on `branch`, or undefined when no model change
- * was recorded. `skipEphemeral` passes over temporary switches (retry fallback
- * hops, prewalk, context promotion), returning the role last assigned.
+ * The most recent model role on `branch`, falling back to an initial legacy
+ * contract only when no applicable model change is recorded. `skipEphemeral`
+ * passes over temporary switches (retry fallback hops, prewalk, context
+ * promotion), returning the role last assigned.
  */
 export function lastModelChangeRole(
 	branch: readonly SessionEntry[],
 	options?: { skipEphemeral?: boolean },
 ): string | undefined {
+	let initialRole: string | undefined;
 	for (let index = branch.length - 1; index >= 0; index--) {
 		const entry = branch[index];
-		if (entry.type !== "model_change") continue;
-		const role = entry.role ?? "default";
-		if (options?.skipEphemeral && (role === EPHEMERAL_MODEL_CHANGE_ROLE || role === PREWALK_MODEL_CHANGE_ROLE)) {
-			continue;
+		if (entry.type === "model_change") {
+			const role = entry.role ?? "default";
+			if (options?.skipEphemeral && (role === EPHEMERAL_MODEL_CHANGE_ROLE || role === PREWALK_MODEL_CHANGE_ROLE))
+				continue;
+			return role;
 		}
-		return role;
+		if (entry.type === "session_init" && (entry.modelRole !== undefined || entry.resolvedModel !== undefined))
+			initialRole ??= entry.modelRole ?? "default";
 	}
-	return undefined;
+	return initialRole;
 }
 
 /**
@@ -1061,7 +1101,9 @@ export type ReadonlySessionManager = Pick<
 	| "getUsageStatistics"
 	| "putBlob"
 	| "putBlobSync"
->;
+	| "listProjectSessionsForPicker"
+> &
+	Partial<Pick<SessionManager, "getInferenceSessionContext">>;
 
 /**
  * Opaque handle for an ownership claim detached during a transactional switch (see
@@ -1302,6 +1344,11 @@ export class SessionManager {
 	#additionalDirectories: string[] = [];
 	#fallbackRuntimeOnly = false;
 	#sessionDir: string;
+	readonly #inferenceProjectIds = new Map<string, Promise<string | undefined>>();
+	readonly #inferenceContexts = new WeakMap<
+		SessionHeader,
+		{ cwd: string; parentId: string | undefined; context: Promise<InferenceSessionContext> }
+	>();
 	// A picked session file may sit beside project source. Its inferred parent
 	// is not a storage directory; only directories designated for sessions are.
 	#sessionStorageDirs: readonly string[];
@@ -1462,6 +1509,7 @@ export class SessionManager {
 	 */
 	#breadcrumbFresh = false;
 	#sessionNameChangedCallbacks = new Set<() => void>();
+	#sessionNameNotificationDepth = 0;
 	#locationChangedCallbacks = new Set<() => void>();
 	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
 	#persistenceNoticeCallbacks = new Set<(notice: SessionPersistenceNotice) => void>();
@@ -2021,9 +2069,10 @@ export class SessionManager {
 					() => !this.#released && this.#diskEpoch === epoch,
 				);
 				if (this.#diskEpoch !== epoch) {
-					throw this.#latchIndeterminate(operationError, [
-						new Error("Authoritative session repair was superseded before verification."),
-					]);
+					// A synchronous append may have durably replaced this fenced body.
+					// Re-drain its writer and verify the latest journal rather than
+					// treating a legitimate successor as uncertain storage.
+					return await this.#authoritativelyRewriteCurrentStateLocked(operationError);
 				}
 			} while (this.#atomicRewriteDirty);
 
@@ -2053,6 +2102,7 @@ export class SessionManager {
 		commitGuard?: () => boolean,
 		recoveries = 0,
 	): Promise<void> {
+		if (commitGuard && !commitGuard()) return;
 		const target =
 			sessionFile === this.#sessionFile && this.#sessionOwnedElsewhere()
 				? this.#moveOffSessionFile("open-elsewhere")
@@ -2064,7 +2114,9 @@ export class SessionManager {
 				? this.#storage.writeLinesAtomic(target, body.lines, options)
 				: this.#storage.writeTextAtomic(target, joinSessionLines(body.lines), options));
 		} catch (error) {
+			if (commitGuard && !commitGuard()) return;
 			const retryPath = await this.#recoverFromWriteConflict(error, recoveries);
+			if (commitGuard && !commitGuard()) return;
 			if (retryPath) return this.#publishAuthoritativeBody(retryPath, operationError, commitGuard, recoveries + 1);
 			const recoveryErrors = [toError(error)];
 			try {
@@ -2072,18 +2124,22 @@ export class SessionManager {
 			} catch (drainFailure) {
 				recoveryErrors.push(toError(drainFailure));
 			}
+			if (commitGuard && !commitGuard()) return;
 			let actual: string;
 			try {
 				actual = await this.#storage.readText(target);
 			} catch (readFailure) {
 				recoveryErrors.push(toError(readFailure));
+				if (commitGuard && !commitGuard()) return;
 				throw this.#latchIndeterminate(operationError, recoveryErrors);
 			}
+			if (commitGuard && !commitGuard()) return;
 			if (!textMatchesLines(actual, body.lines)) {
 				recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
 				throw this.#latchIndeterminate(operationError, recoveryErrors);
 			}
 		}
+		if (commitGuard && !commitGuard()) return;
 		this.#recordFullRewrite(body.bytes);
 	}
 
@@ -2738,8 +2794,11 @@ export class SessionManager {
 			id: this.#sessionId,
 			timestamp,
 			cwd: this.#cwd,
+			gitBranch: resolveGitBranch(this.#cwd),
 			origin: this.#origin,
 			parentSession: options?.parentSession,
+			forkSessionId: options?.forkSessionId,
+			inferenceProject: options?.inferenceProject,
 			forkTrigger: options?.parentSession === undefined ? undefined : (options.forkTrigger ?? "linked"),
 			...origin,
 			providerPromptCacheKey: options?.providerPromptCacheKey,
@@ -2933,6 +2992,7 @@ export class SessionManager {
 	}
 
 	#notifySessionNameListeners(): void {
+		if (this.#sessionNameNotificationDepth > 0) return;
 		for (const callback of Array.from(this.#sessionNameChangedCallbacks)) {
 			try {
 				callback();
@@ -2957,6 +3017,16 @@ export class SessionManager {
 	/** Synchronous variant of {@link putBlob} for rebuild-only render paths. */
 	putBlobSync(data: Buffer, options?: BlobPutOptions): BlobPutResult {
 		return this.#blobs.putSync(data, options);
+	}
+
+	/** Packs `data` into the blob store and returns its `blobpack:` reference; see {@link BlobStore.putPackedSync}. */
+	putPackedSync(data: Buffer): string | undefined {
+		return this.#blobs.putPackedSync(data);
+	}
+
+	/** Bytes behind a `blobpack:` reference; null when the record is unavailable. */
+	getPackedSync(ref: string): Buffer | null {
+		return this.#blobs.getPackedSync(ref);
 	}
 
 	captureState(): SessionManagerStateSnapshot {
@@ -3008,6 +3078,7 @@ export class SessionManager {
 
 	restoreState(snapshot: SessionManagerStateSnapshot): void {
 		this.#moveWriter.assertWritable();
+		const previousName = this.#sessionName;
 		this.#closeWriterEventually();
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
@@ -3036,6 +3107,7 @@ export class SessionManager {
 		this.#adoptedArtifactManager = null;
 
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
+		if (previousName !== this.#sessionName) this.#notifySessionNameListeners();
 	}
 
 	/**
@@ -3219,6 +3291,7 @@ export class SessionManager {
 		loadedSession?: SessionLoadResult,
 		options?: { throwIfMissing?: boolean; newSession?: NewSessionOptions },
 	): Promise<void> {
+		const previousName = this.#sessionName;
 		await this.#drainAndCloseWriter();
 		this.#clearDiskError();
 		this.#draftOnlySessionCleanupArmed = false;
@@ -3258,10 +3331,13 @@ export class SessionManager {
 			this.#forceFileCreation = true;
 			await this.#rewriteAtomically();
 			this.#fileIsCurrent = true;
+			if (previousName !== this.#sessionName) this.#notifySessionNameListeners();
 			return;
 		}
 
 		const migrated = migrateToCurrentVersion(fileEntries);
+		// Before the entries are indexed: the removed checkpoints never reach the tree.
+		const collapsedCheckpoints = collapseSupervisorCursorRuns(fileEntries);
 		await resolveBlobRefsInEntries(fileEntries, this.#blobs);
 		// loadEntriesFromFile guarantees entries[0] is a valid session header.
 		const header = fileEntries[0] as SessionHeader;
@@ -3295,7 +3371,11 @@ export class SessionManager {
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
 		this.#hasTitleSlot = titleSlot !== undefined;
 		this.#fileIsCurrent = true;
-		this.#rewriteRequired = migrated || loaded.malformedRecords > 0;
+		// A legacy transcript's inline Supervisor checkpoint lines and bash traces move to blob packs on
+		// the first write, a full rewrite, instead of an append that keeps them inline (and, for a
+		// gzip-compressed transcript, inflates them in place first).
+		this.#rewriteRequired =
+			migrated || loaded.malformedRecords > 0 || collapsedCheckpoints > 0 || holdsInlinePackPayloads(fileEntries);
 		this.#loadedMalformedRecords = loaded.malformedRecords;
 		this.#forceFileCreation = true;
 		this.#artifactManager = null;
@@ -3303,6 +3383,7 @@ export class SessionManager {
 
 		if (this.sanitizeLoadedOpenAIResponsesReplayMetadata()) this.#rewriteRequired = true;
 		this.#stowColdEntries();
+		if (previousName !== this.#sessionName) this.#notifySessionNameListeners();
 	}
 
 	/**
@@ -3320,6 +3401,7 @@ export class SessionManager {
 	 */
 	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
 		using _writer = this.#moveWriter.enter();
+		const previousName = this.#sessionName;
 		// An automatic fork that kept nothing went back to the start of the conversation it leaves.
 		const origin =
 			options?.parentSession !== undefined && isAutomaticForkTrigger(options.forkTrigger)
@@ -3328,6 +3410,7 @@ export class SessionManager {
 		await this.#drainAndCloseWriter();
 		const sessionFile = this.#resetToNewSession(options, undefined, origin);
 		if (options?.drop !== true) await this.ensureOnDisk();
+		if (previousName !== this.#sessionName) this.#notifySessionNameListeners();
 		return sessionFile;
 	}
 
@@ -3442,6 +3525,7 @@ export class SessionManager {
 			titleSource: this.#header.titleSource ?? this.#titleSource,
 			timestamp,
 			cwd: this.#cwd,
+			gitBranch: resolveGitBranch(this.#cwd),
 			origin: this.#origin,
 			additionalDirectories: this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
 			parentSession: parentSessionId,
@@ -3694,6 +3778,9 @@ export class SessionManager {
 			this.#sessionDir = nextSessionDir;
 			this.#rememberSessionStorageDir(nextSessionDir);
 			this.#header.cwd = resolvedCwd;
+			// The new cwd may live in a different checkout (or none): a stale branch
+			// would attribute the rest of the session to a repository it left.
+			this.#header.gitBranch = resolveGitBranch(resolvedCwd);
 			// The stash is scoped to the conversation's pre-move state: a completed
 			// move must not let a later opted-in request promote it. Refusals and
 			// the internal rollback rethrow above, and the no-op early return never
@@ -3769,7 +3856,11 @@ export class SessionManager {
 		const manager = new SessionManager(this.#cwd, sessionDir, true, storage, this.#sessionStorageDirs);
 		manager.#rememberSessionStorageDir(manager.#sessionDir);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
-		manager.#resetToNewSession({ taskPromptCacheKey: this.#header.taskPromptCacheKey });
+		manager.#resetToNewSession({
+			taskPromptCacheKey: this.#header.taskPromptCacheKey,
+			forkSessionId: this.#sessionId,
+			inferenceProject: this.#header.inferenceProject,
+		});
 		manager.#sessionName = this.#sessionName;
 		manager.#titleSource = this.#titleSource;
 		manager.#titleUpdatedAt = this.#titleUpdatedAt;
@@ -4305,6 +4396,16 @@ export class SessionManager {
 		return this.#sessionDir;
 	}
 
+	/**
+	 * Picker listing of this project's sessions from this session's own storage
+	 * backend (file, SQL, …), unlike the static {@link listForPicker}, which
+	 * defaults to files. Empty for an in-memory session.
+	 */
+	async listProjectSessionsForPicker(): Promise<SessionInfo[]> {
+		if (!this.#sessionDir) return [];
+		return (await SessionManager.listForPicker(this.#cwd, this.#sessionDir, this.#storage)).complete;
+	}
+
 	/** Backend used to read and write this session's transcript and its child transcripts. */
 	getStorage(): SessionStorage {
 		return this.#storage;
@@ -4499,6 +4600,19 @@ export class SessionManager {
 		this.#sessionNameChangedCallbacks.add(cb);
 		return () => {
 			this.#sessionNameChangedCallbacks.delete(cb);
+		};
+	}
+
+	/** Publish title changes only after a caller's session transition commits or rolls back. */
+	deferSessionNameNotifications(): Disposable {
+		const previousName = this.#sessionName;
+		this.#sessionNameNotificationDepth++;
+		return {
+			[Symbol.dispose]: () => {
+				if (--this.#sessionNameNotificationDepth === 0 && previousName !== this.#sessionName) {
+					this.#notifySessionNameListeners();
+				}
+			},
 		};
 	}
 
@@ -4709,8 +4823,9 @@ export class SessionManager {
 			| BashExecutionMessage
 			| PythonExecutionMessage
 			| FileMentionMessage,
+		receipt?: QueuedInputReceipt,
 	): string {
-		const entry: SessionMessageEntry = { type: "message", ...this.#freshEntryFields(), message };
+		const entry: SessionMessageEntry = { type: "message", ...this.#freshEntryFields(), ...receipt, message };
 		this.#recordEntry(entry);
 		return entry.id;
 	}
@@ -4754,15 +4869,19 @@ export class SessionManager {
 		return entry.id;
 	}
 
-	/** Record usage on its initiating branch without moving a successor branch or session. */
+	/**
+	 * Record usage on its initiating branch without moving a successor branch or session.
+	 * `preserveActiveLeaf` also leaves an unchanged initiating branch in place for background calls.
+	 */
 	appendModelUsage(
 		usage: ModelUsageRecord,
-		owner: { sessionId: string; parentId: string | null },
+		owner: { sessionId: string; parentId: string | null; preserveActiveLeaf?: boolean },
 	): string | undefined {
 		if (this.#sessionId !== owner.sessionId || (owner.parentId !== null && !this.#index.has(owner.parentId))) {
 			return undefined;
 		}
 		const activeLeafId = this.#index.leafId();
+		const preserveActiveLeaf = owner.preserveActiveLeaf === true || activeLeafId !== owner.parentId;
 		const entry: ModelUsageEntry = {
 			type: "model_usage",
 			id: generateId(this.#index),
@@ -4770,11 +4889,12 @@ export class SessionManager {
 			timestamp: nowIso(),
 			runtime: currentRuntimeIdentity(),
 			...usage,
-			...(activeLeafId !== owner.parentId ? { activeLeafId } : {}),
+			...(preserveActiveLeaf ? { activeLeafId } : {}),
 		};
+		if (preserveActiveLeaf) this.#index.detachBranchView();
 		this.#recordEntry(entry);
 		// Through #setLeaf so an in-flight atomic batch restores this leaf, not the usage entry, on rollback.
-		if (activeLeafId !== owner.parentId) this.#setLeaf(activeLeafId);
+		if (preserveActiveLeaf) this.#setLeaf(activeLeafId);
 		return entry.id;
 	}
 
@@ -4807,7 +4927,7 @@ export class SessionManager {
 	/**
 	 * The model preset the active branch last recorded: `null` when it left its preset, undefined
 	 * when it never recorded one. A session file can hold anything: malformed entries are skipped,
-	 * malformed role selectors and thinking levels dropped.
+	 * malformed role selectors, fast-mode preferences and thinking levels dropped.
 	 */
 	getModelPreset(): SessionModelPreset | null | undefined {
 		const entry = this.getBranch().findLast(
@@ -4826,6 +4946,13 @@ export class SessionManager {
 		}
 		if (cfgDefaultThinkingLevel.accepts(entry.defaultThinkingLevel)) {
 			preset.defaultThinkingLevel = entry.defaultThinkingLevel;
+		}
+		if (isRecord(entry.modelRoleFast)) {
+			const fast: Record<string, boolean | null> = {};
+			for (const [role, value] of Object.entries(entry.modelRoleFast)) {
+				if (value === null || typeof value === "boolean") fast[role] = value;
+			}
+			preset.modelRoleFast = fast;
 		}
 		return preset;
 	}
@@ -4856,15 +4983,29 @@ export class SessionManager {
 	 * @param model Model in "provider/modelId" format
 	 * @param role Optional role (default: "default")
 	 * @param options.fallback Why a retry fallback selected this model; it marks the entry `resolvedModelIsFallback`
+	 * @param options.resolvedModelIsFallback Marks a retry-fallback selection that records no cause
+	 * @param options.retryFallback Fork: fallback ownership to re-arm on resume; it marks the entry `resolvedModelIsFallback`
 	 */
-	appendModelChange(model: string, role?: string, options?: { fallback?: ModelFallbackCause }): string {
+	appendModelChange(
+		model: string,
+		role?: string,
+		options?: {
+			fallback?: ModelFallbackCause;
+			resolvedModelIsFallback?: boolean;
+			retryFallback?: ModelChangeRetryFallback;
+		},
+	): string {
 		const entry: ModelChangeEntry = {
 			type: "model_change",
 			...this.#freshEntryFields(),
 			model,
 			role,
-			resolvedModelIsFallback: options?.fallback !== undefined,
-			fallback: options?.fallback,
+			resolvedModelIsFallback:
+				options?.resolvedModelIsFallback === true ||
+				options?.fallback !== undefined ||
+				options?.retryFallback !== undefined,
+			...(options?.fallback ? { fallback: options.fallback } : {}),
+			...(options?.retryFallback ? { retryFallback: options.retryFallback } : {}),
 		};
 		this.#recordEntry(entry);
 		return entry.id;
@@ -4923,10 +5064,76 @@ export class SessionManager {
 		return entry.id;
 	}
 
-	appendCustomEntry(customType: string, data?: unknown): string {
+	appendCustomEntry(
+		customType: string,
+		data?: unknown,
+		options?: { durable?: boolean; synchronous?: boolean; rollbackOnFailure?: boolean },
+	): string {
+		if (options?.synchronous && this.#storage.defersSyncPublish) {
+			throw new Error("This session storage requires asynchronous pending-input cancellation.");
+		}
+		if (options?.durable) this.#forceFileCreation = true;
 		const entry: CustomEntry = { type: "custom", customType, data, ...this.#freshEntryFields() };
-		this.#recordEntry(entry);
+		try {
+			this.#recordEntry(entry);
+			if (options?.durable) this.flushSync();
+		} catch (error) {
+			if (options?.rollbackOnFailure) {
+				this.#rollbackCustomEntry(entry.id);
+				this.#noteDiskFailure(toError(error));
+			}
+			throw error;
+		}
 		return entry.id;
+	}
+
+	#rollbackCustomEntry(id: string): void {
+		const entry = this.#index.get(id);
+		if (!entry) return;
+		const leaf = this.#index.leafId();
+		this.#rollbackAtomicEntryBatch({
+			appendOnly: false,
+			collecting: false,
+			entryIds: new Set([id]),
+			deferredNotifications: [],
+			preBatchLeafId: entry.parentId,
+			externalLeafChanged: leaf !== id,
+			externalLeafId: leaf,
+		});
+		this.#fileIsCurrent = false;
+		this.#rewriteRequired = true;
+	}
+
+	/** Durably append custom state to its owning journal, rolling back failed writes. Returns the entry id. */
+	async appendCustomEntryForSession(
+		owner: { sessionId: string; sessionFile?: string },
+		customType: string,
+		data: unknown,
+	): Promise<string | undefined> {
+		if (owner.sessionId === this.#sessionId) {
+			const id = this.appendCustomEntry(customType, data, { durable: true, rollbackOnFailure: true });
+			try {
+				await this.flush();
+			} catch (error) {
+				this.#rollbackCustomEntry(id);
+				this.#noteDiskFailure(toError(error));
+				throw error;
+			}
+			return id;
+		}
+		if (!owner.sessionFile) return;
+		const origin = await SessionManager.open(owner.sessionFile, undefined, this.#storage, {
+			throwIfMissing: true,
+			suppressBreadcrumb: true,
+		});
+		try {
+			if (origin.getSessionId() !== owner.sessionId) {
+				throw new Error("The pending input's originating session identity changed.");
+			}
+			return await origin.appendCustomEntryForSession(owner, customType, data);
+		} finally {
+			await origin.close();
+		}
 	}
 
 	/**
@@ -4976,8 +5183,14 @@ export class SessionManager {
 					break;
 				case "toolResult":
 					stowed = this.#cold.stow(message, "content");
-					// Task results stay: the usage index reads their details on every rebuild.
-					if (message.toolName !== "task") stowed = this.#cold.stow(message, "details") || stowed;
+					// Task results stay: the usage index reads their details on every rebuild. Details whose
+					// shell trace loads from a blob pack stay too: stowing would read the trace back and lose
+					// its pack ref, while what stays in memory is small.
+					if (message.toolName === "task") break;
+					if (typeof message.details === "object" && message.details !== null) {
+						if (isUnreadShellTrace(message.details, "trace")) break;
+					}
+					stowed = this.#cold.stow(message, "details") || stowed;
 					break;
 				case "user":
 					stowed = this.#cold.stow(message, "content");
@@ -5008,6 +5221,7 @@ export class SessionManager {
 		timestamp?: number,
 		excludeFromContext?: boolean,
 		promptPrelude?: boolean,
+		receipt?: QueuedInputReceipt,
 	): string {
 		const normalized = normalizeCustomMessagePayload<T>({
 			customType,
@@ -5029,6 +5243,7 @@ export class SessionManager {
 			excludeFromContext: normalized.excludeFromContext,
 			promptPrelude,
 			...fresh,
+			...receipt,
 			// Prefer the initiating message's own timestamp: without it the entry
 			// records the emission time, which on rebuild excludes provider
 			// preparation / hook time from the prompt→yield anchor.
@@ -5057,6 +5272,13 @@ export class SessionManager {
 			for (const name of entry.injectedRules) names.add(name);
 		}
 		return [...names];
+	}
+
+	/** Append one `model_switch` hop as a child of the current leaf. */
+	appendModelSwitch(hop: ModelSwitch): string {
+		const entry: ModelSwitchEntry = { type: "model_switch", ...this.#freshEntryFields(), ...hop };
+		this.#recordEntry(entry);
+		return entry.id;
 	}
 
 	/** Append a credential pin recording which OAuth account served `provider`. */
@@ -5108,13 +5330,37 @@ export class SessionManager {
 	}
 
 	/**
-	 * The most recent model role on the current branch, or undefined when no
-	 * model change has been recorded. `skipEphemeral` passes over temporary
-	 * switches (retry fallback hops, prewalk, context promotion), returning the
-	 * role the session was last assigned.
+	 * The most recent model role on the current branch, falling back to an
+	 * initial legacy contract only when no applicable model change is recorded.
+	 * `skipEphemeral` passes over temporary switches (retry fallback hops,
+	 * prewalk, context promotion), returning the role the session was last assigned.
 	 */
 	getLastModelChangeRole(options?: { skipEphemeral?: boolean }): string | undefined {
 		return lastModelChangeRole(this.#index.branchView(), options);
+	}
+
+	/**
+	 * The user-selected conversation role on the current branch. Transient retry
+	 * fallbacks, prewalk handoffs and internal routing roles do not replace role identity.
+	 */
+	getActiveModelRole(): string | undefined {
+		const branch = this.getBranch();
+		let initialRole: string | undefined;
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index];
+			if (entry.type === "session_init" && (entry.modelRole !== undefined || entry.resolvedModel !== undefined))
+				initialRole ??= entry.modelRole ?? "default";
+			if (entry.type !== "model_change") continue;
+			if (
+				entry.role === EPHEMERAL_MODEL_CHANGE_ROLE ||
+				entry.role === PREWALK_MODEL_CHANGE_ROLE ||
+				entry.role?.startsWith("subagent:") ||
+				entry.resolvedModelIsFallback
+			)
+				continue;
+			return entry.role ?? "default";
+		}
+		return initialRole;
 	}
 
 	/**
@@ -5218,9 +5464,15 @@ export class SessionManager {
 	}
 
 	/** Prompt blocks for a snapcompact archive, budgeted and resolved as {@link buildSessionContext} attaches them. */
-	snapcompactHistoryBlocks(archive: snapcompact.Archive): (TextContent | ImageContent)[] {
+	snapcompactHistoryBlocks(
+		archive: snapcompact.Archive,
+		options?: Pick<BuildSessionContextOptions, "maxFrameDataBytes">,
+	): (TextContent | ImageContent)[] {
 		const resolveFrameData = (data: string) => this.resolveFrameData(data);
-		return snapcompact.historyBlocks(archive, snapcompactHistoryBlockOptions(archive, { resolveFrameData }));
+		return snapcompact.historyBlocks(
+			archive,
+			snapcompactHistoryBlockOptions(archive, { resolveFrameData, ...options }),
+		);
 	}
 
 	/** A snapcompact frame's payload, read from the blob store when persistence externalized it. */
@@ -5245,6 +5497,56 @@ export class SessionManager {
 
 	getHeader(): SessionHeader | null {
 		return this.#header;
+	}
+
+	/** Conversation provenance for provider headers, never provider state or prompt-cache affinity. */
+	getInferenceSessionContext(parentId?: string): Promise<InferenceSessionContext> {
+		const header = this.#header;
+		const cwd = this.#cwd;
+		const existing = this.#inferenceContexts.get(header);
+		if (existing?.cwd === cwd && existing.parentId === parentId) return existing.context;
+		const context = (async (): Promise<InferenceSessionContext> => {
+			let resolvedParentId = header.inferenceParentId ?? parentId;
+			if (!resolvedParentId && !header.forkSessionId && header.parentSession) {
+				const parentSession = header.parentSession;
+				// Journal paths may be relative to the process cwd, not only absolute.
+				const journalPath =
+					path.isAbsolute(parentSession) ||
+					parentSession.endsWith(".jsonl") ||
+					parentSession.includes("/") ||
+					parentSession.includes("\\");
+				resolvedParentId = journalPath ? await readSessionHeaderId(parentSession) : parentSession;
+			}
+			let projectId = header.inferenceProject?.cwd === cwd ? header.inferenceProject.id : undefined;
+			if (projectId === undefined) {
+				let project = this.#inferenceProjectIds.get(cwd);
+				if (!project) {
+					project = resolveInferenceProjectId(cwd);
+					this.#inferenceProjectIds.set(cwd, project);
+				}
+				projectId = await project;
+			}
+			const parentChanged = resolvedParentId !== undefined && header.inferenceParentId !== resolvedParentId;
+			const projectChanged =
+				projectId !== undefined &&
+				(header.inferenceProject?.cwd !== cwd || header.inferenceProject.id !== projectId);
+			if ((parentChanged || projectChanged) && this.#header === header && this.#cwd === cwd) {
+				if (parentChanged) header.inferenceParentId = resolvedParentId;
+				if (projectChanged) header.inferenceProject = { cwd, id: projectId! };
+				if (this.#persist && this.#sessionFile && this.#shouldHaveSessionFile()) {
+					this.#rewriteRequired = true;
+					await this.#rewriteAtomically();
+				}
+			}
+			return {
+				id: header.id,
+				...(resolvedParentId !== undefined ? { parentId: resolvedParentId } : {}),
+				...(header.forkSessionId !== undefined ? { forkSessionId: header.forkSessionId } : {}),
+				...(projectId !== undefined ? { projectId } : {}),
+			};
+		})();
+		this.#inferenceContexts.set(header, { cwd, parentId, context });
+		return context;
 	}
 
 	static getInheritedProviderPromptCacheKey(header: SessionHeader | undefined): string | undefined {
@@ -5455,10 +5757,13 @@ export class SessionManager {
 			id: newSessionId,
 			timestamp,
 			cwd: this.#cwd,
+			gitBranch: resolveGitBranch(this.#cwd),
 			origin: this.#origin,
 			title: this.#sessionName,
 			titleSource: this.#titleSource,
 			parentSession: this.#persist ? sourceSessionFile : undefined,
+			forkSessionId: this.#sessionId,
+			inferenceProject: this.#header.inferenceProject,
 			...(this.#persist && trigger ? { forkTrigger: trigger } : {}),
 			// Without a resolved origin, branch off this session or the one it copied `leafId` from, reading no files.
 			...(this.#persist && isAutomaticForkTrigger(trigger)
@@ -5553,13 +5858,14 @@ export class SessionManager {
 	 * Create a new session.
 	 * @param cwd Working directory (stored in the session header)
 	 * @param sessionDir Optional session directory; defaults to the cwd-derived dir.
+	 * @param options.parentSession Raw parent OMP session id for a fresh child. Existing headers are never rewritten.
 	 * @param options.sessionId Id in place of a minted one (see {@link NewSessionOptions.sessionId}).
 	 */
 	static create(
 		cwd: string,
 		sessionDir?: string,
 		storage: SessionStorage = new FileSessionStorage(),
-		options?: Pick<NewSessionOptions, "sessionId">,
+		options?: Pick<NewSessionOptions, "parentSession" | "sessionId">,
 	): SessionManager {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const manager = new SessionManager(cwd, dir, true, storage);
@@ -5577,12 +5883,14 @@ export class SessionManager {
 		const sessionDir = SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const id = mintSessionId();
 		const timestamp = nowIso();
+		const resolvedCwd = path.resolve(cwd);
 		const header: SessionHeader = {
 			type: "session",
 			version: CURRENT_SESSION_VERSION,
 			id,
 			timestamp,
-			cwd: path.resolve(cwd),
+			cwd: resolvedCwd,
+			gitBranch: resolveGitBranch(resolvedCwd),
 		};
 		const file = path.join(sessionDir, `${fileSafeTimestamp(timestamp)}_${id}.jsonl`);
 		storage.writeTextSync(file, `${serializeTitleSlot({ updatedAt: timestamp })}${JSON.stringify(header)}\n`);
@@ -5630,6 +5938,8 @@ export class SessionManager {
 		}
 		const sourceEntries = loaded.entries;
 		const migrated = migrateToCurrentVersion(sourceEntries);
+		// Collapsing legacy Supervisor cursor runs rewrites the history, so the source's lines no longer match it.
+		const collapsed = collapseSupervisorCursorRuns(sourceEntries) > 0;
 		await resolveBlobRefsInEntries(sourceEntries, manager.#blobs);
 
 		const sourceHeader = sourceEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
@@ -5646,6 +5956,7 @@ export class SessionManager {
 			sourceHeader &&
 			typeof sourceSize === "number" &&
 			!migrated &&
+			!collapsed &&
 			loaded.malformedRecords === 0 &&
 			repairedUsage === 0 &&
 			!options?.resetInheritedCost &&
@@ -5662,6 +5973,8 @@ export class SessionManager {
 		manager.#resetToNewSession(
 			{
 				parentSession: sourceHeader?.id,
+				forkSessionId: sourceHeader?.id,
+				inferenceProject: sourceHeader?.inferenceProject,
 				forkTrigger: options?.trigger ?? "fork",
 				providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(sourceHeader),
 				taskPromptCacheKey: sourceHeader?.taskPromptCacheKey,
@@ -6155,11 +6468,12 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			agent: entry.agent,
 			modelRole: entry.modelRole,
 			resolvedModel: entry.resolvedModel,
+			selectionTier: entry.selectionTier,
 			...(entry.perCallModel ? { perCallModel: true } : undefined),
 			perCallModelIdentity: entry.perCallModelIdentity,
 			perCallThinkingLevel: entry.perCallThinkingLevel,
-			...(entry.taskEffortCeiling ? { taskEffortCeiling: true } : undefined),
 			retryFallback: entry.retryFallback,
+			...(entry.fallback === "none" ? { fallback: entry.fallback } : {}),
 			readOnly: entry.readOnly,
 			outputSchema: entry.outputSchema,
 			outputSchemaMode: entry.outputSchemaMode,
@@ -6171,6 +6485,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			hiddenSkills: entry.hiddenSkills,
 			spawns: entry.spawns,
 			advisor: entry.advisor,
+			requiredThinkingLevel: entry.requiredThinkingLevel,
 			isolated: entry.isolated,
 			...(entry.compactionThreshold !== undefined ? { compactionThreshold: entry.compactionThreshold } : undefined),
 			...(entry.cacheRetention !== undefined ? { cacheRetention: entry.cacheRetention } : undefined),

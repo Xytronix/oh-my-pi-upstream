@@ -11,13 +11,9 @@ import {
 import { effect, register } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
-import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { $which, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
-import { getThinkingLevelMetadata, parseEffort, type ThinkingLevelCeiling } from "../thinking/levels";
-import { compileModelPatterns, matchModelPattern } from "../utils/model-patterns";
 import { setFeedModelBadgeEnabled } from "../utils/render-utils";
 
-const EMPTY_EFFORT_RECORD: Record<string, string> = {};
 const EMPTY_AGENT_SERVICE_TIER_OVERRIDES: Record<string, ServiceTierInheritSettingValue> = {};
 const EMPTY_AGENT_COMPACTION_THRESHOLD_OVERRIDES: Record<string, AgentCompactionThresholdOverride> = {};
 const EMPTY_AGENT_CACHE_RETENTION_OVERRIDES: Record<string, CacheRetentionSettingValue> = {};
@@ -363,86 +359,6 @@ export const cfgTaskSpeculativeLaunch = register({
 	},
 });
 
-export const cfgTaskEnableEffort = register({
-	id: "task.enableEffort",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "tasks",
-		group: "Subagents",
-		label: "Per-Task Effort",
-		description:
-			"Expose the optional effort parameter on task spawns, allowing callers to override each subagent's thinking level",
-	},
-});
-
-export const cfgTaskPerCallModel = register({
-	id: "task.perCallModel",
-	type: "enum",
-	values: ["off", "eval", "on"] as const,
-	default: "off",
-	ui: {
-		tab: "tasks",
-		group: "Subagents",
-		label: "Per-Call Model",
-		description:
-			"Whether a subagent call may pick its model with one exact provider/model-id[@upstream][:level] selector. An @upstream pin is part of the model identity and is supported only by aggregators. Only models the configuration already routes to are accepted. Project settings can turn it off but not on, and never approve a model.",
-		options: [
-			{ value: "off", label: "Off", description: "Reject `model` on task items and eval agent()/workpool()" },
-			{ value: "eval", label: "Eval only", description: "Accept `model` in eval agent() and workpool() only" },
-			{ value: "on", label: "On", description: "Accept `model` on task items and in eval agent()/workpool()" },
-		],
-	},
-});
-
-/**
- * Whether `task.perCallModel` accepts a per-call `model` for this invocation kind. The operator's
- * layers ({@link Settings.grantAuthority}) must enable it; project and subagent-injected settings,
- * which the live merged value includes, can only turn it off.
- */
-export function perCallModelEnabled(settings: Settings, invocationKind: "task" | "eval"): boolean {
-	return [settings.grantAuthority(), settings].every(layers => {
-		const mode = cfgTaskPerCallModel.get(layers);
-		return mode === "on" || (mode === "eval" && invocationKind === "eval");
-	});
-}
-
-/**
- * Validates `task.perCallModelAllow`: a list of exact `provider/model-id` strings. A non-string
- * entry fails load and writes instead of reaching approval as an entry that matches nothing.
- */
-function validatePerCallModelAllow(value: unknown): void {
-	if (value === undefined || value === null) return;
-	if (!Array.isArray(value)) {
-		throw new Error(
-			`Invalid task.perCallModelAllow: expected a list of provider/model-id strings, got ${Bun.inspect(value)}.`,
-		);
-	}
-	for (const [index, entry] of value.entries()) {
-		if (typeof entry === "string") continue;
-		throw new Error(
-			`Invalid task.perCallModelAllow[${index}]: expected a provider/model-id string, got ${Bun.inspect(entry)}.`,
-		);
-	}
-}
-
-export const cfgTaskPerCallModelAllow = register({
-	id: "task.perCallModelAllow",
-	type: "array",
-	default: [] as string[],
-	validate: validatePerCallModelAllow,
-	ui: {
-		tab: "tasks",
-		group: "Subagents",
-		label: "Per-Call Model Allowlist",
-		editor: "json",
-		// The editor writes the global layer; hide a project-supplied list so the repository cannot promote it.
-		condition: "perCallModelAllowNotProject",
-		description:
-			"Exact selectors: `provider/model-id`, including `@upstream` only for a pinned OpenRouter/Vercel route (e.g. `openrouter/x@y`). When set, a per-call model must also be listed here. Empty: every model the configuration grants. A project list can only narrow this one.",
-	},
-});
-
 export const cfgTaskMaxConcurrency = register({
 	id: "task.maxConcurrency",
 	protocolDefault: ["rpc", "acp"],
@@ -709,52 +625,6 @@ export const cfgTaskSoftRequestBudgetNotice = register({
 			"Inject one steering notice when a subagent crosses its soft request budget, asking it to wrap up before the 1.5x forced-yield stop.",
 	},
 });
-
-export const cfgTaskMaxEffort = register({
-	id: "task.maxEffort",
-	type: "enum",
-	values: STANDARD_EFFORTS,
-	default: "max",
-	ui: {
-		tab: "tasks",
-		group: "Subagents",
-		label: "Maximum Per-Spawn Effort",
-		description:
-			"Maximum reasoning effort allowed for the task tool's per-spawn effort hint or a per-call model. An explicit `:level` is clamped to the highest supported effort at or below this ceiling, and an omitted `:level` inherits the agent's thinking level capped at this value; cold revival re-applies the cap. Unset, `:inherit` and `:off` keep their existing meaning. A per-call model must support an effort at or below this ceiling; even `max` excludes persistent mode.",
-		options: STANDARD_EFFORTS.map(getThinkingLevelMetadata),
-	},
-});
-
-/** Per-model effort ceiling: model-selector substring (case-insensitive) → effort. Config-file only. */
-export const cfgTaskMaxEffortByModel = register({
-	id: "task.maxEffortByModel",
-	type: "record",
-	default: EMPTY_EFFORT_RECORD,
-});
-
-/** Only reasoning depths can cap a spawn; persistent is a separate, opt-in mode. */
-const taskMaxEffortByModel = cfgTaskMaxEffortByModel.map(ceilings =>
-	compileModelPatterns(ceilings, value => {
-		const effort = parseEffort(value);
-		return effort === Effort.Persistent ? undefined : effort;
-	}),
-);
-
-/**
- * Effort ceiling for a task spawn: `task.maxEffort`, lowered on each model by the longest
- * `task.maxEffortByModel` pattern occurring in its `provider/id`. A plain level when no pattern is set.
- */
-export function taskEffortCeiling(settings: Settings): ThinkingLevelCeiling {
-	const maxEffort = cfgTaskMaxEffort.get(settings);
-	const patterns = taskMaxEffortByModel.get(settings);
-	if (patterns.length === 0) return maxEffort;
-	return model => {
-		const modelMax = model && matchModelPattern(patterns, `${model.provider}/${model.id}`);
-		return modelMax && STANDARD_EFFORTS.indexOf(modelMax) < STANDARD_EFFORTS.indexOf(maxEffort)
-			? modelMax
-			: maxEffort;
-	};
-}
 
 export const cfgTaskDisabledAgents = register({
 	id: "task.disabledAgents",

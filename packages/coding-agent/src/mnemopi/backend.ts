@@ -1,11 +1,18 @@
 import { rm } from "node:fs/promises";
-import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import * as path from "node:path";
+import {
+	type ApiKeyResolver,
+	completeSimple,
+	type InferenceSessionContext,
+	retryTransientCompletion,
+} from "@oh-my-pi/pi-ai";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
-import type { MnemopiLlmCompleteOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
+import { isBifrostGateway, matchesGatewayBaseUrl } from "@oh-my-pi/pi-catalog/wire/bifrost";
+import { getMnemopiRuntimeOptions, type MnemopiLlmCompleteOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import type * as MnemopiDiagnoseNs from "@oh-my-pi/pi-mnemopi/diagnose";
 import type { DiagnosticSummary } from "@oh-my-pi/pi-mnemopi/diagnose";
-import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { $env, logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { roleCandidatePool } from "../config/model-roles";
@@ -283,8 +290,7 @@ export const mnemopiBackend: MemoryBackend = {
 
 	async search({ session }, query, options) {
 		const state = getMnemopiSessionState(session);
-		const primary = state?.aliasOf ?? state;
-		if (!primary) {
+		if (!state) {
 			return {
 				backend: "mnemopi",
 				query,
@@ -297,7 +303,7 @@ export const mnemopiBackend: MemoryBackend = {
 			return { backend: "mnemopi", query, count: 0, items: [], message: "Search aborted." };
 		}
 		const limit = clampLimit(options?.limit);
-		const results = (await primary.recallResultsScoped(query)).slice(0, limit);
+		const results = (await state.recallResultsScoped(query)).slice(0, limit);
 		if (options?.signal?.aborted) {
 			return { backend: "mnemopi", query, count: 0, items: [], message: "Search aborted." };
 		}
@@ -313,8 +319,7 @@ export const mnemopiBackend: MemoryBackend = {
 
 	async save({ cwd, session }, input: MemoryBackendSaveInput) {
 		const state = getMnemopiSessionState(session);
-		const primary = state?.aliasOf ?? state;
-		if (!primary) {
+		if (!state) {
 			return {
 				backend: "mnemopi",
 				stored: 0,
@@ -325,11 +330,11 @@ export const mnemopiBackend: MemoryBackend = {
 		if (!content) return { backend: "mnemopi", stored: 0, message: "Memory content is empty." };
 		let id: string;
 		try {
-			id = await primary.rememberScoped(content, {
+			id = await state.rememberScoped(content, {
 				source: input.source || "coding-agent-memory-command",
 				importance: normalizeImportance(input.importance),
 				metadata: {
-					session_id: primary.sessionId,
+					session_id: (state.aliasOf ?? state).sessionId,
 					cwd,
 					context: input.context ?? null,
 					operation: "memory.save",
@@ -515,6 +520,16 @@ async function resolveMnemopiProviderOptions(
 	usageLedger: Partial<ModelUsageLedger>,
 	session: AgentSession,
 ): Promise<MnemopiProviderOptions> {
+	const embeddingApiUrl =
+		config.providerOptions.embeddingApiUrl ?? ($env.MNEMOPI_EMBEDDING_API_URL || $env.OPENROUTER_BASE_URL);
+	const configuredGateway =
+		embeddingApiUrl &&
+		modelRegistry
+			.getAll("all")
+			.some(
+				model =>
+					isBifrostGateway(model) && !!model.baseUrl && matchesGatewayBaseUrl(embeddingApiUrl, model.baseUrl),
+			);
 	const base: MnemopiProviderOptions = {
 		noEmbeddings: config.providerOptions.noEmbeddings,
 		embeddings: {
@@ -541,6 +556,7 @@ async function resolveMnemopiProviderOptions(
 					return false;
 				}
 			}),
+			...(configuredGateway ? { gateway: "bifrost" as const } : {}),
 		},
 		embeddingModel: config.providerOptions.embeddingModel,
 		embeddingApiUrl: config.providerOptions.embeddingApiUrl,
@@ -602,6 +618,7 @@ async function resolveMnemopiProviderOptions(
 						? AbortSignal.timeout(opts.timeout)
 						: undefined,
 			};
+			let inferenceSession: InferenceSessionContext | undefined;
 
 			for (const { model, thinkingLevel } of resolveCandidates()) {
 				if (signal?.aborted) return null;
@@ -645,6 +662,8 @@ async function resolveMnemopiProviderOptions(
 					}
 					// `auto` has no per-request classifier here, so it sends no effort, like an omitted suffix.
 					const level = concreteThinkingLevel(thinkingLevel);
+					inferenceSession ??= await (getMnemopiRuntimeOptions()?.getInferenceSessionContext?.() ??
+						session.getInferenceSessionContext());
 					const message = await retryTransientCompletion(
 						() => {
 							if (cfgOffline.get(settings) && session.model?.provider !== model.provider) {
@@ -660,6 +679,8 @@ async function resolveMnemopiProviderOptions(
 									{
 										apiKey: modelRegistry.resolver(model, sessionId),
 										sessionId,
+										inferenceSession,
+										requestPurpose: "memory",
 										maxTokens: opts?.maxTokens,
 										temperature: opts?.temperature,
 										reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),

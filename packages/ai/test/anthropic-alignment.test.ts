@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -28,7 +28,7 @@ import {
 	mapStainlessOs,
 } from "@oh-my-pi/pi-ai/providers/anthropic-headers";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
-import { getClaudeCodeVersion } from "@oh-my-pi/pi-ai/providers/claude-code-fingerprint";
+import { getClaudeCodeVersion, resetClaudeCodeVersionForTest } from "@oh-my-pi/pi-ai/providers/claude-code-fingerprint";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
@@ -225,6 +225,29 @@ function countSerializedSchemaParameters(value: unknown): { optionalCount: numbe
 
 withOfficialAnthropicEndpoint();
 
+/**
+ * Runs `fn` without the preload's PI_AI_CLAUDE_CODE_VERSION pin, which turns off
+ * adopting a server-required version, and with the npm registry unreachable, so
+ * the advertised version starts at the pinned fallback.
+ */
+async function withClaudeCodeVersionAdoption(fn: () => Promise<void>): Promise<void> {
+	const registry = spyOn(globalThis, "fetch").mockImplementation(
+		Object.assign(
+			async (): Promise<Response> => {
+				throw new Error("npm registry disabled in tests");
+			},
+			{ preconnect: fetch.preconnect },
+		),
+	);
+	resetClaudeCodeVersionForTest();
+	try {
+		await withEnv({ PI_AI_CLAUDE_CODE_VERSION: undefined }, fn);
+	} finally {
+		resetClaudeCodeVersionForTest();
+		registry.mockRestore();
+	}
+}
+
 describe("Anthropic request fingerprint alignment", () => {
 	it("maps Stainless OS and arch values from explicit inputs", () => {
 		const os: Array<[string, string]> = [
@@ -272,34 +295,12 @@ describe("Anthropic request fingerprint alignment", () => {
 			"x-claude-code-request-class": "main",
 			"x-claude-code-sandy-plover": "[]",
 		});
+		// Fork: inference-session headers (`x-opencode-session-id`) ride along, so pin auth and session
+		// identity instead of upstream's exact key order.
+		expect(headers.Authorization).toBe("Bearer sk-ant-oat-test");
+		expect(headers["x-opencode-session-id"]).toBe(SESSION_ID);
 		expect(headers["x-claude-code-prompt-id"]).toMatch(UUID);
 		expect(headers["x-client-request-id"]).toMatch(UUID);
-		expect(Object.keys(headers)).toEqual([
-			"Accept",
-			"Content-Type",
-			"User-Agent",
-			"X-Claude-Code-Session-Id",
-			"X-Stainless-Arch",
-			"X-Stainless-Lang",
-			"X-Stainless-OS",
-			"X-Stainless-Package-Version",
-			"X-Stainless-Retry-Count",
-			"X-Stainless-Runtime",
-			"X-Stainless-Runtime-Version",
-			"X-Stainless-Timeout",
-			"anthropic-beta",
-			"anthropic-dangerous-direct-browser-access",
-			"anthropic-version",
-			"Authorization",
-			"x-app",
-			"x-claude-1p-request-class",
-			"x-claude-code-prompt-id",
-			"x-claude-code-request-class",
-			"x-claude-code-sandy-plover",
-			"x-client-request-id",
-			"Connection",
-			"Accept-Encoding",
-		]);
 	});
 
 	it("attributes an agent-loop request to its prompt, previous response, and used tools", async () => {
@@ -604,70 +605,74 @@ describe("Anthropic request fingerprint alignment", () => {
 		});
 
 	it("retries once with the version a claude_code_version_too_old rejection requires", async () => {
-		const tooOld = tooOldError("2.1.257", "99.0.0");
-		const requests: { userAgent: string; body: string }[] = [];
-		const record = async (init?: RequestInit) =>
-			requests.push({
-				userAgent: new Headers(init?.headers).get("User-Agent") ?? "",
-				body: await new Response(init?.body).text(),
-			});
-		const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
-			await record(init);
-			return jsonResponse(requests.length === 1 ? tooOld : CAPTURED_ERROR);
-		}) as typeof fetch;
-		const context: Context = { messages: [user("Hello there")] };
+		await withClaudeCodeVersionAdoption(async () => {
+			const tooOld = tooOldError("2.1.257", "99.0.0");
+			const requests: { userAgent: string; body: string }[] = [];
+			const record = async (init?: RequestInit) =>
+				requests.push({
+					userAgent: new Headers(init?.headers).get("User-Agent") ?? "",
+					body: await new Response(init?.body).text(),
+				});
+			const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
+				await record(init);
+				return jsonResponse(requests.length === 1 ? tooOld : CAPTURED_ERROR);
+			}) as typeof fetch;
+			const context: Context = { messages: [user("Hello there")] };
 
-		await streamAnthropic(ANTHROPIC_MODEL, context, { apiKey: "sk-ant-oat-test", fetch: fetchMock }).result();
+			await streamAnthropic(ANTHROPIC_MODEL, context, { apiKey: "sk-ant-oat-test", fetch: fetchMock }).result();
 
-		expect(requests).toHaveLength(2);
-		expect(requests[0].userAgent).not.toBe("claude-cli/99.0.0 (external, cli)");
-		expect(requests[1].userAgent).toBe("claude-cli/99.0.0 (external, cli)");
-		expect(requests[1].body).toContain("cc_version=99.0.0.");
+			expect(requests).toHaveLength(2);
+			expect(requests[0].userAgent).not.toBe("claude-cli/99.0.0 (external, cli)");
+			expect(requests[1].userAgent).toBe("claude-cli/99.0.0 (external, cli)");
+			expect(requests[1].body).toContain("cc_version=99.0.0.");
 
-		// Same rejection at the already-adopted version is terminal, not a retry loop.
-		requests.length = 0;
-		const alwaysTooOld = (async (_input: string | URL | Request, init?: RequestInit) => {
-			await record(init);
-			return jsonResponse(tooOld);
-		}) as typeof fetch;
-		const result = await streamAnthropic(ANTHROPIC_MODEL, context, {
-			apiKey: "sk-ant-oat-test",
-			fetch: alwaysTooOld,
-		}).result();
-		expect(requests).toHaveLength(1);
-		expect(result.stopReason).toBe("error");
+			// Same rejection at the already-adopted version is terminal, not a retry loop.
+			requests.length = 0;
+			const alwaysTooOld = (async (_input: string | URL | Request, init?: RequestInit) => {
+				await record(init);
+				return jsonResponse(tooOld);
+			}) as typeof fetch;
+			const result = await streamAnthropic(ANTHROPIC_MODEL, context, {
+				apiKey: "sk-ant-oat-test",
+				fetch: alwaysTooOld,
+			}).result();
+			expect(requests).toHaveLength(1);
+			expect(result.stopReason).toBe("error");
+		});
 	});
 
 	it("retries every concurrent first request rejected as too old, not just the first", async () => {
-		const pinned = getClaudeCodeVersion();
-		const pinnedUserAgent = ccUserAgent();
-		const requiredUserAgent = "claude-cli/100.0.0 (external, cli)";
-		const tooOld = tooOldError(pinned, "100.0.0");
-		const concurrency = 3;
-		const requests: string[] = [];
-		const allFirstAttemptsSent = Promise.withResolvers<void>();
-		const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
-			const userAgent = new Headers(init?.headers).get("User-Agent") ?? "";
-			requests.push(userAgent);
-			if (userAgent !== pinnedUserAgent) return jsonResponse(CAPTURED_ERROR);
-			if (requests.length === concurrency) allFirstAttemptsSent.resolve();
-			// Hold every first rejection until all requests sent theirs, so they race on the adoption.
-			await allFirstAttemptsSent.promise;
-			return jsonResponse(tooOld);
-		}) as typeof fetch;
-		const context: Context = { messages: [user("Hello there")] };
+		await withClaudeCodeVersionAdoption(async () => {
+			const pinned = getClaudeCodeVersion();
+			const pinnedUserAgent = ccUserAgent();
+			const requiredUserAgent = "claude-cli/100.0.0 (external, cli)";
+			const tooOld = tooOldError(pinned, "100.0.0");
+			const concurrency = 3;
+			const requests: string[] = [];
+			const allFirstAttemptsSent = Promise.withResolvers<void>();
+			const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
+				const userAgent = new Headers(init?.headers).get("User-Agent") ?? "";
+				requests.push(userAgent);
+				if (userAgent !== pinnedUserAgent) return jsonResponse(CAPTURED_ERROR);
+				if (requests.length === concurrency) allFirstAttemptsSent.resolve();
+				// Hold every first rejection until all requests sent theirs, so they race on the adoption.
+				await allFirstAttemptsSent.promise;
+				return jsonResponse(tooOld);
+			}) as typeof fetch;
+			const context: Context = { messages: [user("Hello there")] };
 
-		const results = await Promise.all(
-			Array.from({ length: concurrency }, () =>
-				streamAnthropic(ANTHROPIC_MODEL, context, { apiKey: "sk-ant-oat-test", fetch: fetchMock }).result(),
-			),
-		);
+			const results = await Promise.all(
+				Array.from({ length: concurrency }, () =>
+					streamAnthropic(ANTHROPIC_MODEL, context, { apiKey: "sk-ant-oat-test", fetch: fetchMock }).result(),
+				),
+			);
 
-		expect(requests).toEqual([
-			...Array<string>(concurrency).fill(pinnedUserAgent),
-			...Array<string>(concurrency).fill(requiredUserAgent),
-		]);
-		for (const result of results) expect(result.stopReason).toBe("error");
+			expect(requests).toEqual([
+				...Array<string>(concurrency).fill(pinnedUserAgent),
+				...Array<string>(concurrency).fill(requiredUserAgent),
+			]);
+			for (const result of results) expect(result.stopReason).toBe("error");
+		});
 	});
 
 	it("gates the effort beta and field off google-vertex requests (#5614)", async () => {
@@ -1130,11 +1135,12 @@ describe("Anthropic request fingerprint alignment", () => {
 		if (wire?.strict) expect(countSerializedSchemaParameters(wire.input_schema).unionCount).toBeLessThanOrEqual(16);
 	});
 
-	it("keeps the interleaved-thinking beta for dated Opus 4.0 ids", () => {
+	it("requests interleaved thinking on standard Messages calls across model generations", () => {
 		const beta = (id: string) => betaOf({ model: model({ id }), interleavedThinking: true }) ?? "";
-		// The date suffix must not parse as minor=20250514 (>= 4.7 display support).
+		// Fork: standard v2 Messages calls always carry the interleaved beta, dated Opus 4.0 ids and
+		// display-capable models alike.
 		expect(beta("claude-opus-4-20250514")).toContain("interleaved-thinking-2025-05-14");
-		expect(beta("claude-opus-4-7")).not.toContain("interleaved-thinking-2025-05-14");
+		expect(beta("claude-opus-4-7")).toContain("interleaved-thinking-2025-05-14");
 	});
 
 	it("uses the effective route for adaptive interleaved-thinking beta headers", () => {
@@ -1150,7 +1156,8 @@ describe("Anthropic request fingerprint alignment", () => {
 			["signing proxy URL", model({ ...proxySpec, baseUrl: signingProxyUrl }), true],
 			// Runtime provider overrides replace baseUrl without rebuilding official-endpoint compat.
 			["rerouted canonical model", { ...canonical, baseUrl: signingProxyUrl }, true],
-			["non-signing proxy", model(proxySpec), false],
+			// Fork: a non-signing proxy takes the standard v2 Messages path, which always sends the beta.
+			["non-signing proxy", model(proxySpec), true],
 			// Vertex rawPredict signs but only accepts betas in the JSON body (#5614).
 			[
 				"Vertex rawPredict",
@@ -1186,11 +1193,12 @@ describe("Anthropic request fingerprint alignment", () => {
 		const beta = (m: AnthropicModel, hasTools: boolean, hasBufferedInputTools = false) =>
 			betaOf({ model: m, interleavedThinking: false, hasTools, hasBufferedInputTools });
 
-		expect(beta(incompatible, false)).toBeUndefined();
-		expect(beta(ANTHROPIC_MODEL, true)).toBeUndefined();
+		// Fork: interleaved thinking is common on standard Messages calls; the legacy tool-streaming beta is conditional.
+		expect(beta(incompatible, false)).not.toContain("fine-grained-tool-streaming-2025-05-14");
+		expect(beta(ANTHROPIC_MODEL, true)).not.toContain("fine-grained-tool-streaming-2025-05-14");
 		expect(beta(incompatible, true)).toContain("fine-grained-tool-streaming-2025-05-14");
 		// The beta would stream `yield` eagerly, past the API's input validation.
-		expect(beta(incompatible, true, true)).toBeUndefined();
+		expect(beta(incompatible, true, true) ?? "").not.toContain("fine-grained-tool-streaming-2025-05-14");
 	});
 
 	it.each([
@@ -1287,7 +1295,7 @@ describe("Anthropic request fingerprint alignment", () => {
 			() => {
 				const options = clientOptions({ model: baseUrl ? model({ baseUrl }) : ANTHROPIC_MODEL });
 				if (expectedBase) expect(options.baseURL).toBe(expectedBase);
-				expect<string | undefined>(options.defaultHeaders[header]).toBe(value);
+				expect(new Headers(options.defaultHeaders).get(header) ?? undefined).toBe(value);
 			},
 		);
 	});

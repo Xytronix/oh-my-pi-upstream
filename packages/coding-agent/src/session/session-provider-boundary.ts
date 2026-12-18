@@ -28,11 +28,14 @@ import {
 	type TranscriptSessionContextOptions,
 } from "./session-context";
 import type { SessionManager } from "./session-manager";
-
+import { applyContextConsumers } from "../decision/context-consumers";
+import type { DecisionEntryContext } from "../decision";
+import { cfgDecisionInjectionScreenMode, cfgDecisionToolResultTriageMode } from "../decision/settings";
 import {
 	cfgModelLoopGuardCheckAssistantContent,
 	cfgModelLoopGuardToolCallReminder,
 	cfgModelLoopGuardEnabled,
+	cfgProvidersAntigravityEndpoint,
 	cfgProvidersMaxInFlightRequests,
 	cfgProvidersOpenrouterVariant,
 	validateProviderMaxInFlightRequests,
@@ -50,6 +53,8 @@ export interface SessionProviderBoundaryHost {
 	/** Input-image descriptions for models that cannot see images; side requests carrying history as text use them. */
 	imageDescriptions: ImageDescriptions | undefined;
 	transformContext(messages: AgentMessage[], signal?: AbortSignal): AgentMessage[] | Promise<AgentMessage[]>;
+	/** Optional live decision identity for provider-bound context consumers. */
+	decisionContext?(): DecisionEntryContext | undefined;
 	convertToLlm(messages: AgentMessage[], model: Model | undefined): Message[] | Promise<Message[]>;
 	onPayload: SimpleStreamOptions["onPayload"] | undefined;
 	onResponse: SimpleStreamOptions["onResponse"] | undefined;
@@ -215,6 +220,23 @@ export class SessionProviderBoundary {
 		return obfuscator ? obfuscateMessages(obfuscator, converted) : converted;
 	}
 
+	/** Applies provider-bound decision consumers after the existing context transform. */
+	async transformContext(messages: AgentMessage[], signal?: AbortSignal): Promise<AgentMessage[]> {
+		const transformedMessages = await this.#host.transformContext(messages, signal);
+		if (
+			cfgDecisionToolResultTriageMode.get(this.#host.settings) === "off" &&
+			cfgDecisionInjectionScreenMode.get(this.#host.settings) === "off"
+		)
+			return transformedMessages;
+		const entry = this.#host.decisionContext?.();
+		if (!entry) return transformedMessages;
+		try {
+			return await applyContextConsumers(transformedMessages, entry, signal);
+		} catch {
+			return transformedMessages;
+		}
+	}
+
 	/**
 	 * The model to describe images for when `reader` gets history as text (summaries): `reader` when it cannot
 	 * see images, else the session's model when that cannot, since the history was written for it. Undefined
@@ -235,7 +257,7 @@ export class SessionProviderBoundary {
 		model: Model | undefined,
 		signal?: AbortSignal,
 	): Promise<Message[]> {
-		const transformedMessages = await this.#host.transformContext(messages, signal);
+		const transformedMessages = await this.transformContext(messages, signal);
 		return await this.#host.convertToLlm(transformedMessages, model);
 	}
 
@@ -251,9 +273,13 @@ export class SessionProviderBoundary {
 			openrouterRoutingPreset !== "default" && options.openrouterVariant === undefined
 				? openrouterRoutingPreset
 				: undefined;
+		const antigravityEndpointMode =
+			provider === "google-antigravity" ? cfgProvidersAntigravityEndpoint.get(this.#host.settings) : undefined;
+
 		const preparedOptions: SimpleStreamOptions = {
 			...options,
 			...(openrouterVariant !== undefined && { openrouterVariant }),
+			...(antigravityEndpointMode !== undefined && { antigravityEndpointMode }),
 			maxInFlightRequests: validateProviderMaxInFlightRequests(
 				options.maxInFlightRequests ?? cfgProvidersMaxInFlightRequests.get(this.#host.settings),
 			),

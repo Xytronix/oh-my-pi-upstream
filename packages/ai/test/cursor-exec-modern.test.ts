@@ -1,3 +1,7 @@
+import { spawn } from "node:child_process";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { describe, expect, it } from "bun:test";
 import {
 	type BlockState,
@@ -64,13 +68,14 @@ import {
 	ShellAllowlistPrecheckArgsSchema,
 	ShellArgsSchema,
 	SmartModeClassifierArgsSchema,
+	SmartModeRiskTargetSchema,
 	SubagentArgsSchema,
 	SubagentAwaitArgsSchema,
 	type ToolCall,
 	ToolCallSchema,
 	WebFetchAllowlistPrecheckArgsSchema,
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
-import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { create, encodeJsonValue, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { cursorAssistant, cursorBlockState } from "./helpers/tai9";
 
 type ExecMessage = ExecServerMessage["message"];
@@ -80,6 +85,7 @@ interface DispatchOptions {
 	execHandlers?: CursorExecHandlers;
 	requestContextTools?: McpToolDefinition[];
 	requestContextRules?: CursorRule[];
+	requestContextCwd?: string;
 	externalToolExecutor?: boolean;
 	execId?: string;
 	/** Continue an assistant message / stream / block state an earlier frame already wrote to. */
@@ -114,7 +120,8 @@ async function serve(message: AgentServerMessage["message"], options: DispatchOp
 		options.requestContextTools ?? [],
 		options.requestContextRules,
 		undefined,
-		options.externalToolExecutor,
+		options.externalToolExecutor ?? false,
+		options.requestContextCwd,
 	);
 	return { frames: written.map(decodeClientFrame), output, results };
 }
@@ -278,6 +285,37 @@ describe("Cursor requestContext and checkpoints", () => {
 		});
 		expect(output.usage).toMatchObject({ contextTokens: 120_000, input: 0, output: 0, totalTokens: 0 });
 	});
+
+	it.each([
+		["0a027200", 22, undefined],
+		["0a0c720a08001000180020002800", 0, 0],
+	] as const)("distinguishes absent terminal counters from explicit zeros (%s)", async (hex, count, reasoning) => {
+		const output = cursorAssistant();
+		output.usage.output = 22;
+		output.usage.totalTokens = 22;
+		output.usage.contextTokens = 500;
+		await handleServerMessage(
+			fromBinary(AgentServerMessageSchema, Buffer.from(hex, "hex")),
+			output,
+			new AssistantMessageEventStream(),
+			cursorBlockState(),
+			new Map(),
+			{ write: () => true },
+			undefined,
+			undefined,
+			{ sawTokenDelta: true },
+			[],
+		);
+		expect(output.usage).toMatchObject({
+			input: 0,
+			output: count,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: count,
+			contextTokens: 500,
+		});
+		expect(output.usage.reasoningTokens).toBe(reasoning);
+	});
 });
 
 describe("Cursor stream teardown", () => {
@@ -341,11 +379,11 @@ describe("Cursor modern exec frames: failure channel", () => {
 	it.each<[string, ExecMessage, string]>([
 		// A oneof number absent from agent.proto decodes with `message.case` unset; the server waits on a reply.
 		["an unmodelled exec variant", { case: undefined }, "unknown_exec_variant"],
-		// `GetDiffResponse` has no failure variant, so any in-band answer claims a diff was computed.
+		// `GetDiffResponse` has no error variant either, so a directory git cannot read is still a throw.
 		[
-			"gitDiffRequest",
-			{ case: "gitDiffRequest", value: create(GetDiffRequestSchema, { cwd: "/repo", ref: "HEAD" }) },
-			"exec_variant_unsupported",
+			"gitDiffRequest on a missing working directory",
+			{ case: "gitDiffRequest", value: create(GetDiffRequestSchema, { cwd: "/repo-does-not-exist", ref: "HEAD" }) },
+			"git_diff_failed",
 		],
 		[
 			"an unmodelled hook request",
@@ -360,6 +398,162 @@ describe("Cursor modern exec frames: failure channel", () => {
 		expect(thrown(frames)).toMatchObject({ id: 7, errorCode });
 	});
 });
+
+describe("Cursor workspace handshake", () => {
+	it("returns a real git diff for a repository", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cursor-diff-"));
+		try {
+			await git(dir, ["init"]);
+			await fs.writeFile(path.join(dir, "hello.txt"), "one\n");
+			await git(dir, ["add", "hello.txt"]);
+			await git(dir, ["commit", "-m", "init"]);
+			await fs.writeFile(path.join(dir, "hello.txt"), "one\ntwo\n");
+
+			const { frames } = await dispatch({
+				case: "gitDiffRequest",
+				value: create(GetDiffRequestSchema, { cwd: dir, returnHeadSha: true }),
+			});
+			const result = soleResult(frames);
+			expect(result.case).toBe("gitDiffResponse");
+			if (result.case !== "gitDiffResponse") throw new Error("expected gitDiffResponse");
+			const file = result.value.diff?.diffs.find(entry => entry.to === "hello.txt");
+			expect(file?.added).toBeGreaterThan(0);
+			expect(result.value.headSha).toMatch(/^[0-9a-f]{40}$/);
+			expect(result.value.hasUncommittedChanges).toBe(true);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses a git ref that looks like an option", async () => {
+		const { frames } = await dispatch({
+			case: "gitDiffRequest",
+			value: create(GetDiffRequestSchema, { cwd: os.tmpdir(), ref: "--upload-pack=evil" }),
+		});
+		const control = frames[0]?.message;
+		if (control?.case !== "execClientControlMessage" || control.value.message.case !== "throw") {
+			throw new Error(`expected throw, got ${control?.case}`);
+		}
+		expect(control.value.message.value.error).toContain("Refusing unsafe git ref");
+		expect(control.value.message.value.errorCode).toBe("git_diff_failed");
+	});
+
+	it("fills env, git, the project tree, skills, and custom subagents", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cursor-ctx-"));
+		try {
+			await git(dir, ["init"]);
+			await fs.writeFile(path.join(dir, "README.md"), "hello\n");
+			await git(dir, ["add", "README.md"]);
+			await git(dir, ["commit", "-m", "init"]);
+			await git(dir, ["remote", "add", "origin", "https://user:token@github.com/org/repo.git"]);
+			await fs.mkdir(path.join(dir, ".cursor", "skills", "demo"), { recursive: true });
+			await fs.writeFile(
+				path.join(dir, ".cursor", "skills", "demo", "SKILL.md"),
+				"---\nname: demo-skill\ndescription: Demo skill\n---\nDo the demo.\n",
+			);
+			await fs.mkdir(path.join(dir, ".cursor", "agents"), { recursive: true });
+			await fs.writeFile(
+				path.join(dir, ".cursor", "agents", "helper.md"),
+				"---\nname: helper\ndescription: Helps\ntools:\n  - read\n---\nYou help.\n",
+			);
+			await fs.writeFile(path.join(dir, "notes.txt"), "dirty\n");
+
+			const { frames } = await dispatch(
+				{
+					case: "requestContextArgs",
+					value: create(RequestContextArgsSchema, {}),
+				},
+				{ requestContextCwd: dir },
+			);
+			const result = soleResult(frames);
+			if (result.case !== "requestContextResult" || result.value.result.case !== "success") {
+				throw new Error("expected request context success");
+			}
+			const context = result.value.result.value.requestContext;
+			const root = await fs.realpath(dir);
+			expect(context?.env?.osVersion).toContain(process.platform);
+			expect(context?.env?.workspacePaths).toEqual([root]);
+			expect(context?.env?.projectFolder).toBe(root);
+			expect(context?.env?.shell).toBeTruthy();
+			expect(context?.env?.timeZone).toBeTruthy();
+			expect(context?.gitRepos).toHaveLength(1);
+			expect(context?.gitRepos[0]?.path).toBe(root);
+			expect(context?.gitRepos[0]?.branchName).toBeTruthy();
+			expect(context?.gitRepos[0]?.status).toContain("notes.txt");
+			expect(context?.gitRepos[0]?.remoteUrl).toBe("https://github.com/org/repo.git");
+			expect(context?.gitRepos[0]?.remoteUrl).not.toContain("token");
+			expect(context?.projectLayouts?.[0]?.childrenFiles.some(file => file.name === "README.md")).toBe(true);
+			expect(
+				context?.skillOptions?.skillDescriptors.some(
+					skill => skill.name === "demo-skill" && skill.packageType === 1,
+				),
+			).toBe(true);
+			const helper = context?.customSubagents.find(agent => agent.name === "helper");
+			expect(helper?.description).toBe("Helps");
+			expect(helper?.tools).toEqual(["read"]);
+			expect(helper?.prompt).toContain("You help.");
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("returns the foreground subagent result", async () => {
+		let sawReadonly = false;
+		const { frames } = await dispatch(
+			{
+				case: "subagentArgs",
+				value: create(SubagentArgsSchema, {
+					toolCallId: "c1",
+					subagentType: "scout",
+					prompt: "look",
+					readonly: true,
+				}),
+			},
+			{
+				execHandlers: {
+					subagent: async request => {
+						sawReadonly = request.readonly;
+						expect(request.prompt).toBe("look");
+						expect(request.subagentType).toBe("scout");
+						return { agentId: "agent-1", finalMessage: "done", toolCallCount: 3 };
+					},
+				},
+			},
+		);
+		expect(sawReadonly).toBe(true);
+		const result = soleResult(frames);
+		expect(result.case).toBe("subagentResult");
+		if (result.case !== "subagentResult") throw new Error("expected subagentResult");
+		expect(result.value.result).toMatchObject({
+			case: "success",
+			value: { agentId: "agent-1", finalMessage: "done", toolCallCount: 3 },
+		});
+	});
+});
+
+function git(cwd: string, args: string[]): Promise<void> {
+	return new Promise((resolve, reject) => {
+		const child = spawn("git", args, {
+			cwd,
+			stdio: ["ignore", "ignore", "pipe"],
+			env: {
+				...process.env,
+				GIT_AUTHOR_NAME: "Test",
+				GIT_AUTHOR_EMAIL: "test@example.com",
+				GIT_COMMITTER_NAME: "Test",
+				GIT_COMMITTER_EMAIL: "test@example.com",
+			},
+		});
+		let stderr = "";
+		child.stderr?.on("data", chunk => {
+			stderr += chunk;
+		});
+		child.on("close", code => {
+			if (code === 0) resolve();
+			else reject(new Error(`git ${args.join(" ")} failed: ${stderr}`));
+		});
+	});
+}
 
 describe("Cursor modern exec frames: no answer carries an unset oneof", () => {
 	// A result whose `result` oneof is unset is indistinguishable from "the tool ran and produced nothing".
@@ -1192,10 +1386,170 @@ describe("Cursor MCP frame: external executor handoff", () => {
 		// The no-handler path stays available to the outer agent loop.
 		const local = await dispatch(execFrame.mcp(handoff));
 		expect(answer(local.frames, "mcpResult").result.case).toBe("toolNotFound");
+		expect(local.output.stopReason).not.toBe("toolUse");
 
 		const execHandlers: CursorExecHandlers = {};
 		Reflect.set(execHandlers, "mcp", async () => undefined);
 		const empty = await dispatch(execFrame.mcp(handoff), { execHandlers, externalToolExecutor: true });
 		expect(answer(empty.frames, "mcpResult").result.case).toBe("toolNotFound");
+	});
+
+	const argsHandoff = {
+		case: "mcpArgs",
+		value: create(McpArgsSchema, {
+			...handoff,
+			toolName: handoff.name,
+			args: { text: new TextEncoder().encode(JSON.stringify("hello")) },
+		}),
+	} as const;
+
+	it.each(["", '{"text":"hel'])(
+		"settles an announced caller-executed custom tool once with complete arguments (prefix=%s)",
+		async prefix => {
+			const toolCall = wireCall({ case: "mcpToolCall", value: { args: argsHandoff.value } });
+			const run = interaction();
+			run.state.requestClientToolHandoff = () => {};
+			run.send("toolCallStarted", { callId: "handoff-envelope", toolCall });
+			const usage = { sawTokenDelta: false };
+			if (prefix) {
+				processInteractionUpdate(
+					{ message: { case: "partialToolCall", value: { callId: "handoff-envelope", argsTextDelta: prefix } } },
+					run.output,
+					run.stream,
+					run.state,
+					usage,
+				);
+			}
+			await dispatch(argsHandoff, { output: run.output, stream: run.stream, state: run.state });
+			// A terminal frame in the same buffer must not erase the tool boundary.
+			processInteractionUpdate(
+				{ message: { case: "turnEnded", value: {} } },
+				run.output,
+				run.stream,
+				run.state,
+				usage,
+			);
+			run.flush();
+			const blocks = toolBlocks(run.output);
+			expect(blocks).toHaveLength(1);
+			expect(run.output.stopReason).toBe("toolUse");
+			expect(blocks[0]?.arguments).toMatchObject({ text: "hello" });
+			expect(blocks[0]?.[kCursorExecResolved]).toBeUndefined();
+			const args = run.stream.queue
+				.filter(event => event.type === "toolcall_delta")
+				.map(event => event.delta)
+				.join("");
+			expect(JSON.parse(args)).toEqual({ text: "hello" });
+			expect(run.stream.queue.filter(event => event.type === "toolcall_end")).toHaveLength(1);
+		},
+	);
+
+	it("still runs an in-process mcp handler instead of handing the call off", async () => {
+		let invocations = 0;
+		const { frames, output } = await dispatch(argsHandoff, {
+			execHandlers: {
+				async mcp() {
+					invocations += 1;
+					return toolResult("ran");
+				},
+			},
+		});
+		expect(invocations).toBe(1);
+		expect(answer(frames, "mcpResult").result.case).toBe("success");
+		expect(output.stopReason).not.toBe("toolUse");
+	});
+
+	it("answers an approval probe without executing or handing off", async () => {
+		const run = interaction();
+		let handoffs = 0;
+		run.state.requestClientToolHandoff = () => {
+			handoffs++;
+		};
+		const { frames } = await dispatch(
+			execFrame.mcp({
+				name: "send_message",
+				toolCallId: "call-approval",
+				providerIdentifier: "external-client",
+				smartModeApprovalOnly: true,
+			}),
+			{ output: run.output, stream: run.stream, state: run.state },
+		);
+		expect(handoffs).toBe(0);
+		expect(toolBlocks(run.output)).toHaveLength(0);
+		expect(run.output.stopReason).not.toBe("toolUse");
+		expect(answer(frames, "mcpResult").result.case).toBe("rejected");
+	});
+});
+
+describe("Cursor exec answers: classifier and canvas frames", () => {
+	function classifierMessage(argumentBytes: Uint8Array): ExecMessage {
+		// `SmartModeRiskTarget`: action (1) plus the Struct `arguments` (2) the
+		// generated subset leaves as an unknown field.
+		const action = new TextEncoder().encode("run");
+		const target = fromBinary(
+			SmartModeRiskTargetSchema,
+			new Uint8Array([0x0a, action.length, ...action, 0x12, ...argumentBytes]),
+		);
+		return {
+			case: "smartModeClassifierArgs",
+			value: create(SmartModeClassifierArgsSchema, { toolCallId: "c1", target }),
+		};
+	}
+
+	it("classifies with the decoded target arguments and never allows what it cannot decode", async () => {
+		const seen: unknown[] = [];
+		const execHandlers: CursorExecHandlers = {
+			smartModeClassify: async request => {
+				seen.push(request.arguments);
+				return { decision: "allow" };
+			},
+		};
+		// A `Value` is tag 0x2a + the length-prefixed Struct; the field keeps the latter.
+		const structBytes = encodeJsonValue({ command: "ls" }).subarray(1);
+		const allowed = soleResult((await dispatch(classifierMessage(structBytes), { execHandlers })).frames);
+		if (allowed.case !== "smartModeClassifierResult") throw new Error(`got ${allowed.case}`);
+		expect(allowed.value.result.case).toBe("success");
+		expect(seen).toEqual([{ command: "ls" }]);
+
+		const malformed = soleResult(
+			(await dispatch(classifierMessage(new Uint8Array([0x03, 0x0a, 0xff, 0xff])), { execHandlers })).frames,
+		);
+		if (malformed.case !== "smartModeClassifierResult") throw new Error(`got ${malformed.case}`);
+		expect(malformed.value.result.case).toBe("error");
+		expect(seen).toHaveLength(1);
+	});
+
+	it("reports canvas diagnostics at 1-based positions", async () => {
+		const { frames } = await dispatch(
+			{
+				case: "canvasDiagnosticsArgs",
+				value: create(CanvasDiagnosticsArgsSchema, { path: "canvas.tsx", toolCallId: "d1" }),
+			},
+			{
+				execHandlers: {
+					canvasDiagnostics: async request => ({
+						response: {
+							diagnostics: [
+								{
+									range: { start: { line: 0, character: 4 }, end: { line: 0, character: 9 } },
+									severity: 1,
+									message: "bad",
+									source: "ts",
+									code: 2322,
+								},
+							],
+						},
+						toolResult: toolResult("1 error", { toolCallId: request.toolCallId, toolName: "lsp" }),
+					}),
+				},
+			},
+		);
+		const answer = soleResult(frames);
+		if (answer.case !== "canvasDiagnosticsResult" || answer.value.result.case !== "success") {
+			throw new Error("expected success");
+		}
+		const [diagnostic] = answer.value.result.value.diagnostics;
+		expect(diagnostic?.range?.start).toMatchObject({ line: 1, column: 5 });
+		expect(diagnostic?.range?.end).toMatchObject({ line: 1, column: 10 });
 	});
 });

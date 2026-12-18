@@ -19,7 +19,7 @@ import { truncateToWidth } from "../../utils/text-width";
 import type { SessionSpend } from "../../session/session-entries";
 import { sessionSpend, spendSinceFork } from "../../session/session-spend";
 import type { ComposerDraftMode } from "../composer/composer";
-import type { StatusFacts } from "./facts";
+import type { StatusFacts, StatusWorker } from "./facts";
 import {
 	billingSummary,
 	clampStart,
@@ -104,7 +104,10 @@ function toneOf(color: string): TspTone | undefined {
 	return color === "warning" || color === "error" || color === "success" ? color : undefined;
 }
 
-/** The thinking-effort word, or undefined when the model has no thinking. */
+/**
+ * The thinking-effort word, or undefined when the model has no thinking. A serving fallback is the
+ * session's current model and runs at the session's live level, so a level change shows at once.
+ */
 export function thinkingWord(facts: StatusFacts): string | undefined {
 	if (!facts.model?.thinking) return undefined;
 	if (facts.autoThinking) return facts.autoResolvedLevel ?? "auto";
@@ -131,21 +134,32 @@ function thinkingPieces(facts: StatusFacts, s: string): [] | [IconPiece, ...Text
 }
 
 /**
- * `id` and `full` keep the model and provider IDs; name mode uses friendly names.
- * `showProvider` adds the prefix, and `maxLength` cuts the end with `…`.
+ * Display name of the active model. `display: "name"` (default) drops a leading `Claude ` and names the
+ * provider by its friendly name; `id` and `full` keep the model and provider IDs; `showProvider` prefixes
+ * the provider; `maxLength` cuts the end with `…`. A serving fallback is known only by its identity, so
+ * every display mode shows that id.
  */
 function modelLabel(facts: StatusFacts, options: StatusLineSegmentOptions["model"] = {}): string {
-	const model = facts.model;
-	const id = model?.id || "no-model";
-	const raw = model?.name || id;
-	const name = raw.startsWith("Claude ") ? raw.slice(7) : raw;
-	let label = name;
-	if (options.display === "id") label = id;
-	else if (options.display === "full") label = name !== id ? `${id} (${name})` : id;
-	if (options.showProvider && model?.provider) {
-		const provider =
-			options.display === "id" || options.display === "full" ? model.provider : providerDisplayName(model.provider);
-		label = `${provider}/${label}`;
+	let label: string;
+	const fallback = facts.servingFallback;
+	if (fallback) {
+		const identity = fallback.identity;
+		label = options.showProvider ? identity : identity.slice(identity.indexOf("/") + 1);
+	} else {
+		const model = facts.model;
+		const id = model?.id || "no-model";
+		const raw = model?.name || id;
+		const name = raw.startsWith("Claude ") ? raw.slice(7) : raw;
+		label = name;
+		if (options.display === "id") label = id;
+		else if (options.display === "full") label = name !== id ? `${id} (${name})` : id;
+		if (options.showProvider && model?.provider) {
+			const provider =
+				options.display === "id" || options.display === "full"
+					? model.provider
+					: providerDisplayName(model.provider);
+			label = `${provider}/${label}`;
+		}
 	}
 	// Ids and providers can come from custom configs; keep the bar on one row.
 	label = sanitizeStatusText(label);
@@ -262,11 +276,23 @@ function modelSeg(input: SegInput): SegView {
 	if (!compact && thinking.length > 0) pieces.push({ icon: "sep.dot", s: look, space: "none" }, ...thinking);
 	const level = showLevel ? thinkingWord(facts) : undefined;
 	if (level !== undefined) spans.push(span(" · ", "dim"), span(level, thinkingToken(level)));
+	// The machine a focused worker runs on.
+	const machine = facts.worker?.machine ? sanitizeStatusText(facts.worker.machine) : "";
+	if (machine) {
+		pieces.push({ icon: "sep.dot", s: look, space: "none" }, { t: machine, s: look });
+		spans.push(span(" · ", "dim"), span(machine, native));
+	}
+	// A retry fallback serving in place of the configured model, as the agent hub's `fallback →`.
+	if (facts.servingFallback) {
+		pieces.push({ icon: "sep.dot", s: "warning", space: "none" }, { t: "fallback", s: "warning" });
+		spans.push(span(`${glyph(input, "sep.dot")}fallback`, "warning"));
+	}
 	if (facts.slowModeLabel) {
 		pieces.push({ icon: "sep.dot", s: "warning", space: "none" }, { t: facts.slowModeLabel, s: "warning" });
 		spans.push(span(`${glyph(input, "sep.dot")}${facts.slowModeLabel}`, "warning"));
 	}
-	return view(input, spans, pieces, "model", facts.slowModeLabel ? "warning" : undefined);
+	const warn = Boolean(facts.slowModeLabel) || facts.servingFallback !== undefined;
+	return view(input, spans, pieces, "model", warn ? "warning" : undefined);
 }
 
 /** Theme token of a thinking level's color. */
@@ -733,6 +759,62 @@ function treeSeg(input: SegInput): SegView | null {
 	};
 }
 
+/** Segments a focused worker's execution snapshot reports; the main session's others hide while it is shown. */
+const WORKER_SEGMENTS: Partial<Record<StatusLineSegmentId, true>> = {
+	pi: true,
+	status: true,
+	model: true,
+	token_total: true,
+	cost: true,
+	context_total: true,
+	time_spent: true,
+	session_name: true,
+	time: true,
+	vim: true,
+};
+
+/** A focused worker's view of the segments whose meaning differs from the main session's; undefined defers to the shared one. */
+function workerSegment(id: StatusLineSegmentId, input: SegInput, worker: StatusWorker): SegView | null | undefined {
+	switch (id) {
+		case "pi": {
+			const name = sanitizeStatusText(worker.name);
+			return view(
+				input,
+				[span(name, "warning")],
+				[
+					{ icon: "ghost", s: "warning" },
+					{ t: name, s: "warning" },
+				],
+				"ghost",
+				"warning",
+			);
+		}
+		case "status": {
+			const failed = worker.status === "error" || worker.status === "timed_out";
+			const color = failed ? "error" : "muted";
+			const text = sanitizeStatusText(worker.status);
+			return view(input, [span(text, color)], [{ t: text, s: color }], undefined, failed ? "error" : undefined);
+		}
+		case "context_total": {
+			// The snapshot reports occupancy, not the window.
+			const tokens = input.facts.context.tokens;
+			if (!tokens) return null;
+			const text = `${formatNumber(tokens)} context`;
+			return view(
+				input,
+				[span(text, "statusLineContext")],
+				[
+					{ icon: "context", s: "statusLineContext" },
+					{ t: text, s: "statusLineContext" },
+				],
+				"context",
+			);
+		}
+		default:
+			return undefined;
+	}
+}
+
 /** The view of segment `id` in the active theme, or null while it shows nothing. */
 export function segmentView(
 	id: StatusLineSegmentId,
@@ -746,6 +828,12 @@ export function segmentView(
 		accent: settings.sessionAccent !== false ? facts.sessionName || undefined : undefined,
 		symbols: currentTheme().symbols,
 	};
+	const worker = facts.worker;
+	if (worker) {
+		if (!WORKER_SEGMENTS[id]) return null;
+		const own = workerSegment(id, input, worker);
+		if (own !== undefined) return own;
+	}
 	const usage = facts.usage;
 	switch (id) {
 		case "pi":

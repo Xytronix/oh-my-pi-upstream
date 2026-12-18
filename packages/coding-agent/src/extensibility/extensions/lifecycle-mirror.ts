@@ -221,7 +221,7 @@ export function extensionEventFromSessionEvent(
 		case "retry_fallback_succeeded":
 			return { type: "retry_fallback_succeeded", model: event.model, role: event.role };
 		case "ttsr_triggered":
-			return { type: "ttsr_triggered", rules: event.rules };
+			return { type: "ttsr_triggered", rules: event.rules, overridden: event.overridden };
 		case "todo_reminder":
 			return {
 				type: "todo_reminder",

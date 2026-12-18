@@ -1,4 +1,5 @@
 class "qwen" {
+    logo "qwen-portal"
     bounded "qwen"
     bounded "deepseek-r1-distill-qwen"
     glob "*distill-qwen*"

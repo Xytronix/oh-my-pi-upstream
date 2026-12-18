@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import { TRANSCRIPT_READ_CAP } from "@oh-my-pi/pi-coding-agent/collab/host";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { encodeGzipContent, TempDir } from "@oh-my-pi/pi-utils";
 import { AgentActivityIndex, activityRowsFromProgress } from "../src/activity";
 
 function messageEntry(id: string, timestamp: number, message: Record<string, unknown>): string {
@@ -246,6 +246,30 @@ describe("AgentActivityIndex", () => {
 		);
 		expect(rows.map(row => row.kind)).toEqual(["tool", "tool", "lifecycle", "response"]);
 		expect(rows.at(-1)?.summary).toBe("Found unsafe redirect");
+	});
+
+	it("shows a backend-finished draining job at its observed end, with no tool in flight", () => {
+		const progress = {
+			id: "sub_draining",
+			task: "Rotate keys",
+			status: "running",
+			currentTool: "bash",
+			currentToolStartMs: 3_900,
+			recentOutput: ["Report ready"],
+			recentTools: [{ tool: "grep", args: "rotation", endMs: 3_800 }],
+		} as never;
+		// The draining job is re-polled long after it ended; nothing may read as current at that poll.
+		const rows = activityRowsFromProgress(progress, 900_000, {
+			label: "done · draining",
+			status: "success",
+			at: 4_000,
+		});
+		expect(rows.some(row => row.status === "pending")).toBe(false);
+		expect(rows.some(row => row.timestamp === 900_000)).toBe(false);
+		expect(rows.find(row => row.kind === "lifecycle")).toMatchObject({ title: "done · draining", timestamp: 4_000 });
+
+		const unbounded = activityRowsFromProgress(progress, 900_000, { label: "done · draining", status: "success" });
+		expect(unbounded.some(row => row.kind === "lifecycle")).toBe(false);
 	});
 
 	it("bounds retained rows and drops terminal tool mappings after eviction", async () => {
@@ -512,6 +536,26 @@ describe("AgentActivityIndex", () => {
 		expect(rows).toHaveLength(256);
 		expect(rows[0]?.summary).toBe("answer 744");
 		expect(rows.at(-1)?.summary).toBe("answer 999");
+	});
+
+	it("reads the same rows from a finished transcript gc compressed in place", async () => {
+		using tempDir = TempDir.createSync("@activity-index-gzip-");
+		const sessionFile = tempDir.join("worker.jsonl");
+		const lines = Array.from({ length: 4_000 }, (_, index) =>
+			messageEntry(`r${index}`, 1_000 + index, { role: "assistant", content: `answer ${index} ${"x".repeat(80)}` }),
+		);
+		const content = `${lines.join("\n")}\n`;
+		await Bun.write(sessionFile, content);
+		const plain = new AgentActivityIndex();
+		await plain.sync("Worker", sessionFile);
+		await Bun.write(sessionFile, encodeGzipContent(Buffer.from(content)));
+		const compressed = new AgentActivityIndex();
+		await compressed.sync("Worker", sessionFile);
+		await compressed.sync("Worker", sessionFile);
+		const summaries = (activity: AgentActivityIndex) =>
+			activity.query({ agentIds: new Set(["Worker"]), limit: 2_000 }).map(row => row.summary);
+		expect(summaries(compressed)).toEqual(summaries(plain));
+		expect(summaries(compressed).at(-1)).toStartWith("answer 3999");
 	});
 
 	it.each([false, true])("keeps the first appended answer after a user-only tail (remote=%s)", async remote => {

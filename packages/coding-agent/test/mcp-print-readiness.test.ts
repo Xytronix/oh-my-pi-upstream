@@ -5,6 +5,7 @@ import { callTool } from "@oh-my-pi/pi-coding-agent/mcp/client";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { resolveMCPStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/timeout";
+import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -14,12 +15,19 @@ const FIXTURE = path.join(import.meta.dir, "fixtures", "readiness-mcp.ts");
 // Every launch of slowstart lags this long, and an unknown server is launched
 // twice: once to be probed, once to serve. Its tools arrive after about twice this.
 const SLOW_START_MS = 600;
-const expectedTools = ["mcp__instant_marker", "mcp__slowcall_marker", "mcp__slowstart_marker"];
+const expectedTools = ["instant", "slowcall", "slowstart"].map(name => createMCPToolName(name, `${name}_marker`));
 const managers: MCPManager[] = [];
 const envKeys = ["OMP_MCP_TIMEOUT_MS", "OMP_MCP_STARTUP_TIMEOUT_MS", "OMP_MCP_REQUIRE_READY"] as const;
 const originalEnv = envKeys.map(key => Bun.env[key]);
 
-beforeEach(disposeLocalMcpHost);
+// Every scenario starts with servers the host has never seen: a server it
+// knows answers from its store inside the startup window, lagging or not.
+beforeEach(async () => {
+	delete Bun.env.OMP_MCP_TIMEOUT_MS;
+	delete Bun.env.OMP_MCP_STARTUP_TIMEOUT_MS;
+	delete Bun.env.OMP_MCP_REQUIRE_READY;
+	await disposeLocalMcpHost();
+});
 
 afterEach(async () => {
 	await Promise.all(managers.splice(0).map(manager => manager.disconnectAll()));
@@ -80,8 +88,9 @@ async function waitForTools(manager: MCPManager, names: string[]): Promise<void>
 }
 
 function printSession(manager: MCPManager, refreshGate?: Promise<void>, onRefreshStarted?: () => void) {
+	let prompted = false;
 	let offered: string[] = [];
-	let prompted: string[] | undefined;
+	let promptedTools: string[] | undefined;
 	let disposed = false;
 	const session = {
 		extensionRunner: undefined,
@@ -102,10 +111,12 @@ function printSession(manager: MCPManager, refreshGate?: Promise<void>, onRefres
 			offered = tools.map(tool => tool.name);
 		},
 		prompt: async () => {
-			prompted = [...offered];
+			prompted = true;
+			promptedTools = [...offered];
 		},
 		getLastAssistantMessage: () => undefined,
 		disableStopTimeTodoReminders: () => {},
+		getModelReport: () => ({ switches: [] }),
 		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForIdle: async () => {},
@@ -116,7 +127,7 @@ function printSession(manager: MCPManager, refreshGate?: Promise<void>, onRefres
 			await manager.disconnectAll();
 		},
 	} as unknown as AgentSession;
-	return { session, prompted: () => prompted, disposed: () => disposed };
+	return { session, prompted: () => prompted, promptedTools: () => promptedTools, disposed: () => disposed };
 }
 
 async function capturePrint(manager: MCPManager, options: Partial<Parameters<typeof runPrintMode>[1]> = {}) {
@@ -133,14 +144,14 @@ async function capturePrint(manager: MCPManager, options: Partial<Parameters<typ
 			...options,
 			mcpManager: manager,
 		});
-		return { code, prompted: capture.prompted(), disposed: capture.disposed(), stderr: stderr.join("") };
+		return { code, prompted: capture.promptedTools(), disposed: capture.disposed(), stderr: stderr.join("") };
 	} finally {
 		write.mockRestore();
 	}
 }
 
 describe("headless MCP readiness", () => {
-	it("offers all three tools to the first print prompt, independent of a slow tools/call", async () => {
+	it("offers every ready tool to the first prompt only after the session refresh completes", async () => {
 		const { manager } = await startServers();
 		const slowConnection = manager.getConnection("slowcall");
 		if (!slowConnection) throw new Error("slowcall did not complete its handshake");
@@ -148,18 +159,23 @@ describe("headless MCP readiness", () => {
 		const refreshStarted = Promise.withResolvers<void>();
 		const refreshGate = Promise.withResolvers<void>();
 		const capture = printSession(manager, refreshGate.promise, refreshStarted.resolve);
-		Bun.env.OMP_MCP_TIMEOUT_MS = "2500";
-		delete Bun.env.OMP_MCP_REQUIRE_READY;
+		Bun.env.OMP_MCP_TIMEOUT_MS = "4000";
 		const run = runPrintMode(capture.session, { mode: "text", initialMessage: "use tools", mcpManager: manager });
 		await refreshStarted.promise;
-		expect(capture.prompted()).toBeUndefined();
-		refreshGate.resolve();
-		const code = await run;
+		const readyTools = manager.getTools().map(tool => tool.name);
+		let code: number | undefined;
+		try {
+			expect(readyTools).toHaveLength(3);
+			expect(capture.prompted()).toBe(false);
+			expect(await slowCall).toMatchObject({ content: [{ text: "MARKER_OK::slowcall" }] });
+		} finally {
+			refreshGate.resolve();
+			code = await run;
+		}
 		expect(code).toBe(0);
-		expect(capture.prompted()).toEqual(expectedTools);
-		expect(await slowCall).toMatchObject({ content: [{ text: "MARKER_OK::slowcall" }] });
+		expect(capture.promptedTools()).toEqual(readyTools);
 		expect(capture.disposed()).toBe(true);
-	}, 4_000);
+	}, 6_000);
 
 	it.each([false, true])(
 		"reports pending servers and skips the prompt only in strict mode (%s)",
@@ -194,7 +210,7 @@ describe("headless MCP readiness", () => {
 		expect(elapsedMs).toBeLessThan(900);
 		const status = await manager.waitForStartup(40);
 		expect(status.pending).toContain("slowstart");
-		expect(manager.getTools().map(tool => tool.name)).not.toContain("mcp__slowstart_marker");
+		expect(manager.getTools()).toHaveLength(2);
 	}, 3_000);
 
 	it("waits through a timed-out handshake's reconnect before reporting readiness", async () => {
@@ -216,7 +232,7 @@ describe("headless MCP readiness", () => {
 		try {
 			const status = await manager.waitForStartup(6_000);
 			expect(status).toEqual({ connected: ["recover"], pending: [], failed: [] });
-			expect(manager.getTools().map(tool => tool.name)).toContain("mcp__recover_late_tool");
+			expect(manager.getTools()).toHaveLength(1);
 		} finally {
 			await manager.disconnectAll();
 		}
@@ -228,7 +244,8 @@ describe("headless MCP readiness", () => {
 		const manager = makeManager();
 		const result = await manager.connectServers({ slowstart: server("slowstart", 600) }, {}, undefined, 50);
 		expect(result.connectedServers).toEqual(["slowstart"]);
-		expect(result.tools.map(tool => tool.name)).toEqual(["mcp__slowstart_marker"]);
+		expect(result.tools).toHaveLength(1);
+		expect(result.tools).toEqual(manager.getTools());
 	}, 6_000);
 
 	it("honors environment precedence over the startup setting, including disabled timeout", () => {

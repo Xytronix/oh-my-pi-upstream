@@ -17,11 +17,15 @@ import {
 } from "../data/formatters";
 import { useQuery } from "../data/query";
 import { bucketAxis, rangeMeta } from "../data/range";
+import { formatRoute, type RouteSelection } from "../data/routes";
 import { densify, pivotSeries } from "../data/series";
+import type { SourceSelection } from "../data/sources";
 import {
 	buildModelPerformanceLookup,
 	type ModelPerformanceDataPoint,
 	sumConversationTokens,
+	sumPromptTokens,
+	TOTAL_PROMPT_TITLE,
 } from "../data/view-models";
 import type { ModelDashboardStats, ModelStats, TimeRange } from "../types";
 import {
@@ -48,6 +52,9 @@ import {
 export interface ModelsRouteProps {
 	active: boolean;
 	range: TimeRange;
+	sources: SourceSelection;
+	/** Global gateway route filter; `null` spans every route. */
+	route: RouteSelection;
 }
 
 type ShareMode = "share" | "requests";
@@ -60,10 +67,12 @@ const SHARE_OPTIONS = [
 /** Models plotted individually in the share chart; the rest fold into "Other". */
 const SHARE_LIMIT = 6;
 
-export function ModelsRoute({ active, range }: ModelsRouteProps) {
-	const query = useQuery(["models", range], ({ signal }) => getModelDashboardStats(range, signal), {
-		enabled: active,
-	});
+export function ModelsRoute({ active, range, sources, route }: ModelsRouteProps) {
+	const query = useQuery(
+		["models", range, sources, route],
+		({ signal }) => getModelDashboardStats(range, sources, route, signal),
+		{ enabled: active },
+	);
 	const meta = rangeMeta(range);
 	const [mode, setMode] = useState<ShareMode>("share");
 	const [hidden, toggleSeries] = useHiddenSeries();
@@ -76,13 +85,24 @@ export function ModelsRoute({ active, range }: ModelsRouteProps) {
 		[view, expandedKey, bucketWord],
 	);
 	const isEmpty = (data: ModelDashboardStats) => data.byModel.length === 0;
-	const empty = <EmptyState title="No model usage in this range" hint="Pick a wider range in the top bar." />;
+	const empty = (
+		<EmptyState
+			title={
+				route === null ? "No model usage in this range" : `No model usage via ${formatRoute(route)} in this range`
+			}
+			hint={
+				route === null
+					? "Pick a wider range in the top bar."
+					: "Pick another route in the top bar or a wider range."
+			}
+		/>
+	);
 
 	return (
 		<div className="page">
 			<PageHeader
 				title="Models"
-				description={`Which models did the work in ${meta.windowLabel}, and how fast they answered.`}
+				description={`Which models did the work in ${meta.windowLabel}${route === null ? "" : ` via ${formatRoute(route)}`}, and how fast they answered. Each row is a canonical model at its upstream provider; gateway hops are routes, never providers.`}
 			/>
 
 			<QueryView
@@ -342,6 +362,24 @@ function buildModelColumns(view: ModelsView, expandedKey: string | null, bucketW
 			),
 		},
 		{
+			key: "route",
+			header: "Route",
+			title: "Gateway routes that served this model; totals sum every route",
+			sort: row => row.routes.join(","),
+			render: row =>
+				row.routes.length === 0 ? (
+					<span className="dim">unknown</span>
+				) : (
+					<span className="stack" style={{ gap: 0 }}>
+						{row.routes.map(route => (
+							<span key={route} className="mono muted">
+								{formatRoute(route)}
+							</span>
+						))}
+					</span>
+				),
+		},
+		{
 			key: "requests",
 			header: "Requests",
 			align: "right",
@@ -455,6 +493,7 @@ function ModelDetail({
 	bucketWord: string;
 }) {
 	const [hidden, toggle] = useHiddenSeries();
+	const promptTokens = sumPromptTokens(model);
 	const series: ChartSeries[] = [
 		{
 			key: "tps",
@@ -524,6 +563,11 @@ function ModelDetail({
 					<div className="section-label">Tokens</div>
 					<KeyValues
 						items={[
+							{
+								key: "prompt",
+								label: <span title={TOTAL_PROMPT_TITLE}>Total prompt</span>,
+								value: <span title={formatInteger(promptTokens)}>{formatCompact(promptTokens)}</span>,
+							},
 							{ key: "in", label: "Uncached input", value: formatCompact(model.totalInputTokens) },
 							{ key: "cr", label: "Cache read", value: formatCompact(model.totalCacheReadTokens) },
 							{ key: "cw", label: "Cache write", value: formatCompact(model.totalCacheWriteTokens) },

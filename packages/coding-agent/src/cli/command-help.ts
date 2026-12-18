@@ -235,10 +235,22 @@ export const usageHelp = {
 	description: "Show provider usage limits for every authenticated account",
 } satisfies CommandMetadata;
 
+export const workloadHelp = {
+	description: "Run a YAML DAG of subagent steps that omp executes without a model driving the control flow",
+} satisfies CommandMetadata;
+
 export const wrappedHelp = {
 	description: "Replay your year in omp, Wrapped-style, with its soundtrack",
 } satisfies CommandMetadata;
 
 export const worktreeHelp = {
 	description: "List or clear managed Git and ovnfs worktrees, or add a linked Git worktree at a path",
+} satisfies CommandMetadata;
+
+export const judgmentHelp = {
+	description: "Inspect shared judgment status, migrate TypeSafe login, or run an explicit probe",
+} satisfies CommandMetadata;
+
+export const ruleReviewHelp = {
+	description: "Validate rule sources and inspect or label advisory review findings",
 } satisfies CommandMetadata;

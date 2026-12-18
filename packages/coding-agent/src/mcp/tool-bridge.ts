@@ -3,6 +3,7 @@
  *
  * Converts MCP tool definitions to CustomTool format for the agent.
  */
+import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { formatMCPProgress, MCP_TOOL_NAME_PREFIX, type MCPToolDetails } from "../tools/details/mcp";
 import type { MCPProgress } from "../tools/mcp-progress";
@@ -612,38 +613,53 @@ async function reconnectWithAbort(
 }
 
 /**
+ * Maximum minted tool name length. OpenAI/Anthropic function-name grammars cap
+ * at 64 chars; overflow gets a deterministic hash suffix instead of a plain
+ * truncation (which would collide).
+ */
+const MAX_MCP_TOOL_NAME_LENGTH = 64;
+
+/**
  * Create a unique tool name for an MCP tool.
  *
- * Prefixes with server name to avoid conflicts. If the tool name already
- * starts with the server name (e.g., server "puppeteer" with tool
+ * Format: `mcp__{server}__{tool}` — the double-underscore Codex convention
+ * (fork: Codex-style names for OMP; matches the bifrost gateway's
+ * Codex/OMP dedup branch). Case is preserved; hyphens become `_` because
+ * distribution models emit underscored names and the gateway normalizes the
+ * same way — hyphenated names caused toolNotFound-class misses. Only
+ * `[A-Za-z0-9]` survives; everything else becomes `_`. If the tool
+ * name already starts with the server name (e.g., server "puppeteer" with tool
  * "puppeteer_screenshot"), strips the redundant prefix to produce
- * "mcp__puppeteer_screenshot" instead of "mcp__puppeteer_puppeteer_screenshot".
+ * "mcp__puppeteer__screenshot" instead of "mcp__puppeteer__puppeteer_screenshot".
+ * Flattening can collide distinct origins (foo-bar vs foo_bar);
+ * `deduplicateMCPToolsByName` picks a deterministic winner and warns.
  */
-function sanitizeMCPToolNamePart(value: string, fallback: string, keepDigits: boolean): string {
-	const sanitized = value
-		.toLowerCase()
-		.replace(keepDigits ? /[^a-z0-9_]+/g : /[^a-z_]+/g, "_")
+function sanitizeMCPToolNamePart(value: string, fallback: string, legacy: boolean): string {
+	const sanitized = (legacy ? value.toLowerCase() : value)
+		.replace(legacy ? /[^a-z_]+/g : /[^A-Za-z0-9]+/g, "_")
 		.replace(/_+/g, "_")
 		.replace(/^_+|_+$/g, "");
-
 	return sanitized.length > 0 ? sanitized : fallback;
 }
 
 /**
- * Shared mint pipeline. `keepDigits` selects the sanitizer variant: the
- * current mint keeps `0-9`, the legacy variant strips them exactly as the
- * pre-fix `sanitizeMCPToolNamePart` did. Both halves route through this one
- * function so the two mints can only ever differ by that character class —
- * if the prefix-strip or cap rules change, the legacy alias changes with them.
+ * Shared mint pipeline. `legacy` selects the historical variant: the current
+ * mint is the fork's Codex-style `mcp__<server>__<tool>` (case-preserving,
+ * digit-keeping), while the legacy variant reproduces the name minted before
+ * that change — exactly as the lowercasing, digit-stripping sanitizer and the
+ * single-underscore separator did. Both halves route through this one function
+ * so the two mints can only ever differ by those historical rules — if the
+ * prefix-strip or cap rules change, the legacy alias changes with them.
  */
-function mintMCPToolName(serverName: string, toolName: string, keepDigits: boolean): string {
-	const parts = nameParts(serverName, toolName, keepDigits);
-	return capMCPToolNameLength(`mcp__${parts.server}_${parts.tool}`);
+function mintMCPToolName(serverName: string, toolName: string, legacy: boolean): string {
+	const parts = nameParts(serverName, toolName, legacy);
+	const separator = legacy ? "_" : "__";
+	return capMCPToolName(`${MCP_TOOL_NAME_PREFIX}${parts.server}${separator}${parts.tool}`);
 }
 
-function nameParts(serverName: string, toolName: string, keepDigits: boolean): { server: string; tool: string } {
-	const server = sanitizeMCPToolNamePart(serverName, "server", keepDigits);
-	const tool = sanitizeMCPToolNamePart(toolName, "tool", keepDigits);
+function nameParts(serverName: string, toolName: string, legacy: boolean): { server: string; tool: string } {
+	const server = sanitizeMCPToolNamePart(serverName, "server", legacy);
+	const tool = sanitizeMCPToolNamePart(toolName, "tool", legacy);
 	// Strip redundant server name prefix from tool name if present
 	const prefix = `${server}_`;
 	return { server, tool: tool.startsWith(prefix) ? tool.slice(prefix.length) : tool };
@@ -651,93 +667,71 @@ function nameParts(serverName: string, toolName: string, keepDigits: boolean): {
 
 /**
  * Sanitized server and tool halves of {@link createMCPToolName}, before the
- * length cap: `mcp__<server>_<tool>`. Eval namespaces (`mcp/eval-namespaces.ts`)
+ * length cap: `mcp__<server>__<tool>`. Eval namespaces (`mcp/eval-namespaces.ts`)
  * present them as `<server>.<tool>(…)`.
  */
 export function mcpToolNameParts(serverName: string, toolName: string): { server: string; tool: string } {
-	return nameParts(serverName, toolName, true);
+	return nameParts(serverName, toolName, false);
 }
 
 /**
- * Mint the name {@link createMCPToolName} produced before digits were kept in
- * sanitized parts (`[^a-z_]+` collapsed to `_`). Digit-bearing servers/tools
- * were renamed by that fix, so user config keys written against the old form
- * (`tools.approval`, `tools.commandInline`) would no longer match.
- * Approval resolution consults this legacy key as a fail-closed fallback.
- * Returns `undefined` when minting is unchanged (no digits involved).
+ * Mint the name {@link createMCPToolName} produced before the fork moved to
+ * Codex-style names (lowercased, digits stripped, single-underscore
+ * separator). Servers and tools were renamed by that change, so user config
+ * keys written against the old form (`tools.approval`, `tools.commandInline`)
+ * would no longer match. Approval resolution consults this legacy key as a
+ * fail-closed fallback. Returns `undefined` when minting is unchanged.
  */
 export function createLegacyMCPToolName(serverName: string, toolName: string): string | undefined {
-	const legacyName = mintMCPToolName(serverName, toolName, false);
+	const legacyName = mintMCPToolName(serverName, toolName, true);
 	const currentName = createMCPToolName(serverName, toolName);
 	return legacyName !== currentName ? legacyName : undefined;
 }
 
-/**
- * Longest tool name strict validators accept. OpenAI Responses/Completions and
- * Meta Responses enforce `^[a-zA-Z0-9_-]{1,64}$`; names over 64 chars are
- * rejected with HTTP 400 `name must be at most 64 characters` (#9130).
- */
-const MAX_MCP_TOOL_NAME_LENGTH = 64;
-/** Length of the deterministic hash suffix appended when a minted name overflows. */
-const MCP_TOOL_NAME_HASH_LENGTH = 8;
-
-/**
- * Cap a minted MCP tool name at {@link MAX_MCP_TOOL_NAME_LENGTH}. An overlong
- * name keeps a readable prefix and gains a deterministic base-36 hash suffix of
- * the full name, so distinct long names stay unique and the same name is stable
- * across turns — the model must call the exact registry key, and the hash is
- * seed-fixed so it never shifts between processes.
- */
-function capMCPToolNameLength(name: string): string {
+function capMCPToolName(name: string): string {
 	if (name.length <= MAX_MCP_TOOL_NAME_LENGTH) return name;
-	const hash = Bun.hash(name).toString(36).slice(0, MCP_TOOL_NAME_HASH_LENGTH);
-	const keep = MAX_MCP_TOOL_NAME_LENGTH - hash.length - 1;
-	return `${name.slice(0, keep)}_${hash}`;
+	const hash = createHash("sha256").update(name).digest("hex").slice(0, 8);
+	return `${name.slice(0, MAX_MCP_TOOL_NAME_LENGTH - hash.length - 1)}-${hash}`;
 }
 
 export function createMCPToolName(serverName: string, toolName: string): string {
-	return mintMCPToolName(serverName, toolName, true);
+	return mintMCPToolName(serverName, toolName, false);
 }
 
 /**
  * Registry keys a model-emitted MCP tool name may have meant, in priority
- * order. Empty when the name is not `mcp__`-prefixed or is already canonical.
+ * order. Empty when the name is not `mcp__`-prefixed.
  *
- * {@link createMCPToolName} joins the sanitized server and tool with a SINGLE
- * underscore, but OMP presents itself as Claude Code, whose convention is
- * `mcp__<server>__<tool>` — so a primed model reliably emits the doubled
- * separator, often keeping the raw unsanitized server spelling as well
- * (`mcp__seedpatch-client__bank` for a server named `seedpatch-client`). Those
- * names are strictly unregistered, so dispatch dead-ends on a tool the session
- * really does expose.
- *
- * Candidates, because the doubled separator carries information the collapsed
- * form loses:
+ * The registry mints Claude Code/Codex-style `mcp__<server>__<tool>` names, but
+ * models may still emit unsanitized spellings (`mcp__seedpatch-client__bank`)
+ * or single-separator variants. Candidates re-mint through
+ * {@link createMCPToolName} / {@link capMCPToolName} so dispatch recovers the
+ * registered key without fuzzy matching.
  *
  * 1. Split at a `__` and re-mint through the whole of `createMCPToolName`.
  *    Re-minting (rather than only sanitizing) is what reproduces
  *    redundant-server-prefix stripping — server `puppeteer` + tool
- *    `puppeteer_screenshot` registers as `mcp__puppeteer_screenshot`, not
- *    `mcp__puppeteer_puppeteer_screenshot` — and the 64-char
- *    {@link capMCPToolNameLength} hash. EVERY `__` is tried as the boundary:
+ *    `puppeteer_screenshot` registers as `mcp__puppeteer__screenshot`, not
+ *    `mcp__puppeteer__puppeteer_screenshot` — and the 64-char
+ *    {@link capMCPToolName} hash. EVERY `__` is tried as the boundary:
  *    a *sanitized* server segment can never contain one, but the model
  *    routinely emits the RAW server name, which can (`foo__bar`), so the first
  *    occurrence is not necessarily the split. Earlier boundaries rank first
  *    since a server name without `__` is overwhelmingly the common case.
- * 2. Sanitize the whole suffix, for a single-separator name whose punctuation
- *    still differs from the minted key (`mcp__seedpatch-client_bank`). This
- *    candidate is capped too: without a boundary there is nothing to re-mint,
- *    but the registered key was still length-capped, so an overlong spelling
- *    would otherwise never match its hashed form. Unlike a split, it has no
- *    minted fallback shape to reproduce, so a suffix that sanitizes away yields
- *    nothing.
+ * 2. Only when there is no `__`, try every `_` as a legacy boundary. Both
+ *    components may contain underscores, so every split must participate in
+ *    {@link resolveMCPToolAlias}'s uniqueness check. A doubled separator must
+ *    not be reinterpreted through unrelated single-underscore boundaries.
+ * 3. Sanitize the whole suffix to retain normalized single-separator keys
+ *    (`mcp__seedpatch-client_bank`). This candidate is capped too, but has no
+ *    split to reproduce a minted fallback shape, so a suffix that sanitizes
+ *    away yields nothing.
  *
  * This is normalization, not fuzzy matching: every candidate is derived from
  * the emitted name by the same rules that minted the registry, never selected
- * from siblings. `sanitizeMCPToolNamePart` is idempotent and registry keys are
- * already in its output form, so an already-registered name yields no
- * candidates at all and stays on the exact-match path. Callers try each
- * candidate as an exact lookup and keep failing when none is registered.
+ * from siblings. Candidates never include the input name itself; callers
+ * retain exact-match precedence before trying aliases and accept an alias
+ * only when its candidates identify one registered tool.
  */
 export function canonicalMCPToolNameCandidates(name: string): string[] {
 	if (!name.startsWith(MCP_TOOL_NAME_PREFIX)) return [];
@@ -751,21 +745,23 @@ export function canonicalMCPToolNameCandidates(name: string): string[] {
 	// A split needs both halves NONEMPTY — not to survive sanitization.
 	// `createMCPToolName` substitutes its `server`/`tool` placeholder for a part
 	// that sanitizes away, and it is the same function registration uses, so a
-	// server named `123` (valid per `validateServerName`) really does register as
-	// `mcp__server_bank`. Re-minting therefore reproduces that key instead of
+	// server named `...` really does register as `mcp__server__bank`.
+	// Re-minting therefore reproduces that key instead of
 	// inventing one, and requiring the halves to survive sanitization would drop
 	// exactly the names that need recovering. Only a genuinely absent half
 	// (`mcp____bank`, `mcp__srv__`) describes no split at all.
-	for (let boundary = suffix.indexOf("__"); boundary >= 0; boundary = suffix.indexOf("__", boundary + 1)) {
+	// An explicit doubled separator excludes unrelated legacy splits.
+	const separator = suffix.includes("__") ? "__" : "_";
+	for (let boundary = suffix.indexOf(separator); boundary >= 0; boundary = suffix.indexOf(separator, boundary + 1)) {
 		const serverName = suffix.slice(0, boundary);
-		const toolName = suffix.slice(boundary + 2);
+		const toolName = suffix.slice(boundary + separator.length);
 		if (serverName.length > 0 && toolName.length > 0) add(createMCPToolName(serverName, toolName));
 	}
 	// The whole-suffix candidate has no boundary, so there is no minted fallback
 	// shape to reproduce: a suffix that sanitizes away is a dead end.
-	const sanitizedSuffix = sanitizeMCPToolNamePart(suffix, "", true);
+	const sanitizedSuffix = sanitizeMCPToolNamePart(suffix, "", false);
 	if (sanitizedSuffix.length > 0) {
-		add(capMCPToolNameLength(`${MCP_TOOL_NAME_PREFIX}${sanitizedSuffix}`));
+		add(capMCPToolName(`${MCP_TOOL_NAME_PREFIX}${sanitizedSuffix}`));
 	}
 	return candidates;
 }
@@ -871,6 +867,26 @@ export function deduplicateMCPToolsByName<T extends MCPToolOriginSource>(tools: 
 }
 
 /**
+ * Parse an MCP tool name back to server and tool components.
+ *
+ * Note: This returns the normalized tool name (with server prefix stripped).
+ * The original MCP tool name may have had the server name as a prefix.
+ */
+export function parseMCPToolName(name: string): { serverName: string; toolName: string } | null {
+	if (!name.startsWith(MCP_TOOL_NAME_PREFIX)) return null;
+
+	const rest = name.slice(MCP_TOOL_NAME_PREFIX.length);
+	const separatorIdx = rest.indexOf("__");
+	if (separatorIdx === -1 || separatorIdx + 2 >= rest.length) return null;
+
+	return {
+		serverName: rest.slice(0, separatorIdx),
+		toolName: rest.slice(separatorIdx + 2),
+	};
+}
+
+/**
+
  * CustomTool wrapping an MCP tool with an active connection.
  */
 export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {

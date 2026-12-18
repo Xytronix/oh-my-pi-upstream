@@ -3,6 +3,9 @@
 
 {% endif %}
 {{customPrompt}}
+{% if skillDiscoveryInstruction %}
+{{skillDiscoveryInstruction}}
+{% endif %}
 {% if skills %}
 
 Skills are specialized knowledge. Scan descriptions for your task domain.

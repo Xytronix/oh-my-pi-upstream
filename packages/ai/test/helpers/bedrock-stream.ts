@@ -98,11 +98,10 @@ export interface BedrockCapture {
 export function capturingBedrockFetch(seen: BedrockCapture): FetchImpl {
 	const frames = bedrockHappyPathFrames();
 	return Object.assign(
-		async (_input: string | URL | Request, init?: RequestInit) => {
-			seen.headers = (init?.headers ?? {}) as Record<string, string>;
-			const raw = init?.body;
-			const bytes = raw instanceof Uint8Array ? raw : new TextEncoder().encode(String(raw ?? ""));
-			seen.body = JSON.parse(new TextDecoder().decode(bytes));
+		async (input: string | URL | Request, init?: RequestInit) => {
+			const request = input instanceof Request ? new Request(input, init) : new Request(input.toString(), init);
+			seen.headers = Object.fromEntries(request.headers);
+			seen.body = await request.json();
 			let index = 0;
 			const body = new ReadableStream<Uint8Array>({
 				pull(controller) {

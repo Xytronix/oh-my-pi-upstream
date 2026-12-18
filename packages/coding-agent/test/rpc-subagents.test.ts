@@ -8,8 +8,13 @@ import {
 	type RpcSessionChangeResult,
 	type RpcSessionChangeSession,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
-import { RpcSubagentRegistry, readRpcSubagentTranscript } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
+import {
+	RpcSubagentRegistry,
+	readRpcExternalSubagentTranscript,
+	readRpcSubagentTranscript,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import type { RpcSubagentFrame, RpcSubagentSubscriptionLevel } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import type { ExternalAgentControls } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
 import {
 	type SubagentEventPayload,
 	type SubagentLifecyclePayload,
@@ -19,7 +24,7 @@ import {
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "@oh-my-pi/pi-coding-agent/task";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { encodeGzipContent, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { startFakeRpcServer } from "./helpers/ucodingagen23";
 
 const SESSION_FILE = "/tmp/subagent.jsonl";
@@ -80,6 +85,44 @@ function tracked(level?: RpcSubagentSubscriptionLevel) {
 }
 
 describe("RPC subagent registry", () => {
+	test("projects nested goal state without exposing its pending-input activation binding", () => {
+		const { frames, bus } = tracked("events");
+		const state = {
+			enabled: true,
+			mode: "active" as const,
+			pendingInputId: "private-kickoff-id",
+			goal: {
+				id: "goal-1",
+				objective: "Finish the task",
+				status: "active" as const,
+				tokensUsed: 0,
+				timeUsedSeconds: 0,
+				createdAt: 1,
+				updatedAt: 1,
+			},
+		};
+		Object.freeze(state);
+		bus.emit(TASK_SUBAGENT_EVENT_CHANNEL, {
+			id: "SubagentA",
+			event: { type: "goal_updated", goal: state.goal, state },
+		} satisfies SubagentEventPayload);
+		expect(frames).toEqual([
+			{
+				type: "subagent_event",
+				payload: {
+					id: "SubagentA",
+					event: {
+						type: "goal_updated",
+						goal: state.goal,
+						state: { enabled: true, mode: "active", goal: state.goal },
+					},
+				},
+			},
+		]);
+		expect(JSON.stringify(frames)).not.toContain("private-kickoff-id");
+		expect(state.pendingInputId).toBe("private-kickoff-id");
+	});
+
 	test("defaults subagent frame emission to off while tracking snapshots", () => {
 		const { frames, registry, lifecycle, progress, event } = tracked();
 		expect(registry.getSubscriptionLevel()).toBe("off");
@@ -149,7 +192,15 @@ describe("RPC subagent registry", () => {
 	])("a $command.type with $data clears stale snapshots only when it succeeds", async ({ command, session, data }) => {
 		const { registry, lifecycle } = tracked();
 		lifecycle();
-		const result = await handleRpcSessionChange(session as RpcSessionChangeSession, command, registry);
+		const result = await handleRpcSessionChange(
+			{
+				restoreSupervisorJobs: async () => {},
+				replaySupervisorJobs: () => {},
+				...session,
+			} as RpcSessionChangeSession,
+			command,
+			registry,
+		);
 		expect(result).toEqual({ type: command.type, data } as RpcSessionChangeResult);
 		if ("cancelled" in data && data.cancelled) {
 			expect(registry.getSubagents()).toMatchObject([{ id: "SubagentA" }]);
@@ -160,6 +211,59 @@ describe("RPC subagent registry", () => {
 				/Unknown subagent or session file unavailable/,
 			);
 		}
+	});
+
+	test("restores the new session's external rows after clearing an earlier projection", async () => {
+		const { bus, registry, lifecycle } = tracked();
+		lifecycle({ id: "old-child", sessionFile: undefined });
+		const restored: SubagentLifecyclePayload = {
+			id: "restored-child",
+			index: 1,
+			agent: "task",
+			agentSource: "bundled",
+			status: "started",
+			execution: { backend: "supervisor", jobId: "restored-child", machine: "remote" },
+		};
+		const session: RpcSessionChangeSession = {
+			newSession: async () => true,
+			switchSession: async () => true,
+			branch: async () => ({ selectedText: "", selectedImages: [], cancelled: false }),
+			fork: async () => true,
+			restoreSupervisorJobs: async () => {
+				// Journal recovery can precede a projection reset; replay must seed it again.
+				bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, restored);
+			},
+			replaySupervisorJobs: () => {
+				bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, restored);
+				bus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, {
+					index: 1,
+					agent: "task",
+					agentSource: "bundled",
+					task: "remote work",
+					execution: restored.execution,
+					progress: {
+						index: 1,
+						id: restored.id,
+						agent: "task",
+						agentSource: "bundled",
+						status: "running",
+						task: "remote work",
+						description: "Worker",
+						currentTool: "read",
+						recentTools: [],
+						recentOutput: [],
+						toolCount: 0,
+						requests: 0,
+						tokens: 0,
+						cost: 0,
+						durationMs: 0,
+					},
+				} satisfies SubagentProgressPayload);
+			},
+		};
+		await handleRpcSessionChange(session, { type: "switch_session", sessionPath: "/next.jsonl" }, registry);
+		expect(registry.getSubagents()).toMatchObject([{ id: "restored-child", progress: { currentTool: "read" } }]);
+		expect(registry.getSubagents().some(child => child.id === "old-child")).toBe(false);
 	});
 
 	test("prunes terminal lifecycle snapshots while retaining transcript selectors", () => {
@@ -244,6 +348,27 @@ describe("readRpcSubagentTranscript", () => {
 		expect(result.reset).toBe(false);
 	});
 
+	test("reads a finished subagent's gzip-content transcript at content offsets", async () => {
+		const dir = tempDir();
+		const sessionFile = path.join(dir, "Worker.jsonl");
+		const headerLine = `${JSON.stringify({ type: "session", id: "s1", timestamp: "2026-06-09T00:00:00.000Z", cwd: dir })}\n`;
+		const messageLine = `${JSON.stringify({
+			type: "message",
+			id: "m1",
+			parentId: null,
+			timestamp: "2026-06-09T00:00:00.000Z",
+			message: { role: "user", content: [{ type: "text", text: "hello" }] },
+		})}\n`;
+		const content = `${headerLine}${messageLine}`;
+		await Bun.write(sessionFile, content);
+		const plain = await readRpcSubagentTranscript(sessionFile);
+		const plainTail = await readRpcSubagentTranscript(sessionFile, Buffer.byteLength(headerLine));
+		await Bun.write(sessionFile, encodeGzipContent(Buffer.from(content)));
+
+		expect(await readRpcSubagentTranscript(sessionFile)).toEqual(plain);
+		expect(await readRpcSubagentTranscript(sessionFile, Buffer.byteLength(headerLine))).toEqual(plainTail);
+	});
+
 	test("returns empty cursor result for missing transcript files", async () => {
 		const sessionFile = path.join(tempDir(), "missing.jsonl");
 		expect(await readRpcSubagentTranscript(sessionFile, 42)).toEqual({
@@ -254,6 +379,88 @@ describe("readRpcSubagentTranscript", () => {
 			entries: [],
 			messages: [],
 		});
+	});
+});
+
+describe("external RPC transcript", () => {
+	const unavailable = { available: false, reason: "Transcript-only fixture" } as const;
+	const transcriptControls: Omit<ExternalAgentControls, "readTranscript"> = {
+		capabilities: {
+			steer: unavailable,
+			followUp: unavailable,
+			interrupt: unavailable,
+			cancel: unavailable,
+			resume: unavailable,
+			images: unavailable,
+		},
+		messages: [],
+		subscribe(listener) {
+			listener({ type: "reset", messages: [], events: [] });
+			return () => {};
+		},
+		steer: async () => {
+			throw new Error(unavailable.reason);
+		},
+		followUp: async () => {
+			throw new Error(unavailable.reason);
+		},
+		cancel: async () => {
+			throw new Error(unavailable.reason);
+		},
+		resume: async () => {
+			throw new Error(unavailable.reason);
+		},
+	};
+	test("returns complete UTF-8 entries without a local path and resets a truncated projection", async () => {
+		const line = `${JSON.stringify({
+			type: "message",
+			id: "remote-message",
+			parentId: null,
+			timestamp: "2026-09-23T00:00:00.000Z",
+			message: { role: "user", content: "遠隔 transcript", timestamp: 0 },
+		})}\n`;
+		let text = `${line}{"type":"message"`;
+		const controls: ExternalAgentControls = {
+			...transcriptControls,
+			readTranscript: async fromByte => ({
+				text: Buffer.from(text).subarray(fromByte).toString("utf8"),
+				newSize: Buffer.byteLength(text),
+			}),
+		};
+		const execution = { backend: "supervisor", jobId: "sub_remote" } as const;
+		const page = await readRpcExternalSubagentTranscript("sub_remote", controls, execution);
+		expect(page.messages).toMatchObject([{ role: "user", content: "遠隔 transcript" }]);
+		expect(page.nextByte).toBe(Buffer.byteLength(line));
+		expect(page.sessionFile).toBeUndefined();
+		text = "";
+		const reset = await readRpcExternalSubagentTranscript("sub_remote", controls, execution, page.nextByte);
+		expect(reset).toMatchObject({ reset: true, fromByte: 0, nextByte: 0, messages: [] });
+	});
+	test("parses explicit replacement pages using their generation cursor instead of the obsolete offset", async () => {
+		const line = `${JSON.stringify({
+			type: "message",
+			id: "replacement",
+			parentId: null,
+			timestamp: "2026-09-23T00:00:00.000Z",
+			message: { role: "user", content: "Replacement 遠隔 transcript", timestamp: 0 },
+		})}\n`;
+		const base = 1_000_000;
+		const nextByte = base + Buffer.byteLength(line);
+		const controls: ExternalAgentControls = {
+			...transcriptControls,
+			readTranscript: async fromByte =>
+				fromByte < base ? { text: line, newSize: nextByte, reset: true } : { text: "", newSize: nextByte },
+		};
+		const execution = { backend: "supervisor", jobId: "sub_remote" } as const;
+		const replacement = await readRpcExternalSubagentTranscript("sub_remote", controls, execution, 256);
+		expect(replacement).toMatchObject({
+			reset: true,
+			fromByte: base,
+			nextByte,
+			messages: [{ role: "user", content: "Replacement 遠隔 transcript" }],
+		});
+		const next = await readRpcExternalSubagentTranscript("sub_remote", controls, execution, replacement.nextByte);
+		expect(next).toMatchObject({ reset: false, nextByte, messages: [] });
 	});
 });
 

@@ -16,6 +16,7 @@ import {
 	isEnoent,
 	localDay,
 	logger,
+	readTextInflated,
 	spillIdOfFileName,
 } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
@@ -142,7 +143,8 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 	// Session file
 	if (options.sessionFile) {
 		try {
-			const sessionContent = await Bun.file(options.sessionFile).text();
+			// A cold transcript gc compressed goes into the bundle inflated, readable as JSONL.
+			const sessionContent = await readTextInflated(options.sessionFile);
 			data["session.jsonl"] = sessionContent;
 			files.push("session.jsonl");
 		} catch {
@@ -227,7 +229,8 @@ async function addDirectoryToArchive(
 		}
 		if (!entry.isFile()) continue;
 		try {
-			data[archivePath] = await Bun.file(entryPath).text();
+			// Nested subagent transcripts gc compressed go in inflated.
+			data[archivePath] = await readTextInflated(entryPath);
 			files.push(archivePath);
 		} catch {
 			// Skip files we can't read

@@ -167,7 +167,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 	const ApiCompatSchema = OpenAICompatSchema.and(BedrockCompatSchema);
 
 	const ApiSchema = type(
-		'"openai-completions" | "openai-responses" | "openai-codex-responses" | "azure-openai-responses" | "anthropic-messages" | "bedrock-converse-stream" | "google-generative-ai" | "google-vertex" | "openrouter-decisions" | "openai-decisions" | "google-decisions" | "workers-ai-systemone" | "liquid-systemone" | "nace-systemone" | "typesafe"',
+		'"openai-completions" | "openai-responses" | "openai-codex-responses" | "azure-openai-responses" | "anthropic-messages" | "bedrock-converse-stream" | "google-generative-ai" | "google-gemini-cli" | "google-vertex" | "openrouter-decisions" | "openai-decisions" | "google-decisions" | "workers-ai-systemone" | "liquid-systemone" | "nace-systemone" | "typesafe"',
 	);
 
 	// Models may also name a runner API (web search is built in). `validateProviderConfiguration`
@@ -274,10 +274,14 @@ export const getModelsConfigSchemaBundle = once(() => {
 
 	const ModelDefinitionSchema = type({
 		id: "string",
+		"requestModelId?": "string",
+		"expectedResponseModelId?": "string",
 		"name?": "string",
 		"api?": ModelApiSchema,
 		"kind?": ModelKindSchema,
 		"baseUrl?": "string",
+		"providerType?": "string",
+		"gateway?": '"bifrost"',
 		"reasoning?": "boolean",
 		"thinking?": ModelThinkingSchema,
 		"input?": ModelInputSchema,
@@ -314,6 +318,12 @@ export const getModelsConfigSchemaBundle = once(() => {
 		if (typeof value.id === "string" && value.id.length === 0) {
 			return ctx.mustBe("id a non-empty string");
 		}
+		if (value.requestModelId !== undefined && value.requestModelId.length === 0) {
+			return ctx.mustBe("requestModelId a non-empty string");
+		}
+		if (value.expectedResponseModelId !== undefined && value.expectedResponseModelId.trim().length === 0) {
+			return ctx.mustBe("expectedResponseModelId a non-empty string");
+		}
 		if (value.name !== undefined && typeof value.name === "string" && value.name.length === 0) {
 			return ctx.mustBe("name a non-empty string");
 		}
@@ -341,6 +351,8 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"name?": "string",
 		"api?": ModelApiSchema,
 		"kind?": ModelKindSchema,
+		"providerType?": "string",
+		"gateway?": '"bifrost"',
 		"reasoning?": "boolean",
 		"thinking?": ModelThinkingSchema,
 		"input?": ModelInputSchema,
@@ -405,6 +417,24 @@ export const getModelsConfigSchemaBundle = once(() => {
 		 */
 		"injectV1?": "boolean",
 		/**
+		 * Defaults to `false`. Set `true` when this provider's `api` is
+		 * `openai-completions` but its direct OpenAI models (`openai/<id>` or a
+		 * bare `<id>`) must be called through `{baseUrl}/responses`. Chat
+		 * completions rejects `reasoning_effort: "max"` and function tools
+		 * together with reasoning on GPT-5.6 and GPT-6. Reseller routes
+		 * (`openrouter/openai/...`, `Opera/...`) keep the provider api. Reviewed
+		 * pro-reasoning bases also gain an `<id>-pro` alias.
+		 */
+		"openaiResponses?": "boolean",
+		/**
+		 * Opt into Bifrost's provider-prefixed model IDs, paginated aggregate
+		 * model listing, and native integration routes. Advertised `typesafe/<id>`
+		 * rows are native judges served by `{gatewayRoot}/typesafe/v1/systemone`,
+		 * not chat completions. Discovery follows `next_page_token` with
+		 * `page_size`/`page_token` without changing the inference base URL.
+		 */
+		"bifrost?": "boolean",
+		/**
 		 * Defaults to `true`. Set `false` to ignore the reasoning ladder a
 		 * `/v1/models` row advertises and build each model's thinking surface from
 		 * the bundled catalog reference alone — for endpoints whose advertised
@@ -420,6 +450,12 @@ export const getModelsConfigSchemaBundle = once(() => {
 	}).narrow((value, ctx) => {
 		if (value.injectV1 !== undefined && value.type !== "openai-models-list") {
 			return ctx.mustBe("injectV1 only on openai-models-list discovery");
+		}
+		if (value.openaiResponses !== undefined && value.type !== "openai-models-list") {
+			return ctx.mustBe("openaiResponses only on openai-models-list discovery");
+		}
+		if (value.bifrost !== undefined && value.type !== "openai-models-list") {
+			return ctx.mustBe("bifrost only on openai-models-list discovery");
 		}
 		if (
 			value.advertisedReasoning !== undefined &&
@@ -448,6 +484,8 @@ export const getModelsConfigSchemaBundle = once(() => {
 		 */
 		"type?": type.enumerated(...PROVIDER_ENDPOINT_TYPES),
 		"baseUrl?": "string",
+		"providerType?": "string",
+		"gateway?": '"bifrost"',
 		"apiKey?": "string",
 		"api?": ApiSchema,
 		"headers?": { "[string]": "string" },

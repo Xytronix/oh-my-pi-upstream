@@ -149,6 +149,13 @@ export interface Host {
 	/** Redraw terminal history from the current main region (its retired rows changed or went away). */
 	replayHistory(options?: ReplayOptions): void;
 	/**
+	 * The main region is about to present view `to` in place of view `from` (the same view when it is
+	 * rebuilt; `undefined` names the main one): terminal history keeps what it holds, and blocks of
+	 * `to` already there since it was last shown are not written again (see `TermBackend.handoff`).
+	 * Nothing retires natively, so Tern ignores it.
+	 */
+	handoff(from: string | undefined, to: string | undefined): void;
+	/**
 	 * The settled main block holding `node` changed after it was final: a Tern terminal, which
 	 * dropped its description, gets it again (a plain terminal replays history instead).
 	 */
@@ -296,6 +303,7 @@ type Renderer = Pick<
 	| "retired"
 	| "contentInHistory"
 	| "replayHistory"
+	| "handoff"
 	| "redescribe"
 	| "renew"
 	| "dispatch"
@@ -451,6 +459,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			retired: () => false,
 			contentInHistory: () => false,
 			replayHistory: () => {},
+			handoff: () => {},
 			redescribe: node => backend.redescribe(node),
 			renew: () => backend.renew(),
 			dispatch: event => backend.dispatch(event),
@@ -527,6 +536,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			retired: node => backend.retired(node),
 			contentInHistory: node => backend.contentInHistory(node),
 			replayHistory: options => backend.replayHistory(options),
+			handoff: (from, to) => backend.handoff(from, to),
 			redescribe: () => {},
 			renew: () => {},
 			dispatch: event => backend.dispatch(event),
@@ -584,6 +594,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		retired: node => renderer.retired(node),
 		contentInHistory: node => renderer.contentInHistory(node),
 		replayHistory: options => renderer.replayHistory(options),
+		handoff: (from, to) => renderer.handoff(from, to),
 		redescribe: node => renderer.redescribe(node),
 		renew: () => renderer.renew(),
 		dispatch: event => renderer.dispatch(event),

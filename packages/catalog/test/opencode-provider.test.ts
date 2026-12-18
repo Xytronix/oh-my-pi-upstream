@@ -49,13 +49,12 @@ function modelListResponse(rows: readonly Row[]): Response {
 	});
 }
 
-/** Gateway options whose live model list serves `rows`; stencil catalog requests get an empty catalog. */
+/** Gateway options whose live model list serves `rows`; models.dev catalog requests get an empty catalog. */
 function gateway(provider: Gateway, rows: readonly Row[], config: { apiKey?: string; baseUrl?: string } = {}) {
 	return GATEWAYS[provider]({
 		apiKey: config.apiKey ?? "test-key",
 		baseUrl: config.baseUrl,
-		fetch: async input =>
-			String(input).includes("catalog.stencil.so") ? Response.json({}) : modelListResponse(rows),
+		fetch: async input => (String(input).includes("models.dev") ? Response.json({}) : modelListResponse(rows)),
 	});
 }
 
@@ -481,9 +480,20 @@ describe("OpenCode provider discovery", () => {
 				cost: expect.objectContaining({ input: 0.042, output: 0 }),
 			}),
 		]);
+		// The free Jev lane lives on Console inference, not the Zen gateway, and ignores a proxied base URL.
+		expect(buildModel(specs.find(spec => spec.id === "jev-1.13-free")!)).toMatchObject({
+			api: "typesafe",
+			baseUrl: "https://opencode.ai/inference",
+			kind: "judge",
+			cost: { input: 0, output: 0 },
+		});
 		const proxied = await discover(
 			"opencode-zen",
-			[sol, { id: "jev-1.13", name: "Jev 1.13", context_length: 32_000 }],
+			[
+				sol,
+				{ id: "jev-1.13", name: "Jev 1.13", context_length: 32_000 },
+				{ id: "jev-1.13-free", name: "Jev 1.13 Free", context_length: 32_000 },
+			],
 			{
 				baseUrl: "https://proxy.example/zen/v1",
 			},
@@ -495,6 +505,9 @@ describe("OpenCode provider discovery", () => {
 			kind: "judge",
 			baseUrl: "https://proxy.example/zen/systemone",
 		});
+		const freeRows = proxied.specs.map(spec => buildModel(spec)).filter(model => model.id === "jev-1.13-free");
+		expect(freeRows).toHaveLength(1);
+		expect(freeRows[0]).toMatchObject({ api: "typesafe", kind: "judge", baseUrl: "https://opencode.ai/inference" });
 	});
 
 	test("routes Go's free Jev judge to the Console System One endpoint, not the Go gateway", async () => {
@@ -696,7 +709,7 @@ describe("OpenCode provider discovery", () => {
 			"google-generative-ai",
 			"https://opencode.ai/inference/google/v1beta",
 		],
-		// stencil.so declares MiniMax M3 with `@ai-sdk/anthropic`, but the gateways serve it only at
+		// models.dev declares MiniMax M3 with `@ai-sdk/anthropic`, but the gateways serve it only at
 		// /v1/chat/completions; the per-id override wins over the anthropic → /v1/messages rule.
 		["opencode-zen", "minimax-m3", npmAnthropic, "openai-completions", ZEN_V1],
 		["opencode-zen", "minimax-m3-free", npmAnthropic, "openai-completions", ZEN_V1],
@@ -832,7 +845,7 @@ describe("OpenCode provider discovery", () => {
 		});
 	});
 
-	test("enriches gateway-first ids from stencil without changing their route", async () => {
+	test("enriches gateway-first ids from models.dev without changing their route", async () => {
 		await withTempDir(async dir => {
 			const options = gateway("opencode-zen", ["brand-new-stencil-model"], { apiKey: "zen-account-key" });
 			const modelsDev = options.modelsDev!;
@@ -885,7 +898,7 @@ describe("OpenCode provider discovery", () => {
 				apiKey: "free-account-key",
 				fetch: async input => {
 					if (fetchFails) throw new Error("offline");
-					if (String(input).includes("catalog.stencil.so")) return Response.json({});
+					if (String(input).includes("models.dev")) return Response.json({});
 					return modelListResponse(LIVE_FREE_MODEL_IDS);
 				},
 			});
@@ -940,7 +953,7 @@ describe("OpenCode provider discovery", () => {
 				const options = opencodeZenModelManagerOptions({
 					apiKey,
 					fetch: async input => {
-						if (String(input).includes("catalog.stencil.so")) return Response.json({});
+						if (String(input).includes("models.dev")) return Response.json({});
 						fetches++;
 						return modelListResponse(rows);
 					},

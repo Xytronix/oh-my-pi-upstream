@@ -108,12 +108,12 @@ export class RpcOutputWriter {
 	#pendingWrites = 0;
 	#failure: Error | undefined;
 	#closing = false;
-	/** Latest merged increment per stream, encoded, held back while output is backlogged. */
-	readonly #held = new Map<string, HeldDelta>();
 	readonly #maxSpoolBytes: number;
 	readonly #segmentBytes: number;
 	readonly #closeStallMs: number;
 	#closeTimer: NodeJS.Timeout | undefined;
+	/** Latest merged increment per stream, encoded, held back while output is backlogged. */
+	readonly #held = new Map<string, HeldDelta>();
 	#completion: { promise: Promise<void>; resolve: () => void; reject: (error: Error) => void } | undefined;
 
 	constructor(
@@ -124,6 +124,12 @@ export class RpcOutputWriter {
 		this.#maxSpoolBytes = options.maxSpoolBytes ?? DEFAULT_MAX_SPOOL_BYTES;
 		this.#segmentBytes = options.segmentBytes ?? DEFAULT_SEGMENT_BYTES;
 		this.#closeStallMs = options.closeStallMs ?? DEFAULT_CLOSE_STALL_MS;
+		if (!Number.isSafeInteger(this.#maxSpoolBytes) || this.#maxSpoolBytes <= 0)
+			throw new RangeError("RPC output maxSpoolBytes must be a positive safe integer");
+		if (!Number.isSafeInteger(this.#segmentBytes) || this.#segmentBytes <= 0)
+			throw new RangeError("RPC output segmentBytes must be a positive safe integer");
+		if (!Number.isInteger(this.#closeStallMs) || this.#closeStallMs <= 0 || this.#closeStallMs > 2_147_483_647)
+			throw new RangeError("RPC output closeStallMs must be a positive 32-bit timer interval");
 		sink.on("drain", this.#onDrain);
 		sink.on("error", this.#onError);
 		sink.on("close", this.#onClose);

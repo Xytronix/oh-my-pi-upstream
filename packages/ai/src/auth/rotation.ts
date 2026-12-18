@@ -2,7 +2,7 @@ import { scheduler } from "node:timers/promises";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getEnvApiKey } from "../env-api-key";
 import * as AIError from "../error";
-import { isUsageLimitOutcome } from "../error/rate-limit";
+import { isUsageLimitOutcome, parseRateLimitReason } from "../error/rate-limit";
 import type { ServiceTier } from "../types";
 import { extractProviderRetryHint } from "../utils/retry-after";
 import type { CredentialRankingContext, CredentialRankingStrategy } from "../usage";
@@ -20,6 +20,7 @@ import {
 	serviceTierBlockScope,
 } from "./blocks";
 import type { CredentialBlocks } from "./blocks";
+import type { ProviderCooldowns } from "./provider-cooldown";
 import type { KeyOverrides } from "./cascade";
 import type { SessionAffinity } from "./affinity";
 import type { CredentialPool } from "./pool";
@@ -47,8 +48,8 @@ import {
 
 /**
  * Longest sibling block {@link RateLimits.rotate} sleeps out instead of giving
- * up. Covers capacity 429s ("Resets in 0s", sub-second `retryDelay`) that
- * briefly block every healthy account; longer blocks stay
+ * up. Covers Cloud Code Assist capacity 429s ("Resets in 0s", sub-second
+ * `retryDelay`) that briefly block every healthy account; longer blocks stay
  * with the caller's own backoff layer.
  */
 const SIBLING_UNBLOCK_WAIT_MAX_MS = 5_000;
@@ -75,6 +76,7 @@ export interface RateLimitsDeps {
 	affinity: SessionAffinity;
 	usage: UsageService;
 	strategies: RankingStrategyResolver;
+	cooldowns: ProviderCooldowns;
 }
 
 /** Usage-limit marking, credential rotation after failures, and bearer-matched invalidation. */
@@ -596,8 +598,18 @@ export class RateLimits implements LimitsApi {
 		const error = options?.error;
 		const status = AIError.status(error);
 		const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
+		// An explicit prompt-policy refusal judges the prompt, not this account: blocking
+		// it or switching to a sibling would only resend the refused prompt elsewhere.
+		if (AIError.isPromptPolicyRefusalError(error)) return { switched: false };
 		// A provider-controlled model id must match the provider and request before any mutation.
 		if (AIError.isMismatchedModelEntitlementDenial(error, provider, options?.modelId)) return { switched: false };
+		// An unattributed Antigravity refusal is not a quota on this account; blocking
+		// it or rotating to a sibling would only expose the next account to the
+		// refusal. Pause the whole provider instead, so no account sends more.
+		if (AIError.isUnattributedRejection(error)) {
+			this.#deps.cooldowns.trip(provider, message ?? AIError.UNATTRIBUTED_REJECTION_PREFIX);
+			return { switched: false };
+		}
 		const modelPolicy = AIError.isModelEntitlementDenial(error, provider, options?.modelId);
 		const accountPolicy = modelPolicy || AIError.isAccountPolicyError(error);
 		if (!accountPolicy && (AIError.isUsageLimit(error) || isUsageLimitOutcome(status, message))) {
@@ -615,6 +627,32 @@ export class RateLimits implements LimitsApi {
 				credentialId: options?.credentialId,
 				signal: options?.signal,
 			});
+			return awaitSiblingUnblock(mark, options?.signal, options?.waitForSibling);
+		}
+
+		// An account-policy refusal can also read as MODEL_CAPACITY_EXHAUSTED
+		// (Cursor's plan gate is a gRPC `resource_exhausted`). Those must fall
+		// through to the policy branch below, which blocks the credential for the
+		// denied model instead of taking a short unscoped backoff that reselects
+		// the same unentitled account for the same model.
+		if (message !== undefined && !accountPolicy && parseRateLimitReason(message) === "MODEL_CAPACITY_EXHAUSTED") {
+			const target = await this.#resolveCredentialTarget(provider, sessionId, {
+				credentialId: options?.credentialId,
+				apiKey: options?.apiKey,
+			});
+			if (!target) return { switched: false };
+			const routing = this.#credentialBlockRouting(provider, target.type, options?.modelId);
+			const mark = await this.#blockCredentialForRotation(
+				provider,
+				sessionId,
+				target.type,
+				target.index,
+				Date.now() + DEFAULT_BLOCK_MS,
+				routing,
+				// Heuristic backoff, not a provider-stated reset window.
+				false,
+				{ signal: options?.signal },
+			);
 			return awaitSiblingUnblock(mark, options?.signal, options?.waitForSibling);
 		}
 

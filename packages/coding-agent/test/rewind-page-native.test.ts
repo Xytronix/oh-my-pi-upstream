@@ -485,10 +485,6 @@ describe("native rewind page items", () => {
 			expect(await rewindAt(3)).toEqual(["user", "assistant thinking,c1 (toolUse)", "result c1"]);
 		});
 
-		it("cuts a reply after its thinking", async () => {
-			expect(await rewindAt(4)).toEqual(["user", "assistant thinking (stop)"]);
-		});
-
 		it("cuts a reply after its text, keeping the calls above it with their results", async () => {
 			expect(await rewindAt(2)).toEqual(["user", "assistant thinking,c1,text (stop)", "result c1"]);
 		});
@@ -503,6 +499,18 @@ describe("native rewind page items", () => {
 						entry.type === "message" && entry.message.role === "assistant" && entry.message.content.length === 4,
 				);
 			expect(original).toBeDefined();
+		});
+	});
+
+	// Fork: thinking right before a reply's first call draws inside that call's card, not as a part of
+	// its own, so the thinking cut is taken on a reply whose thinking leads its text.
+	describe("rewinding a reply whose thinking leads its text", () => {
+		beforeEach(() =>
+			seed([{ type: "thinking", thinking: "Weighing the options." }, { type: "text", text: "next" }, call("c1")]),
+		);
+
+		it("cuts a reply after its thinking", async () => {
+			expect(await rewindAt(3)).toEqual(["user", "assistant thinking (stop)"]);
 		});
 	});
 });

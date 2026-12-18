@@ -1,4 +1,5 @@
 class "gemma" {
+    logo "google"
     bounded "gemma"
     revision prefix="gemma-"
 }

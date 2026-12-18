@@ -7,6 +7,7 @@ import {
 	openSqliteDatabase,
 	openSqliteDatabaseSync,
 	readSalvageableRows,
+	rebuildCorruptSqliteStore,
 	SALVAGE_MAX_IMAGE_BYTES,
 } from "../src/sqlite";
 import { TempDir } from "../src/temp";
@@ -292,6 +293,77 @@ function listLeaves(dbPath: string, pageSize: number): Leaf[] {
 }
 
 const defaultValue = (id: number) => `row-${String(id).padStart(4, "0")}-${"x".repeat(180)}`;
+
+/** A WAL store of 50 rows whose secondary index root page is zeroed. */
+async function damageIndexedStore(dbPath: string): Promise<Buffer<ArrayBuffer>> {
+	const db = new Database(dbPath);
+	db.run("PRAGMA journal_mode=WAL");
+	db.run("CREATE TABLE entries (id INTEGER PRIMARY KEY, value TEXT UNIQUE)");
+	db.run("CREATE INDEX entries_by_value ON entries(value, id)");
+	for (let i = 1; i <= 50; i++) db.run("INSERT INTO entries VALUES (?, ?)", [i * 3, `value ${i}`]);
+	const { rootpage } = db
+		.query<{ rootpage: number }, []>("SELECT rootpage FROM sqlite_master WHERE name = 'entries_by_value'")
+		.get()!;
+	db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	db.close();
+	const damaged = await fs.promises.readFile(dbPath);
+	damaged.fill(0, (rootpage - 1) * 4096, rootpage * 4096);
+	await fs.promises.writeFile(dbPath, damaged);
+	return damaged;
+}
+
+test("rebuild leaves a damaged store untouched while another connection holds it, then restores its rows", async () => {
+	await using dir = await TempDir.create("@omp-sqlite-rebuild-");
+	const dbPath = dir.join("store.db");
+	const damaged = await damageIndexedStore(dbPath);
+
+	const holder = new Database(dbPath);
+	holder.query("SELECT count(*) FROM entries NOT INDEXED").get();
+	expect(rebuildCorruptSqliteStore(dbPath)).toEqual({ status: "busy" });
+	holder.close();
+	expect(await fs.promises.readFile(dbPath)).toEqual(damaged);
+	expect(await backupNames(dir.path())).toEqual([]);
+
+	expect(rebuildCorruptSqliteStore(dbPath)).toMatchObject({ status: "rebuilt" });
+	const rebuilt = new Database(dbPath, { readonly: true });
+	try {
+		expect(rebuilt.query("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+		expect(rebuilt.query("SELECT id FROM entries INDEXED BY entries_by_value WHERE value = 'value 7'").get()).toEqual(
+			{
+				id: 21,
+			},
+		);
+		expect(rebuilt.query("SELECT count(*) AS n FROM entries").get()).toEqual({ n: 50 });
+	} finally {
+		rebuilt.close();
+	}
+	expect(await backupNames(dir.path())).toHaveLength(1);
+	expect(rebuildCorruptSqliteStore(dbPath)).toEqual({ status: "healthy" });
+});
+
+test("rebuild waits for a short-lived reader in another process instead of giving up", async () => {
+	await using dir = await TempDir.create("@omp-sqlite-rebuild-wait-");
+	const dbPath = dir.join("store.db");
+	await damageIndexedStore(dbPath);
+	const reader = Bun.spawn(
+		[
+			process.execPath,
+			"--eval",
+			`import { Database } from "bun:sqlite";
+			const db = new Database(${JSON.stringify(dbPath)});
+			db.query("SELECT count(*) FROM entries NOT INDEXED").get();
+			console.log("holding");
+			await Bun.sleep(400);
+			db.close();`,
+		],
+		{ stdout: "pipe", stderr: "inherit" },
+	);
+	const stdout = reader.stdout.getReader();
+	expect(new TextDecoder().decode((await stdout.read()).value)).toContain("holding");
+
+	expect(rebuildCorruptSqliteStore(dbPath, { waitMs: 5_000 })).toMatchObject({ status: "rebuilt" });
+	expect(await reader.exited).toBe(0);
+});
 
 /** Seeds `entries` with ids 1..count (secure_delete zeroes freed space); `setup` runs first. Returns the page size. */
 function seedEntries(dbPath: string, count: number, value = defaultValue, setup?: (db: Database) => void): number {

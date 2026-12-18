@@ -5,13 +5,16 @@ import { setImmediate } from "node:timers/promises";
 import {
 	ConcatSink,
 	getBlobsDir,
+	inflateStreamIfGzip,
 	isEisdir,
 	isEnoent,
 	isEnotdir,
+	isGzipContent,
 	isRecord,
 	JSONL_PARSE_WINDOW,
 	jsonlWindowEnd,
 	parseJsonlLenient,
+	peekFileInflated,
 	parseJsonlLenientAsync,
 } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -28,7 +31,12 @@ import {
 import { buildSessionContext } from "./session-context";
 import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
-import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
+import {
+	installLazyShellTraces,
+	isExternalizableImagePosition,
+	isPersistenceTruncatedString,
+	isUnreadShellTrace,
+} from "./session-persistence";
 import { customSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
 import { readSessionHeaderPrefix } from "./session-header-id";
@@ -201,11 +209,39 @@ export function parseSessionContent(content: string): SessionLoadResult {
 /** Read the session id from the header without parsing the rest of the transcript. */
 export async function readSessionHeaderId(filePath: string): Promise<string | undefined> {
 	try {
-		return (await readSessionHeaderPrefix(filePath))?.header.id;
+		return (await readSessionHeaderPrefix(filePath, peekFileInflated))?.header.id;
 	} catch (err) {
 		if (isEnoent(err) || isEnotdir(err) || isEisdir(err)) return undefined;
 		throw err;
 	}
+}
+
+/**
+ * The content of the gzip-content file open as `handle`, inflated from its
+ * compressed bytes read from the current position up to `size`, the size the
+ * file had when opened.
+ */
+function inflateOpenedGzipContent(handle: fs.FileHandle, size: number): AsyncIterator<Uint8Array> {
+	let unread = size;
+	const compressed = new ReadableStream<Uint8Array>(
+		{
+			async pull(controller) {
+				if (unread > 0) {
+					// A fresh buffer per read: the inflater may still hold the previous one.
+					const buffer = new Uint8Array(Math.min(STREAM_READ_BYTES, unread));
+					const { bytesRead } = await handle.read(buffer, 0, buffer.byteLength, null);
+					if (bytesRead > 0) {
+						unread -= bytesRead;
+						controller.enqueue(buffer.subarray(0, bytesRead));
+						return;
+					}
+				}
+				controller.close();
+			},
+		},
+		{ highWaterMark: 0 },
+	);
+	return inflateStreamIfGzip(compressed)[Symbol.asyncIterator]();
 }
 
 /** Parse session JSONL and visit each entry without retaining prior entries. */
@@ -361,6 +397,9 @@ export async function visitEntriesFromFileStream(
 	};
 
 	let handle: fs.FileHandle | undefined;
+	// A gzip-content transcript (`omp gc --compress`) is visited as its inflated
+	// content, which the byte budget then counts.
+	let inflated: AsyncIterator<Uint8Array> | undefined;
 	try {
 		// One reused buffer read through the file handle, not Bun.file().stream(),
 		// whose chunk size depends on the platform. sink.append copies each chunk,
@@ -368,17 +407,29 @@ export async function visitEntriesFromFileStream(
 		// when opened: records appended while the visitor runs are left for the next
 		// load, as are bytes past the byte budget.
 		handle = await fs.open(filePath, "r");
-		let unread = Math.min(maxBytes, (await handle.stat()).size);
-		const readBuffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, unread));
+		const size = (await handle.stat()).size;
+		// A positioned read leaves the file position at 0 for the reads below.
+		const magic = Buffer.alloc(2);
+		await handle.read(magic, 0, magic.byteLength, 0);
+		if (isGzipContent(magic)) inflated = inflateOpenedGzipContent(handle, size);
+		let unread = inflated ? maxBytes : Math.min(maxBytes, size);
+		const readBuffer = Buffer.allocUnsafe(inflated ? 0 : Math.min(STREAM_READ_BYTES, unread));
 		let readSize = STREAM_FIRST_READ_BYTES;
 		while (unread > 0 && !stopped) {
-			const { bytesRead } = await handle.read(readBuffer, 0, Math.min(readSize, unread), null);
-			if (bytesRead === 0) break;
-			readSize = Math.min(readSize * 2, STREAM_READ_BYTES);
-			const chunk = readBuffer.subarray(0, bytesRead);
-			unread -= bytesRead;
-			bytesSinceYield += bytesRead;
-			options.onBytesConsumed?.(bytesRead);
+			let chunk: Uint8Array;
+			if (inflated) {
+				const next = await inflated.next();
+				if (next.done) break;
+				chunk = next.value.byteLength > unread ? next.value.subarray(0, unread) : next.value;
+			} else {
+				const { bytesRead } = await handle.read(readBuffer, 0, Math.min(readSize, unread), null);
+				if (bytesRead === 0) break;
+				readSize = Math.min(readSize * 2, STREAM_READ_BYTES);
+				chunk = readBuffer.subarray(0, bytesRead);
+			}
+			unread -= chunk.byteLength;
+			bytesSinceYield += chunk.byteLength;
+			options.onBytesConsumed?.(chunk.byteLength);
 			// Parsing before the chunk closes a line re-scans the unfinished record
 			// on every chunk, which is quadratic for large records.
 			if (chunk.lastIndexOf(0x0a) === -1) {
@@ -435,6 +486,7 @@ export async function visitEntriesFromFileStream(
 		}
 		throw err;
 	} finally {
+		await inflated?.return?.();
 		await handle?.close();
 	}
 
@@ -471,9 +523,14 @@ export async function loadEntriesFromFileStream(
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
 	};
 }
-/** Exported for compaction.test.ts */
+/**
+ * Entries of session JSONL a reader parses itself (subagent transcripts, focus and hub views, RPC paging).
+ * Persisted shell traces read from the local blob store on first use, as on a full session load.
+ */
 export function parseSessionEntries(content: string): FileEntry[] {
-	return parseSessionContent(content).entries;
+	const { entries } = parseSessionContent(content);
+	installLazyShellTraces(entries, new BlobStore(getBlobsDir()));
+	return entries;
 }
 function shouldStreamEntries(storage: SessionStorage, size: number): boolean {
 	return customSessionStorage(storage) === undefined && size >= STREAM_LOAD_THRESHOLD_BYTES;
@@ -669,7 +726,9 @@ function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string)
 
 	if (holder.role === "assistant") collectCursorRecordSites(holder, sites);
 
-	for (const childKey in holder) collectBlobRefSites(holder[childKey], sites, childKey);
+	for (const childKey in holder) {
+		if (!isUnreadShellTrace(holder, childKey)) collectBlobRefSites(holder[childKey], sites, childKey);
+	}
 }
 
 /**
@@ -688,6 +747,7 @@ function containsBlobRef(value: unknown): boolean {
 	}
 	if (typeof value !== "object" || value === null) return false;
 	for (const key in value) {
+		if (isUnreadShellTrace(value, key)) continue;
 		if (containsBlobRef((value as Record<string, unknown>)[key])) return true;
 	}
 	return false;
@@ -758,15 +818,19 @@ function entriesForBlobResolution(entries: FileEntry[]): FileEntry[] {
 	return sessionEntries;
 }
 
-/** Restore the image data that persistence externalized to the blob store, in place. */
+/** Restore the image data that persistence externalized to the blob store, in place; shell traces load on first use. */
 export async function resolveBlobRefsInEntries(entries: FileEntry[], blobStore: BlobStore): Promise<void> {
-	await resolveBlobRefs(entriesForBlobResolution(entries), blobStore);
+	const sessionEntries = entriesForBlobResolution(entries);
+	await resolveBlobRefs(sessionEntries, blobStore);
+	// After the image walk, which reads every field and would read each trace back.
+	installLazyShellTraces(sessionEntries, blobStore);
 }
 
 /** Synchronous {@link resolveBlobRefsInEntries}. */
 export function resolveBlobRefsInEntriesSync(entries: FileEntry[], blobStore: BlobStore): void {
+	const sessionEntries = entriesForBlobResolution(entries);
 	const resolved = new Map<string, string>();
-	for (const site of blobRefSites(entriesForBlobResolution(entries))) {
+	for (const site of blobRefSites(sessionEntries)) {
 		const key = blobSiteKey(site);
 		let data = resolved.get(key);
 		if (data === undefined) {
@@ -777,6 +841,7 @@ export function resolveBlobRefsInEntriesSync(entries: FileEntry[], blobStore: Bl
 		}
 		site.settle(data);
 	}
+	installLazyShellTraces(sessionEntries, blobStore);
 }
 
 /**
@@ -791,6 +856,7 @@ export async function loadSessionMessagesReadOnly(filePath: string, storage?: Se
 	const sessionEntries = await loadSessionEntriesReadOnly(filePath, storage);
 	if (sessionEntries.length === 0) return [];
 	const blobs = new BlobStore(getBlobsDir());
+	installLazyShellTraces(sessionEntries, blobs);
 	const { messages } = buildSessionContext(sessionEntries, undefined, undefined, {
 		transcript: true,
 		collapseCompactedHistory: true,

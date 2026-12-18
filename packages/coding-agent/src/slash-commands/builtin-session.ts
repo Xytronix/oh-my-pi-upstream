@@ -23,8 +23,15 @@ import {
 	resolveScheduleWhen,
 } from "../session/scheduled-prompts";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import { formatModelSelectorValue } from "../config/model-selector";
+import {
+	BEST_MODEL_ROLE,
+	filterAvailableModelsByEnabledPatterns,
+	formatModelStringWithRouting,
+	resolveBestModelRole,
+} from "../config/model-resolver";
 import { journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
-import type { AgentSession } from "../session/agent-session";
+import type { AgentSession, PendingInputRecovery } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../session/agent-session-types";
 import type { ResetUsageAccount } from "../modes/view-model/overlays/reset-usage-selector";
@@ -44,6 +51,7 @@ import { truncateToWidth } from "../utils/text-width";
 import { buildJobTree, jobTreeGuide, jobTreeIndent } from "../modes/view-model/overlays/job-tree";
 import { errorMessage, sanitizeText } from "@oh-my-pi/pi-utils";
 import { handleMcpAcp } from "./helpers/mcp";
+import { resolveSessionModelSelector } from "./helpers/model-handback";
 import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
 import { openLocalFileInEditor } from "../modes/local-file-editor";
 import { sessionModeRows } from "./helpers/session-modes";
@@ -60,16 +68,91 @@ import { clearThen, inlineChoice, subcommands, thenClear } from "./helpers/spec-
 import { launchStatsDashboard, parseStatsDashboardArgs, type StatsDashboardArgs } from "./helpers/stats-dashboard";
 import { handleTodoAcp } from "./helpers/todo";
 import { buildUsageReportText } from "./helpers/usage-report";
+import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings";
 import type { ParsedSlashCommand, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { StatsNotice } from "../ui/overlays/panels/stats-notice";
+import { cfgStatsJournaledGatewayClients, cfgTaskRoutingProfiles } from "../config/fork-settings";
+import { imageAttachmentSource } from "../utils/image-source";
+
+function describePendingInput(input: PendingInputRecovery): string {
+	const attachments =
+		input.images?.map((image, index) => {
+			const source = imageAttachmentSource(image)?.path;
+			return `  image ${index + 1}: ${image.mimeType}${source ? ` (${sanitizeText(source)})` : ""}`;
+		}) ?? [];
+	return [
+		`${input.id}  #${input.order}  ${input.mode}  ${input.source}  ${input.images?.length ?? 0} image(s)`,
+		...(input.state === "in-flight" ? ["WARNING: possibly delivered; confirming may duplicate effects."] : []),
+		...(input.text === input.rawText
+			? [sanitizeText(input.text)]
+			: [`Accepted text: ${sanitizeText(input.text)}`, `Original draft: ${sanitizeText(input.rawText)}`]),
+		...attachments,
+	].join("\n");
+}
+
+async function handlePendingInputs(
+	args: string,
+	runtime: Pick<
+		SlashCommandRuntime,
+		"session" | "output" | "dispatchPendingInput" | "preflightPendingInputs" | "isCurrent"
+	>,
+): Promise<void> {
+	const pending = runtime.session.getPendingInputRecovery();
+	const { verb, rest } = parseSubcommand(args);
+	if (!verb || verb === "list") {
+		if (rest) {
+			await runtime.output("Usage: /pending-inputs list");
+			return;
+		}
+		await runtime.output(
+			pending.length
+				? `${pending.map(describePendingInput).join("\n\n")}\n\nNothing runs until /pending-inputs confirm <id...|all>. Discard with /pending-inputs discard <id...|all>.`
+				: "No pending human inputs to recover.",
+		);
+		return;
+	}
+	if ((verb !== "confirm" && verb !== "discard") || !rest.trim()) {
+		await runtime.output("Usage: /pending-inputs [list|confirm <id...|all>|discard <id...|all>]");
+		return;
+	}
+	const targets = [...new Set(rest.trim().split(/\s+/))];
+	const ids = targets.length === 1 && targets[0] === "all" ? pending.map(input => input.id) : targets;
+	const unknown = ids.filter(id => !pending.some(input => input.id === id));
+	if (unknown.length) {
+		await runtime.output(`Unknown pending input id(s): ${unknown.map(id => sanitizeText(id)).join(", ")}`);
+		return;
+	}
+	try {
+		if (verb === "discard") {
+			const result = runtime.session.discardPendingInputs(ids);
+			await runtime.output(`Discarded ${result.discarded.length} pending input(s).`);
+			return;
+		}
+		runtime.preflightPendingInputs?.(ids);
+		for (const input of pending) {
+			if (ids.includes(input.id) && input.state === "in-flight") {
+				await runtime.output(`${input.id}: WARNING: possibly delivered; confirming may duplicate effects.`);
+			}
+		}
+		const result = await runtime.session.confirmPendingInputs(ids, {
+			dispatch: runtime.dispatchPendingInput,
+			isCurrent: runtime.isCurrent,
+		});
+		await runtime.output(`Confirmed ${result.confirmed.length} pending input(s).`);
+	} catch (error) {
+		await runtime.output(
+			`Could not ${verb} pending input: ${errorMessage(error)}. Review /pending-inputs before retrying.`,
+		);
+	}
+}
 
 const SESSION_INPUT_HINT = "[info|delete|pin [account]|unpin]";
 const SESSION_USAGE = `Usage: /session ${SESSION_INPUT_HINT}`;
 const SECRETS_USAGE =
 	"Usage: /secrets [list | add [name] | rm <name> | rm #<n>]. Enter values only in the hidden prompt.";
 const JOBS_USAGE = "Usage: /jobs [full|kill <id>|kill all]";
-const USAGE_USAGE = "Usage: /usage [show|reset [provider/credential-id|provider/active]]";
+const USAGE_USAGE = "Usage: /usage [show|reset [provider/credential-id|provider/active][:credit-id]]";
 const SCHEDULE_INPUT_HINT = "<2h30m|14:05|reset> <prompt>";
 const SCHEDULE_USAGE = `Usage: /schedule ${SCHEDULE_INPUT_HINT}, /schedule [list] or /schedule cancel <id>|all`;
 /** Longest `/schedule reset` waits on a usage refresh before answering from what it already knows. */
@@ -146,7 +229,7 @@ async function usageResetReply(arg: string, session: AgentSession): Promise<stri
 			"Saved rate-limit resets:",
 			...accounts.map(formatResetUsageAccountLine),
 			"",
-			"Spend one with `/usage reset <provider>/<credential id>` or `/usage reset <provider>/active`.",
+			"Spend one with `/usage reset <provider>/<credential id>` or `/usage reset <provider>/active`; name the reset with `:<credit id>` after either.",
 		].join("\n");
 	}
 	const resolved = resolveResetUsageTarget(accounts, arg, "/usage reset");
@@ -220,6 +303,48 @@ async function sessionPinReply(arg: string, session: AgentSession): Promise<stri
 	return `Pinned ${account.label} to this session for ${providerName}.`;
 }
 
+/** `/agents model <@role|all> [selector]`: show or set session-only task role models; the reply to show. */
+function agentModelReply(arg: string, session: AgentSession): string {
+	const [verb, target, selector, ...extra] = arg.trim().split(/\s+/);
+	const settings = session.settings;
+	const roles = [
+		...new Set([
+			...Object.values(cfgTaskRoutingProfiles.get(settings))
+				.filter(value => /^@[A-Za-z0-9_-]+$/.test(value))
+				.map(value => value.slice(1)),
+			BEST_MODEL_ROLE,
+		]),
+	];
+	const help = "Usage: /agents model <@role|all> <model|@role[:effort]> (session-only).";
+	if (verb !== "model" || extra.length > 0 || (selector && !target)) return help;
+	const role = target?.replace(/^@/, "");
+	if (role && role !== "all" && !roles.includes(role)) {
+		return `Unknown task role "${target}". Available: ${roles.map(value => `@${value}`).join(", ")}.\n${help}`;
+	}
+	const selectedRoles = role && role !== "all" ? [role] : roles;
+	if (!selector) {
+		const bestRole = resolveBestModelRole(settings);
+		return `${selectedRoles.map(value => `@${value}: ${settings.getModelRole(value) ?? (value === BEST_MODEL_ROLE && bestRole ? `@${bestRole} (quality-first)` : "unconfigured")}`).join("\n")}\n${help}`;
+	}
+	const available = filterAvailableModelsByEnabledPatterns(
+		session.modelRegistry.getAvailable(),
+		cfgEnabledModels.get(settings),
+		settings,
+	);
+	const resolved = resolveSessionModelSelector(selector, session, settings, { ignoreScope: true });
+	if (
+		!resolved.model ||
+		cfgDisabledProviders.get(settings)?.includes(resolved.model.provider) ||
+		!available.some(model => model.provider === resolved.model!.provider && model.id === resolved.model!.id)
+	) {
+		return `No enabled, authenticated model matches "${selector}".`;
+	}
+	session.modelRegistry.assertModelUsageAvailable(resolved.model);
+	const value = formatModelSelectorValue(formatModelStringWithRouting(resolved.model), resolved.thinkingLevel);
+	settings.overrideModelRoles(Object.fromEntries(selectedRoles.map(name => [name, value])));
+	return `Session-only task model for ${selectedRoles.map(name => `@${name}`).join(", ")}: ${value}. Saved settings unchanged. New and resumed subagent turns use this selection; an in-flight request is not restarted.`;
+}
+
 /** `/session unpin`: drop this session's pinned OAuth account so OMP picks the provider account again. */
 async function sessionUnpinReply(session: AgentSession): Promise<string> {
 	if (session.isStreaming) return "Cannot unpin an account while the session is streaming.";
@@ -253,12 +378,13 @@ function launchSessionStatsDashboard(
 		registry: owner.session.modelRegistry,
 		sessionModel: owner.session.model,
 		sessionId: owner.session.sessionId,
+		inferenceSession: owner.session.getInferenceSessionContext(),
 		purpose: "stats_frustration",
 		onUsage: journalJudgmentUsage(owner.sessionManager),
 		telemetry: owner.session.agent.telemetry,
 		cache: sharedJudgmentCache(),
 	});
-	return launchStatsDashboard(args, async () => judge);
+	return launchStatsDashboard(args, async () => judge, cfgStatsJournaledGatewayClients.get(owner.settings));
 }
 
 /** `/jobs [full]` as plain text: one fenced block keeps the tree rails aligned. */
@@ -413,6 +539,63 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 }
 
 export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
+	{
+		name: "pending-inputs",
+		icon: "inbox",
+		description: "Review, explicitly confirm, or discard recovered human input",
+		allowArgs: true,
+		subcommandOptional: true,
+		subcommands: [
+			{ name: "list", description: "List recovered input without executing it" },
+			{ name: "confirm", description: "Explicitly send selected input", usage: "<id...|all>" },
+			{ name: "discard", description: "Permanently discard selected input", usage: "<id...|all>" },
+		],
+		handle: (command, runtime) => handlePendingInputs(command.args, runtime),
+		handleTui: async (command, { ctx, draftDetached }) => {
+			if (!draftDetached) ctx.composer.setText("");
+			const runtime = {
+				session: ctx.session,
+				output: (text: string) => ctx.showStatus(text),
+				dispatchPendingInput: (input: PendingInputRecovery) => ctx.dispatchPendingInput(input),
+			};
+			if (command.args.trim()) {
+				await handlePendingInputs(command.args, runtime);
+				return;
+			}
+			const pending = ctx.session.getPendingInputRecovery();
+			if (!pending.length) {
+				ctx.showStatus("No pending human inputs to recover.");
+				return;
+			}
+			const choices = pending.map(input => ({
+				input,
+				label: `${input.id}  #${input.order} ${input.mode} / ${input.source} / ${input.images?.length ?? 0} image(s)${input.state === "in-flight" ? " — possibly delivered" : ""}`,
+			}));
+			const selectedLabel = await ctx.showHookSelector(
+				"Pending human inputs — nothing runs until confirmed",
+				choices.map(({ input, label }) => ({
+					label,
+					description: describePendingInput(input),
+				})),
+				{ timeout: 0 },
+			);
+			const input = choices.find(choice => choice.label === selectedLabel)?.input;
+			if (!input) return;
+			const action = await ctx.showHookSelector(
+				describePendingInput(input),
+				["List only", "Confirm input", "Discard input"],
+				{ timeout: 0 },
+			);
+			if (action !== "Confirm input" && action !== "Discard input") return;
+			const confirmed = await ctx.showHookConfirm(
+				action === "Confirm input" ? "Send this recovered input?" : "Permanently discard this input?",
+				describePendingInput(input),
+				{ timeout: 0, destructive: true },
+			);
+			if (!confirmed) return;
+			await handlePendingInputs(`${action === "Confirm input" ? "confirm" : "discard"} ${input.id}`, runtime);
+		},
+	},
 	{
 		name: "secrets",
 		icon: "lock",
@@ -591,10 +774,10 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "gauge",
 		description: "Show provider usage and limits",
 		acpDescription: "Show token usage",
-		acpInputHint: "[show|reset [provider/credential-id|provider/active]]",
+		acpInputHint: "[show|reset [provider/credential-id|provider/active][:credit-id]]",
 		subcommands: subcommands({
 			show: inlineChoice("Show provider usage and limits"),
-			reset: ["Spend a saved provider rate-limit reset", "[provider/credential-id|provider/active]"],
+			reset: ["Spend a saved provider rate-limit reset", "[provider/credential-id|provider/active][:credit-id]"],
 		}),
 		allowArgs: true,
 		handle: async (command, runtime) => {
@@ -771,6 +954,13 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: thenClear(ctx => ctx.handleContextCommand()),
 	},
 	{
+		name: "find",
+		inline: true,
+		icon: "eye",
+		description: "Search the transcript, folded and collapsed content included",
+		handleTui: thenClear(ctx => ctx.showTranscriptSearch()),
+	},
+	{
 		name: "extensions",
 		aliases: ["status"],
 		icon: "extension",
@@ -780,8 +970,16 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "agents",
 		icon: "agents",
-		description: "Open the agents hub (per-agent model, prewalk, and advisor)",
-		handleTui: thenClear(ctx => ctx.showAgentsDashboard()),
+		description: "Open the agents hub (per-agent model, prewalk, and advisor), or set session-only task role models",
+		allowArgs: true,
+		subcommands: subcommands({
+			model: ["Set a task role model for this session", "<@role|all> <model|@role[:effort]>"],
+		}),
+		handle: (command, runtime) => runtime.output(agentModelReply(command.args, runtime.session)),
+		handleTui: thenClear(async (ctx, command) => {
+			if (command.args.trim()) ctx.showStatus(agentModelReply(command.args, ctx.session));
+			else ctx.showAgentsDashboard();
+		}),
 	},
 	{
 		name: "git",

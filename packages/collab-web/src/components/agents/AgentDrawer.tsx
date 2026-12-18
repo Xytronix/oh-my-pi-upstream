@@ -3,7 +3,7 @@ import { OctagonX, RotateCcw, SendHorizontal, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 import type { GuestClient } from "../../lib/client";
-import { fmtCost, fmtDuration, fmtTokens } from "../../lib/format";
+import { fmtAgentExecution, fmtCost, fmtDuration, fmtTokens } from "../../lib/format";
 import { decideTranscriptPoll } from "../../lib/transcript-poll";
 import type { TranscriptProps } from "../transcript/Transcript";
 import { Transcript } from "../transcript/Transcript";
@@ -73,7 +73,7 @@ export function AgentDrawer(props: {
 			try {
 				const reply = await client.fetchTranscript(agent.id, cursor);
 				if (disposed) return;
-				const decision = decideTranscriptPoll(reply, carry);
+				const decision = decideTranscriptPoll(reply, carry, cursor);
 				switch (decision.action) {
 					case "retry":
 						return; // timeout/transient → keep polling from the same cursor
@@ -86,8 +86,8 @@ export function AgentDrawer(props: {
 						const grew = decision.newSize !== cursor;
 						cursor = decision.newSize;
 						carry = decision.carry;
-						if (decision.fresh.length > 0) {
-							acc = [...acc, ...decision.fresh];
+						if (decision.reset || decision.fresh.length > 0) {
+							acc = decision.reset ? decision.fresh : [...acc, ...decision.fresh];
 							setEntries(acc);
 						}
 						idlePolls = grew || !quiescentRef.current ? 0 : idlePolls + 1;
@@ -131,7 +131,8 @@ export function AgentDrawer(props: {
 	};
 
 	const p = progress?.progress;
-	const model = p?.resolvedModel;
+	const execution = agent.execution ?? progress?.execution;
+	const model = execution ? undefined : p?.resolvedModel;
 	const ctxPct =
 		p?.contextTokens !== undefined && p.contextWindow
 			? Math.min(100, (p.contextTokens / p.contextWindow) * 100)
@@ -156,7 +157,7 @@ export function AgentDrawer(props: {
 							kill
 						</button>
 					) : null}
-					{(agent.status === "parked" || agent.status === "aborted") && !readOnly ? (
+					{agent.kind !== "external" && (agent.status === "parked" || agent.status === "aborted") && !readOnly ? (
 						<button type="button" className="ag-btn" onClick={() => client.sendAgentCmd("revive", agent.id)}>
 							<RotateCcw size={13} aria-hidden />
 							revive
@@ -167,6 +168,7 @@ export function AgentDrawer(props: {
 					</button>
 				</div>
 			</header>
+			{execution ? <div className="ag-stats ag-stats--execution">{fmtAgentExecution(execution)}</div> : null}
 			{p ? (
 				<div className="ag-stats">
 					<span className="ag-stat">
@@ -219,7 +221,7 @@ export function AgentDrawer(props: {
 					<div className="ag-empty">no transcript available</div>
 				)}
 			</div>
-			{!readOnly && (
+			{!readOnly && !(agent.kind === "external" && agent.status === "aborted") && (
 				<form
 					className="ag-chat"
 					onSubmit={e => {

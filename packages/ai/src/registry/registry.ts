@@ -38,3 +38,8 @@ const BY_ID: Record<string, ProviderDefinition> = Object.fromEntries(PROVIDER_RE
 export function getProviderDefinition(id: string): ProviderDefinition | undefined {
 	return BY_ID[id];
 }
+
+/** Fork: Grok Build (and any future oauthOnly-flagged defs) reject API-key auth. */
+export function isOAuthOnlyProvider(id: string): boolean {
+	return id === "xai-grok-build" || BY_ID[id]?.oauthOnly === true;
+}

@@ -501,6 +501,110 @@ describe("model presets", () => {
 		expect(session.model?.id).toBe("claude-opus-4-5");
 	});
 
+	it("in project storage, a preset without fast preferences masks a global one, across a reload", async () => {
+		const dir = TempDir.createSync("@pi-model-presets-fast-");
+		tempDirs.push(dir);
+		const projectDir = path.join(dir.path(), "project");
+		fs.mkdirSync(path.join(projectDir, ".omp"), { recursive: true });
+		fs.writeFileSync(path.join(projectDir, ".omp", "config.yml"), `modelRoles:\n  default: ${SONNET}\n`);
+		fs.writeFileSync(path.join(dir.path(), "config.yml"), "modelRoleFast:\n  default: true\n");
+		const load = () =>
+			Settings.loadIsolated({ cwd: projectDir, agentDir: dir.path(), overrides: { modelRoleStorage: "project" } });
+		const settings = await load();
+		expect(settings.getModelRoleFast("default")).toBe(true);
+
+		const { session, result } = await applyPreset(settings, { modelRoles: { default: SONNET } });
+		expect(result.kind).toBe("switched");
+		expect(settings.getModelRoleFast("default")).toBeUndefined();
+		expect(session.serviceTierByFamily.anthropic).toBeUndefined();
+
+		await settings.flush();
+		const reloaded = await load();
+		// The switch leaves config alone; a new session starts on the preset, whose map has no preference.
+		expect(reloaded.getGlobalModelRoleFast("default")).toBe(true);
+		reloaded.setSessionModelPreset(startupSessionModelPreset(reloaded, undefined, undefined));
+		expect(reloaded.getModelRoleFast("default")).toBeUndefined();
+		expect(reloaded.getModelRolesFast()).toEqual({});
+	});
+
+	it.each(["global", "project"] as const)(
+		"in %s storage, switching presets after a `--preset` launch replaces a fast preference the launch masked",
+		async storage => {
+			const dir = TempDir.createSync("@pi-model-presets-launch-fast-");
+			tempDirs.push(dir);
+			const projectDir = path.join(dir.path(), "project");
+			fs.mkdirSync(path.join(projectDir, ".omp"), { recursive: true });
+			fs.writeFileSync(
+				path.join(dir.path(), "config.yml"),
+				[
+					"modelRoleFast:",
+					"  default: true",
+					"modelPresets:",
+					"  launch:",
+					`    modelRoles: { default: ${SONNET} }`,
+					"  p:",
+					`    modelRoles: { default: ${SONNET} }`,
+					"",
+				].join("\n"),
+			);
+			const load = () =>
+				Settings.loadIsolated({ cwd: projectDir, agentDir: dir.path(), overrides: { modelRoleStorage: storage } });
+			const settings = await load();
+			// `--preset launch`: the preset has no fast-mode preferences, so it hides the global one.
+			settings.setSessionModelPreset(startupSessionModelPreset(settings, undefined, "launch"));
+			expect(settings.getModelRoleFast("default")).toBeUndefined();
+
+			const { result } = await applyPreset(settings);
+			expect(result.kind).toBe("switched");
+			await settings.flush();
+			// A later launch without `--preset` starts on the switched preset's map, not the global preference.
+			const later = await load();
+			later.setSessionModelPreset(startupSessionModelPreset(later, undefined, undefined));
+			expect(later.getModelRoleFast("default")).toBeUndefined();
+		},
+	);
+
+	it("keeps a fast-mode edit on a preset session to the session until /modelpreset save", async () => {
+		const settings = isolated();
+		const { session } = await applyPreset(settings, {
+			modelRoles: { default: SONNET },
+			modelRoleFast: { smol: true },
+		});
+		settings.setModelRoleFast("default", true);
+
+		expect(settings.getModelRolesFast()).toEqual({ smol: true, default: true });
+		expect(settings.getGlobalModelRoleFast("default")).toBeUndefined();
+		expect(settings.sessionModelPreset).toEqual({ preset: "p", modelRoleFast: { default: true } });
+		expect(findActiveModelPreset(settings)).toBeUndefined();
+
+		saveSessionModelPreset(settings, session, "p");
+		expect(getModelPreset(settings, "p")).toMatchObject({
+			kind: "found",
+			preset: { modelRoleFast: { smol: true, default: true } },
+		});
+		expect(findActiveModelPreset(settings)).toBe("p");
+	});
+
+	it("an overlay on a preset takes the preset's fast-mode preferences in place of its parent's, whole", () => {
+		const settings = isolated();
+		settings.setModelRoleFast("default", true);
+		settings.setModelRoleFast("smol", true);
+		cfgModelPresets.setEntry(settings, "p", { modelRoles: { default: SONNET }, modelRoleFast: { smol: false } });
+		// An SDK host session's settings: unbound, they follow the configured preferences.
+		const overlay = settings.overlay();
+		expect(overlay.getModelRolesFast()).toEqual({ default: true, smol: true });
+
+		overlay.setSessionModelPreset({ preset: "p" });
+		expect(overlay.getModelRolesFast()).toEqual({ smol: false });
+		expect(overlay.getRoleSwitchFast("default")).toBe(false);
+		expect(overlay.previewSessionModelPreset(undefined).getModelRolesFast()).toEqual({ default: true, smol: true });
+		expect(settings.getModelRolesFast()).toEqual({ default: true, smol: true });
+
+		// A preference the overlay itself overrides still sits above its preset.
+		overlay.overrideModelRoleFast({ default: true });
+		expect(overlay.getModelRolesFast()).toEqual({ default: true, smol: false });
+	});
+
 	it("replaces --model style runtime role overrides like a model hub edit", async () => {
 		const settings = Settings.isolated();
 		settings.overrideModelRoles({ default: SONNET, smol: SONNET_46 });
@@ -716,6 +820,16 @@ describe("model presets", () => {
 		expect(settings.getModelRole("default")).toBe(OPUS);
 		await later;
 		expect(laterAcquired).toBe(true);
+	});
+
+	it("setModel preserves the user's configured thinking level", async () => {
+		const session = createSession(Settings.isolated({ defaultThinkingLevel: Effort.Medium }), SONNET, Effort.Low);
+		session.setThinkingLevel(Effort.Low);
+		expect(session.thinkingLevel).toBe(Effort.Low);
+
+		await session.setModel(bundled(OPUS));
+
+		expect(session.thinkingLevel).toBe(Effort.Low);
 	});
 
 	it.each([

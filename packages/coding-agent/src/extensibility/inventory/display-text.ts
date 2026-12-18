@@ -16,6 +16,20 @@ export function sanitizeDisplayLine(text: string): string {
 	return sanitizeDisplaySingleLine(text).trim();
 }
 
+/**
+ * One untrusted label or title on one row (task labels, session titles, peer names).
+ * Complete escape sequences are removed first, so no SGR/OSC fragment survives as color
+ * or as visible text; every remaining control, format or whitespace run (tab, BEL,
+ * newline, zero-width) then reads as a single space, so words never join or spread.
+ */
+export function sanitizeDisplayLabel(text: string): string {
+	const wellFormed = text.toWellFormed();
+	const source = wellFormed === text ? text : wellFormed.replaceAll("\ufffd", "");
+	return Bun.stripANSI(source)
+		.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ")
+		.trim();
+}
+
 /** Like {@link sanitizeDisplayText}, dropping empty results. */
 export function sanitizeDisplayField(text: string | undefined | null): string | undefined {
 	if (typeof text !== "string" || text.length === 0) return undefined;

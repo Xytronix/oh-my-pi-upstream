@@ -26,6 +26,7 @@ import { systemPromptCapability } from "./capability/system-prompt";
 import { findConfigFile } from "./config";
 import type { SkillsSettings } from "./extensibility/settings";
 import type { Personality } from "./session/settings";
+import type { SkillPromptProjection } from "./decision/skill-projection";
 import { type ContextFile, loadCapability, type SystemPrompt as SystemPromptFile } from "./discovery";
 import { expandAtImports } from "./discovery/at-imports";
 import type { EvalPreludeDefinition } from "./eval/preludes";
@@ -177,11 +178,12 @@ function renderActiveRepoContextPrompt(activeRepoContext: ActiveRepoContext | nu
 
 const SYSTEM_PROMPT_PREP_TIMEOUT_MS = 5000;
 /**
- * Workstation facts the model needs to pick commands, paths and problem sizes: platform/release, CPU
- * architecture, and (Linux) the cgroup limits a container enforces below the host's resources.
+ * Workstation runtime facts: platform, architecture and container resource limits.
+187d
  */
 function getEnvironmentInfo(): Array<{ label: string; value: string }> {
 	return [
+		{ label: "Host", value: os.hostname() },
 		{ label: "OS", value: `${os.platform()} ${os.release()}` },
 		{ label: "Arch", value: os.arch() },
 		...describeResourceLimits(
@@ -557,6 +559,8 @@ export interface BuildSystemPromptOptions {
 	excludeAgentsMd?: boolean;
 	/** Skills provided directly to system prompt construction. */
 	skills?: readonly Skill[];
+	/** Stable, session-bound presentation; never filters the loaded skill registry. */
+	skillProjection?: SkillPromptProjection;
 	/** Skill names extensions hid from the `<skills>` listing (`ctx.hideSkill`); still loadable. */
 	hiddenSkills?: ReadonlySet<string>;
 	/** Pre-loaded rulebook rules (descriptions, excluding TTSR and always-apply). */
@@ -742,6 +746,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		noContextFiles = false,
 		excludeAgentsMd = false,
 		skills: providedSkills,
+		skillProjection,
 		hiddenSkills,
 		rules,
 		alwaysApplyRules,
@@ -1072,7 +1077,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			? toolNames.includes("read")
 			: toolNames.some(name => toolReadsSkillUris(tools.get(name))) ||
 				mountedCommands.some(entry => toolReadsSkillUris(tools.get(entry.name)));
-	const hasSkillUriAccess = hasSkillReader && skills.length > 0;
+	const hasSkillUriAccess = hasSkillReader && (skills.length > 0 || skillProjection?.variant === "progressive");
 	const schemeHost: SchemeHost = {
 		skillUriAccess: hasSkillUriAccess,
 		ruleCount: rules?.length ?? 0,
@@ -1084,8 +1089,14 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		agentMessaging,
 		mcpUriAccess,
 	};
+	// A projection already chose what to present (a hidden dependency of a mandatory skill included);
+	// skills an extension hid this session still drop out.
 	const filteredSkills = renderSkillDescriptions(
-		hasSkillReader ? skills.filter(skill => isSkillListed(skill, hiddenSkills)) : [],
+		hasSkillReader
+			? skillProjection
+				? skillProjection.skills.filter(skill => hiddenSkills?.has(skill.name) !== true)
+				: skills.filter(skill => isSkillListed(skill, hiddenSkills))
+			: [],
 	);
 
 	const effectiveSystemPromptCustomization = dedupePromptSource(systemPromptCustomization, [
@@ -1143,6 +1154,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		internalUrls: InternalUrlRouter.instance().describe(schemeHost),
 		internalUrlReference: InternalUrlRouter.instance().reference(),
 		skills: filteredSkills,
+		skillDiscoveryInstruction: hasSkillReader ? skillProjection?.discoveryInstruction : undefined,
 		rules: rules ?? [],
 		alwaysApplyRules: injectedAlwaysApplyRules,
 		cwd: promptCwd,

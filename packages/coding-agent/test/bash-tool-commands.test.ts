@@ -17,14 +17,15 @@ import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { ToolChoiceQueue } from "@oh-my-pi/pi-coding-agent/session/tool-choice-queue";
+import { createTools, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { convertImageToPng } from "@oh-my-pi/pi-coding-agent/utils/png-conversion";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { IsolatedDaemon, isAlive, waitFor } from "./fixtures/daemon-harness";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
@@ -500,6 +501,52 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			await manager.dispose();
 		}
 	});
+
+	it.each(["builtins", "catalog"] as const)(
+		"mounts, documents, and dispatches ast_edit with %s command docs",
+		async docsMode => {
+			const filePath = path.join(cwd, "legacy.ts");
+			await Bun.write(filePath, "legacyWrap(x, value)\n");
+			const queue = new ToolChoiceQueue();
+			const tools = await createTools({
+				cwd,
+				hasUI: true,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings: Settings.isolated({ "tools.commandDocs": docsMode }),
+				getToolChoiceQueue: () => queue,
+				buildToolChoice: () => ({ type: "tool" as const, name: "resolve" }),
+				steer: () => {},
+			});
+			// Tool commands on: ast_edit is mounted as a bash command, not a top-level tool.
+			expect(tools.some(tool => tool.name === "ast_edit")).toBe(false);
+			const bash = tools.find(tool => tool.name === "bash") as BashTool | undefined;
+			expect(bash).toBeDefined();
+
+			const help = await run(bash!, "ast_edit --help");
+			expect(help.result.details?.toolCommands).toEqual([
+				expect.objectContaining({ tool: "ast_edit", mode: "help", exitCode: 0 }),
+			]);
+
+			const input = JSON.stringify({
+				ops: [{ pat: "legacyWrap($A, $B)", out: "modernWrap($A, $B)" }],
+				paths: [filePath],
+			});
+			// The dispatch stages a preview (not a direct apply) and records the
+			// wrapped tool's write tier so prewalk can tell a mutation from a read.
+			const { result, text } = await run(bash!, `ast_edit -j '${input}'`);
+			expect(result.details?.toolCommands).toEqual([
+				expect.objectContaining({ tool: "ast_edit", mode: "execute", exitCode: 0, tier: "write" }),
+			]);
+			expect(text).toContain("modernWrap");
+
+			// The staged preview applies through the resolve queue and rewrites disk.
+			const invoker = queue.peekPendingInvoker();
+			expect(invoker).toBeDefined();
+			await invoker!({ action: "apply", reason: "apply ast edit command" });
+			expect(await Bun.file(filePath).text()).toContain("modernWrap(x, value)");
+		},
+	);
 });
 
 describe.skipIf(process.platform === "win32")("tool commands in eval sh()", () => {

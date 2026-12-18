@@ -28,6 +28,8 @@ import type {
 	PiReadExecResult,
 	PiWriteExecArgs,
 	PiWriteExecResult,
+	AskQuestionArgs,
+	CreatePlanArgs,
 	ReadArgs,
 	ReadResult,
 	ShellArgs,
@@ -51,6 +53,7 @@ import type { DevinOptions } from "./providers/devin";
 import type { FactoryDroidOptions } from "./providers/factory-droid";
 import type { GitLabDuoWorkflowOptions } from "./providers/gitlab-duo-workflow";
 import type { GoogleOptions } from "./providers/google";
+import type { GoogleGeminiCliOptions } from "./providers/google-gemini-cli";
 import type { GoogleInteractionsOptions } from "./providers/google-interactions";
 import type { GoogleVertexOptions } from "./providers/google-vertex";
 import type { KiroOptions } from "./providers/kiro/stream";
@@ -85,6 +88,7 @@ export interface ApiOptionsMap {
 	"openai-codex-responses": OpenAICodexResponsesOptions;
 	"azure-openai-responses": AzureOpenAIResponsesOptions;
 	"google-generative-ai": GoogleOptions;
+	"google-gemini-cli": GoogleGeminiCliOptions;
 	"google-vertex": GoogleVertexOptions;
 	"google-interactions": GoogleInteractionsOptions;
 	"kiro-api": KiroOptions;
@@ -587,6 +591,17 @@ export type OpenAIResponseInclude =
 	| "reasoning.encrypted_content"
 	| "message.output_text.logprobs";
 
+/** Conversation provenance, independent of provider transport and prompt-cache identities. */
+export interface InferenceSessionContext {
+	id: string;
+	parentId?: string;
+	forkSessionId?: string;
+	projectId?: string;
+	/** Requesting agent's display name, when known. */
+	agent?: string;
+	purpose?: string;
+}
+
 /** Why a replay-safe retry discarded an attempt; see {@link StreamOptions.onDiscardedAttempt}. */
 export type DiscardedAttemptReason = "empty-completion" | "provider-error";
 
@@ -703,6 +718,10 @@ export interface StreamOptions {
 	 * as the prompt-cache key when `promptCacheKey` is not set.
 	 */
 	sessionId?: string;
+	/** Actual conversation lineage and project identity, when known by the runtime. */
+	inferenceSession?: InferenceSessionContext;
+	/** Why this inference ran; gateway-only correlation, never provider payload metadata. */
+	requestPurpose?: string;
 	/**
 	 * Optional prompt-cache identity. OpenAI-family providers use this for
 	 * `prompt_cache_key` payloads and cache-affinity headers such as
@@ -931,6 +950,16 @@ export interface StreamOptions {
 	/** Cursor exec/MCP tool handlers (cursor-agent only). */
 	execHandlers?: CursorExecHandlers;
 	/**
+	 * The caller executes returned tool calls itself and resumes the
+	 * conversation with the results (an OpenAI-compatible HTTP client, the
+	 * auth-gateway). Providers whose agentic protocol asks this process to run
+	 * a tool — Cursor's exec channel — end the turn on `tool_calls` instead of
+	 * answering that request, since nothing here can run a tool the caller
+	 * declared. Leave unset for an in-process agent loop, which executes the
+	 * returned calls itself and pairs its own results.
+	 */
+	clientExecutesTools?: boolean;
+	/**
 	 * Anthropic fallback credit redemption handle from a prior classifier refusal.
 	 * When present, the Anthropic provider replays the frozen request body and betas with
 	 * the new model and `fallback_credit_token` to redeem prompt cache credit.
@@ -973,6 +1002,8 @@ export interface StreamOptions {
 export interface LiveSteering {
 	/** Resolves once steering may be claimable, or when `signal` aborts. Never consumes input. */
 	wait(signal: AbortSignal): Promise<void>;
+	/** Non-consuming queue check for providers that yield at tool/step boundaries instead of accepting live input. */
+	hasPending?(): boolean | Promise<boolean>;
 	/** Takes the queued steering as provider messages; `undefined` when none is deliverable now. */
 	claim(signal: AbortSignal): Promise<LiveSteerClaim | undefined>;
 }
@@ -1044,8 +1075,6 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * A rejecting transformer is swallowed and the reserved payload stands in.
 	 */
 	cursorOnToolResult?: CursorToolResultHandler;
-	/** The caller's client runs every tool: Cursor offers them all as MCP tools and hands each call off to it. */
-	cursorExternalToolExecutor?: boolean;
 	/**
 	 * Amazon Bedrock Guardrail settings forwarded through transports that do not
 	 * dispatch directly to the Bedrock provider. Model-level values take
@@ -1087,6 +1116,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * providers ignore it. Callers own the cache lifecycle and compatibility.
 	 */
 	cachedContent?: string;
+	/** Antigravity endpoint routing mode: "auto" (default with failover), "production", "sandbox". */
+	antigravityEndpointMode?: "auto" | "production" | "sandbox";
 	/**
 	 * Anthropic `server-side-fallback-2026-06-01` fallback chain (top-level
 	 * `fallbacks` request field). Opt-in ONLY — leaving this undefined is
@@ -1503,10 +1534,10 @@ export interface AnthropicCompactionPayload {
 	/** Legacy threshold block state (`compact-2026-01-12`); replay-only. */
 	encryptedContent?: string;
 	/**
-	 * Harness-appended file metadata (`<files>` section) kept out of the
-	 * byte-identical block. The converter replaces the summary message with the
-	 * block and skips its text, so it replays this as a user message after the
-	 * block's retained tail: before the first message created after the summary.
+	 * Harness-appended text (`<files>` and any coverage note ahead of it) kept out of the
+	 * byte-identical block. Replayed as a user message after the block's retained tail,
+	 * before the first message created after the summary; otherwise the converter's
+	 * replacement of the summary with the native block would hide this text.
 	 */
 	filesText?: string;
 	/**
@@ -1600,6 +1631,13 @@ export interface ProviderInputTransformation {
 	[key: string]: unknown;
 }
 
+/** Host-observed peer presentation only; stable agent IDs remain routing authority. */
+export interface AgentPeerMetadata {
+	name?: string;
+	title?: string;
+	route?: "omp" | "supervisor" | "grok-webhook";
+}
+
 export interface UserMessage {
 	role: "user";
 	content: string | UserContentBlock[];
@@ -1619,6 +1657,13 @@ export interface UserMessage {
 	historyRewriteAt?: number;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
+	/** Host-authored presentation metadata for an agent IRC steer; never inferred from message text or sent to providers. */
+	agentCommunication?: {
+		kind: "irc";
+		from: string;
+		fromPeer?: AgentPeerMetadata;
+		body: string;
+	};
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	timestamp: number; // Unix timestamp in milliseconds
@@ -1763,6 +1808,10 @@ export interface AssistantMessage {
 	contextSnapshot?: ContextSnapshot;
 	retryRecovery?: AssistantRetryRecovery;
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one
+	/** Bifrost log identity of the HTTP attempt that produced this result; independent of responseId. */
+	gatewayRequestId?: string;
+	/** Outbound gateway attempts in this call, including retries. */
+	gatewayRequestIds?: string[];
 	/** Provider request id (Anthropic's `request-id` response header); provider support asks for it when a request is refused or fails. */
 	requestId?: string;
 	/** Payload-free stream observations of this refused response; present only with dumpRefusals. */
@@ -2085,7 +2134,10 @@ export interface CursorExecHandlers {
 		callbacks: CursorShellStreamCallbacks,
 	) => Promise<CursorExecHandlerResult<ShellResult>>;
 	diagnostics?: (args: DiagnosticsArgs) => Promise<CursorExecHandlerResult<DiagnosticsResult>>;
-	mcp?: (call: CursorMcpCall) => Promise<CursorExecHandlerResult<McpResult>>;
+	mcp?: (
+		call: CursorMcpCall,
+		execution?: { signal?: AbortSignal; steeringSignal?: AbortSignal },
+	) => Promise<CursorExecHandlerResult<McpResult>>;
 	/**
 	 * Answers "would this MCP call be permitted", without running it.
 	 *
@@ -2152,6 +2204,260 @@ export interface CursorExecHandlers {
 	 */
 	editSettled?: (result: ToolResultMessage) => void;
 	onToolResult?: CursorToolResultHandler;
+	/**
+	 * One subagent, run in the foreground until it finishes or
+	 * {@link forceBackgroundSubagent} moves it to the background — or, when
+	 * the request asks to run in the background, started and answered as
+	 * backgrounded at once. Absent means this client has no task runner.
+	 */
+	subagent?: (request: CursorSubagentRequest) => Promise<CursorSubagentResponse>;
+	/**
+	 * Wait up to `timeoutMs` for a subagent that was moved to the background.
+	 * Unset, every awaited id is unknown to this client.
+	 */
+	subagentAwait?: (request: { agentId: string; timeoutMs: number }) => Promise<CursorSubagentAwaitResponse>;
+	/**
+	 * Move the running foreground subagent `toolCallId` to the background, so
+	 * its pending {@link subagent} call returns the backgrounded variant.
+	 * `false` when no such subagent is running in the foreground.
+	 */
+	forceBackgroundSubagent?: (toolCallId: string) => Promise<boolean>;
+	/**
+	 * Start `command` as a supervised background process. Unset, the provider
+	 * rejects the frame.
+	 */
+	backgroundShellSpawn?: (request: CursorBackgroundShellSpawnRequest) => Promise<CursorBackgroundShellSpawnResponse>;
+	/** Send `chars` exactly (no Enter appended) to a background shell this client started. */
+	writeShellStdin?: (request: { shellId: number; chars: string }) => Promise<CursorWriteShellStdinResponse>;
+	/**
+	 * Move the running foreground shell `toolCallId` to the background.
+	 * Resolves with the background shell that call became, or `null` —
+	 * promptly, never after waiting out the command — when no such call is
+	 * running, it cannot be backgrounded, or it finished in the foreground.
+	 */
+	forceBackgroundShell?: (toolCallId: string) => Promise<CursorBackgroundedShell | null>;
+	/**
+	 * The background shell a foreground `shell`/`shellStream` call became, if
+	 * it was moved to the background (forced, or by the host's own wait limit).
+	 * The provider asks after the call returns, to answer it as backgrounded.
+	 */
+	backgroundedShell?: (toolCallId: string) => CursorBackgroundedShell | undefined;
+	/**
+	 * Folder holding `<shellId>.txt` output files for background shells,
+	 * advertised to the server as `RequestContextEnv.terminals_folder`.
+	 */
+	terminalsFolder?: string;
+	/**
+	 * Interactive questions. Unset in print and RPC, which keeps the rejection.
+	 */
+	askQuestion?: (args: AskQuestionArgs) => Promise<CursorAskQuestionResponse>;
+	/**
+	 * Switch between agent and plan. The provider rejects every other mode
+	 * before calling this. Unset in print and RPC.
+	 */
+	switchMode?: (request: CursorSwitchModeRequest) => Promise<CursorSwitchModeResponse>;
+	/**
+	 * Write the plan file and enter plan mode. Unset in print and RPC.
+	 */
+	createPlan?: (args: CreatePlanArgs) => Promise<CursorCreatePlanResponse>;
+	/**
+	 * Fetch one URL for Cursor's `fetch` frame through the host's own approved
+	 * URL read. Every HTTP exchange is a `response` — an error page included,
+	 * with its status and body; only a request that got no HTTP response at all
+	 * (refused, disabled, network failure) is an `error`. `toolResult` is the
+	 * transcript entry for the call.
+	 */
+	fetch?: (request: CursorFetchRequest) => Promise<{ response: CursorFetchResponse; toolResult: ToolResultMessage }>;
+	/**
+	 * Would the action auto-run under this client's approval policy? Answers
+	 * `smart_mode_classifier_args`. Only a definite allow may be `allow`; a
+	 * policy that would prompt or deny is `block`, and an action the host cannot
+	 * resolve is an `error`. Unset: the provider refuses to classify.
+	 */
+	smartModeClassify?: (request: CursorSmartModeClassifyRequest) => Promise<CursorSmartModeClassifyResponse>;
+	/**
+	 * Language-server diagnostics for a canvas source file. `toolResult` is the
+	 * transcript entry for the call.
+	 */
+	canvasDiagnostics?: (
+		request: CursorCanvasDiagnosticsRequest,
+	) => Promise<{ response: CursorCanvasDiagnosticsResponse; toolResult: ToolResultMessage }>;
+	/** Search this client's own conversations (sessions) in the current workspace. */
+	searchConversations?: (request: CursorConversationSearchRequest) => Promise<CursorConversationSearchResponse>;
+	/**
+	 * Whether {@link searchConversations} can answer from a persistent session
+	 * store right now. Advertised as `RequestContext.search_conversations_enabled`
+	 * (field 50), the request context's capability bit for that tool; unset or
+	 * false leaves the field off the wire.
+	 */
+	readonly searchConversationsEnabled?: boolean;
+	/**
+	 * Replay Cursor agent-store conflict events after `cursor` (or the host's
+	 * persisted cursor when absent). Throwing surfaces as the frame's `error`.
+	 */
+	agentStoreConflicts?: (request: CursorAgentStoreConflictRequest) => Promise<CursorAgentStoreConflictResponse>;
+}
+
+export interface CursorSubagentRequest {
+	toolCallId: string;
+	subagentType: string;
+	prompt: string;
+	readonly: boolean;
+	/** `SubagentArgs.run_in_background`: start it and answer backgrounded without waiting. */
+	runInBackground: boolean;
+}
+
+export type CursorSubagentResponse =
+	| { agentId: string; finalMessage: string; toolCallCount: number }
+	/**
+	 * Running in the background before finishing; await it by `agentId`.
+	 * `agent`: the request asked for it; `user`: forced by force-background.
+	 */
+	| { agentId: string; toolCallCount: number; backgrounded: true; reason: "agent" | "user" }
+	| { error: string };
+
+export type CursorSubagentAwaitResponse =
+	| { status: "complete"; finalMessage: string; toolCallCount: number }
+	| { status: "running" }
+	| { status: "notFound" }
+	| { status: "error"; error: string };
+
+export interface CursorBackgroundShellSpawnRequest {
+	toolCallId: string;
+	command: string;
+	workingDirectory: string;
+}
+
+export type CursorBackgroundShellSpawnResponse = { shellId: number; pid?: number } | { error: string };
+
+export type CursorWriteShellStdinResponse =
+	| { shellId: number; terminalFileLengthBeforeInputWritten: number }
+	| { error: string };
+
+/** A foreground shell call that now runs in the background. */
+export interface CursorBackgroundedShell {
+	shellId: number;
+	/** Output the call produced before it was backgrounded. */
+	output: string;
+	/** `user`: forced by the client; `timeout`: the host's own foreground wait elapsed. */
+	reason: "user" | "timeout";
+}
+
+export type CursorAskQuestionResponse =
+	| { answers: { questionId: string; selectedOptionIds: string[] }[] }
+	| { rejected: string }
+	| { error: string };
+
+export interface CursorSwitchModeRequest {
+	targetModeId: string;
+	explanation?: string;
+}
+
+export type CursorSwitchModeResponse = { approved: true } | { rejected: string };
+
+export type CursorCreatePlanResponse = { planUri: string } | { error: string };
+
+export interface CursorFetchRequest {
+	url: string;
+	toolCallId: string;
+}
+
+export type CursorFetchResponse =
+	| { url: string; content: string; statusCode: number; contentType: string }
+	| { url: string; error: string };
+
+export interface CursorSmartModeClassifyRequest {
+	toolCallId: string;
+	/** The action (tool) the server is about to run. */
+	action: string;
+	/** The action's arguments, decoded from the frame's `google.protobuf.Struct`. */
+	arguments?: Record<string, unknown>;
+}
+
+export type CursorSmartModeClassifyResponse =
+	| { decision: "allow" }
+	| { decision: "block"; reason: string }
+	| { error: string };
+
+export interface CursorCanvasDiagnosticsRequest {
+	path: string;
+	toolCallId: string;
+}
+
+/** One language-server diagnostic, LSP-shaped: 0-based positions, severity 1 (error) to 4 (hint). */
+export interface CursorDiagnostic {
+	range: { start: { line: number; character: number }; end: { line: number; character: number } };
+	severity?: number;
+	message: string;
+	source?: string;
+	code?: string | number;
+}
+
+export type CursorCanvasDiagnosticsResponse = { diagnostics: CursorDiagnostic[] } | { error: string };
+
+export interface CursorConversationSearchRequest {
+	query: string;
+	toolCallId: string;
+	/** Maximum hits; unset leaves the bound to the host. */
+	limit?: number;
+}
+
+export interface CursorConversationSearchHit {
+	conversationId: string;
+	title: string;
+	updatedAtMs: number;
+	snippet?: string;
+}
+
+export type CursorConversationSearchResponse =
+	| { hits: CursorConversationSearchHit[]; truncated: boolean }
+	| { error: string };
+
+/** Position in the agent-store conflict journal. An empty `journalEpoch` means "from the start". */
+export interface CursorAgentStoreCursor {
+	journalEpoch: string;
+	seq: number;
+	lastEventId: string;
+}
+
+export interface CursorAgentStoreConflictEvent {
+	v: number;
+	eventId: string;
+	journalEpoch: string;
+	seq: number;
+	tsMs: number;
+	kind: string;
+	storeId?: string;
+	originalRelPath?: string;
+	conflictRelPath?: string;
+	originalAbsPath?: string;
+	conflictAbsPath?: string;
+	preservedBytes?: number;
+	/** `quota_exceeded` only: which quota filled (`user`, `team`, `service_account`). */
+	scopeKind?: string;
+	/** `quota_exceeded` only: the quota's size, in bytes. */
+	limitBytes?: number;
+	/** `quota_exceeded` only: usage when the write was rejected, in bytes. */
+	usageBytes?: number;
+}
+
+export interface CursorAgentStoreConflictRequest {
+	cursor?: CursorAgentStoreCursor;
+	/** Persist the returned cursor. The wire default is true. */
+	advance: boolean;
+	/**
+	 * Whether the session wants `quota_exceeded` notices. Sticky once sent:
+	 * unset keeps the last value (initially off). While off, quota events an
+	 * implicit-cursor drain passes are held back and replayed once it turns on.
+	 */
+	includeQuotaNotices?: boolean;
+}
+
+export interface CursorAgentStoreConflictResponse {
+	events: CursorAgentStoreConflictEvent[];
+	nextCursor: CursorAgentStoreCursor;
+	/** Events were lost: the journal recorded a gap, or the cursor no longer matches it. */
+	gap: boolean;
 }
 
 /**

@@ -259,6 +259,20 @@ describe("xAI web search provider", () => {
 		proxyAuthStorage.close();
 	});
 
+	it("searches a Grok Build login on api.x.ai instead of its version-gated chat proxy", async () => {
+		const capture = captureFetch();
+		const buildAuthStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+		const buildRegistry = new ModelRegistry(buildAuthStorage);
+		// Grok Build is OAuth-only: the login resolves through the registry, not a stored API key.
+		vi.spyOn(buildRegistry, "resolver").mockReturnValue(async () => "build-token");
+		const grokBuildModel = xaiModel("grok-4.5", "xai-grok-build", "https://cli-chat-proxy.grok.com/v1");
+
+		await searchXAI(makeParams(capture.fetchMock, grokBuildModel, buildRegistry));
+		expect(capture.capturedRequest?.url).toBe("https://api.x.ai/v1/responses");
+		expect(capture.capturedRequest?.headers).toMatchObject({ Authorization: "Bearer build-token" });
+		buildAuthStorage.close();
+	});
+
 	it("never sends official xAI OAuth credentials to a selected custom endpoint", async () => {
 		const capture = captureFetch({ id: "must_not_send", output_text: "unexpected" });
 		const oauthAuthStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));

@@ -12,6 +12,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { STTController, type SttCallbacks, type SttState, type SttTarget } from "@oh-my-pi/pi-coding-agent/stt";
 import * as asr from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
+import * as natives from "@oh-my-pi/pi-natives";
 import { readLines, removeWithRetries } from "@oh-my-pi/pi-utils";
 
 class FakeController implements RpcDictationController {
@@ -270,33 +271,93 @@ describe("RpcDictationBridge", () => {
 	});
 
 	test("uses the configured cloud STT engine and never submits a spoken submit trigger", async () => {
+		const model = getBundledModel("openai", "whisper-1");
+		const settings = Settings.isolated({ "stt.submitTrigger": "say-submit" });
+		settings.setModelRole("dictation", "openai/whisper-1");
+		const registry = {
+			getError: () => undefined,
+			getAvailable: () => [model],
+			getAll: () => [model],
+			resolver: vi.fn(() => vi.fn().mockResolvedValue("cloud-key")),
+		};
+		const inferenceSession = {
+			id: "conversation-1",
+			parentId: "dictation-parent",
+			projectId: "dictation-project",
+			agent: "DictationWorker",
+			purpose: "dictation",
+		};
+		const context = Promise.withResolvers<typeof inferenceSession>();
 		const result = Promise.withResolvers<transcription.TranscriptionResult>();
-		const transcribe = vi.spyOn(transcription, "transcribeAudio").mockReturnValue(result.promise);
+		const requestStarted = Promise.withResolvers<void>();
+		const transcribe = vi.spyOn(transcription, "transcribeAudio").mockImplementation(() => {
+			requestStarted.resolve();
+			return result.promise;
+		});
 		const micStop = vi.fn();
 		let audio: ((error: Error | null, samples: Float32Array) => void) | undefined;
-		const { bridge, frames, model, registry } = sttHarness(
-			"openai",
-			"whisper-1",
-			"cloud-key",
-			async callback => {
-				audio = callback;
-				return { stop: micStop };
-			},
-			{ "stt.submitTrigger": "say-submit" },
-		);
+		// The bridge's default controller factory (real STTController over a mocked mic) must
+		// forward the session's inference context to the transcription request.
+		vi.spyOn(natives.AudioCapture, "open").mockImplementation(((
+			_sampleRate: number,
+			callback: (error: Error | null, samples: Float32Array) => void,
+		) => {
+			audio = callback;
+			return { wait: async () => ({ stop: micStop }), cancel: () => {} };
+		}) as never);
+		const getInferenceSessionContext = vi.fn(() => context.promise);
+		const prompt = vi.fn();
+		const session = {
+			settings,
+			modelRegistry: registry,
+			sessionId: "session-1",
+			getInferenceSessionContext,
+			prompt,
+		} as unknown as AgentSession;
+		const frames: RpcDictationFrame[] = [];
+		const bridge = new RpcDictationBridge(session, frame => frames.push(frame));
 		await bridge.start("cloud");
 		audio?.(null, new Float32Array([0.1, -0.1]));
 		const stopping = bridge.stop();
 		expect(micStop).toHaveBeenCalledTimes(1);
+		expect(getInferenceSessionContext).toHaveBeenCalledTimes(1);
+		expect(transcribe).not.toHaveBeenCalled();
+		expect(frames.at(-1)).toEqual({ type: "dictation_state", captureId: "cloud", state: "transcribing" });
+		context.resolve(inferenceSession);
+		await requestStarted.promise;
 		expect(transcribe).toHaveBeenCalledTimes(1);
+		const [calledModel, request, callOptions] = transcribe.mock.calls[0]!;
+		expect(calledModel).toBe(model);
+		expect(request).toMatchObject({
+			mimeType: "audio/wav",
+			fileName: "dictation.wav",
+			responseFormat: "json",
+		});
 		expect(registry.resolver).toHaveBeenCalledWith(model, "session-1");
+		expect(callOptions).toMatchObject({
+			sessionId: "session-1",
+			inferenceSession,
+			requestPurpose: "dictation",
+		});
+		expect(callOptions.signal).toBeInstanceOf(AbortSignal);
+		expect(callOptions.signal?.aborted).toBe(false);
+		expect(frames.at(-1)).toEqual(state("cloud", "transcribing"));
 		const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 		result.resolve({
 			text: "please review this submit.",
 			usage: { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } },
 		});
 		expect(await stopping).toEqual({ text: "please review this submit." });
-		expect(frames.at(-1)).toEqual(end("cloud", "please review this submit."));
+		expect(transcribe).toHaveBeenCalledTimes(1);
+		expect(micStop).toHaveBeenCalledTimes(1);
+		expect(prompt).not.toHaveBeenCalled();
+		expect(frames).toEqual([
+			state("cloud", "starting"),
+			state("cloud", "recording"),
+			state("cloud", "transcribing"),
+			transcript("cloud", "please review this submit."),
+			end("cloud", "please review this submit."),
+		]);
 	});
 });
 

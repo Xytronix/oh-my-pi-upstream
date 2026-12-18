@@ -240,17 +240,17 @@ distinct from the built-in one so processes without the extension (older session
 
 Four fields let an extension replace parts of an existing provider without redefining its models. The models keep their `api`, so option mapping, credentials, and catalog policy behave as before:
 
-- `stream(model, context, options)`: handles every request to the provider's models instead of the built-in adapter for their api. `options` are already mapped for that api (for example `GoogleOptions`) and carry the provider's key.
+- `stream(model, context, options)`: handles every request to the provider's models instead of the built-in adapter for their api. `options` are already mapped for that api (for example `GoogleGeminiCliOptions`) and carry the provider's key.
 - `generateImage(model, request, options)`: handles image generation for the provider's image models.
 - `webSearch(params)`: runs the grounded search request for the provider's models. Availability checks and labels still come from the model's grounding backend.
 - `discoverModels({ accounts, baseUrl, fetch })`: fetches the provider's model list in place of its built-in discovery request. It runs once with all signed-in accounts (a configured key counts as one account). Return `null` to keep the cached catalog. The built-in discovery still caches the rows, merges them, and applies policy.
-- `rules`: KDL rule directives for every model of the provider, keyed by directive name, as a `provider "<id>" { … }` block would set them (`{ "requires-native-tools": true }`). Unknown directives and invalid values fail `registerProvider`. A runtime rule wins ties with a bundled rule but still loses to a more specific one, such as a model-scoped rule.
+- `rules`: KDL rule directives for every model of the provider, keyed by directive name, as a `provider "<id>" { … }` block would set them (`{ "requires-native-tools": false }`). Unknown directives and invalid values fail `registerProvider`. A runtime rule wins ties with a bundled rule but still loses to a more specific one, such as a model-scoped rule.
 
 ```ts
 pi.registerProvider("google-generative-ai", {
 	stream: myGeminiStream,
 	generateImage: myImageGenerator,
-	rules: { "requires-native-tools": true },
+	rules: { "requires-native-tools": false },
 });
 ```
 
@@ -491,6 +491,8 @@ Handlers and tool `execute` receive `ctx` with:
 - `agent` — the agent this session runs: `{ kind: "main" | "sub", id, name, depth, parentId? }`. Always populated, on every context (event handlers including `tool_call`/`tool_result`, commands, tool `execute`) in every session: main, task subagents, eval agents, `/tan` clones, and revived subagents, so a deny-by-default `tool_call` gate on `ctx.agent.kind` is supported. Factories are rebound to every subagent session (task tool, eval `agent()`, `/tan` clones), so a handler can check `ctx.agent.kind === "sub"` or the lowercased agent definition `name` (for example `"explore"`) to act only in subagents. Use `kind`, not `depth`: `depth` counts `task` nesting only, so `/tan` clones are subagents at depth 0 and report `name: "sub"`. An advisor's own tool calls reach the session's `tool_call`/`tool_result` handlers with `{ kind: "sub", id: "advisor", name: "advisor", depth: 0, parentId }`, so `kind === "main"` also excludes advisor activity
 - `runEphemeralTurn(...)` (optional; see below)
 - `startLive(...)` (optional; interactive mode only; see below)
+- `asyncJobs` (optional; absent when the session has no async job manager; see below)
+- `agents` (optional; absent when the session has no async job manager, and in a subagent hosted on a worker thread; see below)
 - `startAsyncJob(label, run, options?)` (optional; absent without a session job manager; see below)
 - `startAgent(spec, run)` (optional; absent without a session job manager; see below)
 - `memory` (optional structured memory runtime — status/search/save across the configured backend)
@@ -518,7 +520,7 @@ const { replyText } = await ctx.runEphemeralTurn({
 });
 ```
 
-For example, a Synadia/NATS bridge can answer another agent's question from the local context and stream the response back without injecting a live user message. **A side turn sends the current conversation snapshot to the configured model provider and returns its answer to the calling extension.** Bridge extensions must obtain user consent where appropriate, authenticate and authorize callers, and audit every remote request before using this API. Agent-to-agent consultation extensions can set `maxTokens` and a serialized, post-transform `maxContextBytes` cap (measured after secret obfuscation) before inference. Transports that omit or overwrite caller output-token limits, including Codex Responses, Cursor, GitLab Duo Workflow, and Ollama Cloud discovery models, reject `maxTokens` before inference instead of silently starting an uncapped request. A requested cap disables optional budget thinking, since those transports may otherwise raise the wire limit to fit a thinking budget; models that require budget thinking reject the cap. `tools: false` also rejects before inference on Cursor, whose transport exposes native tools independently of the supplied tool catalog. Both caps must be positive safe integers. Omit `maxTokens` only when an uncapped turn is acceptable, or choose an API that supports output limits. The extension owns transport, access controls, request limits, and cancellation (including shutdown); this API adds no network dependency. `onTextDelta` may return a promise: delivery is awaited in order, including the final flush, and a delivery error rejects the side turn and aborts the provider request instead of leaving it streaming.
+For example, a Synadia/NATS bridge can answer another agent's question from the local context and stream the response back without injecting a live user message. **A side turn sends the current conversation snapshot to the configured model provider and returns its answer to the calling extension.** Bridge extensions must obtain user consent where appropriate, authenticate and authorize callers, and audit every remote request before using this API. Agent-to-agent consultation extensions can set `maxTokens` and a serialized, post-transform `maxContextBytes` cap (measured after secret obfuscation) before inference. Transports that omit or overwrite caller output-token limits, including Codex Responses, Cursor, GitLab Duo Workflow, Ollama Cloud discovery models, and Antigravity, reject `maxTokens` before inference instead of silently starting an uncapped request. Antigravity rejects requested caps conservatively across its transport because effort routing can select wire profiles with fixed output limits. A requested cap disables optional budget thinking, since those transports may otherwise raise the wire limit to fit a thinking budget; models that require budget thinking reject the cap. `tools: false` also rejects before inference on Cursor, whose transport exposes native tools independently of the supplied tool catalog. Both caps must be positive safe integers. Omit `maxTokens` only when an uncapped turn is acceptable, or choose an API that supports output limits. The extension owns transport, access controls, request limits, and cancellation (including shutdown); this API adds no network dependency. `onTextDelta` may return a promise: delivery is awaited in order, including the final flush, and a delivery error rejects the side turn and aborts the provider request instead of leaving it streaming.
 
 Hooks may start a side turn, including from delayed callbacks. Only `context`, `before_provider_request`, and `after_provider_response` hooks reached _within_ a running side turn reject a nested `runEphemeralTurn` call, which bounds recursion; the caller's `onTextDelta` runs outside that guard. Side turns inherit the active event-handler signal (only while that handler is still running) and, for registered tools, the tool invocation’s abort signal. An explicit `options.signal` is combined with those signals; it does not replace them. `maxContextBytes` is checked before `before_provider_request` hooks run; a hook that replaces the payload is not re-measured.
 
@@ -584,7 +586,7 @@ const { id } = await ctx.startAgent!(
 
 ### Live voice on your own peer (`ctx.startLive`)
 
-Start a `/live` session whose audio runs on a WebRTC peer the extension owns, for example a browser on a phone, instead of the host's microphone and speakers. omp keeps everything else: signaling (Codex with the session's OpenAI Codex sign-in, or the [custom live endpoint](./rpc.md#custom-live-endpoint) when `live.endpoint` is set), the bundled live prompt, delegations into this session as ordinary turns, and transcripts. The TUI shows its live visualizer, and `/live` or the stop key ends the call.
+Start a `/live` session whose audio runs on a WebRTC peer the extension owns, for example a browser on a phone, instead of the host's microphone and speakers. omp keeps everything else: signaling (Codex with the session's OpenAI Codex sign-in, or the [custom live endpoint](./rpc.md#custom-live-endpoint) when `live.endpoint` is set), the bundled live prompt, delegations into this session as ordinary turns, and transcripts. The TUI shows its live visualizer, and `/live` or the stop key ends the call. This needs `live.model: openai-codex/live` (the default); the WebSocket live models (Grok Voice, OpenAI Realtime, gateways) carry audio over the socket and reject a caller-owned peer.
 
 ```ts
 if (!ctx.startLive) throw new Error("This host does not run live sessions");
@@ -627,12 +629,43 @@ pi.on("session_start", async (_event, ctx) => {
 
 If you use raw `setInterval`/`setTimeout` or detached promises instead, you own the isolation: wrap the callback body in your own `try/catch` (an unhandled throw will take down the session) and clear the timer on `session_shutdown`.
 
+### Agent-visible jobs (`ctx.asyncJobs`)
+
+`ctx.asyncJobs.register(label, run, options?)` runs `run` as a background job of the session's agent (also when called from an advisor's tool hooks) and returns its job id at once. The job is listed by `wait`, `proc://`, and the job list like a native background job; `cancel` (or cancelling from the job list or with `ctx.cancelAsyncJob(jobId)`) aborts its `signal`; and the string `run` resolves to is delivered to the agent as the job's result, exactly like a finished background `bash` or `task` job. A rejection fails the job with the error message. A result or error message larger than `tools.artifactSpillThreshold` (50 KB by default) keeps its head and tail with the middle elided and links the full text, saved as a session artifact (`local://<id>.log`), as a `bash` result does. Use it for work an extension runs elsewhere (a remote host, a job queue) that the agent should be able to wait on.
+
+```ts
+pi.registerTool({
+	name: "remote_build",
+	// ...
+	async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		if (!ctx.asyncJobs) throw new Error("This session cannot run background jobs");
+		const jobId = ctx.asyncJobs.register(
+			`build ${params.target}`,
+			async ({ signal, reportProgress }) => {
+				const run = await startRemoteBuild(params.target, { signal });
+				for await (const line of run.log) await reportProgress(line);
+				return run.summary;
+			},
+			{ intent: "Build on the remote host" },
+		);
+		return { content: [{ type: "text", text: `Started ${jobId}; its result arrives when it finishes.` }] };
+	},
+});
+```
+
+`options.intent` is the one-line purpose job views show next to the label. The label and intent are each stripped of terminal escapes, collapsed to one line, and cut to 120 characters, since job views render them and every `wait` report repeats them; `reportProgress(text)` replaces the job's latest progress text, which job views show as its output while it runs; like a background `bash` job's output, only its last 50 KB (at most 3000 lines) is kept. `register` throws when the session's running-job limit is reached.
+
+`options.deliveryGroup` batches results: a job registered with a key holds its result for a window (a quarter of its run, 5–60s) while another job registered through `ctx.asyncJobs` under the same key is still running, each later result restarts the window, and the held results deliver in one follow-up when the window ends or none of them runs, as a `task` call with `wake: "all"` does. A job settling after a release starts a new batch. Keys never join a `task` call's wave.
+
+`options.deliver: "idle"` keeps the result from waking the agent: it waits for the next turn that runs anyway (the user's next prompt takes it in ahead of its message) or for `wait`, as a `task` call with `deliver: "idle"` does. Held results are no wake source, so the session goes idle instead of waiting on them. In a subagent session (`agent.kind === "sub"`) the option delivers as `"now"`.
+
 ### Model selection (`ctx.models`)
 
 `ctx.models` is a read-only facade for picking and comparing models the same way core does:
 
 - `list()` — authenticated models available this session.
 - `current()` — the live session model (read lazily, so it reflects `/model` switches).
+- `currentRole()` — the explicitly selected conversation role, independent of fallback routing or whether another role resolves to the same model.
 - `resolve(spec)` — a model string (`provider/id`, bare id) or role alias (`@slow`, a configured role) → `Model`, honoring the same settings-backed aliases and match preferences as `--model`. Returns `undefined` when nothing matches.
 - `family(model)` — an opaque lineage token for "same family?" checks (Claude point releases share a token; Claude and GPT differ). Compare it; don't persist it (the vocabulary tracks new releases).
 

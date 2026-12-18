@@ -27,6 +27,7 @@ const fixtures = [
 	...(["tiny", "image", "search", "tts", "judge"] as const).map(kind => makeModel(kind, { kind })),
 	makeModel("local-dictation", { api: "local-inference", kind: "stt" }),
 	makeModel("cloud-dictation", { api: "openai-transcriptions", kind: "stt" }),
+	makeModel("realtime", { api: "xai-realtime", kind: "realtime" }),
 ];
 const chatKinds = ["chat", "explicit-chat", "grounded-chat"];
 
@@ -44,6 +45,7 @@ describe("getRoleInfo", () => {
 		expect(acceptedIds("web", settings)).toEqual(["grounded-chat", "search"]);
 		expect(acceptedIds("speech", settings)).toEqual(["tts"]);
 		expect(acceptedIds("dictation", settings)).toEqual(["local-dictation", "cloud-dictation"]);
+		expect(acceptedIds("live", settings)).toEqual(["realtime"]);
 		expect(acceptedIds("judge", settings)).toEqual(["chat", "explicit-chat", "grounded-chat", "tiny", "judge"]);
 	});
 

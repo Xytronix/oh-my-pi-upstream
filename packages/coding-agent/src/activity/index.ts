@@ -1,6 +1,8 @@
 import { activityOneLine, compareActivityRows, toolCallSummary } from "../modes/view-model/overlays/agent-activity";
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
+import { isGzipContent, peekFileEndsInflated } from "@oh-my-pi/pi-utils";
+import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
 import type { AgentActivityRow, AgentActivityQuery } from "../modes/view-model/overlays/agent-activity";
 export type {
@@ -29,6 +31,8 @@ export interface AgentActivityRemote {
 
 interface TranscriptState {
 	path?: string;
+	/** Local file's inode: gc compressing the file or a writer inflating it replaces it. */
+	ino?: number;
 	offset: number;
 	/** `offset` may fall inside a line: the next read drops the text before its first newline. */
 	midLine?: boolean;
@@ -359,6 +363,7 @@ export class AgentActivityIndex {
 		if (
 			!state ||
 			state.path !== sessionFile ||
+			state.ino !== stat.ino ||
 			stat.size < state.offset ||
 			(stat.size === state.offset && stat.mtimeMs !== state.mtimeMs)
 		) {
@@ -366,6 +371,7 @@ export class AgentActivityIndex {
 			const offset = Math.max(0, stat.size - INITIAL_TAIL_BYTES);
 			state = {
 				path: sessionFile,
+				ino: stat.ino,
 				offset,
 				midLine: offset > 0,
 				mtimeMs: 0,
@@ -376,6 +382,26 @@ export class AgentActivityIndex {
 			this.#states.set(agentId, state);
 			// The rotated transcript's rows are gone even if the new one yields none.
 			if (hadRows) this.#notify();
+			// A cold transcript gc compressed opens with the gzip magic: its tail is a window of the
+			// inflated content. Nothing appends to it (a writer inflates it first, under a new inode),
+			// so later syncs see an unchanged size. One byte past the window tells a tail starting
+			// mid-file (its first line partial) from the whole file.
+			let tail: Uint8Array | undefined;
+			try {
+				if (await peekFile(sessionFile, 2, isGzipContent)) {
+					tail = await peekFileEndsInflated(sessionFile, 0, INITIAL_TAIL_BYTES + 1, (_head, suffix) => suffix);
+				}
+			} catch {
+				return;
+			}
+			if (tail) {
+				state.offset = stat.size;
+				state.mtimeMs = stat.mtimeMs;
+				const partial = tail.byteLength > INITIAL_TAIL_BYTES;
+				state.midLine = partial;
+				this.#consume(agentId, state, new TextDecoder().decode(partial ? tail.subarray(1) : tail));
+				return;
+			}
 		}
 		if (stat.size === state.offset && stat.mtimeMs === state.mtimeMs) return;
 		const start = state.offset;

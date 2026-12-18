@@ -22,14 +22,14 @@ const TITLE = "Rebase the ShellPortAudit pull requests";
 const titled = (title = TITLE) => createAssistantMessage(title ? `<title>${title}</title>` : "<title/>");
 
 /** Every main-model turn replies with AUDIT_REPLY once `responses` run out. */
-function createSession(settings: Record<string, unknown> = {}, responses: MockResponse[] = []) {
+async function createSession(settings: Record<string, unknown> = {}, responses: MockResponse[] = []) {
 	// Suite files that boot main() in ACP/RPC mode leave PI_NO_TITLE=1 behind, which gates titling off.
 	const noTitle = Bun.env.PI_NO_TITLE;
 	delete Bun.env.PI_NO_TITLE;
 	onDispose(() => {
 		if (noTitle !== undefined) Bun.env.PI_NO_TITLE = noTitle;
 	});
-	return createTestSession({
+	const harness = createTestSession({
 		mock: { responses, handler: { content: [AUDIT_REPLY] } },
 		settings: {
 			// One title model, so a failed attempt is one call rather than a chain walk.
@@ -42,6 +42,10 @@ function createSession(settings: Record<string, unknown> = {}, responses: MockRe
 		// The title fork declines, so every title comes from the title model.
 		config: { sideStreamFn: createMockModel({ handler: { content: ["<title/>"] } }).stream, autoTitle: true },
 	});
+	// A live session's main request resolves the requester's inference context before any reply
+	// begins, and titles reuse it. The bare mock stream skips that step, so resolve it here.
+	await harness.session.getInferenceSessionContext();
+	return harness;
 }
 
 function nextTitle(target: AgentSession): Promise<void> {
@@ -52,7 +56,7 @@ function nextTitle(target: AgentSession): Promise<void> {
 
 describe("AgentSession titles a session whose operator message cannot be titled", () => {
 	it("names the session from the assistant's reading when the only operator message is an attached brief", async () => {
-		const { session } = createSession();
+		const { session } = await createSession();
 		const titleModel = vi.spyOn(ai, "completeSimple").mockResolvedValue(titled());
 		const named = nextTitle(session);
 		await session.prompt(ATTACHED_BRIEF);
@@ -66,7 +70,7 @@ describe("AgentSession titles a session whose operator message cannot be titled"
 
 	it("asks the title model once per operator message, however many assistant turns follow", async () => {
 		const toolTurn = { content: [AUDIT_REPLY, { type: "toolCall" as const, name: "step", arguments: {} }] };
-		const { session, mock } = createSession({}, [toolTurn, toolTurn, toolTurn, toolTurn]);
+		const { session, mock } = await createSession({}, [toolTurn, toolTurn, toolTurn, toolTurn]);
 		// The title model declines, so no title is set and nothing stops a runaway retry.
 		const titleModel = vi.spyOn(ai, "completeSimple").mockResolvedValue(titled(""));
 
@@ -84,7 +88,7 @@ describe("AgentSession titles a session whose operator message cannot be titled"
 		// The retry consumed its deferral, so the follow-up arms its own and must wait for the running request.
 		["names the session from a brief that arrives while a retry runs", ATTACHED_BRIEF, ATTACHED_FOLLOW_UP],
 	])("%s while the first title request is in flight", async (_label, first, second) => {
-		const { session } = createSession({ "title.generator": "tiny" });
+		const { session } = await createSession({ "title.generator": "tiny" });
 		const firstRequest = Promise.withResolvers<ai.AssistantMessage>();
 		const titleModel = vi
 			.spyOn(ai, "completeSimple")

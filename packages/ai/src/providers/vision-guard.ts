@@ -95,3 +95,24 @@ function isGuardedCompletionsTransport(model: Model<Api>): model is Model<"opena
 	if (model.api === "openai-completions") return true;
 	return model.api === "openrouter" && $env.PI_OPENROUTER_RESPONSES === "0";
 }
+
+/** Gemini wires whose `Part` carries video (`fileData`/`inlineData` plus `videoMetadata`). */
+const VIDEO_PART_APIS: Partial<Record<Api, true>> = {
+	"google-generative-ai": true,
+	"google-gemini-cli": true,
+	"google-vertex": true,
+};
+
+/**
+ * Whether a video part can reach `model` on its wire. Only the Gemini
+ * generateContent wires carry video; a discovery-reported
+ * {@link Model.videoInput} (Antigravity's `supportsVideo`) is authoritative,
+ * and rows without it count when a vision-capable Gemini SKU serves them
+ * ("all Gemini models can process video data"), which keeps Claude and GPT
+ * rows on the same Cloud Code Assist wire out.
+ */
+export function sendsVideoInputOnWire(model: Model<Api>): boolean {
+	if (VIDEO_PART_APIS[model.api] !== true) return false;
+	if (model.videoInput !== undefined) return model.videoInput;
+	return model.input.includes("image") && /^(?:models\/)?gemini-/i.test(model.requestModelId ?? model.id);
+}

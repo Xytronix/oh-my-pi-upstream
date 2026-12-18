@@ -7,7 +7,11 @@
  * remaining model/tier scopes, exact-model groups outrank provider-wide ones
  * and untiered groups outrank tiered ones.
  */
-import { RETRY_AFTER_WINDOW_ID, type UsageReport, usageSubscriptionPlan } from "@oh-my-pi/pi-ai";
+import { RETRY_AFTER_WINDOW_ID, type UsageLimit, type UsageReport, usageSubscriptionPlan } from "@oh-my-pi/pi-ai";
+import {
+	getAntigravityCounterKeyForModel,
+	scopeAntigravityLimitsForModel,
+} from "@oh-my-pi/pi-ai/usage/google-antigravity";
 import { summarizeUsageResetCredits } from "../../session/usage-display";
 import type { StatusQuota } from "../../ui/status/facts";
 import type { CodexResetUsageSnapshot } from "../view-model/overlays/codex-reset-fireworks";
@@ -104,6 +108,8 @@ export function quotaFromReports(
 ): StatusQuota | undefined {
 	if (!Array.isArray(reports)) return undefined;
 	const activeModelId = normalizeScopeValue(context.modelId);
+	const antigravityCounter =
+		context.provider === "google-antigravity" ? getAntigravityCounterKeyForModel(context.modelId) : undefined;
 	const monthlyProvider = context.provider !== undefined && MONTHLY_SUBSCRIPTION_PROVIDERS[context.provider] === true;
 	const groups = new Map<string, ScopeGroup>();
 	const resetReports: UsageReport[] = [];
@@ -115,7 +121,11 @@ export function quotaFromReports(
 		if (report.resetCredits && (!context.identity || reportMatchesExactIdentity(report, context.identity))) {
 			resetReports.push(report);
 		}
-		for (const limit of report.limits) {
+		const limits: readonly UsageLimit[] =
+			report.provider === "google-antigravity" && antigravityCounter
+				? scopeAntigravityLimitsForModel(report, context)
+				: report.limits;
+		for (const limit of limits) {
 			if (!limit?.scope || !limit.amount) continue;
 			if (context.identity && !host.limitMatchesActiveAccount(report, limit, context.identity)) continue;
 			const fraction = limit.amount.usedFraction;

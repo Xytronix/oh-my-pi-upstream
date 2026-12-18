@@ -78,6 +78,9 @@ describe("Cursor turn usage (issue #13082)", () => {
 	it("adopts the final per-turn counters over the streamed tokenDelta estimate", () => {
 		const turn = cursorTurn();
 		turn.tokenDelta(22);
+		// Stale cache counters must not survive the authoritative turnEnded report.
+		turn.output.usage.cacheRead = 100;
+		turn.output.usage.cacheWrite = 200;
 		turn.update(capturedTurnEndedUpdate());
 		expect(turn.output.usage).toMatchObject({
 			input: 12336,

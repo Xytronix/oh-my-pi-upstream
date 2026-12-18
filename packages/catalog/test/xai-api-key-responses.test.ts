@@ -61,8 +61,10 @@ describe("paid xAI Responses", () => {
 		expect(oauth.cost).toEqual(paid.cost);
 		const model = buildModel(oauth);
 		expect(model.cost).toEqual(buildModel(paid).cost);
-		expect(model.cost.longContext).toEqual({ ...tier, inputThreshold: 200_000, inputThresholdInclusive: true });
-		expect(buildModel(composer).cost).toEqual(zero);
+		expect(model.cost.longContext).toEqual([{ ...tier, inputThreshold: 200_000, inputThresholdInclusive: true }]);
+		// A seat row with no priced peer is marked unknown rather than reading as free.
+		expect(composer.cost).toEqual({ ...zero, unknown: true });
+		expect(buildModel(composer).cost.longContext).toBeUndefined();
 		const usage: Usage = {
 			input: 100_000,
 			output: 1_000,

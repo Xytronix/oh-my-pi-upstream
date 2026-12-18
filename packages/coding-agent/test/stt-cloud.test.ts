@@ -87,7 +87,16 @@ describe("STTController cloud transcription", () => {
 			text: "cloud transcript",
 			usage: ZERO_USAGE,
 		});
-		const { stt, registry, stop, editor, options, samples } = capture(cloud, { getSessionId: () => "session-1" });
+		const inferenceSession = {
+			id: "session-1",
+			parentId: "dictation-parent",
+			projectId: "dictation-project",
+			agent: "DictationWorker",
+		};
+		const { stt, registry, stop, editor, options, samples } = capture(cloud, {
+			getSessionId: () => "session-1",
+			getInferenceSessionContext: async () => inferenceSession,
+		});
 		await stt.toggle(editor, options);
 		samples(new Float32Array([-1, -0.5, 0, 0.5, 1]));
 		await stt.toggle(editor, options);
@@ -103,6 +112,7 @@ describe("STTController cloud transcription", () => {
 		});
 		expect(registry.resolver).toHaveBeenCalledWith(cloud, "session-1");
 		expect(callOptions.signal).toBeInstanceOf(AbortSignal);
+		expect(callOptions).toMatchObject({ sessionId: "session-1", inferenceSession, requestPurpose: "main" });
 
 		const wav = request.audio;
 		if (!(wav instanceof Uint8Array)) throw new Error("expected encoded WAV bytes");
@@ -137,13 +147,15 @@ describe("STTController cloud transcription", () => {
 		"honors the capture submit policy for cloud dictation (manualSubmit=$manualSubmit)",
 		async ({ manualSubmit, submissions, deletions }) => {
 			cfgSttSubmitTrigger.set(settings, "say-submit");
-			vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({
+			const transcribe = vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({
 				text: "please review this submit.",
 				usage: ZERO_USAGE,
 			});
 			const { stt, editor, options } = capture();
 			await stt.start(editor, { ...options, manualSubmit });
 			await stt.stop();
+			expect(transcribe.mock.calls[0]?.[2].sessionId).toBeUndefined();
+			expect(transcribe.mock.calls[0]?.[2].inferenceSession).toBeUndefined();
 
 			expect(editor.commitVolatileText).toHaveBeenCalledWith("please review this submit.");
 			expect(editor.submit).toHaveBeenCalledTimes(submissions);
@@ -155,6 +167,7 @@ describe("STTController cloud transcription", () => {
 	it("aborts an in-flight cloud request when the controller is disposed", async () => {
 		let requestSignal: AbortSignal | undefined;
 		const pending = Promise.withResolvers<TranscriptionResult>();
+		const requestStarted = Promise.withResolvers<void>();
 		vi.spyOn(transcription, "transcribeAudio").mockImplementation((_model, _request, options) => {
 			requestSignal = options.signal;
 			options.signal?.addEventListener(
@@ -162,16 +175,51 @@ describe("STTController cloud transcription", () => {
 				() => pending.reject(options.signal?.reason ?? new DOMException("Aborted", "AbortError")),
 				{ once: true },
 			);
+			requestStarted.resolve();
 			return pending.promise;
 		});
 		const { stt, editor, options, samples } = capture(cloud, { getSessionId: () => "session-2" });
 		await stt.toggle(editor, options);
 		samples(new Float32Array([0.25]));
 		const stopping = stt.toggle(editor, options);
+		await requestStarted.promise;
 		expect(requestSignal?.aborted).toBe(false);
 		stt.dispose();
 		expect(requestSignal?.aborted).toBe(true);
 		await stopping;
+	});
+
+	it("does not start a cloud request when disposed while resolving inference session context", async () => {
+		const contextStarted = Promise.withResolvers<void>();
+		const context = Promise.withResolvers<{ id: string }>();
+		const transcribe = vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({
+			text: "late transcript",
+			usage: ZERO_USAGE,
+		});
+		const { stt, registry, editor, options } = capture(cloud, {
+			getInferenceSessionContext: () => {
+				contextStarted.resolve();
+				return context.promise;
+			},
+		});
+
+		await stt.start(editor, options);
+		const stopping = stt.stop();
+		try {
+			await contextStarted.promise;
+			stt.dispose();
+			context.resolve({ id: "session-2" });
+			await stopping;
+
+			expect(transcribe).not.toHaveBeenCalled();
+			expect(registry.resolver).not.toHaveBeenCalled();
+			expect(editor.commitVolatileText).not.toHaveBeenCalled();
+			expect(options.showWarning).not.toHaveBeenCalled();
+			expect(stt.state).toBe("idle");
+		} finally {
+			context.resolve({ id: "session-2" });
+			await stopping;
+		}
 	});
 
 	it("keeps the mic off after a hold that begins and ends while the previous clip is transcribing", async () => {

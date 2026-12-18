@@ -4,7 +4,7 @@
  * handle (PR #10625 review).
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { buildJobResult } from "@oh-my-pi/pi-coding-agent/async/job-control";
+import { buildJobResult, snapshotJobs } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { type AsyncJob, AsyncJobManager, type AsyncJobRunResult } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -27,17 +27,21 @@ afterEach(() => {
 	IrcBus.resetGlobalForTests();
 });
 
-/** The wait text for `jobs` (ids or jobs); the session is partial: snapshot rendering only touches these fields. */
-function render(jobs: Array<string | AsyncJob>): string {
-	const session = {
+/** The session is partial: snapshot rendering only touches these fields. */
+function toolSession(): ToolSession {
+	return {
 		cwd: process.cwd(),
 		settings: { get: (key: string) => (key === "launch.enabled" ? false : undefined) },
 		agentRegistry: AgentRegistry.global(),
 		asyncJobManager: manager,
 		getAgentId: () => SELF_ID,
 	} as unknown as ToolSession;
+}
+
+/** The wait text for `jobs` (ids or jobs). */
+function render(jobs: Array<string | AsyncJob>): string {
 	const resolved = jobs.map(job => (typeof job === "string" ? manager.getJob(job)! : job));
-	const result = buildJobResult(session, manager, "wait", resolved, []);
+	const result = buildJobResult(toolSession(), manager, "wait", resolved, []);
 	return result.content[0]?.type === "text" ? result.content[0].text : "";
 }
 
@@ -162,6 +166,31 @@ describe("wait structured output rendering", () => {
 		expect(render([quiet])).toContain("Agent: history://Quick");
 		expect(render([quiet])).not.toContain("agent://Quick");
 	});
+
+	test.each([true, false])(
+		"preserves an evicted turn's agent id and publication state (%s)",
+		async agentOutputPublished => {
+			const jobId = manager.register(
+				"task",
+				"Quick",
+				async () => ({ text: "turn completed", agentOutputPublished }),
+				{ ownerId: SELF_ID, id: "Quick-2", agentId: "Quick" },
+			);
+			await manager.getJob(jobId)!.promise;
+			const settledJob = manager.getJob(jobId)!;
+			manager.evictCompletedJobs({ ownerId: SELF_ID });
+			expect(manager.getJob(jobId)).toBeUndefined();
+
+			const [snapshot] = snapshotJobs(toolSession(), [settledJob]);
+			expect(snapshot).toMatchObject({ id: "Quick-2", agentUrlId: "Quick", agentOutputPublished });
+			const text = render([settledJob]);
+			expect(text).toContain(
+				agentOutputPublished ? "Agent: agent://Quick, history://Quick" : "Agent: history://Quick",
+			);
+			expect(text).not.toContain("agent://Quick-2");
+			if (!agentOutputPublished) expect(text).not.toContain("agent://Quick");
+		},
+	);
 
 	test("distinguishes jobs watched by wait from un-watched snapshot recoveries", async () => {
 		const watchedJobId = manager.register(

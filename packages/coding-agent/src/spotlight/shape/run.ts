@@ -85,12 +85,20 @@ export async function scoreLines(
 	const { items, align } = scorableLines(lines);
 	if (!items.length) return align([]);
 	const started = performance.now();
-	const answer = await run.scorer.score(items, run.ctx, run.signal);
+	let answer = await run.scorer.score(items, run.ctx, run.signal);
 	bump(run, "spotlightCalls");
 	bump(run, "spotlightItems", items.length);
+	if (answer === null) bump(run, "spotlightFailures");
+	// One ranker per call: when the first ranker cannot answer, the whole call moves to the fallback.
+	const fallback = answer === null ? run.scorer.fallback : undefined;
+	if (fallback) {
+		bump(run, "reranked");
+		answer = await fallback.score(items, run.ctx, run.signal);
+		if (answer === null) bump(run, "spotlightFailures");
+	}
 	bump(run, "spotlightMs", Math.round(performance.now() - started));
 	if (answer === null) {
-		bump(run, "spotlightFailures");
+		// No ranker answered: the caller cuts by its unranked rules.
 		bump(run, "fallbacks");
 		return null;
 	}

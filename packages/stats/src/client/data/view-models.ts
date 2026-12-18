@@ -2,31 +2,69 @@ import type {
 	AgentType,
 	AgentTypeStats,
 	CostTimeSeriesPoint,
-	FolderStats,
 	MessageStats,
 	ModelPerformancePoint,
 	SideChannelStats,
 	ToolUsageStats,
+	Usage,
 	UsageAttributionTotals,
 } from "../types";
 import { buildColorLookup, modelKey, SERIES_COLORS } from "./colors";
-import { isUnpricedMessage } from "./formatters";
+import { formatInteger, isUnpricedMessage } from "./formatters";
 
 /** Fixed display order of the agent types in a token share. */
 const AGENT_TYPE_ORDER: AgentType[] = ["main", "subagent", "advisor"];
 /** Palette hues left to side-channel categories beside agent segments: the agent types wear the first three. */
 const BESIDE_AGENT_COLORS = SERIES_COLORS.slice(3);
 
-export interface ConversationTokenStats {
+/**
+ * Prompt-side token buckets. Canonical `totalInputTokens` is uncached input
+ * only; cache reads and cache writes are separate buckets, never folded in.
+ */
+export interface PromptTokenStats {
 	totalInputTokens: number;
-	totalOutputTokens: number;
 	totalCacheReadTokens: number;
 	totalCacheWriteTokens: number;
 }
 
-/** Sum every conversation-token bucket shown by the overview. */
+export interface ConversationTokenStats extends PromptTokenStats {
+	totalOutputTokens: number;
+}
+
+/** Hover text shared by every "Total prompt" figure. */
+export const TOTAL_PROMPT_TITLE = "Uncached input + cache reads + cache writes (output excluded)";
+
+/**
+ * Full prompt size the model processed: uncached input + cache reads + cache
+ * writes, each counted once. Output is excluded. Display-only; stored counters,
+ * costs and the cache rate keep their own definitions.
+ */
+export function sumPromptTokens(stats: PromptTokenStats): number {
+	return stats.totalInputTokens + stats.totalCacheReadTokens + stats.totalCacheWriteTokens;
+}
+
+/** One request's `usage` as {@link PromptTokenStats} (`input` is already uncached). */
+export function usagePromptStats(usage: Pick<Usage, "input" | "cacheRead" | "cacheWrite">): PromptTokenStats {
+	return {
+		totalInputTokens: usage.input,
+		totalCacheReadTokens: usage.cacheRead,
+		totalCacheWriteTokens: usage.cacheWrite,
+	};
+}
+
+/** {@link sumPromptTokens} for one request's `usage`. */
+export function sumUsagePromptTokens(usage: Pick<Usage, "input" | "cacheRead" | "cacheWrite">): number {
+	return sumPromptTokens(usagePromptStats(usage));
+}
+
+/** Exact hover breakdown, e.g. `Total prompt 154,469 = uncached input 2 + cache read 151,640 + cache write 2,827`. */
+export function promptBreakdownTitle(stats: PromptTokenStats): string {
+	return `Total prompt ${formatInteger(sumPromptTokens(stats))} = uncached input ${formatInteger(stats.totalInputTokens)} + cache read ${formatInteger(stats.totalCacheReadTokens)} + cache write ${formatInteger(stats.totalCacheWriteTokens)}`;
+}
+
+/** Sum every conversation-token bucket shown by the overview: total prompt + output. */
 export function sumConversationTokens(stats: ConversationTokenStats): number {
-	return stats.totalInputTokens + stats.totalOutputTokens + stats.totalCacheReadTokens + stats.totalCacheWriteTokens;
+	return sumPromptTokens(stats) + stats.totalOutputTokens;
 }
 
 /** What a token-share segment counts: an agent type's conversation turns, or the calls of one side-channel category. */
@@ -165,32 +203,6 @@ export interface ModelPerformanceDataPoint {
 	requests: number;
 }
 
-export interface FolderRowView extends FolderStats {
-	/** Uncached input + cache reads + cache writes + output. */
-	conversationTokens: number;
-	/** Share of every folder's requests in range (0-1). */
-	requestShare: number;
-	/** Share of every folder's API-equivalent cost in range (0-1). */
-	costShare: number;
-	/** Session directory under a system temp location (`/tmp`, `/var/folders`, …). */
-	temporary: boolean;
-}
-
-export interface FolderTableView {
-	rows: FolderRowView[];
-	totalRequests: number;
-	failedRequests: number;
-	totalCost: number;
-	unpricedRequests: number;
-	conversationTokens: number;
-	/** Cache reads ÷ (uncached input + cache reads) across every folder. */
-	cacheRate: number;
-	/** Largest single-folder request count / cost, for meter scales. */
-	maxRequests: number;
-	maxCost: number;
-	temporaryCount: number;
-}
-
 /** Totals, per-model breakdown and component split for the Costs page. */
 export function buildCostSummary(costSeries: readonly CostTimeSeriesPoint[]): CostSummaryView {
 	const summary: CostSummaryView = {
@@ -281,63 +293,6 @@ export function buildModelPerformanceLookup(
 	return byKey;
 }
 
-/**
- * Folder names are session directories with path separators flattened to `-`
- * (`/tmp/x` → `/tmp-x/`, `-tmp-x`), so temp locations are recognized by their prefix.
- */
-const TEMP_FOLDER_RE = /^\/?-?(?:private-)?(?:tmp|var-folders)(?:[-/]|$)/;
-
-/** Table rows plus range totals for the Projects page; linear in the (possibly tens of thousands of) folders. */
-export function buildFolderRows(folders: readonly FolderStats[]): FolderTableView {
-	let totalRequests = 0;
-	let failedRequests = 0;
-	let totalCost = 0;
-	let unpricedRequests = 0;
-	let conversationTokens = 0;
-	let input = 0;
-	let cacheRead = 0;
-	let maxRequests = 0;
-	let maxCost = 0;
-	for (const f of folders) {
-		totalRequests += f.totalRequests;
-		failedRequests += f.failedRequests;
-		totalCost += f.totalCost;
-		unpricedRequests += f.unpricedRequests;
-		conversationTokens += f.totalInputTokens + f.totalCacheReadTokens + f.totalCacheWriteTokens + f.totalOutputTokens;
-		input += f.totalInputTokens;
-		cacheRead += f.totalCacheReadTokens;
-		if (f.totalRequests > maxRequests) maxRequests = f.totalRequests;
-		if (f.totalCost > maxCost) maxCost = f.totalCost;
-	}
-
-	let temporaryCount = 0;
-	const rows = folders.map(f => {
-		const temporary = TEMP_FOLDER_RE.test(f.folder);
-		if (temporary) temporaryCount++;
-		return {
-			...f,
-			conversationTokens:
-				f.totalInputTokens + f.totalCacheReadTokens + f.totalCacheWriteTokens + f.totalOutputTokens,
-			requestShare: totalRequests > 0 ? f.totalRequests / totalRequests : 0,
-			costShare: totalCost > 0 ? f.totalCost / totalCost : 0,
-			temporary,
-		};
-	});
-
-	return {
-		rows,
-		totalRequests,
-		failedRequests,
-		totalCost,
-		unpricedRequests,
-		conversationTokens,
-		cacheRate: input + cacheRead > 0 ? cacheRead / (input + cacheRead) : 0,
-		maxRequests,
-		maxCost,
-		temporaryCount,
-	};
-}
-
 /** Table row for the Tools route: usage stats plus derived rates/shares. */
 export interface ToolRowView extends ToolUsageStats {
 	/** errors / calls (0 for zero calls). */
@@ -385,8 +340,10 @@ export interface RequestLogSummary {
 	failed: number;
 	aborted: number;
 	tokens: number;
+	/** Total prompt: uncached input + cache reads + cache writes (see `sumPromptTokens`). */
+	promptTokens: number;
 	cost: number;
-	/** Requests with tokens but no price (see `isUnpricedMessage`). */
+	/** Requests storage could not price: unknown spend, not free (see `isUnpricedMessage`). */
 	unpriced: number;
 	medianDuration: number | null;
 	p95Duration: number | null;
@@ -406,6 +363,7 @@ export function summarizeRequests(rows: readonly MessageStats[]): RequestLogSumm
 	let failed = 0;
 	let aborted = 0;
 	let tokens = 0;
+	let promptTokens = 0;
 	let cost = 0;
 	let unpriced = 0;
 	let oldest: number | null = null;
@@ -417,6 +375,7 @@ export function summarizeRequests(rows: readonly MessageStats[]): RequestLogSumm
 		if (status === "failed") failed++;
 		else if (status === "aborted") aborted++;
 		tokens += row.usage.totalTokens;
+		promptTokens += sumUsagePromptTokens(row.usage);
 		cost += row.usage.cost.total;
 		if (isUnpricedMessage(row)) unpriced++;
 		if (row.duration !== null) durations.push(row.duration);
@@ -431,6 +390,7 @@ export function summarizeRequests(rows: readonly MessageStats[]): RequestLogSumm
 		failed,
 		aborted,
 		tokens,
+		promptTokens,
 		cost,
 		unpriced,
 		medianDuration: quantile(durations, 0.5),

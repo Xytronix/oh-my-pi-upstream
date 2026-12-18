@@ -667,9 +667,12 @@ export class SessionPublisher {
 			retryAttempt: session.retryAttempt,
 			isTtsrAbortPending: session.isTtsrAbortPending,
 			hasInterruptibleInput: session.hasInterruptibleInput,
+			loopStreaming: session.agent.state.isStreaming,
+			isAborting: session.isAborting,
 			autoResolvedThinkingLevel: session.autoResolvedThinkingLevel(),
 			configuredThinkingLevel: session.configuredThinkingLevel(),
 			availableEffortSelectors: session.getAvailableEffortSelectors(),
+			scopedModels: toWireData([...session.scopedModels]),
 			serviceTierByFamily: toWireData(session.serviceTierByFamily),
 			fastModeActive: session.isFastModeActive(),
 			anthropicSlowModeLabel: session.getAnthropicSlowModeLabel(),
@@ -774,6 +777,8 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 			publisher,
 			publisher.session.setModelTemporary(localModel(publisher.session, model), thinkingLevel, options),
 		),
+	resolveModelSwitchEffort: (publisher, model, requested, options) =>
+		publisher.session.resolveModelSwitchEffort(localModel(publisher.session, model), requested, options),
 	cycleRoleModels: async (publisher, roleOrder, direction) =>
 		toWireData(await settle(publisher, publisher.session.cycleRoleModels(roleOrder, direction))),
 	applyRoleModel: async (publisher, entry) =>
@@ -783,6 +788,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		),
 	fetchUsageReports: async (publisher, signal, background) =>
 		toWireData(await publisher.session.fetchUsageReports(signal, background)),
+	prewarmModelConnection: publisher => publisher.session.prewarmModelConnection(),
 	runEphemeralTurn: async (publisher, args) => toWireData(await publisher.session.runEphemeralTurn(args)),
 	exportToHtml: async (publisher, outputPath, useUserThemes) =>
 		publisher.session.exportToHtml(outputPath, useUserThemes),

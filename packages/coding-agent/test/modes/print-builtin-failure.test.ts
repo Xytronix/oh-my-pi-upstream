@@ -18,6 +18,7 @@ function printSession(cwd: string, overrides: Partial<AgentSession> = {}) {
 		waitForIdle: async () => {},
 		setTextOutputCommitted: () => {},
 		waitForAdvisorCatchup: async () => true,
+		getModelReport: () => ({ switches: [] }),
 		prompt: async (text: string) => {
 			prompts.push(text);
 		},

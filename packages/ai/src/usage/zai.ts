@@ -1,4 +1,10 @@
 import { toNumber } from "@oh-my-pi/pi-catalog/utils";
+import {
+	buildZaiZcodePlanHeaders,
+	isZaiZcodePlanUrl,
+	parseZaiApiKey,
+	ZAI_ZCODE_CLIENT_VERSION,
+} from "@oh-my-pi/pi-catalog/wire/zai";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import type {
 	CredentialRankingStrategy,
@@ -15,6 +21,13 @@ import { buildUsageAmount, DAY_MS, HOUR_MS, usageStatus, WEEK_MS } from "./share
 const DEFAULT_ENDPOINT = "https://api.z.ai";
 const QUOTA_PATH = "/api/monitor/usage/quota/limit";
 const MODEL_USAGE_PATH = "/api/monitor/usage/model-usage";
+/**
+ * ZCode plan gateway (Start Plan / Coding Plan) balance probe. OAuth sign-in
+ * credentials carry a ZCode JWT whose usage only exists on zcode.z.ai — the
+ * public api.z.ai quota endpoints reject it with 401 "token expired or
+ * incorrect". Mirrors the ZCode 3.7.7 client contract.
+ */
+const ZCODE_PLAN_BALANCE_PATH = "/api/v1/zcode-plan/billing/balance";
 const MONTH_MS = 30 * DAY_MS;
 
 interface ZaiUsageDetail {
@@ -205,20 +218,160 @@ function rankZaiRequestLimits(report: UsageReport): UsageLimit[] {
 	return ranked;
 }
 
-async function fetchZaiUsage(params: UsageFetchParams, ctx: UsageFetchContext): Promise<UsageReport | null> {
-	if (params.provider !== "zai") return null;
-	const credential = params.credential;
-	// Sign-in (oauth) stores a project access token in accessToken; the paste
-	// path stores the raw key in apiKey. Endpoints that took the key accept the
-	// token in its place (ZCode's project-token migration), so both go verbatim
-	// as the Authorization header (no Bearer prefix).
-	const token = credential.type === "oauth" ? credential.accessToken : credential.apiKey;
-	if (!token) return null;
+/**
+ * Stable UUID standing in for ZCode's per-install `X-Device-Mid`. The balance
+ * endpoint parses it as a UUID and answers `400 {"code":3001,"msg":"Invalid
+ * request parameters."}` without one; deriving it from the token keeps one
+ * device identity per account without persisting state.
+ */
+function zcodeDeviceMid(token: string): string {
+	const bytes = new Bun.CryptoHasher("sha256").update(`omp-zcode-device:${token}`).digest().subarray(0, 16);
+	bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+	bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+	const hex = bytes.toString("hex");
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
-	const baseUrl = normalizeZaiBaseUrl(params.baseUrl);
+/**
+ * ZCode plan gateway requests carry the shared client fingerprint, the device
+ * id and auth — without a plausible ZCode client identity the gateway's Aliyun
+ * risk control answers every request with `400 captcha verify failed`.
+ */
+function zcodePlanHeaders(token: string): Record<string, string> {
+	return {
+		Authorization: `Bearer ${token}`,
+		"Content-Type": "application/json",
+		"X-Device-Mid": zcodeDeviceMid(token),
+		...buildZaiZcodePlanHeaders(),
+	};
+}
+
+interface ZaiPlanSummary {
+	name?: string;
+	plan_id?: string;
+	status?: string;
+}
+
+interface ZaiPlanBalanceEntry {
+	entitlement_id?: string;
+	meter?: string;
+	show_name?: string;
+	total_units?: number;
+	used_units?: number;
+	remaining_units?: number;
+	/** Unix seconds. */
+	period_end?: number;
+	/** Unix seconds. */
+	expires_at?: number;
+	capabilities?: string[];
+}
+
+interface ZaiPlanBalancePayload {
+	success?: boolean;
+	code?: number;
+	msg?: string;
+	data?: {
+		plans?: ZaiPlanSummary[];
+		balances?: ZaiPlanBalanceEntry[];
+	};
+}
+
+/** Z.ai business envelopes signal success with `code: 0|200` / absent `success`. */
+function isZaiEnvelopeSuccess(payload: ZaiPlanBalancePayload): boolean {
+	if (payload.success === false) return false;
+	return payload.code === undefined || payload.code === 0 || payload.code === 200;
+}
+
+function buildStartPlanLimit(entry: ZaiPlanBalanceEntry, index: number): UsageLimit | null {
+	const total = toNumber(entry.total_units);
+	const used = toNumber(entry.used_units);
+	const remaining = toNumber(entry.remaining_units);
+	if (total === undefined && used === undefined && remaining === undefined) return null;
+	const resetsAtSec = toNumber(entry.period_end) ?? toNumber(entry.expires_at);
+	const name =
+		(typeof entry.show_name === "string" && entry.show_name.trim()) ||
+		(typeof entry.entitlement_id === "string" && entry.entitlement_id.trim()) ||
+		(typeof entry.meter === "string" && entry.meter.trim()) ||
+		"";
+	const amount = buildUsageAmount({ used, limit: total, remaining, unit: "requests" });
+	return {
+		id: index === 0 ? "zai:requests:start-plan" : `zai:requests:start-plan-${index}`,
+		label: name ? `ZAI ${name}` : "ZAI Start Plan Quota",
+		scope: { provider: "zai", windowId: "start-plan", shared: true },
+		window: {
+			id: "start-plan",
+			label: "Start Plan",
+			...(resetsAtSec !== undefined ? { resetsAt: resetsAtSec * 1000 } : {}),
+		},
+		amount,
+		status: amount.usedFraction === undefined ? undefined : usageStatus(amount.usedFraction),
+	};
+}
+
+/** Start Plan / Coding Plan usage for ZCode JWT credentials (zcode-plan endpoint). */
+async function fetchZaiPlanBalanceUsage(
+	params: UsageFetchParams,
+	ctx: UsageFetchContext,
+	token: string,
+	endpoint: string | undefined,
+): Promise<UsageReport | null> {
+	const origin = normalizeZaiBaseUrl(endpoint);
+	const url = `${origin}${ZCODE_PLAN_BALANCE_PATH}?app_version=${ZAI_ZCODE_CLIENT_VERSION}`;
+	let payload: ZaiPlanBalancePayload | null = null;
+	try {
+		const response = await ctx.fetch(url, { headers: zcodePlanHeaders(token), signal: params.signal });
+		if (!response.ok) {
+			ctx.logger?.warn("ZAI plan balance fetch failed", {
+				status: response.status,
+				statusText: response.statusText,
+			});
+			return null;
+		}
+		payload = (await response.json()) as ZaiPlanBalancePayload;
+	} catch (error) {
+		ctx.logger?.warn("ZAI plan balance fetch error", { error: String(error) });
+		return null;
+	}
+	if (!payload || !isZaiEnvelopeSuccess(payload)) {
+		ctx.logger?.warn("ZAI plan balance response invalid", { code: payload?.code, message: payload?.msg });
+		return null;
+	}
+
+	const balances = Array.isArray(payload.data?.balances) ? payload.data.balances : [];
+	const limits = balances.map((entry, index) => buildStartPlanLimit(entry, index)).filter(limit => limit !== null);
+	if (limits.length === 0) return null;
+
+	return {
+		provider: params.provider,
+		fetchedAt: Date.now(),
+		limits,
+		metadata: {
+			endpoint: url,
+			accountId: params.credential.accountId,
+			email: params.credential.email,
+			plans: (payload.data?.plans ?? []).map(plan => ({
+				name: plan.name ?? null,
+				plan_id: plan.plan_id ?? null,
+				status: plan.status ?? null,
+			})),
+		},
+		raw: payload,
+	};
+}
+
+/** PAYG / minted-key usage against the public api.z.ai quota endpoints. */
+async function fetchZaiQuotaUsage(
+	params: UsageFetchParams,
+	ctx: UsageFetchContext,
+	token: string,
+	endpoint: string | undefined,
+): Promise<UsageReport | null> {
+	const baseUrl = normalizeZaiBaseUrl(endpoint);
 	const url = `${baseUrl}${QUOTA_PATH}`;
+	// Both api.z.ai and the ZCode plan gateway accept (and the gateway requires)
+	// the Bearer scheme — the pre-fix raw-token header 401'd JWT credentials.
 	const headers: Record<string, string> = {
-		Authorization: token,
+		Authorization: `Bearer ${token}`,
 		"Content-Type": "application/json",
 		"User-Agent": USER_AGENT,
 	};
@@ -344,8 +497,8 @@ async function fetchZaiUsage(params: UsageFetchParams, ctx: UsageFetchContext): 
 		limits,
 		metadata: {
 			endpoint: url,
-			accountId: credential.accountId,
-			email: credential.email,
+			accountId: params.credential.accountId,
+			email: params.credential.email,
 			...(typeof payload.data?.level === "string" && payload.data.level ? { planType: payload.data.level } : {}),
 		},
 		raw: payload,
@@ -371,6 +524,29 @@ async function fetchZaiUsage(params: UsageFetchParams, ctx: UsageFetchContext): 
 	}
 
 	return report;
+}
+
+async function fetchZaiUsage(params: UsageFetchParams, ctx: UsageFetchContext): Promise<UsageReport | null> {
+	if (params.provider !== "zai") return null;
+	const credential = params.credential;
+	// Sign-in (oauth) stores the ZCode JWT or a project access token in
+	// accessToken; the paste path stores a raw key in apiKey. Endpoints that took
+	// the key accept the project token in its place (ZCode's project-token
+	// migration). getOAuthApiKey may wrap oauth rows as a JSON envelope carrying
+	// the token plus the login-time apiEndpoint.
+	const raw = credential.type === "oauth" ? credential.accessToken : credential.apiKey;
+	if (!raw) return null;
+	const parsed = parseZaiApiKey(raw);
+	if (!parsed.token) return null;
+	// The credential's own apiEndpoint decides which usage host to talk to:
+	// ZCode JWT → zcode.z.ai plan balance; minted/pasted key → api.z.ai quota.
+	// params.baseUrl is the catalog model URL (always api.z.ai) and must NOT
+	// override a credential that belongs to the plan gateway.
+	const endpoint = credential.apiEndpoint ?? parsed.apiEndpoint ?? params.baseUrl;
+	if (isZaiZcodePlanUrl(endpoint)) {
+		return fetchZaiPlanBalanceUsage(params, ctx, parsed.token, endpoint);
+	}
+	return fetchZaiQuotaUsage(params, ctx, parsed.token, endpoint);
 }
 
 /** Fetches the account-wide quota windows for ZAI credentials. */

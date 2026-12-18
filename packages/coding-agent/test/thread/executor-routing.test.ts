@@ -242,6 +242,8 @@ beforeEach(async () => {
 		"todo.enabled": false,
 		"todo.reminders": false,
 		"advisor.enabled": false,
+		// The background job's completion notice gets its own turn rather than riding the tool-result request.
+		"async.completionGraceMs": 0,
 		modelRoles: { default: MODEL },
 	});
 	jobs = new AsyncJobManager({ maxRunningJobs: 4 });

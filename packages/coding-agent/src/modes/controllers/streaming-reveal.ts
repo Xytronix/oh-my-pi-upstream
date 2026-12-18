@@ -3,6 +3,7 @@ import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { batch } from "@oh-my-pi/pi-tui";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import { projectAssistantReasoningForDisplay } from "../../session/transcript/reasoning-display";
 import { formatThinkingForDisplay, hasDisplayableThinking } from "../../session/transcript/thinking-display";
 import type { AssistantView } from "../types";
 
@@ -107,6 +108,7 @@ export function visibleUnits(
 	proseOnly = true,
 	countOf: GraphemeCounter = (_index, text) => countGraphemes(text),
 ): number {
+	message = projectAssistantReasoningForDisplay(message, true);
 	let total = 0;
 	for (let i = 0; i < message.content.length; i++) {
 		const text = revealedText(message.content[i]!, hideThinking, proseOnly);
@@ -123,6 +125,7 @@ export function buildDisplayMessage(
 	countOf: GraphemeCounter = (_index, text) => countGraphemes(text),
 	sliceOf: GraphemeSlicer = (_index, text, units) => sliceGraphemes(text, units),
 ): AssistantMessage {
+	target = projectAssistantReasoningForDisplay(target, true);
 	let remaining = Math.max(0, Math.floor(revealed));
 	const content = target.content.map((block, i): AssistantContentBlock | DisplayThinkingContentBlock => {
 		const text = revealedText(block, hideThinking, proseOnly);

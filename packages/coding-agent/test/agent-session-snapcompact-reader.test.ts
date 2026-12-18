@@ -8,6 +8,7 @@ import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -131,12 +132,24 @@ function startSession(
 	sessionManager: SessionManager,
 	model: Model,
 	settings?: Record<string, unknown>,
+	obfuscator?: SecretObfuscator,
 ): harness.TestSession {
 	const registry = harness.createTestRegistry();
 	for (const provider of ["openai", "fireworks", "opencode-go", "google", "google-custom"])
 		registry.authStorage.keys.setRuntime(provider, "test-key");
 	const mock = { handler: { content: ["ok"] } };
-	return harness.createTestSession({ model, sessionManager, registry, mock, settings, agent: { convertToLlm } });
+	// Restore the way a live session does: stored assistant/summary text deobfuscated before the agent sees it.
+	const messages = sessionManager.buildSessionContext().messages;
+	return harness.createTestSession({
+		model,
+		sessionManager,
+		registry,
+		mock,
+		messages,
+		settings,
+		agent: { convertToLlm },
+		config: { obfuscator },
+	});
 }
 
 /** Seeds an archive rendered under `archiveModel` into `sessionManager` (`summary` replaces its summary, as an
@@ -255,6 +268,25 @@ describe("snapcompact archive read by another model", () => {
 		const branchLookups = vi.spyOn(sessionManager.getBranchView(), "findLast");
 		for (let call = 0; call < 3; call++) expect(await sideRequestText(session, claude)).toContain(EXTENSION_FACT);
 		expect(branchLookups).toHaveBeenCalledTimes(1);
+	});
+
+	// Secrets stay masked on restore since ed93236f4a, so the restored summary differs from the archived one.
+	it("keeps archive frames when the restored summary carries masked secret text", async () => {
+		const secret = "assistant reply";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const { sessionManager, original } = await setup(gpt);
+		expect(original.summary).toContain(secret);
+		const entry = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+		if (entry?.type !== "compaction") throw new Error("Expected a compaction entry");
+		entry.summary = obfuscator.obfuscate(entry.summary);
+		expect(entry.summary).not.toBe(original.summary);
+		const { session } = startSession(sessionManager, gpt, undefined, obfuscator);
+		const restored = session.messages.find(message => message.role === "compactionSummary");
+		expect(restored?.role === "compactionSummary" && restored.summary).toBe(entry.summary);
+
+		const reader = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
+		expect(reader.images.length).toBeGreaterThan(0);
+		expect(reader.text).not.toContain(REASONING);
 	});
 
 	it("sends text without reasoning and no frames when the variant cannot be rendered", async () => {

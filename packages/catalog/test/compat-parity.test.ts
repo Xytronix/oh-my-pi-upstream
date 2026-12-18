@@ -5,11 +5,11 @@
  * bundle fails here.
  *
  * Thinking is derived from scratch (`thinking: undefined`), mirroring the
- * generator's `rebakeModelThinking`, except its documented provider-authored
- * exemption rows, which keep their explicit metadata. A baked provisional
- * (`thinking.unverified`) ladder's `reasoning: true` is derived by `buildModel`,
- * not capability evidence, so those rows are re-derived from a neutral
- * `reasoning`, as `resolveModelPolicy` normalizes them.
+ * generator's `rebakeModelThinking`, except authoritative discovery and
+ * provider-authored routing metadata, which keep their explicit thinking. A
+ * baked provisional (`thinking.unverified`) ladder's `reasoning: true` is
+ * derived by `buildModel`, not capability evidence, so those rows are
+ * re-derived from a neutral `reasoning`, as `resolveModelPolicy` normalizes them.
  *
  * Hermetic (no network). Zero diffs required — a failure names each divergent
  * field as `provider/model.field: baked=X engine=Y`; fix the KDL rules (or a
@@ -58,6 +58,7 @@ function keepsExplicitThinking(row: RowLike): boolean {
 		row.provider === "cline-pass" ||
 		(row.provider === "alibaba-token-plan" && (row.id === "qwen3.8-max-preview" || row.id === "qwen3.8-max"));
 	return (
+		row.reasoningEffortSupport !== undefined ||
 		isCollapsedVariantSpec(row as unknown as ModelSpec<Api>) ||
 		(authoredThinking && row.thinking !== undefined) ||
 		row.compatConfig?.trustExplicitThinkingOnly === true ||

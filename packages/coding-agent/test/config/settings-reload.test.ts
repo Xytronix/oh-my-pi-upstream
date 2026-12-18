@@ -54,19 +54,28 @@ describe("Settings layer refresh", () => {
 		});
 	});
 
-	it("reloads the persisted layers behind an overlay only when asked, keeping its own overrides", async () => {
-		await writeConfig({ modelRoles: { review: "mock/target" }, temperature: 0.1 });
-		const settings = await Settings.loadIsolated({ cwd: box.cwd, agentDir: box.agentDir });
-		const overlay = settings.overlay({ temperature: 0.7 });
-		await writeConfig({ temperature: 0.2 });
-		await overlay.reloadFromDisk();
-		expect(overlay.getModelRole("review")).toBe("mock/target");
+	it.each(["SDK overlay", "nested subagent"])(
+		"reloads persisted layers through an %s only when asked, keeping its overrides",
+		async kind => {
+			await writeConfig({ modelRoles: { review: "mock/target" }, temperature: 0.1 });
+			const settings = await Settings.loadIsolated({ cwd: box.cwd, agentDir: box.agentDir });
+			const overlay =
+				kind === "SDK overlay"
+					? settings.overlay({ temperature: 0.7 })
+					: settings
+							.overlay({ temperature: 0.4 }, { derived: true })
+							.overlay({ temperature: 0.7 }, { derived: true });
+			await writeConfig({ temperature: 0.2 });
+			await overlay.reloadFromDisk();
+			expect(overlay.getModelRole("review")).toBe("mock/target");
+			expect(cfgTemperature.get(settings)).toBe(0.1);
 
-		await overlay.reloadFromDisk({ includeParents: true });
-		expect(overlay.getModelRole("review")).toBeUndefined();
-		expect(cfgTemperature.get(settings)).toBe(0.2);
-		expect(cfgTemperature.get(overlay)).toBe(0.7);
-	});
+			await overlay.reloadFromDisk({ includeParents: true });
+			expect(overlay.getModelRole("review")).toBeUndefined();
+			expect(cfgTemperature.get(settings)).toBe(0.2);
+			expect(cfgTemperature.get(overlay)).toBe(0.7);
+		},
+	);
 
 	it("keeps global writes made while a save waits on the lock live and persists them next without a stale-edit warning", async () => {
 		await writeConfig({ compaction: { enabled: false } });

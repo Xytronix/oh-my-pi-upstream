@@ -15,6 +15,7 @@ export type KnownApi =
 	| "anthropic-messages"
 	| "bedrock-converse-stream"
 	| "google-generative-ai"
+	| "google-gemini-cli"
 	| "google-vertex"
 	| "google-interactions"
 	| "kiro-api"
@@ -39,14 +40,31 @@ export const MODEL_KINDS = [
 	"embedding",
 	"rerank",
 	"video",
+	// Realtime (bidirectional audio session) models. `/live` opens these sockets
+	// itself; the realtime runner apis below only catalogue them for the live role.
+	"realtime",
 ] as const;
 /** Technical capability of a catalog model; absent model kinds mean chat. */
 export type ModelKind = (typeof MODEL_KINDS)[number];
 /** Kinds a provider maps to a runner transport through `kind-apis` in its KDL; discovery drops rows of these kinds when the provider declares no API. */
-export const KIND_API_KINDS = ["image", "tts", "stt", "embedding", "rerank", "video"] as const;
+export const KIND_API_KINDS = ["image", "tts", "stt", "embedding", "rerank", "video", "realtime"] as const;
 export type KindApiKind = (typeof KIND_API_KINDS)[number];
-/** Grounding transport available to chat models selected by the web role. */
-export type WebSearchGrounding = "gemini" | "anthropic" | "codex" | "xai" | "openrouter" | "openai";
+/** Grounding transports available to chat models selected by the web role. */
+export const WEB_SEARCH_GROUNDINGS = [
+	"gemini",
+	"anthropic",
+	"codex",
+	"xai",
+	"openrouter",
+	"openai",
+	"mistral",
+	"groq",
+	"moonshot",
+	"minimax",
+	"venice",
+	"qianfan",
+] as const;
+export type WebSearchGrounding = (typeof WEB_SEARCH_GROUNDINGS)[number];
 /** Non-chat runner protocols accepted by catalog seeds, outside the chat dispatch union. */
 export const RUNNER_APIS = [
 	"local-inference",
@@ -68,6 +86,13 @@ export const RUNNER_APIS = [
 	"openrouter-video",
 	"openai-transcriptions",
 	"xai-stt",
+	"anthropic-voice-stream",
+	"google-gemini-cli-transcribe",
+	"openrouter-transcriptions",
+	"openai-chat-transcribe",
+	// Catalog-only: `/live` speaks these protocols itself; no pi-ai runner dispatches them.
+	"xai-realtime",
+	"openai-realtime",
 ] as const;
 /** Kind each single-purpose runner API serves; `local-inference` hosts several kinds. */
 export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "local-inference">, ModelKind> = {
@@ -89,6 +114,12 @@ export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "loc
 	"openrouter-video": "video",
 	"openai-transcriptions": "stt",
 	"xai-stt": "stt",
+	"anthropic-voice-stream": "stt",
+	"google-gemini-cli-transcribe": "stt",
+	"openrouter-transcriptions": "stt",
+	"openai-chat-transcribe": "stt",
+	"xai-realtime": "realtime",
+	"openai-realtime": "realtime",
 };
 
 const RUNNER_API_KIND_BY_API: ReadonlyMap<Api, ModelKind> = new Map(Object.entries(RUNNER_API_KINDS));
@@ -107,6 +138,7 @@ export const IMAGE_GENERATION_APIS = [
 	"openai-images",
 	"openrouter-images",
 	"google-generative-ai",
+	"google-gemini-cli",
 	"openai-responses",
 	"openai-codex-responses",
 	"factory-droid-agent",
@@ -138,6 +170,13 @@ export function apiServesKind(api: Api, kind: ModelKind): boolean {
 /** Resolve a model's kind while preserving chat semantics for existing catalog rows. */
 export function modelKind(model: Pick<Model, "kind">): ModelKind {
 	return model.kind ?? "chat";
+}
+
+/** Exact `RequestedModel` tuple advertised by Cursor's parameterized catalog. */
+export interface CursorRequestedModel {
+	modelId: string;
+	parameters: { id: string; value: string }[];
+	maxMode: boolean;
 }
 
 /** Canonical thinking transport used by a model. */
@@ -185,15 +224,17 @@ export interface ThinkingConfig {
 	/**
 	 * Per-effort thinking budget in tokens, baked at build time for collapsed
 	 * variants whose upstream expects an explicit `thinkingBudget` instead of a
-	 * value derived from the generic ladder. Request mapping prefers caller `thinkingBudgets`, then this
+	 * value derived from the generic ladder (Antigravity Cloud Code Assist
+	 * gemini-3.x). Request mapping prefers caller `thinkingBudgets`, then this
 	 * map, then the provider default ladder. Only meaningful for `mode: "budget"`.
 	 */
 	effortBudgets?: Readonly<Partial<Record<Effort, number>>>;
 	/**
 	 * When true, a thinking-off request MUST explicitly suppress thinking on
 	 * the wire (google-level: `thinkingLevel: "MINIMAL"` + `includeThoughts:
-	 * false`; budget: `thinkingBudget: 0`) instead of omitting thinkingConfig, for
-	 * upstreams that re-apply a baked server default when the config is absent.
+	 * false`; budget: `thinkingBudget: 0`) instead of omitting thinkingConfig —
+	 * Cloud Code Assist re-applies the per-id baked server default when the
+	 * config is absent.
 	 */
 	suppressWhenOff?: boolean;
 	/**
@@ -1174,9 +1215,9 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 	Required<
 		Omit<
 			OpenAICompat,
+			| "trustExplicitThinkingOnly"
 			| "supportsDeveloperRole"
 			| "supportsReasoningEffort"
-			| "trustExplicitThinkingOnly"
 			| "reasoningEffortMap"
 			| "supportsReasoningParams"
 			| "supportsReasoningSummary"
@@ -1482,7 +1523,7 @@ export type ResolvedDevinCompat = Required<Omit<DevinCompat, "supportsSamplingPa
 	Pick<DevinCompat, "supportsSamplingParams" | "temperatureFloor">;
 /**
  * Compatibility settings for the Google API family (google-generative-ai,
- * google-vertex). Class-driven defaults come from the
+ * google-vertex, google-gemini-cli). Class-driven defaults come from the
  * compat cascade; sparse overrides follow the same shape.
  */
 export interface GoogleCompat {
@@ -1497,6 +1538,10 @@ export interface GoogleCompat {
 	 * `thoughtSignature` as bytes and reject the raw literal.
 	 */
 	base64SkipThoughtSignature?: boolean;
+	/** Drop unsigned thinking blocks from replayed history (Antigravity Claude). */
+	dropUnsignedThinking?: boolean;
+	/** Cloud Code Assist legacy `parameters` schema field instead of `parametersJsonSchema`. */
+	ccaLegacyParametersSchema?: boolean;
 	/** Whether multimodal (non-text) functionResponse parts are accepted (Gemini 3+). */
 	multimodalFunctionResponse?: boolean;
 	/**
@@ -1510,6 +1555,14 @@ export interface GoogleCompat {
 	streamFirstEventTimeoutMs?: number;
 	/** Stream-watchdog idle-timeout floor in ms. */
 	streamIdleTimeoutMs?: number;
+	/** Work around the Flash streaming leak (duplicate first chunk) on gemini-cli. */
+	flashStreamLeakWorkaround?: boolean;
+	/** Send the Claude thinking beta header on Antigravity Claude requests. */
+	claudeThinkingBetaHeader?: boolean;
+	/** Antigravity Claude tool-mode request framing. */
+	antigravityClaudeToolMode?: boolean;
+	/** Usage-label bucket Antigravity reports this model under. */
+	antigravityUsageLabel?: string;
 	/** Strip image inputs before encoding (text-only serving of a multimodal id). */
 	stripImageInput?: boolean;
 	/**
@@ -1536,6 +1589,7 @@ export type ResolvedGoogleCompat = Required<
 		GoogleCompat,
 		| "streamFirstEventTimeoutMs"
 		| "streamIdleTimeoutMs"
+		| "antigravityUsageLabel"
 		| "supportsSamplingParams"
 		| "samplingParameters"
 		| "base64SkipThoughtSignature"
@@ -1546,6 +1600,7 @@ export type ResolvedGoogleCompat = Required<
 > & {
 	streamFirstEventTimeoutMs?: number;
 	streamIdleTimeoutMs?: number;
+	antigravityUsageLabel?: string;
 	supportsSamplingParams?: boolean;
 	samplingParameters?: readonly SamplingParameterName[];
 	base64SkipThoughtSignature?: boolean;
@@ -1593,7 +1648,7 @@ export type CompatConfigOf<TApi extends Api> = TApi extends
 			? BedrockCompat
 			: TApi extends "devin-agent"
 				? DevinCompat
-				: TApi extends "google-generative-ai" | "google-vertex"
+				: TApi extends "google-generative-ai" | "google-vertex" | "google-gemini-cli"
 					? GoogleCompat
 					: TApi extends "google-interactions"
 						? GoogleInteractionsCompat
@@ -1617,7 +1672,7 @@ export type CompatOf<TApi extends Api> = TApi extends "openrouter"
 						? ResolvedBedrockCompat
 						: TApi extends "devin-agent"
 							? ResolvedDevinCompat
-							: TApi extends "google-generative-ai" | "google-vertex"
+							: TApi extends "google-generative-ai" | "google-vertex" | "google-gemini-cli"
 								? ResolvedGoogleCompat
 								: TApi extends "google-interactions"
 									? ResolvedGoogleInteractionsCompat
@@ -1668,31 +1723,48 @@ export type ModelPricingStatus = "fixed" | "free" | "included" | "variable" | "u
  * Rates applied to the full request when its prompt exceeds `inputThreshold`,
  * or reaches it when `inputThresholdInclusive` is true. Prompt input is the
  * sum of uncached, cached-read, cache-write, and provider-orchestration input
- * tokens.
+ * tokens. Legs in `unknownLegs` were not quoted: their rate reads 0 but is
+ * unknown, never free and never inherited from the base card.
  */
 export interface LongContextTokenCost extends TokenCost {
 	inputThreshold: number;
 	/** Whether the long-context tier starts exactly at `inputThreshold`. */
 	inputThresholdInclusive?: boolean;
+	unknownLegs?: readonly TokenCostLeg[];
 }
 
-/** Recurring UTC peak interval; weekdays use Sunday = 0, and the end is exclusive. */
+/**
+ * Recurring peak interval; weekdays use Sunday = 0, minutes are half-open
+ * (`startMinute` inclusive, `endMinute` exclusive), both local to
+ * {@link TimeBasedCost.timezone} (UTC when absent).
+ */
 export interface PeakPricingWindow {
 	weekdays: readonly number[];
 	startMinute: number;
 	endMinute: number;
 }
 
-/** Complete replacement rate card effective from a Unix-millisecond timestamp. */
+/**
+ * Replacement rate card effective from a Unix-millisecond timestamp. Its own
+ * `longContext` tiers replace the base card's; nothing is inherited. Legs in
+ * `unknownLegs` were not quoted.
+ */
 export interface EffectiveTokenCost extends TokenCost {
 	effectiveFrom: number;
-	longContext?: LongContextTokenCost;
+	unknownLegs?: readonly TokenCostLeg[];
+	longContext?: readonly LongContextTokenCost[];
 }
 
-/** Scheduled discounts applied after selecting the effective rate card and context tier. */
+/**
+ * Scheduled pricing applied after selecting the effective rate card and
+ * context tier. The off-peak multiplier applies only when both it and
+ * `peakWindows` are present; a schedule may carry only dated rate cards.
+ */
 export interface TimeBasedCost {
-	offPeakMultiplier: number;
-	peakWindows: readonly PeakPricingWindow[];
+	offPeakMultiplier?: number;
+	peakWindows?: readonly PeakPricingWindow[];
+	/** IANA time zone the peak windows are local to; absent or empty means UTC. */
+	timezone?: string;
 	effectiveRates?: readonly EffectiveTokenCost[];
 }
 
@@ -1705,8 +1777,116 @@ export type ModelPromptCache = Partial<Record<"short" | "long", number>>;
 
 /** Base token rates plus optional long-context and time-based pricing. */
 export interface ModelCost extends TokenCost {
-	longContext?: LongContextTokenCost;
+	/**
+	 * Long-context tiers, ascending by threshold. A request is priced wholly at
+	 * the highest tier its prompt reaches.
+	 */
+	longContext?: readonly LongContextTokenCost[];
 	timeBased?: TimeBasedCost;
+	/**
+	 * The zero rates are a placeholder omp synthesized because no source
+	 * published a price, not a free rate card. Set only by the code that
+	 * synthesizes the placeholder; an all-zero card without it is an
+	 * authoritative (free) price. Any source that later supplies rates replaces
+	 * the card and drops the marker.
+	 */
+	unknown?: true;
+	/**
+	 * Base legs no source quoted while others are published (e.g. a `pricing`
+	 * block with `prompt`/`completion` but no cache legs). Their rates read as 0
+	 * but are unknown, never free: exports omit them. `unknown: true` already
+	 * covers every leg.
+	 */
+	unknownLegs?: readonly TokenCostLeg[];
+	/** Published internal-reasoning token rate, USD per million tokens. */
+	internalReasoning?: number;
+	/** Published flat charge per request, USD per request (not a token rate). */
+	perRequest?: number;
+	/** Published charge per input image, USD per image (not a token rate). */
+	perImage?: number;
+	/** Published charge per web search, USD per search (not a token rate). */
+	perWebSearch?: number;
+}
+
+/** A base per-million rate of {@link TokenCost}. */
+export type TokenCostLeg = keyof TokenCost;
+
+/** A published `reasoning` object. `supportedEfforts` present means authoritative, empty included. */
+export interface PublishedReasoning {
+	supportedEfforts?: readonly Effort[];
+	defaultEffort?: Effort;
+	mandatory?: boolean;
+	defaultEnabled?: boolean;
+}
+
+/** Upstream-published default sampling parameters. */
+export interface PublishedDefaultParameters {
+	temperature?: number;
+	topP?: number;
+	frequencyPenalty?: number;
+}
+
+/** Third-party capability scores on the publisher's own scale; `source` names that scale. */
+export interface PublishedBenchmarks {
+	intelligence?: number;
+	coding?: number;
+	agentic?: number;
+	outputTokensPerSecond?: number;
+	source?: string;
+}
+
+/** Judgment request limits a judge's model-list source published; each field only when published. */
+export interface JudgmentLimits {
+	/** Most questions one judgment request may carry. */
+	questionsMax?: number;
+	/** Most state tokens one judgment request may carry. */
+	stateTokens?: number;
+	/** Items per request at which answers stay sharp. */
+	batchSharp?: number;
+}
+
+/**
+ * Descriptive catalog metadata a model-list source published verbatim
+ * (OpenRouter/Bifrost `/v1/models` shape). Carried so discovery keeps it and
+ * the auth gateway re-exports it; every field is present only when published.
+ */
+export interface PublishedModelMetadata {
+	/** Unix seconds. */
+	created?: number;
+	deprecated?: boolean;
+	canonicalSlug?: string;
+	huggingFaceId?: string;
+	normalizedName?: string;
+	defaultParameters?: PublishedDefaultParameters;
+	supportedMethods?: readonly string[];
+	/** `architecture.modality`, e.g. `"text+image->text"`. */
+	modality?: string;
+	/** Upstream `architecture.tokenizer` label (not {@link ModelTokenizer}). */
+	tokenizer?: string;
+	instructType?: string;
+	outputModalities?: readonly string[];
+	/** Published `supported_parameters`, verbatim; present means authoritative, empty included. */
+	supportedParameters?: readonly string[];
+	/** Published `reasoning` object. */
+	reasoning?: PublishedReasoning;
+	benchmarks?: PublishedBenchmarks;
+	/** OpenRouter-style `top_provider`: the serving endpoint's own published limits and moderation flag. */
+	topProvider?: PublishedTopProvider;
+	/** OpenRouter-style `per_request_limits`: per-request token caps the source enforces. */
+	perRequestLimits?: PublishedPerRequestLimits;
+}
+
+/** `top_provider` fields; `maxCompletionTokens` is an output cap, never an input cap. */
+export interface PublishedTopProvider {
+	contextLength?: number;
+	maxCompletionTokens?: number;
+	isModerated?: boolean;
+}
+
+/** `per_request_limits` fields. */
+export interface PublishedPerRequestLimits {
+	promptTokens?: number;
+	completionTokens?: number;
 }
 
 /** A model's fast lane on a host that serves it under separate wire ids; see {@link Model.priorityLane}. */
@@ -1753,6 +1933,13 @@ export interface ModelAccountAccess {
 	 */
 	cyberPrograms?: readonly string[];
 	/**
+	 * Antigravity request constants this account's `fetchAvailableModels`
+	 * roster advertised, keyed by upstream SKU id. Takes precedence over
+	 * {@link Model.antigravityWireProfiles}, which keeps only the first
+	 * account's values when multi-account rosters are unioned.
+	 */
+	antigravityWireProfiles?: Readonly<Record<string, AntigravityModelWireProfile>>;
+	/**
 	 * Service-tier ids this account's own catalog advertised for the model
 	 * (Codex `service_tiers[].id`). Tier entitlements differ per account
 	 * (Ultrafast is plan-gated), while {@link Model.serviceTiers} is the union
@@ -1774,7 +1961,35 @@ export interface CursorModelRoute {
 	parameters: readonly CursorModelParameter[];
 	maxMode?: boolean;
 }
+/** Which Artificial Analysis index the operator selected for catalog scores. */
+export type CatalogScoreMetric = "intelligence" | "coding";
 
+/** Published source and methodology of one catalog metric, independent of other fields. */
+export interface CatalogMetricSource {
+	source: "artificial-analysis";
+	metric: CatalogScoreMetric | "output-speed";
+	intelligenceIndexVersion: number;
+}
+
+export interface CatalogMetricSources {
+	int?: CatalogMetricSource;
+	tps?: CatalogMetricSource;
+}
+
+/**
+ * Antigravity Cloud Code Assist request constants for one upstream SKU, as the
+ * native client sends them; see {@link Model.antigravityWireProfiles}.
+ */
+export interface AntigravityModelWireProfile {
+	/** Opaque `labels.model_enum` token (`fetchAvailableModels` `model`). */
+	modelEnum?: string;
+	/** Fixed `generationConfig.maxOutputTokens` the client always sends. */
+	maxOutputTokens?: number;
+	/** SKU thinking level; the native client sends it in preference to a budget. */
+	thinkingLevel?: "LOW" | "MEDIUM" | "HIGH" | "xhigh";
+	/** SKU thinking budget (`-1` is dynamic), sent when no level is advertised. */
+	thinkingBudget?: number;
+}
 // Model interface for the unified model system
 export interface Model<TApi extends Api = Api> {
 	id: string;
@@ -1822,6 +2037,11 @@ export interface Model<TApi extends Api = Api> {
 	 */
 	supportsAssistantPrefill?: boolean;
 	/**
+	 * Whether the model takes `"processing": "agentic"` video parts on the
+	 * Gemini Interactions API. Rule-owned via `agentic-video-input`.
+	 */
+	agenticVideoInput?: boolean;
+	/**
 	 * Model id to send on the wire when it differs from `id`. Used by catalog
 	 * variants that present one upstream model under several local entries —
 	 * e.g. GitHub Copilot long-context variants (`claude-opus-4.7-1m` requests
@@ -1831,6 +2051,12 @@ export interface Model<TApi extends Api = Api> {
 	 */
 	requestModelId?: string;
 	/**
+	 * Explicit native-judgment response identity when a proxy's wire routing
+	 * selector differs from its producer. Never changes the requested model or
+	 * the returned model/provenance; only strict native response validation.
+	 */
+	expectedResponseModelId?: string;
+	/**
 	 * Fast lane served under its own wire ids rather than a request field
 	 * (Devin's `-fast` / `-priority` / `-lightning` uids). Discovery folds the
 	 * lane's row into this one; the `priority` service tier (`/fast`) sends the
@@ -1839,9 +2065,10 @@ export interface Model<TApi extends Api = Api> {
 	priorityLane?: PriorityLane;
 	/**
 	 * `reasoning.mode` to send on OpenAI Responses-family requests. Set on
-	 * generated pro aliases (`gpt-5.6-*-pro` on `openai`/`openai-codex`) that
-	 * pair a base wire id (`requestModelId`) with OpenAI's pro reasoning
-	 * serving path. Absent everywhere else; providers omit the wire field.
+	 * pro aliases (`gpt-5.6-*-pro`, `gpt-6-*-pro`) that pair a base wire id
+	 * (`requestModelId`) with OpenAI's pro reasoning serving path. The
+	 * generator projects first-party rows; gateway discovery projects the same
+	 * marker for direct `openai/<id>` models. Absent everywhere else.
 	 */
 	reasoningMode?: "pro";
 	name: string;
@@ -1853,8 +2080,12 @@ export interface Model<TApi extends Api = Api> {
 	 * providers retain their transport backend's policy.
 	 */
 	providerType?: string;
+	/** Explicit configured gateway route, independent of the credential-bearing provider id. */
+	gateway?: "bifrost";
 	baseUrl: string;
 	reasoning: boolean;
+	/** Verified effort-control status; unknown permits only explicit, unverified manual selection. Absent retains legacy behavior. */
+	reasoningEffortSupport?: "unknown" | "supported" | "unsupported";
 	/**
 	 * Local text counter resolved from the model identity or supplied
 	 * explicitly by a catalog/discovery source. Absent leaves local counting to
@@ -1862,6 +2093,13 @@ export interface Model<TApi extends Api = Api> {
 	 */
 	tokenizer?: ModelTokenizer;
 	input: ("text" | "image" | "audio")[];
+	/**
+	 * Whether the model accepts video parts (YouTube `fileData`, inline video,
+	 * Files API URIs) on a Gemini wire. Set by discovery sources that report it
+	 * (Antigravity's `supportsVideo`); absent means no evidence either way, and
+	 * consumers fall back to their own wire policy.
+	 */
+	videoInput?: boolean;
 	/**
 	 * Decoder family used for image inputs when it has narrower format support
 	 * than OMP's general image pipeline. `stb` local backends reject WebP.
@@ -1894,6 +2132,12 @@ export interface Model<TApi extends Api = Api> {
 	supportsComputerUseConfig?: boolean;
 	/** GitLab Duo Workflow root namespace selected during catalog discovery. */
 	gitlabDuoWorkflowRootNamespaceId?: string;
+	/**
+	 * Authoritative Cursor request tuples keyed by the selected wire variant:
+	 * legacy selectors retain their slug; explicit context selectors use the
+	 * official bracket id. The tuple must be sent intact, without slug guessing.
+	 */
+	cursorRequestedModels?: Record<string, CursorRequestedModel>;
 	/** Cursor `max_mode` request flag returned by `GetUsableModels` for premium models that require max mode. */
 	cursorMaxMode?: boolean;
 	/**
@@ -1907,10 +2151,19 @@ export interface Model<TApi extends Api = Api> {
 	 */
 	cursorMaxModeRoutes?: Readonly<Record<string, boolean>>;
 	/**
+	 * Per-wire-id Antigravity request constants recorded from the account's
+	 * `fetchAvailableModels` roster, keyed by upstream SKU id. A collapsed row
+	 * carries one entry per member it routes to; a raw row carries its own.
+	 * Absent on bundled snapshots that predate discovery.
+	 */
+	antigravityWireProfiles?: Readonly<Record<string, AntigravityModelWireProfile>>;
+	/**
 	 * Per-account availability recorded by multi-account discovery: provider
-	 * account key (Codex: ChatGPT `chatgpt_account_id`) → that account's entitlements on this model. An account appears
+	 * account key (Codex: ChatGPT `chatgpt_account_id`; Antigravity: login
+	 * email) → that account's entitlements on this model. An account appears
 	 * only when its own catalog lists the model, so credential selection can
-	 * route account-gated models (e.g. `gpt-daybreak-blue-latest`) straight to eligible accounts. Absent on bundled/config rows.
+	 * route account-gated models (e.g. `gpt-daybreak-blue-latest`, Antigravity
+	 * Claude 5.5) straight to eligible accounts. Absent on bundled/config rows.
 	 */
 	accountAccess?: Readonly<Record<string, ModelAccountAccess>>;
 	/** Cursor `RequestedModel.parameters` for this model's default variant. */
@@ -1966,6 +2219,7 @@ export interface Model<TApi extends Api = Api> {
 	voice?: string;
 	/** Speech runners: the only output formats the endpoint returns; absent means any {@link SpeechFormat}. */
 	speechFormats?: SpeechFormat[];
+	/** Total context window (prompt + output) in tokens. */
 	contextWindow: number | null;
 	/** Preserve the host's supplied window instead of applying inferred expansion or reference-price caps. */
 	contextWindowAuthoritative?: boolean;
@@ -1973,6 +2227,18 @@ export interface Model<TApi extends Api = Api> {
 	longContextWindowUncapped?: boolean;
 	/** Optional larger prompt window available when extended context is enabled. */
 	maxContextWindow?: number;
+	/**
+	 * Upstream-published cap on prompt (input) tokens, distinct from the total
+	 * `contextWindow`. Set only when a source publishes it; never derived.
+	 */
+	maxInputTokens?: number;
+	/**
+	 * Limits that are local runtime defaults rather than published values
+	 * (discovery fills `contextWindow`/`maxTokens` with a default when the
+	 * source is silent). They stay usable locally but are never re-exported as
+	 * upstream quotes.
+	 */
+	estimatedLimits?: readonly ("contextWindow" | "maxTokens")[];
 	maxTokens: number | null;
 	/**
 	 * When `true`, providers MUST omit `max_output_tokens` (Responses) /
@@ -2021,6 +2287,12 @@ export interface Model<TApi extends Api = Api> {
 	/** Codex turn budget for a user-selected persistent turn, in seconds. */
 	persistentTurnBudget?: { budgetSeconds: number; refreshIntervalSeconds?: number };
 	/**
+	 * Verbosity the provider's own client sends when the caller sets none
+	 * (mirrors codex-rs `default_verbosity`, gated on `support_verbosity`).
+	 * A caller-supplied verbosity still wins.
+	 */
+	defaultVerbosity?: "low" | "medium" | "high";
+	/**
 	 * Service-tier ids the provider advertises for this model (Codex discovery
 	 * `service_tiers[].id`, or an OpenAI-compatible `/v1/models` row's
 	 * `service_tiers`, e.g. `priority`, `ultrafast`). Absent when the provider
@@ -2046,6 +2318,20 @@ export interface Model<TApi extends Api = Api> {
 	 * ships one (Devin's `GetCliModelConfigs`); never synthesized locally.
 	 */
 	description?: string;
+	/** Descriptive metadata a model-list source published verbatim; see {@link PublishedModelMetadata}. */
+	publishedMetadata?: PublishedModelMetadata;
+	/**
+	 * The route's responses carry a provider-reported `usage.cost` (USD) that is
+	 * the authoritative charge for the turn, `0` included (Bifrost forwards the
+	 * serving provider's own report). Absent or invalid costs keep the catalog
+	 * estimate.
+	 */
+	reportsUsageCost?: boolean;
+	/**
+	 * Judgment request limits the model-list source published for this judge
+	 * (Bifrost's `judgment_limits`); each one outranks the catalog's `judgment-*` axes.
+	 */
+	judgmentLimits?: JudgmentLimits;
 	/** Upstream marks this model as newly released. */
 	isNew?: boolean;
 	/** Upstream marks this model as beta / preview quality. */
@@ -2060,6 +2346,8 @@ export interface Model<TApi extends Api = Api> {
 	int?: number | null;
 	/** Catalog-estimated output speed in tokens per second. */
 	tps?: number | null;
+	/** Field-specific live benchmark attribution; absent for scores of unknown origin. */
+	catalogMetricSources?: CatalogMetricSources;
 	/**
 	 * Fully-resolved compatibility record, materialized once by `buildModel`.
 	 * Protocol handlers read fields; they never detect, resolve, or allocate.
@@ -2126,6 +2414,7 @@ export interface ModelSpec<TApi extends Api = Api> extends Omit<
 	| "toolSchemasInContext"
 	| "requiresToolResultImageHoisting"
 	| "supportsAssistantPrefill"
+	| "agenticVideoInput"
 	| "supportsComputerUseConfig"
 > {
 	/** Authored capability: undefined means no evidence; false explicitly rules out reasoning. */

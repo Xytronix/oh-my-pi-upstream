@@ -6,7 +6,7 @@ import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../../s
 import type { MCPToolDetails } from "../../src/tools/details/mcp";
 
 function mcpTool(server: string, tool: string): CustomTool<TSchema, MCPToolDetails> {
-	return { name: `mcp__${server}_${tool}`, mcpServerName: server, mcpToolName: tool } as unknown as CustomTool<
+	return { name: `mcp__${server}__${tool}`, mcpServerName: server, mcpToolName: tool } as unknown as CustomTool<
 		TSchema,
 		MCPToolDetails
 	>;
@@ -41,7 +41,7 @@ describe("scopeMCPManager", () => {
 		const { manager, read } = baseManager();
 		const scoped = scopeMCPManager(manager, ["github"]);
 
-		expect(scoped.getTools().map(tool => tool.name)).toEqual(["mcp__github_search"]);
+		expect(scoped.getTools().map(tool => tool.name)).toEqual(["mcp__github__search"]);
 		expect(scoped.getConnectedServers()).toEqual(["github"]);
 		expect([...scoped.getServerInstructions().keys()]).toEqual(["github"]);
 		expect(await scoped.readServerResource("jira", "x://1")).toBeUndefined();
@@ -53,7 +53,7 @@ describe("scopeMCPManager", () => {
 		const { manager } = baseManager();
 		const grandchild = scopeMCPManager(scopeMCPManager(manager, ["github", "jira"]), ["jira", "slack"]);
 
-		expect(grandchild.getTools().map(tool => tool.name)).toEqual(["mcp__jira_createIssue"]);
+		expect(grandchild.getTools().map(tool => tool.name)).toEqual(["mcp__jira__createIssue"]);
 		// Crossing a spawn boundary carries the process manager plus the narrowed scope as data.
 		expect(unscopeMCPManager(grandchild)).toEqual({ manager, servers: ["jira"] });
 	});

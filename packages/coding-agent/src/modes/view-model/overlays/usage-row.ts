@@ -104,6 +104,8 @@ export interface TurnUsageSummary {
 	 * line's total).
 	 */
 	readonly input: number;
+	/** Cache reads across the turn's requests (Tern's `cached` in the footer's title). */
+	readonly cacheRead: number;
 	/** Output tokens, orchestration output included. */
 	readonly output: number;
 	/** Billed cost in dollars. */
@@ -113,11 +115,12 @@ export interface TurnUsageSummary {
 /**
  * A turn's clock and totals. {@link observe} starts a turn at its prompt; {@link add} sums its
  * requests and returns the turn's summary on the message that ends the run (any stop but
- * `toolUse`), then starts the sums over.
+ * `toolUse`, unless `ended` says the run goes on, as after a TTSR rewind), then starts the sums over.
  */
 export class TurnUsageTally {
 	#startedAt: number | undefined;
 	#input = 0;
+	#cacheRead = 0;
 	#output = 0;
 	#cost = 0;
 
@@ -163,17 +166,19 @@ export class TurnUsageTally {
 		}
 	}
 
-	add(message: AssistantMessage): TurnUsageSummary | undefined {
+	add(message: AssistantMessage, options?: { readonly ended?: boolean }): TurnUsageSummary | undefined {
 		const { usage } = message;
 		this.#input += billedInput(usage);
+		this.#cacheRead += usage.cacheRead;
 		this.#output += billedOutput(usage);
 		this.#cost += usage.cost.total;
-		if (message.stopReason === "toolUse") return undefined;
+		if (message.stopReason === "toolUse" || options?.ended === false) return undefined;
 		const summary =
 			this.#input + this.#output > 0 || this.#cost > 0
 				? {
 						elapsedMs: turnElapsedMs(this.#startedAt, message),
 						input: this.#input,
+						cacheRead: this.#cacheRead,
 						output: this.#output,
 						cost: this.#cost,
 					}
@@ -184,6 +189,7 @@ export class TurnUsageTally {
 
 	#clearSums(): void {
 		this.#input = 0;
+		this.#cacheRead = 0;
 		this.#output = 0;
 		this.#cost = 0;
 	}

@@ -7,6 +7,7 @@ import { VibeSessionRegistry } from "../vibe/runtime";
 import { clearSubmittedText } from "./helpers/draft";
 import { shutdownHandlerTui } from "./builtin-lifecycle";
 import { commandConsumed, usage } from "./helpers/parse";
+import { handleTtsrCommand } from "./helpers/ttsr";
 import type { SlashCommandSpec } from "./types";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { signal } from "@oh-my-pi/pi-tui";
@@ -144,7 +145,7 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "live",
 		icon: "voice",
-		description: "Start Codex-backed realtime voice mode",
+		description: "Start realtime voice mode (live.model: Codex, Grok Voice, OpenAI Realtime, or a gateway)",
 		handleTui: async (_command, runtime) => {
 			clearSubmittedText(runtime);
 			await runtime.ctx.handleLiveCommand();
@@ -167,6 +168,25 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			clearSubmittedText(runtime);
 			await runPauseScreen(runtime.ctx);
 		},
+	},
+	{
+		name: "ttsr",
+		icon: "rule",
+		description: "List stream rules (TTSR) or suspend them for your next prompt or this session",
+		acpInputHint: "[list | once [rule...] | suspend [rule...] | resume]",
+		allowArgs: true,
+		subcommandOptional: true,
+		subcommands: [
+			{ name: "list", description: "List the active stream rules and which are suspended" },
+			{
+				name: "once",
+				description: "Suspend stream rules for the reply to your next prompt",
+				usage: "[rule...]",
+			},
+			{ name: "suspend", description: "Suspend stream rules for the rest of this session", usage: "[rule...]" },
+			{ name: "resume", description: "End every stream-rule suspension" },
+		],
+		handle: (command, runtime) => handleTtsrCommand(command.args, runtime),
 	},
 	{
 		name: "forget-approvals",

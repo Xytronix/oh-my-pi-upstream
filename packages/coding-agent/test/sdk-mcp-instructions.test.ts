@@ -7,6 +7,7 @@ import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -28,13 +29,14 @@ import { bareSessionOptions } from "./helpers/sdk-bare-session";
 // first-paint path; the later `refreshMCPTools` rebuild adds one bounded route
 // section for every mounted MCP tool plus any server instructions.
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "instructions-mcp.ts");
-const MCP_TOOL_NAME = "mcp__instr_do_thing";
+const MCP_TOOL_NAME = createMCPToolName("instr", "do`thing");
 /** Route line for the fixture's backtick-named tool: escaped label, normalized mount path. */
-const DO_THING_ROUTE = '- `mcp__instr_do_thing` (MCP tool "do\\u0060thing")';
+const DO_THING_ROUTE = `- \`${MCP_TOOL_NAME}\` (MCP tool "do\\u0060thing")`;
 const MCP_ROUTE_SECTION = "## MCP Tool Commands";
 const INSTRUCTIONS_SECTION = "## MCP Server Instructions";
-const CONTEXT_MODE_ROUTE = '- `mcp__context_mode_ctx_execute` (MCP tool "ctx_execute")';
-const CONTEXT_MODE_MCP_TOOL_NAME = "mcp__context_mode_ctx_execute";
+const CONTEXT_MODE_MCP_TOOL_NAME = createMCPToolName("context-mode", "ctx_execute");
+const CONTEXT_MODE_ROUTE = `- \`${CONTEXT_MODE_MCP_TOOL_NAME}\` (MCP tool "ctx_execute")`;
+/** Sentinel proving the user's append prompt stays a block of its own. */
 const USER_APPEND_MARKER = "USER_APPEND_SENTINEL_7d13f2: prefer Bun APIs over Node APIs.";
 
 /**
@@ -196,22 +198,25 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			const lines = prompt.split("\n");
 			const renderedMappings = lines.filter(line => line.includes('(MCP tool "row_'));
 			expect(renderedMappings).toHaveLength(64);
+			const rowTool = (row: string) => createMCPToolName("instr", row);
 			expect(renderedMappings[0]).toBe(
-				'- `mcp__instr_row_aa` (MCP tool "row_aa") — Bounded guidance fixture tool aa.',
+				`- \`${rowTool("row_aa")}\` (MCP tool "row_aa") — Bounded guidance fixture tool aa.`,
 			);
 			expect(renderedMappings[63]).toBe(
-				'- `mcp__instr_row_cl` (MCP tool "row_cl") — Bounded guidance fixture tool cl.',
+				`- \`${rowTool("row_cl")}\` (MCP tool "row_cl") — Bounded guidance fixture tool cl.`,
 			);
+			expect(prompt).not.toContain(`- \`${rowTool("row_cm")}\` (MCP tool "row_cm")`);
 			expect(prompt).toContain("omitted");
 			// The tool the bound omits still appears once, on its catalog line.
 			const omittedLine = lines.find(
-				line => line.includes("mcp__instr_row_cm") && line.includes("Bounded guidance fixture tool cm."),
+				line => line.includes(rowTool("row_cm")) && line.includes("Bounded guidance fixture tool cm."),
 			);
+			expect(omittedLine).toBeDefined();
 			expect(omittedLine).not.toContain("(MCP tool");
 			const mountedRows = session
 				.getToolCommandEntries()
 				.map(entry => entry.name)
-				.filter(name => name.startsWith("mcp__instr_row_"));
+				.filter(name => name.startsWith("mcp__instr__row_"));
 			expect(mountedRows).toHaveLength(BOUNDED_GUIDANCE_TOOL_COUNT);
 			const listings = (name: string) => lines.filter(line => line.includes(`\`${name}\``)).length;
 			expect(mountedRows.filter(name => listings(name) !== 1)).toEqual([]);
@@ -233,7 +238,7 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			const settings = Settings.isolated({ "tools.commandDocs": "inline", "mcp.startupTimeoutMs": 0 });
 			await withSession({ settings }, async session => {
 				const prompt = promptOf(session);
-				expect(prompt.includes("## mcp__instr_do_thing")).toBe(heading);
+				expect(prompt.includes(`## ${MCP_TOOL_NAME}`)).toBe(heading);
 				expect(prompt.split("\n")).toContain(route);
 				if (!heading) expect(prompt.split("\n").filter(line => line.includes(MCP_TOOL_NAME))).toEqual([route]);
 			});

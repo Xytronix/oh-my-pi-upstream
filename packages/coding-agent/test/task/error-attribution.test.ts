@@ -1,5 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import { attributeSubagentError } from "@oh-my-pi/pi-coding-agent/task/error-attribution";
+import { attributeSubagentError, PROVIDER_POLICY_DENIAL_NOTE } from "@oh-my-pi/pi-coding-agent/task/error-attribution";
+
+const POLICY_TEXT =
+	"Codex error event: Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt.";
 
 describe("attributeSubagentError", () => {
 	it.each([
@@ -29,5 +32,45 @@ describe("attributeSubagentError", () => {
 		["boom", { provider: "openai" }, "[openai] boom"],
 	])("%p with %p → %p", (message, identity, expected) => {
 		expect(attributeSubagentError(message, identity)).toBe(expected);
+	});
+	it.each([
+		{
+			label: "a stamped denial",
+			message: "Request was rejected upstream",
+			source: {
+				provider: "openai-codex",
+				model: "gpt-5.5",
+				stopReason: "error",
+				stopDetails: { type: "refusal", category: "provider_policy" },
+			},
+			denied: true,
+		},
+		{
+			label: "an unstamped Codex denial envelope",
+			message: POLICY_TEXT,
+			source: { provider: "openai-codex", model: "gpt-5.5", stopReason: "error" },
+			denied: true,
+		},
+		{
+			label: "a classifier refusal of another category",
+			message: "Refusal (cyber): Classifier declined.",
+			source: {
+				provider: "anthropic",
+				model: "claude",
+				stopReason: "error",
+				stopDetails: { type: "refusal", category: "cyber" },
+			},
+			denied: false,
+		},
+		{
+			label: "a transient 502",
+			message: "502 Bad Gateway",
+			source: { provider: "openai-codex", model: "gpt-5.5", stopReason: "error" },
+			denied: false,
+		},
+	] as const)("marks $label final only when the provider denied the prompt", ({ message, source, denied }) => {
+		const text = attributeSubagentError(message, source);
+		expect(text.endsWith(PROVIDER_POLICY_DENIAL_NOTE)).toBe(denied);
+		expect(text).toContain(message);
 	});
 });

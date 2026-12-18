@@ -43,11 +43,12 @@ function buildToolSession(
 		suppressSpawnAdvisory: true,
 		getSessionFile: () => ctx.sessionManager.getSessionFile() ?? null,
 		getSessionSpawns: () => options.spawns,
-		settings: options.settings,
+		// Analysis workers consume schema-shaped results, so opt in on a
+		// child settings overlay without changing the user's live session.
+		settings: options.settings.overlay({ "task.structured": true }),
 		authStorage: options.authStorage,
 		modelRegistry: options.modelRegistry,
-		// The task tool no longer takes a per-call schema; the inherited session
-		// schema drives structured output for every spawn from this session.
+		// Each file-analysis worker inherits this result schema.
 		outputSchema: analyzeFileOutputSchema,
 	};
 }

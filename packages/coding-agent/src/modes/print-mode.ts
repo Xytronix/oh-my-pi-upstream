@@ -47,6 +47,7 @@ import { submitCliPrompt } from "./skill-command";
 
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
 import { cfgAsyncPrintWake } from "../tools/settings";
+import { formatModelReportSummary } from "../session/model-report";
 
 /**
  * Options for print mode.
@@ -242,11 +243,22 @@ async function runPrintModeCore(
 	} = options;
 	session.disableStopTimeTodoReminders();
 
+	// Headless single-shot has no ongoing turns to review: an advisor reviewing
+	// the one-shot prompt injects stale prior-turn content that print mode then
+	// emits as the answer (observed: every -p call echoed the previous answer).
+	// Suppress advisors for the run; interactive/RPC/ACP paths are unaffected.
+	if (typeof session.setAdvisorEnabled === "function") session.setAdvisorEnabled(false);
+
 	// Emit session header for JSON mode
 	if (mode === "json") {
 		const header = session.sessionManager.getHeader();
 		if (header) {
 			stdout.writeLine(`${stringifyJsonLine(header)}\n`);
+		}
+		// Hops taken while the session was built (the startup usage swap) fired before
+		// this subscriber existed; replay them so every hop appears as a `model_switch`.
+		for (const hop of session.getModelReport().switches) {
+			stdout.writeLine(`${JSON.stringify({ type: "model_switch", ...hop })}\n`);
 		}
 	}
 	// Set up extensions for print mode (no UI, no command context)
@@ -347,7 +359,7 @@ async function runPrintModeCore(
 	// The print-mode-dispatched commands. Only commands whose runtime hooks
 	// are real in the headless runtime belong here: each runs a session API
 	// (`/mcp reauth` engine, `session.compact`,
-	// `session.retry`). Commands whose hooks would be stubs
+	// `session.retry`, the `/ttsr` stream-rule suspensions). Commands whose hooks would be stubs
 	// (`/reload keep` and friends) stay undispatched, and so does
 	// `/stats`: its dashboard server is in-process (`Bun.serve` inside this
 	// one-shot run), so launching it would open a browser tab that dies with
@@ -357,7 +369,7 @@ async function runPrintModeCore(
 	// behavior of every undispatched command.
 	// Matched with the dispatcher's own parser, so `/compact:focus` and
 	// `/compact focus` are treated alike; `/mcp` dispatches only `reauth`.
-	const PRINT_DISPATCHED_COMMANDS: Record<string, true> = { compact: true, handoff: true, retry: true };
+	const PRINT_DISPATCHED_COMMANDS: Record<string, true> = { compact: true, handoff: true, retry: true, ttsr: true };
 	/**
 	 * Dispatch a CLI-authored message as a local command, if it is one.
 	 * Only CLI-authored input (`messages`, the positional/-p args) is ever
@@ -605,9 +617,12 @@ async function runPrintModeCore(
 	 */
 	const promptTurn = async (
 		text: string,
-		images?: PrintModeOptions["initialImages"],
-		commandStart?: number,
-		audios?: PrintModeOptions["initialAudios"],
+		options: {
+			images?: PrintModeOptions["initialImages"];
+			audios?: PrintModeOptions["initialAudios"];
+			commandStart?: number;
+			humanTyped?: boolean;
+		} = {},
 	): Promise<void> => {
 		if (!(await prepareAgentTurn())) return;
 		admittedAgentTurn = true;
@@ -617,15 +632,19 @@ async function runPrintModeCore(
 			forgetYield();
 			consecutiveYieldErrors = 0;
 		}
-		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, audios, commandStart }));
+		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, options));
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
 	// (see dispatchCliMessage): it always prompts the model with its text.
 	if (initialMessage !== undefined) {
-		await promptTurn(initialMessage, initialImages, initialCommandStart, initialAudios);
+		await promptTurn(initialMessage, {
+			images: initialImages,
+			audios: initialAudios,
+			commandStart: initialCommandStart,
+		});
 	}
-	// Remaining messages are CLI-authored: dispatch the recovery command as
+	// Remaining messages are CLI-authored, so typed: dispatch the recovery command as
 	// reached, prompt everything else.
 	for (const message of messages) {
 		if (strictMCPFailure || invalidYieldLoop !== undefined) break;
@@ -633,7 +652,7 @@ async function runPrintModeCore(
 			readinessDirty = true;
 			continue;
 		}
-		await promptTurn(message);
+		await promptTurn(message, { humanTyped: true });
 	}
 	// A run with no model turn (every input consumed locally, or none) still
 	// reports strict unreadiness: `OMP_MCP_REQUIRE_READY=1 omp -p '/mcp reauth
@@ -839,6 +858,12 @@ async function runPrintModeCore(
 	}
 	// Error spans must reach the exporter; the postmortem `exit` handler can't await.
 	if (terminalFailure) await flushTelemetryExport();
+	// Every run reports what ran on stderr (the invoking agent's bash tool shows it); JSON adds the record.
+	const modelReport = session.getModelReport();
+	if (mode === "json") {
+		stdout.writeLine(`${JSON.stringify({ type: "model_report", report: modelReport })}\n`);
+	}
+	writeStderrLine(`omp: ran ${formatModelReportSummary(modelReport)}`);
 
 	// Block shutdown until every serialized stdout write (including the final
 	// agent_end and late JSON advisor events) has drained; process.exit would

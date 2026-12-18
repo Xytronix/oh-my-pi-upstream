@@ -55,8 +55,12 @@ export interface AggregatedStats {
  * Stats grouped by model.
  */
 export interface ModelStats extends AggregatedStats {
+	/** Canonical model ID, without provider or route prefix. */
 	model: string;
+	/** Canonical upstream provider that served the requests. */
 	provider: string;
+	/** Distinct gateway routes (`direct`, `bifrost→team-gateway`, …) the aggregate spans, sorted. */
+	routes: string[];
 }
 
 /**
@@ -428,7 +432,11 @@ export interface SpotlightRecoveryTotals {
 	tokens: number;
 	/** Requests that issued nothing but recovery calls. */
 	turns: number;
-	/** Provider cost of those requests. */
+	/**
+	 * What those requests added to the bill: their provider cost with the cache writes the next request reads back priced
+	 * at their own cache-read rate, since that request would have written that context had they not run. Writes nothing
+	 * reads back keep their full price, and a request that read no cache bills no read rate, so it keeps its whole cost.
+	 */
 	turnsUsd: number;
 	/**
 	 * The recovery tokens carried through later requests, priced like {@link SpotlightCompounding.savedUsd}
@@ -539,7 +547,8 @@ export interface SpotlightResultRow {
 
 /**
  * Who saw what for a result in the fetch-back comparison:
- * - `applied`: Spotlight shortened it and the model saw the shortened text;
+ * - `applied`: shaping shortened it on Spotlight's scores (or, under the `auto` ranker, on the judge's after a
+ *   Spotlight call failed) and the model saw the shortened text;
  * - `holdout`: Spotlight would have shortened it, but the result was held out at random and the model saw it
  *   unshaped (the experiment's true counterfactual);
  * - `reference`: shaping left it unchanged (results of the same tool and sessions, standardized to the applied
@@ -548,7 +557,8 @@ export interface SpotlightResultRow {
  *   (`spotlight.experiment.scoreFree`), the model saw the cut: against `applied`, what Spotlight's scores add;
  * - `gated`: a read pi's former edit gate (removed) kept whole, the model saw plain's page; only in transcripts
  *   journaled while the gate ran.
- * `applied` holds only cuts Spotlight scored (score-free cuts and cuts whose Spotlight calls failed are not in it).
+ * `applied` holds only ranked cuts: Spotlight scored them, or the `auto` ranker's judge reranked them after a Spotlight
+ * call failed. Score-free cuts and cuts no ranker answered for are not in it.
  */
 export type SpotlightCutGroup = "applied" | "holdout" | "reference" | "scoreFree" | "gated";
 
@@ -578,7 +588,7 @@ export interface SpotlightCutEconomics {
 	savedUsd: number;
 	/** Recovered tokens carried through later requests, priced like the savings. */
 	recoveryUsd: number;
-	/** Provider cost of the extra turns. */
+	/** What the extra turns added to the bill, priced like {@link SpotlightRecoveryTotals.turnsUsd}. */
 	turnUsd: number;
 	/** savedUsd − recoveryUsd − turnUsd − this cell's Spotlight bill. */
 	netUsd: number;
@@ -618,12 +628,16 @@ export interface SpotlightOverhead {
 	/** Spotlight's own request time, over results whose calls all answered. */
 	spotlightMsP50: number | null;
 	spotlightMsP90: number | null;
-	/** Results whose Spotlight calls failed or timed out (shaped by the no-score fallback). */
+	/**
+	 * Results whose Spotlight calls failed or timed out (shaped by the no-score fallback, or reranked by the `auto`
+	 * ranker's judge).
+	 */
 	failureRate: number | null;
 	/** The failed results by cause, most first. */
 	failureCauses: SpotlightFailureCause[];
 	/** Wall time tool calls spent shaping results whose Spotlight calls failed (mostly the 5 s timeout per call). */
 	failedWaitMs: number;
+	/** What ranking cost: Spotlight's bill, or the judge's when it ranked or reranked. */
 	spotlightUsd: number;
 }
 
@@ -845,7 +859,7 @@ export interface ToolUsageStats {
 	tool: string;
 	/** Number of tool calls. */
 	calls: number;
-	/** Calls whose result came back with `isError`. */
+	/** Local execution failures, excluding synthetic placeholders and intentional interrupt wakes. */
 	errors: number;
 	/** Serialized tool-call argument characters. */
 	argsChars: number;
@@ -1173,6 +1187,478 @@ export interface SessionTrace {
 	tracks: TraceTrack[];
 	summary: TraceSummary;
 }
+
+/** Canonical origin of an additive request in `messages`. */
+export type StatsSource = "omp" | "agentsview" | "gateway";
+
+/**
+ * Where a request's cost came from: recorded source, public or gateway catalog,
+ * explicitly free catalog, known zero usage, a non-billable placeholder, or unknown.
+ * `no-usage` and `non-billable` do not establish that a model is free.
+ */
+export type CostProvenance =
+	| "source"
+	| "catalog-public"
+	| "catalog-gateway"
+	| "catalog-free"
+	| "no-usage"
+	| "non-billable"
+	| "unpriced";
+
+/** Additive usage totals; gateway rows linked to another source are not counted twice. */
+export interface StatsSourceTotals {
+	source: StatsSource;
+	totalRequests: number;
+	totalInputTokens: number;
+	totalOutputTokens: number;
+	totalCacheReadTokens: number;
+	totalCacheWriteTokens: number;
+	totalTokens: number;
+	totalCost: number;
+	estimatedRequests: number;
+	/** Known charges, catalog prices/free usage, and known-zero `no-usage` requests. */
+	pricedRequests: number;
+	/** Requests whose zero cost is unknown spend, never free usage. */
+	unpricedRequests: number;
+	/** Priced requests the catalog explicitly marks free. */
+	freeRequests: number;
+	/** Requests counted above whose input/output usage was not fully supplied. */
+	unknownTokenRequests: number;
+	/** Latest completed ingest, independent of the selected request time range. */
+	lastIngestedAt: number | null;
+}
+
+/** Excluded journaled-client observations, never added to canonical source totals. */
+export interface UnjournaledGatewayTotals {
+	additive: false;
+	totalRequests: number;
+	/** Raw gateway prompt count, including cached input where the transport does. */
+	totalInputTokens: number | null;
+	totalOutputTokens: number | null;
+	totalCacheReadTokens: number | null;
+	totalCacheWriteTokens: number | null;
+	totalTokens: number | null;
+	totalCost: number | null;
+	unknownTokenRequests: number;
+	unpricedRequests: number;
+}
+
+export interface SourcesStats {
+	sources: StatsSourceTotals[];
+	/** Separate non-additive observations; not part of sources[]. */
+	unjournaledGateway: UnjournaledGatewayTotals;
+}
+
+/**
+ * Unpriced usage grouped by canonical identity and pricing reason
+ * (`GET /api/stats/unpriced-models`), busiest first.
+ */
+export interface UnpricedModelStats {
+	model: string;
+	provider: string;
+	route: string;
+	/** Why pricing was refused; null when storage recorded no reason. */
+	reason: string | null;
+	requests: number;
+	/** Uncached input + cache reads + cache writes + output. */
+	totalTokens: number;
+	lastTimestamp: number;
+}
+
+/** Live dashboard payload; legacy dashboard snapshots retain their original shape. */
+export interface UnifiedDashboardStats extends DashboardStats, SourcesStats {}
+
+/** Gateway measurements retain null when no request supplied the measurement. */
+export interface GatewayTotals {
+	totalRequests: number;
+	/** Raw gateway prompt count, including cached input where the transport does. */
+	totalInputTokens: number | null;
+	totalOutputTokens: number | null;
+	totalCacheReadTokens: number | null;
+	totalCacheWriteTokens: number | null;
+	totalTokens: number | null;
+	totalCost: number | null;
+	/** Requests missing either the input or output token measurement. */
+	unknownTokenRequests: number;
+	linkedRequests: number;
+	/** Non-additive retry attempts correlated to a canonical message. */
+	retryRequests: number;
+	gatewayOnlyRequests: number;
+	pendingRequests: number;
+	avgLatency: number | null;
+	avgUpstreamLatency: number | null;
+	/** Unmatched journaled-client requests excluded from canonical usage. */
+	unjournaledRequests: number;
+	unjournaledGateway: UnjournaledGatewayTotals;
+	/** Raw observed charges for each accounting subset; null if no charge was supplied. */
+	linkedCost: number | null;
+	retryCost: number | null;
+	gatewayOnlyCost: number | null;
+	pendingCost: number | null;
+	/** Successful gateway observations whose linked journal ended in error or abort. */
+	clientSideFailureAfterGatewaySuccessRequests: number;
+}
+
+/** Nearest-rank latency percentiles in milliseconds; null when there are no samples. */
+export interface GatewayLatency {
+	samples: number;
+	p50: number | null;
+	p95: number | null;
+}
+
+export interface GatewayClientStats extends GatewayTotals {
+	app: string | null;
+	userAgent: string | null;
+	virtualKeyName: string | null;
+}
+
+export interface GatewayVirtualKeyStats extends GatewayTotals {
+	virtualKeyName: string | null;
+}
+
+export interface GatewayProviderStats extends GatewayTotals {
+	provider: string | null;
+}
+
+export interface GatewayModelStats extends GatewayTotals {
+	model: string | null;
+	provider: string | null;
+}
+
+export interface GatewayStatusStats extends GatewayTotals {
+	status: string | null;
+	stopReason: string | null;
+}
+
+export interface GatewayRequestClassStats extends GatewayTotals {
+	requestClass: string;
+}
+
+export interface GatewayOutcomeStats extends GatewayTotals {
+	gatewayStatus: string | null;
+	/** Linked/retry journal outcome; null for unmatched or promoted observations. */
+	localStopReason: string | null;
+}
+
+/**
+ * Gateway transport view, not additive with `messages` or source totals.
+ * `?source=` attributes linked/retry/promoted traffic to its message's source,
+ * and unmatched traffic to gateway. Thus `source=omp` includes retry observations.
+ */
+export interface GatewayStats {
+	view: "gateway";
+	additive: false;
+	sourceAttribution: "linked-message-or-retry-message-or-promoted-message-otherwise-gateway";
+	totals: GatewayTotals;
+	latency: GatewayLatency;
+	upstreamLatency: GatewayLatency;
+	byClient: GatewayClientStats[];
+	byVirtualKey: GatewayVirtualKeyStats[];
+	byProvider: GatewayProviderStats[];
+	byModel: GatewayModelStats[];
+	byStatus: GatewayStatusStats[];
+	byRequestClass: GatewayRequestClassStats[];
+	byOutcome: GatewayOutcomeStats[];
+}
+
+/** Metadata-only session/project APIs do not contain transcript text, tool arguments or results. */
+export type SessionOrigin = "transcript" | "ledger" | "agentsview" | "supervisor" | "gateway";
+export type SessionMetadataValue =
+	| string
+	| number
+	| boolean
+	| null
+	| SessionMetadataValue[]
+	| { [key: string]: SessionMetadataValue };
+
+/** Supervisor job metadata records identity, not observed requests or transcript content. */
+export interface SupervisorSessionMetadata {
+	supervisor_only?: SessionMetadataValue;
+	supervisor_job_id?: SessionMetadataValue;
+	supervisor_job_ids?: SessionMetadataValue;
+	supervisor_machine?: SessionMetadataValue;
+	supervisor_status?: SessionMetadataValue;
+	root_session_id?: SessionMetadataValue;
+	transcript_fidelity?: SessionMetadataValue;
+}
+
+export interface UnifiedSessionMetadata extends SupervisorSessionMetadata {
+	[field: string]: SessionMetadataValue | undefined;
+	model_selector?: SessionMetadataValue;
+	initial_model_selector?: SessionMetadataValue;
+	model_selectors?: SessionMetadataValue;
+	producer_hostname?: SessionMetadataValue;
+}
+
+/** Allowlisted AgentsView session and quality fields; first_message/content are deliberately absent. */
+export interface AgentsViewSessionMetadata {
+	project?: SessionMetadataValue;
+	machine?: SessionMetadataValue;
+	agent?: SessionMetadataValue;
+	cwd?: SessionMetadataValue;
+	started_at?: SessionMetadataValue;
+	ended_at?: SessionMetadataValue;
+	parent_session_id?: SessionMetadataValue;
+	git_root?: SessionMetadataValue;
+	git_remote?: SessionMetadataValue;
+	agent_label?: SessionMetadataValue;
+	labels?: SessionMetadataValue;
+	entrypoint?: SessionMetadataValue;
+	display_name?: SessionMetadataValue;
+	session_name?: SessionMetadataValue;
+	message_count?: SessionMetadataValue;
+	user_message_count?: SessionMetadataValue;
+	file_path?: SessionMetadataValue;
+	file_size?: SessionMetadataValue;
+	file_mtime?: SessionMetadataValue;
+	relationship_type?: SessionMetadataValue;
+	total_output_tokens?: SessionMetadataValue;
+	peak_context_tokens?: SessionMetadataValue;
+	has_total_output_tokens?: SessionMetadataValue;
+	has_peak_context_tokens?: SessionMetadataValue;
+	is_automated?: SessionMetadataValue;
+	tool_failure_signal_count?: SessionMetadataValue;
+	tool_retry_count?: SessionMetadataValue;
+	edit_churn_count?: SessionMetadataValue;
+	consecutive_failure_max?: SessionMetadataValue;
+	outcome?: SessionMetadataValue;
+	outcome_confidence?: SessionMetadataValue;
+	ended_with_role?: SessionMetadataValue;
+	final_failure_streak?: SessionMetadataValue;
+	compaction_count?: SessionMetadataValue;
+	mid_task_compaction_count?: SessionMetadataValue;
+	context_pressure_max?: SessionMetadataValue;
+	health_score?: SessionMetadataValue;
+	health_grade?: SessionMetadataValue;
+	has_tool_calls?: SessionMetadataValue;
+	has_context_data?: SessionMetadataValue;
+	quality_signal_version?: SessionMetadataValue;
+	short_prompt_count?: SessionMetadataValue;
+	unstructured_start?: SessionMetadataValue;
+	missing_success_criteria_count?: SessionMetadataValue;
+	missing_verification_count?: SessionMetadataValue;
+	duplicate_prompt_count?: SessionMetadataValue;
+	no_code_context_count?: SessionMetadataValue;
+	runaway_tool_loop_count?: SessionMetadataValue;
+	git_branch?: SessionMetadataValue;
+	source_session_id?: SessionMetadataValue;
+	source_version?: SessionMetadataValue;
+	transcript_fidelity?: SessionMetadataValue;
+	parser_malformed_lines?: SessionMetadataValue;
+	is_truncated?: SessionMetadataValue;
+	termination_status?: SessionMetadataValue;
+	source_url?: SessionMetadataValue;
+	repository_path?: SessionMetadataValue;
+	worktree_name?: SessionMetadataValue;
+	worktree_root_path?: SessionMetadataValue;
+	worktree_relationship?: SessionMetadataValue;
+	checkout_state?: SessionMetadataValue;
+	remote_resolution?: SessionMetadataValue;
+}
+
+export interface UnifiedSessionProject {
+	id: string | null;
+	name: string | null;
+	cwd: string | null;
+	gitRoot: string | null;
+	gitRemote: string | null;
+}
+
+/** Every count and charge here is additive canonical messages only. */
+export interface UnifiedSessionUsage {
+	requests: number;
+	successfulRequests: number;
+	failedRequests: number;
+	abortedRequests: number;
+	totalInputTokens: number;
+	totalOutputTokens: number;
+	totalCacheReadTokens: number;
+	totalCacheWriteTokens: number;
+	totalTokens: number;
+	totalCost: number;
+	pricedRequests: number;
+	unpricedRequests: number;
+	freeRequests: number;
+	noUsageRequests: number;
+	estimatedRequests: number;
+	unknownTokenRequests: number;
+	costProvenance: Record<CostProvenance, number>;
+}
+
+/** A session, not a trace-root rollup; subagent usage is not folded into its parent. */
+export interface UnifiedSessionSummary extends UnifiedSessionUsage {
+	id: string;
+	source: StatsSource;
+	/** Additive sources contributing to the selected range/filters. */
+	sources: StatsSource[];
+	origin: SessionOrigin;
+	origins: SessionOrigin[];
+	host: string;
+	agent: string;
+	agentName: string | null;
+	parentSessionId: string | null;
+	title: string | null;
+	project: UnifiedSessionProject;
+	startedAt: number | null;
+	endedAt: number | null;
+	duration: number | null;
+	lastActivityAt: number | null;
+	models: string[];
+	providers: string[];
+	routes: string[];
+	toolCalls: number;
+	toolErrors: number;
+	outcome: SessionMetadataValue;
+	health: { score: number | null; grade: string | null };
+	agentsView: AgentsViewSessionMetadata | null;
+	/** Metadata-only correlation fields, never arbitrary transcript/header payloads. */
+	metadata: UnifiedSessionMetadata;
+}
+
+export interface StatsPage<T> {
+	items: T[];
+	total: number;
+	limit: number;
+	offset: number;
+	hasMore: boolean;
+}
+
+export type UnifiedSessionsStats = StatsPage<UnifiedSessionSummary>;
+export type UnifiedSessionSort =
+	| "startedAt"
+	| "endedAt"
+	| "duration"
+	| "requests"
+	| "tokens"
+	| "cost"
+	| "title"
+	| "toolErrors";
+
+export interface UnifiedSessionRequest {
+	id: number;
+	entryId: string;
+	source: StatsSource;
+	timestamp: number;
+	duration: number | null;
+	ttft: number | null;
+	model: string;
+	/** Exact recorded role/model selector; null when only a served model is known. */
+	modelSelector: string | null;
+	provider: string;
+	route: string;
+	agentType: AgentType;
+	serviceTier: string | null;
+	stopReason: string;
+	estimated: boolean;
+	tokensKnown: boolean;
+	totalInputTokens: number;
+	totalOutputTokens: number;
+	totalCacheReadTokens: number;
+	totalCacheWriteTokens: number;
+	totalTokens: number;
+	totalCost: number;
+	costProvenance: CostProvenance;
+	pricingReason: string | null;
+	unpriced: boolean;
+	gatewayRequestIds: string[];
+}
+
+export interface UnifiedSessionToolSummary {
+	tool: string;
+	calls: number;
+	errors: number;
+	/** Calls without an observed result; null is not a successful result. */
+	pending: number;
+	duration: number | null;
+}
+
+/** Transport facts only: these rows are never summed into session/project usage. */
+export interface UnifiedSessionGatewayObservation {
+	id: string;
+	additive: false;
+	timestamp: number;
+	source: StatsSource;
+	model: string | null;
+	provider: string | null;
+	route: string;
+	status: string | null;
+	stopReason: string | null;
+	accountingStatus: string;
+	requestClass: string;
+	linkedMessageId: number | null;
+	retryMessageId: number | null;
+	promotedMessageId: number | null;
+	sessionId: string | null;
+	parentSessionId: string | null;
+	host: string | null;
+	agentName: string | null;
+	project: string | null;
+	purpose: string | null;
+	inputTokens: number | null;
+	outputTokens: number | null;
+	cacheReadTokens: number | null;
+	cacheWriteTokens: number | null;
+	totalTokens: number | null;
+	cost: number | null;
+	latency: number | null;
+	upstreamLatency: number | null;
+	retries: number | null;
+	fallbackIndex: number | null;
+}
+
+export interface UnifiedSessionTreeNode {
+	session: UnifiedSessionSummary;
+	children: UnifiedSessionTreeNode[];
+}
+
+export interface UnifiedSessionDetail {
+	session: UnifiedSessionSummary;
+	subagentTree: UnifiedSessionTreeNode;
+	/** Cyclic edges are omitted, so this response always remains serializable. */
+	cycleSessionIds: string[];
+	requests: StatsPage<UnifiedSessionRequest>;
+	tools: UnifiedSessionToolSummary[];
+	gateway: { additive: false } & StatsPage<UnifiedSessionGatewayObservation>;
+}
+
+export interface UnifiedProjectSummary extends UnifiedSessionUsage {
+	project: UnifiedSessionProject;
+	sessions: number;
+	rootSessions: number;
+	subagentSessions: number;
+	hosts: string[];
+	cwds: string[];
+	gitRoots: string[];
+	sources: StatsSource[];
+	agents: string[];
+	models: string[];
+	/** Busiest models by canonical requests in this rollup (at most five), then by name. */
+	topModels: UnifiedProjectModelUsage[];
+	providers: string[];
+	routes: string[];
+	startedAt: number | null;
+	endedAt: number | null;
+	duration: number;
+	toolCalls: number;
+	toolErrors: number;
+}
+
+export interface UnifiedProjectModelUsage {
+	model: string;
+	requests: number;
+}
+
+export type UnifiedProjectsStats = StatsPage<UnifiedProjectSummary>;
+export type UnifiedProjectSort =
+	| "name"
+	| "sessions"
+	| "startedAt"
+	| "endedAt"
+	| "duration"
+	| "requests"
+	| "tokens"
+	| "cost"
+	| "toolErrors";
 
 /** A run of consecutive local calendar days (`YYYY-MM-DD`, inclusive). */
 export interface WrappedSpan {

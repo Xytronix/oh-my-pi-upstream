@@ -51,7 +51,7 @@ import {
 import { holdPartialTableRow, speculativeStreamingSource } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { formatDuration, formatNumber, logger } from "@oh-my-pi/pi-utils";
+import { formatDuration, formatElapsed, formatNumber, logger } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { RichTextTermChip } from "../../../atoms";
 import type { SecretObfuscator } from "../../../secrets/obfuscator";
@@ -61,7 +61,14 @@ import {
 	type UsageItem,
 } from "../../../modes/view-model/overlays/usage-row";
 import type { CacheInvalidation } from "../../../session/transcript/cache-invalidation-marker";
-import { chartFence, hasChartTable, lookupTableChart, splitTableCharts } from "../../../session/transcript/table-chart";
+import {
+	chartFence,
+	hasChartTable,
+	lookupTableChart,
+	lookupTableChartSpec,
+	splitTableCharts,
+} from "../../../session/transcript/table-chart";
+import type { ChartSpec } from "../../../auto-graph/chart-plan";
 import { isSilentAbort } from "../../../session/transcript/messages";
 import { splitReaction } from "../../../session/transcript/reaction";
 import type { ServedModelMismatch } from "../../../session/transcript/served-model-marker";
@@ -70,6 +77,10 @@ import {
 	formatThinkingForDisplay,
 	hasDisplayableThinking,
 } from "../../../session/transcript/thinking-display";
+import {
+	assistantDisplayContentIndex,
+	projectAssistantReasoningForDisplay,
+} from "../../../session/transcript/reasoning-display";
 import {
 	assistantShowsError,
 	resolveAssistantErrorPresentation,
@@ -80,7 +91,7 @@ import type { WireReferenceResolver } from "../../../atoms";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "../figures/embed";
 import { figureSegments, holdPartialEmbed, mightHaveFigures, SvgFence } from "../figures/figure-markdown";
 import type { FigureCell } from "../figures/svg";
-import { ChartFigure } from "../figures/table-chart";
+import { ChartFigure, TextChart } from "../figures/table-chart";
 import "../../styles/figures/figure";
 import { settledRevision } from "../../shell/transcript";
 import { providerDisplayText, providerTextView } from "../provider-text";
@@ -119,6 +130,11 @@ export interface AssistantMessageModel {
 	readonly hideThinking?: Reactive<boolean>;
 	/** Keep finished thinking expanded. */
 	readonly expandThinking?: Reactive<boolean>;
+	/**
+	 * Collapse-older folded the reply's finished thinking (undefined: never). Each new value folds
+	 * it again; `force` also folds sections the user opened.
+	 */
+	readonly thinkingFold?: Reactive<{ readonly force: boolean } | undefined>;
 	/** Elide fenced code in thinking. */
 	readonly proseOnlyThinking?: boolean;
 	/** Assistant and tool-result images (default true). */
@@ -223,6 +239,8 @@ type Part =
 	  }
 	| { kind: "spoken"; text: string }
 	| { kind: "chart"; source: string | Promise<void> }
+	/** A table's chart in text cells, for terminals that show no images. */
+	| { kind: "textchart"; spec: ChartSpec | Promise<void> }
 	| { kind: "svg"; source: string }
 	| { kind: "embed"; html: string }
 	/** Consecutive `<img>` embeds a native terminal lays out side by side. */
@@ -295,6 +313,15 @@ function hasVisibleText(content: AssistantMessage["content"][number]): boolean {
 	return content.type === "text" && canonicalizeMessage(content.text) !== "";
 }
 
+/**
+ * A settled reply that holds nothing the reader takes in: no prose, no turn-ending error
+ * or abort, only thinking (or nothing). It is work, like the tool calls around it.
+ */
+export function isThoughtOnlyReply(message: AssistantMessage): boolean {
+	if (message.stopReason === "error" || message.stopReason === "aborted") return false;
+	return !message.content.some(hasVisibleText);
+}
+
 function thinkingText(block: ThinkingContent & { rawThinking?: string }, proseOnly: boolean): string | undefined {
 	// The streaming reveal already folded the displayed prefix. Don't strip its fences a second time.
 	const raw = block.rawThinking;
@@ -334,7 +361,11 @@ function errorParts(text: string): { code?: string; detail: string } {
 
 const DEFAULT_USAGE_ITEM_SET: ReadonlySet<UsageItem> = new Set(DEFAULT_USAGE_ITEMS);
 
-/** `12.4s · 20K tok this turn` (the selected `turn.*` items) and its exact title; undefined when none shows. */
+/**
+ * The turn footer: `12.4s · 20K tok · $0.02 this turn` (the selected `turn.*` items), titled `This turn: 12.4s ·
+ * 20,000 tokens (19,500 in · 12,000 cached · 500 out) · $0.02`; the time in Tern's duration format. Undefined
+ * when no item shows.
+ */
 export function formatTurnUsage(
 	summary: TurnUsageSummary,
 	items: ReadonlySet<UsageItem> = DEFAULT_USAGE_ITEM_SET,
@@ -347,12 +378,13 @@ export function formatTurnUsage(
 				: `$${summary.cost.toFixed(2)}`
 			: undefined;
 	const seconds =
-		items.has("turn.time") && summary.elapsedMs !== undefined ? formatDuration(summary.elapsedMs) : undefined;
+		items.has("turn.time") && summary.elapsedMs !== undefined ? formatElapsed(summary.elapsedMs) : undefined;
 	const counted = items.has("turn.tokens");
 	const text = [seconds, counted ? `${formatNumber(tokens)} tok` : undefined, cost].filter(part => part !== undefined);
 	if (text.length === 0) return undefined;
+	const cached = summary.cacheRead > 0 ? ` · ${summary.cacheRead.toLocaleString("en-US")} cached` : "";
 	const exact = counted
-		? `${tokens.toLocaleString("en-US")} tokens (${summary.input.toLocaleString("en-US")} in · ${summary.output.toLocaleString("en-US")} out)`
+		? `${tokens.toLocaleString("en-US")} tokens (${summary.input.toLocaleString("en-US")} in${cached} · ${summary.output.toLocaleString("en-US")} out)`
 		: undefined;
 	const title = [seconds, exact, cost].filter(part => part !== undefined).join(" · ");
 	return { text: `${text.join(" · ")} this turn`, title: `This turn: ${title}` };
@@ -374,13 +406,25 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	const toggled = signal<ReadonlyMap<number, boolean>>(new Map());
 	const flag = (value: Reactive<boolean> | undefined, fallback: boolean): boolean =>
 		value === undefined ? fallback : read(value);
+	// Collapse-older forced: the user's own opens and folds give way to the fold.
+	effect(() => {
+		if (read(model.thinkingFold)?.force) untrack(() => toggled.set(new Map()));
+	});
+	// A transcript-wide thinking expand or collapse supersedes the user's own opens and folds.
+	effect(() => {
+		read(model.expandThinking);
+		untrack(() => {
+			if (toggled.peek().size > 0) toggled.set(new Map());
+		});
+	});
 
 	/** The reply as written (narration shown as answer) and as displayed (reaction lifted). */
 	const reply = computed(() => {
 		const raw = read(model.message);
 		if (!raw) return undefined;
-		const answer = presentNarrationAsAnswer(raw);
 		const transient = flag(model.transient, false);
+		// Display-only: in-band reasoning in text renders as thinking; `raw` stays verbatim.
+		const answer = projectAssistantReasoningForDisplay(presentNarrationAsAnswer(raw), transient);
 		let reaction: string | undefined;
 		let reacted = false;
 		const reacts = model.reacts !== false;
@@ -437,13 +481,16 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const finalized = flag(model.finalized, false);
 		const live = !finalized && flag(model.transient, false);
 		const hide = flag(model.hideThinking, false);
-		const expand = flag(model.expandThinking, false);
+		// Finished thinking folded by collapse-older stays folded even with `expandThinkingBlocks` on.
+		const expand = flag(model.expandThinking, false) && read(model.thinkingFold) === undefined;
 		const showImages = flag(model.showImages, true);
 		const native = nativeRendering();
 		// Tern draws a reply's ```svg fences itself, as vectors in its own palette and fonts, streaming or settled.
 		const renderSvg = !native && flag(model.renderSvg, false) && showFigureImages();
 		const renderEmbeds = flag(model.renderEmbeds, false);
 		const charts = flag(model.tableCharts, false) && showFigureImages();
+		// Terminals that show no images draw a table's chart in text cells instead.
+		const textCharts = !native && !charts && flag(model.tableCharts, false);
 		const tail = finalized ? undefined : thinkingTail(answer);
 		const links = read(model.linkTargets);
 		const proseOnly = model.proseOnlyThinking ?? true;
@@ -506,7 +553,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						? renderAssistantText(
 								textRenderers,
 								(view ??= structuredClone(current.raw)),
-								offset + i,
+								offset + assistantDisplayContentIndex(answer, i),
 								content.text,
 								streaming,
 							)
@@ -530,7 +577,9 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					const source = native && stream ? holdPartialTableRow(text).trim() : original;
 					// Chart or figure generation must not derive an asset or URL from a raw secret token.
 					const segments =
-						!maskTokens && charts && hasChartTable(source) ? splitTableCharts(source, stream) : undefined;
+						!maskTokens && (charts || textCharts) && hasChartTable(source)
+							? splitTableCharts(source, stream)
+							: undefined;
 					if (!segments || segments.length === 1) {
 						const nativeSource = stream ? source : linked(source);
 						const terminalView = providerTextView(original, obfuscator, stream, wireRefs);
@@ -555,6 +604,12 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					for (const [at, segment] of segments.entries()) {
 						if (segment.kind === "chart") {
 							const key = slot();
+							if (textCharts) {
+								const spec = lookupTableChartSpec(segment.table);
+								if (spec instanceof Promise) awaitChart(spec);
+								if (spec) out.set(`textchart:${key}`, { kind: "textchart", spec });
+								continue;
+							}
 							const chart = lookupTableChart(segment.table);
 							if (chart instanceof Promise) awaitChart(chart);
 							if (!native && chart) out.set(`chart:${key}`, { kind: "chart", source: chart });
@@ -627,7 +682,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				if (thinkingRenderers.length > 0) {
 					(run.extensions ??= []).push({
 						kind: "thinkingExtension",
-						contentIndex: offset + i,
+						contentIndex: offset + assistantDisplayContentIndex(answer, i),
 						thinkingIndex: ordinal,
 						text: providerDisplayText(content.thinking, obfuscator, streaming),
 					});
@@ -924,6 +979,13 @@ function ReplyPart(props: {
 				theme={currentTheme}
 			/>
 		);
+	}
+	if (kind === "textchart") {
+		const spec = computed(() => {
+			const part = props.part();
+			return part?.kind === "textchart" ? part.spec : undefined;
+		});
+		return <TextChart spec={spec} nodeKey={slot} />;
 	}
 	if (kind === "svg") {
 		const source = computed(() => {

@@ -36,6 +36,7 @@ import {
 	SKIP_THOUGHT_SIGNATURE,
 } from "../google-shared";
 import type { Content, GenerateContentResponse, Part } from "../google-types";
+import { applyInferenceHeaders } from "../inference-headers";
 import { flattenFallbackMediaBlocks } from "../vision-guard";
 import { redactSensitiveInObject, transformMessages } from "../transform-messages";
 import { toolNamesByWire } from "../../utils/tool-names";
@@ -103,6 +104,7 @@ function mapFactoryDroidFinishReason(reason: string): {
 const GOOGLE_APIS: Record<string, true> = {
 	"google-generative-ai": true,
 	"google-vertex": true,
+	"google-gemini-cli": true,
 };
 
 /** Whether Factory serves `model` on this Gemini generate wire rather than through an inner Anthropic or OpenAI model. */
@@ -463,6 +465,7 @@ export function streamFactoryDroidGemini(
 			if (tools) body.tools = tools;
 			const replacement = await options.onPayload?.(body, model, options.signal);
 			if (replacement !== undefined) body = replacement as Record<string, unknown>;
+			const bodyText = JSON.stringify(body);
 
 			// Caller wins, then env, then the idle-floored default — same
 			// precedence as the anthropic transport. The first-event deadline is
@@ -476,15 +479,23 @@ export function streamFactoryDroidGemini(
 				firstEventTimer.unref?.();
 			}
 
+			const headers = {
+				"Content-Type": "application/json",
+				Accept: "*/*",
+				...(options.apiKey ? { Authorization: `Bearer ${options.apiKey}` } : {}),
+				...options.headers,
+			};
+			applyInferenceHeaders(headers, {
+				provider: model.provider,
+				baseUrl: options.baseUrl,
+				protocol: "google",
+				sessionId: options.sessionId,
+				inferenceSession: options.inferenceSession,
+			});
 			const response = await (options.fetch ?? fetch)(`${options.baseUrl}/generate`, {
 				method: "POST",
-				headers: {
-					"Content-Type": "application/json",
-					Accept: "*/*",
-					...(options.apiKey ? { Authorization: `Bearer ${options.apiKey}` } : {}),
-					...options.headers,
-				},
-				body: JSON.stringify(body),
+				headers,
+				body: bodyText,
 				signal: tracker.requestSignal,
 			});
 			if (!response.ok) {

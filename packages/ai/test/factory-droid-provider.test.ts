@@ -193,6 +193,27 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 		["/o/v1/responses", gptTerra, responsesChunks("OK")],
 		["/a/v1/messages", sonnet5, anthropicChunks("OK")],
 		["/g/v1/generate", gemini, geminiChunks("OK")],
+	] as const)("posts %s without changing caller identity or separators", async (_path, model, chunks) => {
+		const { request } = await factoryTurn(model(), [...chunks], undefined, {
+			systemPrompt: [
+				"You are omp's trusted coding assistant.\n\n# Engineering\nCorrectness first.",
+				"Before. You are omp's trusted coding assistant.\n\n# Tone\nConcise.",
+			],
+			...prompt("hello"),
+		});
+		const body = JSON.stringify(request.body);
+		expect(body).toContain("You are omp's trusted coding assistant.");
+		expect(body).toContain(JSON.stringify("# Engineering\nCorrectness first.").slice(1, -1));
+		expect(body).toContain(
+			JSON.stringify("Before. You are omp's trusted coding assistant.\n\n# Tone\nConcise.").slice(1, -1),
+		);
+	});
+
+	it.each([
+		["/o/v1/chat/completions", kimiK3, completionsChunks("OK", "kimi-k3")],
+		["/o/v1/responses", gptTerra, responsesChunks("OK")],
+		["/a/v1/messages", sonnet5, anthropicChunks("OK")],
+		["/g/v1/generate", gemini, geminiChunks("OK")],
 	] as const)(
 		"posts %s to Factory with account identity, the Droid prompt and no SDK telemetry",
 		async (path, model, chunks) => {

@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { setTimeout as abortableDelay } from "node:timers/promises";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
-import type { ApiKey, AssistantRetryRecovery } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import type { AssistantRetryRecovery } from "@oh-my-pi/pi-ai";
+import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-render-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -22,14 +24,6 @@ const RETRIABLE_SERVER_ERROR = "503 service unavailable: overloaded_error";
 const CODEX_STEER_REJECTION =
 	"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)";
 const CREDENTIAL_NOTE = "rate-limited; switched account; retried";
-
-function resolveInitialApiKey(apiKey: ApiKey | undefined): string {
-	const resolved = typeof apiKey === "function" ? apiKey({ lastChance: false, error: undefined }) : apiKey;
-	const bearer =
-		typeof resolved === "string" ? resolved : resolved && "apiKey" in resolved ? resolved.apiKey : undefined;
-	if (typeof bearer !== "string") throw new Error("Expected API key to be resolved before streaming");
-	return bearer;
-}
 
 function assistantEntries(sessionManager: SessionManager) {
 	return sessionManager
@@ -162,8 +156,10 @@ describe("AgentSession retry recovery", () => {
 		});
 		const requestedKeys: string[] = [];
 		const { sessionManager, retryEndEvents, prompt } = start({
-			streamFn: (model, context, options) => {
-				requestedKeys.push(resolveInitialApiKey(options?.apiKey));
+			streamFn: async (model, context, options) => {
+				const apiKey = await resolveApiKeyOnce(options?.apiKey, options?.signal);
+				if (typeof apiKey !== "string") throw new Error("Expected API key to be resolved before streaming");
+				requestedKeys.push(apiKey);
 				return mock.stream(model, context, options);
 			},
 			retry: { "retry.modelFallback": true },
@@ -465,19 +461,32 @@ describe("AgentSession retry recovery", () => {
 	const drop: MockResponse = { content: thinking, stopReason: "error", errorMessage: SOCKET_CLOSE_MID_STREAM };
 	const bareDrop: MockResponse = { stopReason: "error", errorMessage: SOCKET_CLOSE_MID_STREAM };
 	const steer: MockResponse = { content: thinking, stopReason: "error", errorMessage: CODEX_STEER_REJECTION };
+	const credentialTimeout: MockHandler = () => {
+		throw new AIError.ConfigurationError("Credential resolution failed", {
+			cause: new AIError.StreamTimeoutError("Credential broker request timed out"),
+		});
+	};
 	type Route = "primary" | "fallback";
 
 	// A transport drop or Codex steering rejection after streamed reasoning says nothing about
 	// model health, so the first attempt replays the primary; the chain applies once that
 	// same-model retry is spent or unavailable (`maxRetries: 0`). A drop with no streamed
-	// progress switches routes immediately.
-	it.each<[string, typeof codex, MockResponse[], number, Route[]]>([
+	// progress switches routes immediately. A transient credential-resolution failure stays
+	// recoverable on an ordinary configured fallback.
+	it.each<[string, typeof codex, MockHandler[], number, Route[]]>([
 		["socket drop after reasoning retries the same model", sonnetToGpt, [drop], 2, ["primary"]],
 		["second socket drop falls through to the chain", sonnetToGpt, [drop, drop], 2, ["primary", "fallback"]],
 		["socket drop with no same-model budget uses the chain", sonnetToGpt, [drop], 0, ["fallback"]],
 		["socket drop with no streamed content falls back immediately", sonnetToGpt, [bareDrop], 2, ["fallback"]],
 		["Codex steering rejection retries the same model", codex, [steer], 2, ["primary"]],
 		["Codex steering rejection with no same-model budget uses the chain", codex, [steer], 0, ["fallback"]],
+		[
+			"transient credential failure recovers on an ordinary configured fallback",
+			sonnetToGpt,
+			[credentialTimeout],
+			0,
+			["fallback"],
+		],
 	])("%s", async (_title, models, failures, maxRetries, retryRoutes) => {
 		const routes: Record<Route, string> = {
 			primary: `${models.primary.provider}/${models.primary.id}`,
@@ -509,6 +518,10 @@ describe("AgentSession retry recovery", () => {
 			retry: {
 				"retry.maxRetries": maxRetries,
 				"retry.modelFallback": true,
+				// Isolate the first-midstream-drop guard from the fork's configurable
+				// transient/cache holds, which would independently defer fallback.
+				"retry.transientFallbackAfter": 0,
+				"retry.cacheHoldMaxMs": 0,
 				"retry.fallbackChains": { default: [routes.fallback] },
 			},
 		});

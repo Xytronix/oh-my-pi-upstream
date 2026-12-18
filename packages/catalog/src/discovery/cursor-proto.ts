@@ -307,11 +307,13 @@ export const AgentServerMessageSchema: MessageCodec<AgentServerMessage> = pb<Age
 export interface AgentStoreConflictArgs extends ProtoMessage {
 	cursor?: AgentStoreConflictCursor;
 	advance?: boolean;
+	includeQuotaNotices?: boolean;
 }
 
 export const AgentStoreConflictArgsSchema: MessageCodec<AgentStoreConflictArgs> = pb<AgentStoreConflictArgs>("agent.v1.AgentStoreConflictArgs", [
 	{ no: 1, name: "cursor", kind: "message", T: () => AgentStoreConflictCursorSchema },
 	{ no: 2, name: "advance", kind: "bool", optional: true },
+	{ no: 3, name: "includeQuotaNotices", kind: "bool", optional: true },
 ]);
 
 /** Cursor agent message agent.v1.AgentStoreConflictCursor. */
@@ -350,6 +352,9 @@ export interface AgentStoreConflictEvent extends ProtoMessage {
 	originalAbsPath?: string;
 	conflictAbsPath?: string;
 	preservedBytes?: bigint;
+	scopeKind?: string;
+	limitBytes?: bigint;
+	usageBytes?: bigint;
 }
 
 export const AgentStoreConflictEventSchema: MessageCodec<AgentStoreConflictEvent> = pb<AgentStoreConflictEvent>("agent.v1.AgentStoreConflictEvent", [
@@ -365,6 +370,9 @@ export const AgentStoreConflictEventSchema: MessageCodec<AgentStoreConflictEvent
 	{ no: 10, name: "originalAbsPath", kind: "string", optional: true },
 	{ no: 11, name: "conflictAbsPath", kind: "string", optional: true },
 	{ no: 12, name: "preservedBytes", kind: "uint64", optional: true },
+	{ no: 13, name: "scopeKind", kind: "string", optional: true },
+	{ no: 14, name: "limitBytes", kind: "uint64", optional: true },
+	{ no: 15, name: "usageBytes", kind: "uint64", optional: true },
 ]);
 
 /** Cursor agent message agent.v1.AgentStoreConflictResult. */
@@ -5966,6 +5974,7 @@ export interface RequestContext extends ProtoMessage {
 	userIntentSummary?: string;
 	customSubagents: CustomSubagent[];
 	mcpFileSystemOptions?: McpFileSystemOptions;
+	searchConversationsEnabled?: boolean;
 }
 
 export const RequestContextSchema: MessageCodec<RequestContext> = pb<RequestContext>("agent.v1.RequestContext", [
@@ -5987,6 +5996,7 @@ export const RequestContextSchema: MessageCodec<RequestContext> = pb<RequestCont
 	{ no: 21, name: "userIntentSummary", kind: "string", optional: true },
 	{ no: 22, name: "customSubagents", kind: "message", T: () => CustomSubagentSchema, repeat: true },
 	{ no: 23, name: "mcpFileSystemOptions", kind: "message", T: () => McpFileSystemOptionsSchema },
+	{ no: 50, name: "searchConversationsEnabled", kind: "bool", optional: true },
 ]);
 
 /** Cursor agent message agent.v1.RequestContextArgs. */
@@ -7520,12 +7530,16 @@ export interface SubagentArgs extends ProtoMessage {
 	toolCallId: string;
 	subagentType: string;
 	prompt: string;
+	readonly: boolean;
+	runInBackground?: boolean;
 }
 
 export const SubagentArgsSchema: MessageCodec<SubagentArgs> = pb<SubagentArgs>("agent.v1.SubagentArgs", [
 	{ no: 1, name: "toolCallId", kind: "string" },
 	{ no: 2, name: "subagentType", kind: "string" },
 	{ no: 4, name: "prompt", kind: "string" },
+	{ no: 5, name: "readonly", kind: "bool" },
+	{ no: 7, name: "runInBackground", kind: "bool", optional: true },
 ]);
 
 /** Cursor agent message agent.v1.SubagentAwaitArgs. */

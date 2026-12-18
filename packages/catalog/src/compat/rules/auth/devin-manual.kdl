@@ -1,0 +1,37 @@
+// SSH/remote login matching `devin auth login --force-manual-token-flow`: the
+// authorize URL carries no redirect, so the sign-in page shows a code to paste
+// back. The exchange and stored credential match `devin`.
+auth "devin-manual" {
+	name "Devin (paste code for SSH/remote)"
+	login "oauth-code" {
+		authorize-url "https://app.devin.ai/auth/cli/continue"
+		pkce #true
+		state "uuid"
+		authorize-params standard=#false {
+			state "{state}"
+			prompt "select_account"
+			code_challenge "{code_challenge}"
+			code_challenge_method "S256"
+		}
+		instructions "Sign in to Devin in any browser, then paste the code shown on the sign-in page."
+		callback port=0 manual-only=#true
+		token url="https://api.devin.ai/auth/cli/token" body="json" standard=#false {
+			params {
+				code "{code}"
+				code_verifier "{code_verifier}"
+			}
+			headers { Accept "application/json" }
+		}
+		credential {
+			access "token"
+			refresh "token"
+			expires "jwt" fallback-ms=31536000000
+			api-endpoint literal="https://api.devin.ai"
+			enterprise-url literal="https://app.devin.ai"
+		}
+		// Same identity read as `devin`: the stored credential carries its organization.
+		after-exchange hook="devin-identity"
+	}
+	refresh "none"
+	store-as "devin"
+}

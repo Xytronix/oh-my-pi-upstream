@@ -37,6 +37,7 @@ import {
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { segmentPalette } from "../segment-palette";
 import { caretField } from "./common";
+import { providerGlyph } from "../provider-glyphs";
 
 export * from "../segment-palette";
 
@@ -48,6 +49,8 @@ const PERF_TPS_MIN_WIDTH = 76;
 const PERF_FULL_MIN_WIDTH = 96;
 /** Minimum name space to keep when adding optional row metadata. */
 const MIN_NAME_WIDTH = 16;
+/** Row width from which rows lead with their provider's glyph (narrower rows keep the cells for the name). */
+const PROVIDER_GLYPH_MIN_WIDTH = 60;
 
 /**
  * A segment track (the ctrl+p cycle, kind and role tabs): position-colored
@@ -99,7 +102,9 @@ export function themeThinkingGlyph(theme: Theme, level: ConfiguredThinkingLevel)
 
 /** `🧠 71` intelligence cell. */
 function intelligenceCell(theme: Theme, row: ModelRowView): string {
-	return row.intelligence === undefined ? "" : `${theme.symbols.symbol("icon.intelligence")} ${row.intelligence}`;
+	return row.intelligence === undefined
+		? ""
+		: `${theme.symbols.symbol("icon.intelligence")} ${row.intelligence}${row.intelligenceAttributed ? " AA" : ""}`;
 }
 
 /** `200k ◫` context cell (the icon trails so right-alignment pins it). */
@@ -113,6 +118,8 @@ interface Columns {
 	readonly ctx: number;
 	readonly cost: number;
 	readonly mode: PerfMode;
+	/** Rows lead with a provider glyph column. */
+	readonly glyph: boolean;
 }
 
 /** Column widths for the window's rows at `width`. */
@@ -133,7 +140,8 @@ function windowColumns(theme: Theme, rows: readonly (ModelRowView | null)[], wid
 	}
 	if (width - 2 - columnsWidth([intelligence, perf, ctx, cost]) < MIN_NAME_WIDTH) cost = 0;
 	if (width - 2 - columnsWidth([intelligence, perf, ctx, cost]) < MIN_NAME_WIDTH) ctx = 0;
-	return { intelligence, perf, ctx, cost, mode };
+	const glyph = theme.symbols.preset !== "ascii" && width >= PROVIDER_GLYPH_MIN_WIDTH;
+	return { intelligence, perf, ctx, cost, mode, glyph };
 }
 
 /** One list row at `width`. */
@@ -148,6 +156,10 @@ function modelRow(
 	if (!row) return `  ${theme.style("muted", "─".repeat(Math.max(0, width - 4)))}  `;
 	const symbols = theme.symbols;
 	const prefix = state.selected && view.focused ? `${theme.style("accent", symbols.symbol("nav.cursor"))} ` : "  ";
+	// A glyph column (blank for providers without a glyph) keeps the names aligned.
+	const glyph = columns.glyph
+		? `${padTo(theme.style("muted", providerGlyph(symbols, row.provider, row.id)), 1)} `
+		: "";
 	const providerPrefix =
 		view.providerPlacement === "prefix" && row.displayName === undefined
 			? theme.style("dim", `${providerDisplayName(row.provider)}/`)
@@ -159,7 +171,14 @@ function modelRow(
 			? theme.style("accent", label)
 			: label;
 	const current = row.current ? ` ${theme.style("success", symbols.symbol("status.enabled"))}` : "";
+	// The session's fast tier for the model, with the statusline's icons.
+	const fast = row.fastTier
+		? ` ${theme.style("accent", symbols.icon(row.fastTier === "ultrafast" ? "rocket" : "fast"))}`
+		: "";
+	// Granted by the model policy (the /models hub marks grants while the policy is active).
+	const granted = row.granted ? ` ${theme.style("success", symbols.symbol("status.success"))}` : "";
 	const over = row.overContext ? ` ${symbols.symbol("status.disabled")} context>${row.overContext}` : "";
+	const usage = row.usageBlock ? ` ${symbols.symbol("status.disabled")} ${row.usageBlock}` : "";
 	const cells: string[] = [];
 	if (columns.intelligence > 0)
 		cells.push(theme.style("dim", padLeft(intelligenceCell(theme, row), columns.intelligence)));
@@ -173,16 +192,29 @@ function modelRow(
 	if (view.providerPlacement === "suffix") {
 		const provider = `  ${providerDisplayName(row.provider)}`;
 		const nameWidth =
-			available - visibleWidth(prefix) - visibleWidth(provider) - visibleWidth(current) - visibleWidth(over);
+			available -
+			visibleWidth(prefix) -
+			visibleWidth(glyph) -
+			visibleWidth(provider) -
+			visibleWidth(current) -
+			visibleWidth(fast) -
+			visibleWidth(granted) -
+			visibleWidth(over) -
+			visibleWidth(usage);
 		if (nameWidth >= MIN_NAME_WIDTH || nameWidth >= visibleWidth(label)) {
 			title = `${truncate(name, nameWidth, symbols.ellipsis)}${theme.style("dim", provider)}`;
 		}
 	}
-	const left = truncate(`${prefix}${providerPrefix}${title}${current}${over}`, available, symbols.ellipsis);
+	const left = truncate(
+		`${prefix}${glyph}${providerPrefix}${title}${current}${fast}${granted}${over}${usage}`,
+		available,
+		symbols.ellipsis,
+	);
 	const gap = " ".repeat(Math.max(0, available - visibleWidth(left)));
 	let line = cells.length > 0 ? `${left}${gap} ${cells.join("  ")}` : `${left}${gap}`;
-	if (row.overContext) {
-		// Dim the whole row past the cursor: over-context models stay selectable.
+	if (row.overContext || row.usageBlock) {
+		// Dim the whole row past the cursor: over-context models stay selectable (the host
+		// compacts before switching), and so do usage-exhausted ones (an explicit pick switches with a warning).
 		const plain = Bun.stripANSI(line);
 		const lead = Bun.stripANSI(prefix).length;
 		line = `${prefix}${theme.style("dim", plain.slice(lead))}`;

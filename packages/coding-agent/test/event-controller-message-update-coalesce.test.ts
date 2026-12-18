@@ -119,4 +119,30 @@ describe("EventController message_update coalescing", () => {
 		await flushMicrotasks();
 		expect(initCalls).toBe(3);
 	});
+	it("keeps a pending human submission through matching and unrelated agent steering", async () => {
+		const { ctx, emit } = createStreamingFixture();
+		const signature = "same text\u00000";
+		ctx.optimisticUserMessageSignature = signature;
+		ctx.locallySubmittedUserSignatures.add(signature);
+		ctx.clearOptimisticUserMessage = () => {
+			ctx.optimisticUserMessageSignature = undefined;
+		};
+		ctx.replaceOptimisticUserMessage = () => {
+			ctx.optimisticUserMessageSignature = undefined;
+		};
+		emit({
+			type: "message_start",
+			message: { role: "user", attribution: "agent", steering: true, content: "same text", timestamp: 1 },
+		});
+		await flushMicrotasks();
+		expect(ctx.optimisticUserMessageSignature).toBe(signature);
+		expect(ctx.locallySubmittedUserSignatures.has(signature)).toBe(true);
+		emit({
+			type: "message_start",
+			message: { role: "user", attribution: "agent", steering: true, content: "different steer", timestamp: 2 },
+		});
+		await flushMicrotasks();
+		expect(ctx.optimisticUserMessageSignature).toBe(signature);
+		expect(ctx.locallySubmittedUserSignatures.has(signature)).toBe(true);
+	});
 });

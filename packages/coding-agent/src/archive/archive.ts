@@ -9,7 +9,7 @@
 import * as path from "node:path";
 import { previewLine, shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { ToolError } from "../tools/tool-errors";
-import { formatAge, formatCount, logger } from "@oh-my-pi/pi-utils";
+import { formatAge, formatCount, inflateStreamIfGzip, logger } from "@oh-my-pi/pi-utils";
 import { type HistoryEntry, HistoryStorage } from "../session/history-storage";
 import { type WordQuery, wordQuery } from "../session/search-query";
 import { listSessionRecaps, listSessionTitles, type SessionRecap } from "../session/session-index";
@@ -338,7 +338,7 @@ async function countSessionMessages(file: string, size: number, mtimeMs: number)
 	let count = 0;
 	// The previous chunk's last bytes, so a record line split across chunks still matches once.
 	let carry: Buffer = Buffer.from("\n");
-	for await (const chunk of Bun.file(file).stream()) {
+	for await (const chunk of inflateStreamIfGzip(Bun.file(file).stream())) {
 		const window = Buffer.concat([carry, chunk]);
 		for (let at = window.indexOf(MESSAGE_RECORD_LINE); at !== -1; at = window.indexOf(MESSAGE_RECORD_LINE, at + 1)) {
 			count++;

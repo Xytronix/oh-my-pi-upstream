@@ -1,4 +1,5 @@
 class "deepseek" {
+    logo "deepseek"
     namespace "deepseek" bounded=#true
     bounded "deepseek"
 

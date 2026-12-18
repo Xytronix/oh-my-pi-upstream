@@ -2,7 +2,9 @@
 	"extends": "../tsconfig.workspace.json",
 	"include": [
 		"src/client",
-		"test/errors-route-range.test.tsx"
+		"test/client-sources.test.ts",
+		"test/errors-route-range.test.tsx",
+		"test/gateway-route.test.tsx"
 	],
 	"compilerOptions": {
 		"jsx": "react-jsx",

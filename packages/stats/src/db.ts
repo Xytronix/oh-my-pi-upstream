@@ -1,19 +1,23 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import type { ServiceTier, StopReason, Usage } from "@oh-my-pi/pi-ai";
-import { pricingPeerFor } from "@oh-my-pi/pi-catalog/compat/behavior";
-import {
-	calculateUncachedInputCost,
-	calculateUsageCost,
-	type GeneratedProvider,
-	getBundledModel,
-	hasRecurringTariff,
-} from "@oh-my-pi/pi-catalog/models";
-import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
-import { $envpos, getConfigRootDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
+import { $envpos, getConfigRootDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { ChunkedInsert } from "./chunked-insert";
 import { classifyAgentType, type ParseSessionResult, readResetFork, type SessionParserState } from "./parser";
+import { requestPricingFingerprint, resolveRequestPricing } from "./pricing";
 import { ensureRollupSchema, getDailyActivityFromRollup } from "./rollup";
+import { sourcePredicate } from "./sources/filter";
+import {
+	gatewayRequestIds,
+	gatewaySourceCost,
+	parseSourceCost,
+	REQUEST_PRICING_COLUMNS,
+	requestPricingValues,
+	requestTokenLegs,
+	serializePricingUsage,
+	serializeSourceCost,
+} from "./sources/records";
+import { ensureSourceSchema } from "./sources/schema";
 import {
 	mergeRanges,
 	type SpotlightCallResultLink,
@@ -30,6 +34,7 @@ import type {
 	MessageStats,
 	MessageStatsInput,
 	SnapcompactCompactionStats,
+	StatsSource,
 	ToolApprovalStats,
 	ToolCallStats,
 	ToolResultLink,
@@ -37,58 +42,63 @@ import type {
 	UserMessageStats,
 } from "./types";
 
-type UsageCost = Usage["cost"];
-type CostTokens = Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite" | "orchestration" | "cttl">;
-
-const ZERO_USAGE_COST: UsageCost = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	total: 0,
-};
-
-/**
- * Predicate counting one stored request as "unpriced" — the public rate card
- * has no charge for it, so its zero is unknown spend rather than free usage.
- * Two shapes store that zero:
- *   - `xai-oauth` bills through the SuperGrok subscription, so ingestion
- *     deliberately records no per-request price;
- *   - `cost_unpriced = 1`, set by `insertMessageStats` when `resolveStoredCost`
- *     refuses to price a scheduled (time-based) card whose entry carried no
- *     recoverable request timestamp — the epoch would silently become the
- *     tariff. Such a row keeps its real tokens and its zero until a re-parse
- *     recovers the time.
- *
- * Nothing else sets the marker: an explicit recorded zero, a free flat card,
- * and a model with no catalog card at all keep `cost_unpriced = 0` even at the
- * parser's timestamp sentinel, because their zero is a real price.
- * `prefix` qualifies the columns for queries that alias `messages`.
- */
+/** Unknown spend is explicit; serving-provider names never imply a missing price. */
 export function unpricedRequestSql(prefix = ""): string {
-	return `CASE WHEN ${prefix}total_tokens > 0 AND ${prefix}cost_total = 0
-		AND (${prefix}provider = 'xai-oauth' OR ${prefix}cost_unpriced = 1) THEN 1 ELSE 0 END`;
+	return `CASE WHEN ${prefix}cost_unpriced = 1 THEN 1 ELSE 0 END`;
 }
 
-interface CostBackfillRow {
+interface RequestCostRow {
 	id: number;
+	source: StatsSource;
 	provider: string;
 	model: string;
+	route: string;
+	raw_provider: string | null;
+	raw_model: string | null;
 	timestamp: number;
+	stop_reason: string;
+	gateway_status: string | null;
 	input_tokens: number;
 	output_tokens: number;
 	cache_read_tokens: number;
 	cache_write_tokens: number;
+	total_tokens: number;
+	tokens_known: number;
+	tokens_from_gateway: number;
+	cost_input: number;
+	cost_output: number;
+	cost_cache_read: number;
+	cost_cache_write: number;
+	cost_total: number;
+	cost_unpriced: number;
+	cost_provenance: string | null;
+	source_cost: string | null;
+	pricing_usage: string | null;
 }
 
-interface NoCacheInputCostBackfillRow {
-	id: number;
-	provider: string;
-	model: string;
+interface GatewayCostRow {
+	source_id: string;
+	provider: string | null;
+	model: string | null;
+	route: string;
+	raw_provider: string | null;
+	raw_model: string | null;
 	timestamp: number;
-	input_tokens: number;
-	cache_read_tokens: number;
-	cache_write_tokens: number;
+	object_type: string;
+	status: string | null;
+	stop_reason: string | null;
+	prompt_tokens: number | null;
+	completion_tokens: number | null;
+	cache_read_tokens: number | null;
+	cache_write_tokens: number | null;
+	total_tokens: number | null;
+	cost: number | null;
+	cost_provenance: string | null;
+	source_cost: string | null;
+	linked_message_id: number | null;
+	promoted_message_id: number | null;
+	accounting_status: string;
+	needs_reconcile: number;
 }
 
 let db: Database | null = null;
@@ -115,24 +125,17 @@ const FORK_DEDUPE_KEY = "fork_dedupe_v1";
 // rows already stored in existing databases.
 // v3: reclassify synthetic non-executions so historical tool error rates are corrected.
 const TOOL_CALLS_BACKFILL_KEY = "tool_calls_v3";
-// Older ingests dropped `Usage.orchestration` (never a stored column) when
-// pricing, so subscription models billed on orchestration tokens — multi-agent
-// Grok most notably — were priced from conversation buckets alone and could not
-// reach the inclusive 200K tier. A one-time full re-parse repairs them through
-// the cost-refreshing UPSERT in `insertMessageStats`.
-const COST_REINGEST_BACKFILL_KEY = "messages_cost_reingest_v1";
-// The absence-aware `resolveStoredCost` and the `cost_unpriced` marker only
-// reach already-ingested rows through a re-parse, and the reingest sentinel
-// above is already spent for them — without this one, every historical row
-// keeps `cost_unpriced = 0` and unknown scheduled spend reports as free.
+const TOOL_OUTCOMES_BACKFILL_KEY = "tool_execution_outcomes_v1";
+// v2 retains original source charges and orchestration/cache-lifetime inputs
+// independently from estimates. Replaying source files disambiguates legacy
+// nonzero charges without deleting requests whose transcripts are unavailable.
+const COST_REINGEST_BACKFILL_KEY = "messages_cost_reingest_v2";
+// Keep the original missing-price replay sentinel for databases that have not
+// yet recovered scheduled requests' timestamps.
 const COST_UNPRICED_BACKFILL_KEY = "messages_cost_unpriced_v1";
-// Rows predating the `cost_no_cache_input` column are NULL; ingest always
-// writes a value, so one pass settles the column for good.
-const NO_CACHE_INPUT_BACKFILL_KEY = "cost_no_cache_input_v1";
-// Zero-cost rows are repriced from the bundled catalog once per release (the
-// value stored is the version that ran it), since only a catalog update can
-// price a model it could not price before.
-const CATALOG_COST_BACKFILL_KEY = "catalog_cost_backfill";
+// Journal kind cannot be inferred from zero counters or a native API: replay
+// existing local files once, retaining canonical history until they are read.
+const MODEL_USAGE_KIND_BACKFILL_KEY = "model_usage_kind_v1";
 // The Spotlight tables are filled by the parser; transcripts ingested before
 // they existed are re-parsed once. Only files modified since the experiment
 // shipped can hold its entries, so older cursors stay put.
@@ -154,6 +157,20 @@ const SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY = "spotlight_v5_arg_tokens";
 // count only with the arm that shipped. Every transcript that can hold
 // Spotlight entries is re-parsed once by the new rules.
 const SPOTLIGHT_TOGGLE_BACKFILL_KEY = "spotlight_v6_toggle";
+// Results the judge ranked (`ranker: judge`), or that the `auto` ranker's fallback (the judge) reranked after Spotlight
+// failed, carry `sp_reranked` and the judge's spend in `sp_cost`; experiment sessions parsed before are re-parsed once.
+const SPOTLIGHT_RERANKED_BACKFILL_KEY = "spotlight_v8_reranked";
+/**
+ * Meta key held while reconciliation or repricing may not have settled: each
+ * sync holds it from its start and repricing that changes rows sets it anew.
+ * Only a sync whose passes wrote nothing releases its own hold, so a crash, a
+ * failure, or another process's reprice leaves it set and the next sync runs
+ * both passes, as every sync once did. Any other writer of request, session
+ * or gateway rows (a future one-time migration, say) must set it as well.
+ */
+const SYNC_PASSES_KEY = "sync_passes_pending";
+/** Meta key with the {@link requestPricingFingerprint} of the last full reprice. */
+const REQUEST_PRICING_FINGERPRINT_KEY = "request_pricing_fingerprint";
 // Snapcompact compactions are filled by the parser; transcripts ingested before
 // the table existed are re-parsed once. Compaction entries carry `method` and
 // `tokensAfter` only since this date, so older cursors stay put.
@@ -353,6 +370,9 @@ function initializeStatsDatabase(database: Database): void {
 		DROP INDEX IF EXISTS idx_tool_calls_entry_timestamp;
 		CREATE INDEX IF NOT EXISTS idx_tool_calls_timestamp_entry ON tool_calls(timestamp, entry_id);
 		CREATE INDEX IF NOT EXISTS idx_tool_calls_tool_timestamp ON tool_calls(tool_name, timestamp);
+		-- Reconciliation looks up each tool turn by (session_file, entry_id); without this
+		-- index every turn rescans its whole session file on every sync.
+		CREATE INDEX IF NOT EXISTS idx_tool_calls_session_entry ON tool_calls(session_file, entry_id);
 
 		CREATE TABLE IF NOT EXISTS meta (
 			key TEXT PRIMARY KEY,
@@ -393,6 +413,7 @@ function initializeStatsDatabase(database: Database): void {
 			sp_failure_causes TEXT,
 			sp_ms REAL,
 			sp_cost REAL,
+			sp_reranked INTEGER NOT NULL DEFAULT 0,
 			shape_ms REAL,
 			plain_chars INTEGER,
 			plain_tokens INTEGER,
@@ -500,6 +521,8 @@ function initializeStatsDatabase(database: Database): void {
 		["sp_failure_causes", "TEXT"],
 		// A `;`/`,` list read's windows (JSON); NULL for a single-window original, which the columns above describe.
 		["windows", "TEXT"],
+		// Filled for existing rows by the `spotlight_v8_reranked` re-parse.
+		["sp_reranked", "INTEGER NOT NULL DEFAULT 0"],
 	] as const) {
 		if (!spotlightResultColumns.some(existing => existing.name === column)) {
 			database.run(`ALTER TABLE spotlight_results ADD COLUMN ${column} ${type}`);
@@ -629,257 +652,269 @@ function initializeStatsDatabase(database: Database): void {
 		database.run("ALTER TABLE user_messages ADD COLUMN prose_hash TEXT NOT NULL DEFAULT ''");
 	}
 	database.run("CREATE INDEX IF NOT EXISTS idx_user_messages_prose_hash ON user_messages(prose_hash)");
+	ensureSourceSchema(database);
 	backfillUserMessages(database);
 	backfillToolCalls(database);
+	backfillToolOutcomes(database);
 	backfillReingestCosts(database);
 	backfillUnpricedCosts(database);
+	backfillModelUsageKind(database);
 	repairUserMessageLinks(database);
 	backfillPriorityPremiumRequests(database);
 	backfillAgentType(database);
-	backfillMissingCatalogCosts(database);
-	backfillNoCacheInputCosts(database);
 	backfillForkDuplicates(database);
 	reparseModifiedSince(database, SPOTLIGHT_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
 	reparseSpotlightSessions(database, SPOTLIGHT_EDITS_BACKFILL_KEY);
 	reparseSpotlightSessions(database, SPOTLIGHT_NEEDS_BACKFILL_KEY);
 	reparseSpotlightSessions(database, SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY);
 	reparseModifiedSince(database, SPOTLIGHT_TOGGLE_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
+	reparseSpotlightSessions(database, SPOTLIGHT_RERANKED_BACKFILL_KEY);
 	reparseModifiedSince(database, SNAPCOMPACT_COMPACTIONS_BACKFILL_KEY, SNAPCOMPACT_COMPACTIONS_SINCE_MS);
 	reparseModifiedSince(database, MODEL_USAGE_PURPOSE_BACKFILL_KEY, MODEL_USAGE_SINCE_MS);
 	reparseModifiedSince(database, TOOL_APPROVALS_BACKFILL_KEY, TOOL_APPROVALS_SINCE_MS);
 	ensureRollupSchema(database);
 }
 
-function hasBillableCost(cost: ModelCost): boolean {
-	return cost.input !== 0 || cost.output !== 0 || cost.cacheRead !== 0 || cost.cacheWrite !== 0;
-}
+/**
+ * Bounds of one repricing transaction: it commits after this many rows or this
+ * long, whichever comes first, then pauses before the next chunk. A full pass
+ * over a multi-GB database takes about a minute; holding the write lock (and,
+ * on a dashboard server, the event loop) for all of it made every other
+ * process's write fail its busy timeout and every request wait for the pass.
+ * The pause lets a waiting writer's busy handler (which polls every few to 100
+ * ms) take the lock and a server answer its queued requests.
+ */
+const REPRICE_CHUNK_ROWS = 512;
+const REPRICE_CHUNK_MS = 25;
+const REPRICE_PAUSE_MS = 5;
 
-function getBundledModelCost(provider: string, modelId: string): ModelCost | null {
-	const model = getBundledModel(provider as GeneratedProvider, modelId);
-	return model?.cost ?? null;
-}
-
-function getCatalogCost(provider: string, modelId: string): ModelCost | null {
-	const primaryCost = getBundledModelCost(provider, modelId);
-	if (primaryCost && hasBillableCost(primaryCost)) {
-		return primaryCost;
+/**
+ * Feed every row `page` returns (keyset pages after the last key) to `price`,
+ * one bounded immediate transaction per chunk, pausing between chunks.
+ * `begin`/`end` run inside each chunk's transaction around its rows.
+ */
+async function inRepriceChunks<Row, Key>(
+	database: Database,
+	page: (after: Key | undefined, limit: number) => Row[],
+	key: (row: Row) => Key,
+	price: (row: Row) => void,
+	hooks?: { begin(): void; end(): void },
+): Promise<void> {
+	let after: Key | undefined;
+	while (true) {
+		const done = database
+			.transaction(() => {
+				hooks?.begin();
+				const rows = page(after, REPRICE_CHUNK_ROWS);
+				const deadline = performance.now() + REPRICE_CHUNK_MS;
+				let finished = rows.length < REPRICE_CHUNK_ROWS;
+				for (const row of rows) {
+					price(row);
+					after = key(row);
+					if (performance.now() >= deadline) {
+						finished = false;
+						break;
+					}
+				}
+				hooks?.end();
+				return finished;
+			})
+			.immediate();
+		if (done) return;
+		await Bun.sleep(REPRICE_PAUSE_MS);
 	}
-
-	// openai-codex has no catalog pricing-peer row (its bundled rows carry
-	// their own prices); keep its first-party fallback here.
-	const peer = pricingPeerFor(provider, modelId);
-	const fallbacks = peer
-		? peer.peers.map(peerProvider => [peerProvider, peer.peerId] as const)
-		: provider === "openai-codex"
-			? [["openai", modelId] as const]
-			: [];
-	for (const [fallbackProvider, fallbackId] of fallbacks) {
-		const fallbackCost = getBundledModelCost(fallbackProvider, fallbackId);
-		if (fallbackCost && hasBillableCost(fallbackCost)) {
-			return fallbackCost;
-		}
-	}
-
-	return null;
-}
-
-/** Whether the catalog prices this model on a time-based (scheduled) card. */
-export function isScheduledCatalogModel(provider: string, modelId: string): boolean {
-	return getCatalogCost(provider, modelId)?.timeBased != null;
-}
-
-function calculateCatalogCost(
-	provider: string,
-	modelId: string,
-	tokens: CostTokens,
-	timestamp: number,
-): UsageCost | null {
-	const cost = getCatalogCost(provider, modelId);
-	if (!cost) return null;
-
-	const orchestration = tokens.orchestration;
-	const usage: Usage = {
-		...tokens,
-		totalTokens:
-			tokens.input +
-			tokens.output +
-			tokens.cacheRead +
-			tokens.cacheWrite +
-			(orchestration?.input ?? 0) +
-			(orchestration?.output ?? 0) +
-			(orchestration?.cacheRead ?? 0),
-		cost: { ...ZERO_USAGE_COST },
-	};
-	return calculateUsageCost(cost, usage, timestamp);
-}
-
-function normalizeUsageCost(cost: Partial<UsageCost>): UsageCost {
-	const input = cost.input ?? 0;
-	const output = cost.output ?? 0;
-	const cacheRead = cost.cacheRead ?? 0;
-	const cacheWrite = cost.cacheWrite ?? 0;
-	const total = cost.total ?? input + output + cacheRead + cacheWrite;
-	return { input, output, cacheRead, cacheWrite, total };
 }
 
 /**
- * The parser records no timestamp for an entry that carries neither a numeric
- * message timestamp nor a parseable entry timestamp, leaving this sentinel.
- * Pricing such a request from the clock would bill it as a 1970 request.
+ * Refresh identities and exact catalog estimates without ever promoting a prior
+ * estimate into a source charge. NULL-provenance legacy rows conservatively keep
+ * nonzero charges until the one-time source replay recovers their original cost.
+ * Ordinary updates retain the dirty-hour rollup and reconciliation triggers.
+ *
+ * Leaves every stored request priced from the inputs its recorded
+ * {@link requestPricingFingerprint} names. Pricing reads no clock and every
+ * later request write comes from a sync, which runs this pass after writing,
+ * so a sync that wrote no row under an unchanged fingerprint can skip it.
+ * Changed rows are reconciliation inputs: they leave the sync passes unsettled.
+ *
+ * Commits in bounded chunks (see {@link REPRICE_CHUNK_ROWS}), so run it where
+ * no other writer changes these rows between chunks: under the stats sync lock.
+ * The fingerprint is stored only after the last chunk, so an interrupted pass
+ * runs again in full on the next sync.
  */
-function hasRequestTimestamp(timestamp: number): boolean {
-	return Number.isFinite(timestamp) && timestamp > 0;
-}
-
-interface ResolvedCost {
-	cost: UsageCost;
-	/**
-	 * The stored zero is unknown spend rather than a price: a scheduled card
-	 * with no recoverable request timestamp to select a tariff from. Persisted
-	 * as `cost_unpriced` so the aggregates do not have to infer it.
-	 */
-	unpriced: boolean;
-}
-
-function resolveStoredCost(stats: MessageStatsInput): ResolvedCost {
-	// `usage.cost` is absent when the session entry recorded no price at all, and
-	// legacy payloads can carry a partially-populated cost object (e.g. only
-	// `total`). The messages table declares every cost_* column as REAL NOT NULL,
-	// so any missing field must be normalised here before binding into SQLite.
-	const raw: Partial<UsageCost> | undefined = stats.usage.cost;
-	const storedCost = raw ? normalizeUsageCost(raw) : undefined;
-	const catalogCost = getCatalogCost(stats.provider, stats.model);
-
-	// Recurring-tariff prices are frozen per request, including explicitly free
-	// usage. Preserve legacy zero-cost subscription correction for other models;
-	// dated rate cards reprice it at the card for the request's timestamp.
-	const recurring = catalogCost?.timeBased !== undefined && hasRecurringTariff(catalogCost.timeBased);
-	if (storedCost && Number.isFinite(storedCost.total) && (storedCost.total !== 0 || recurring)) {
-		return { cost: storedCost, unpriced: false };
-	}
-
-	// Without a request timestamp a scheduled card has no tariff to select, and
-	// the epoch would silently become one. Leave the request unpriced; a re-parse
-	// of the session file repairs it once the timestamp is recoverable.
-	if (!hasRequestTimestamp(stats.timestamp) && catalogCost?.timeBased) {
-		return { cost: storedCost ?? ZERO_USAGE_COST, unpriced: true };
-	}
-
-	return {
-		cost:
-			calculateCatalogCost(stats.provider, stats.model, stats.usage, stats.timestamp) ??
-			storedCost ??
-			ZERO_USAGE_COST,
-		unpriced: false,
+export async function repriceRequestCosts(database: Database): Promise<number> {
+	const fingerprint = requestPricingFingerprint();
+	let changed = 0;
+	const wireCosts = new Map<number, string | null>();
+	const setMeta = database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
+	const count = (updated: unknown): void => {
+		if (!updated) return;
+		// Set inside the chunk that first changes a row, so a pass interrupted after
+		// that commit still leaves the sync passes unsettled.
+		if (changed === 0) setMeta.run(SYNC_PASSES_KEY, crypto.randomUUID());
+		changed++;
 	};
-}
+	const gatewayColumns = [
+		"provider",
+		"model",
+		"route",
+		"raw_provider",
+		"raw_model",
+		"cost",
+		"cost_provenance",
+		"pricing_reason",
+		"source_cost",
+	];
+	const updateGateway = database.query<{ source_id: string }, (string | number | null)[]>(`UPDATE gateway_requests
+		SET ${gatewayColumns.map(column => `${column} = ?`).join(", ")}
+		WHERE source_id = ? AND (${gatewayColumns.map(column => `${column} IS NOT ?`).join(" OR ")})
+		RETURNING source_id`);
+	const firstGateway = database.query<GatewayCostRow, [number]>(
+		"SELECT * FROM gateway_requests ORDER BY source_id LIMIT ?",
+	);
+	const nextGateway = database.query<GatewayCostRow, [string, number]>(
+		"SELECT * FROM gateway_requests WHERE source_id > ? ORDER BY source_id LIMIT ?",
+	);
+	await inRepriceChunks<GatewayCostRow, string>(
+		database,
+		(after, limit) => (after === undefined ? firstGateway.all(limit) : nextGateway.all(after, limit)),
+		row => row.source_id,
+		row => {
+			const sourceCost = gatewaySourceCost(row);
+			if (row.linked_message_id !== null) wireCosts.set(row.linked_message_id, sourceCost);
+			if (row.promoted_message_id !== null) wireCosts.set(row.promoted_message_id, sourceCost);
+			const usage = requestTokenLegs({
+				prompt: row.prompt_tokens,
+				completion: row.completion_tokens,
+				cacheRead: row.cache_read_tokens,
+				cacheWrite: row.cache_write_tokens,
+				total: row.total_tokens,
+				objectType: row.object_type,
+			});
+			const pricing = resolveRequestPricing({
+				provider: row.provider ?? "unknown",
+				model: row.model ?? "unknown",
+				source: "gateway",
+				route: row.cost_provenance === null ? undefined : row.route,
+				rawProvider: row.raw_provider ?? undefined,
+				rawModel: row.raw_model ?? undefined,
+				timestamp: row.timestamp,
+				status: row.status,
+				stopReason: row.stop_reason,
+				tokensKnown: usage.known,
+				usage: { ...usage, cost: parseSourceCost(sourceCost) },
+			});
+			const values = [
+				pricing.provider,
+				pricing.model,
+				pricing.route,
+				pricing.rawProvider,
+				pricing.rawModel,
+				pricing.unpriced ? null : pricing.cost.total,
+				pricing.provenance,
+				pricing.reason,
+				sourceCost,
+			];
+			count(updateGateway.get(...values, row.source_id, ...values));
+		},
+	);
 
-function calculateNoCacheInputCost(
-	provider: string,
-	modelId: string,
-	tokens: CostTokens,
-	timestamp: number,
-): number | null {
-	const cost = getCatalogCost(provider, modelId);
-	if (!cost) return null;
-	// Mirrors `resolveStoredCost`: an unpriced scheduled request must not report
-	// its whole prompt as cache savings just because the clock could be read.
-	if (!hasRequestTimestamp(timestamp) && cost.timeBased) return null;
-	const promptInputTokens =
-		tokens.input +
-		tokens.cacheRead +
-		tokens.cacheWrite +
-		(tokens.orchestration?.input ?? 0) +
-		(tokens.orchestration?.cacheRead ?? 0);
-	return calculateUncachedInputCost(cost, promptInputTokens, timestamp);
-}
-
-function backfillMissingCatalogCosts(database: Database): void {
-	const ran = database.query("SELECT value FROM meta WHERE key = ?").get(CATALOG_COST_BACKFILL_KEY) as
-		| { value: string }
-		| undefined;
-	if (ran?.value === VERSION) return;
-	const markRan = database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
-	const rows = database
-		.query(`
-			SELECT id, provider, model, timestamp, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
-			FROM messages
-			WHERE cost_total = 0 AND total_tokens > 0
-		`)
-		.all() as CostBackfillRow[];
-
-	const update = database.query(`
-		UPDATE messages
-		SET cost_input = ?, cost_output = ?, cost_cache_read = ?, cost_cache_write = ?, cost_total = ?
-		WHERE id = ?
-	`);
-
-	const applyBackfill = database.transaction(() => {
-		for (const row of rows) {
-			// A stored zero cannot distinguish missing historical prices from an
-			// explicitly free request. Never reprice recorded recurring-tariff
-			// usage: a zero ingested for such a card is permanent, because this
-			// backfill skips those rows. Re-parsing the session file is the only
-			// repair, and it works only once the entry's absent `cost` reaches
-			// `resolveStoredCost` as absence rather than as a synthesized zero.
-			// Dated rate cards need the row's timestamp to pick their card.
-			const schedule = getCatalogCost(row.provider, row.model)?.timeBased;
-			if (schedule && (hasRecurringTariff(schedule) || !hasRequestTimestamp(row.timestamp))) continue;
-			const cost = calculateCatalogCost(
-				row.provider,
-				row.model,
-				{
+	const update = database.query<{ id: number }, (string | number | null)[]>(`UPDATE messages
+		SET ${REQUEST_PRICING_COLUMNS.map(column => `${column} = ?`).join(", ")}
+		WHERE id = ? AND (${REQUEST_PRICING_COLUMNS.map(column => `${column} IS NOT ?`).join(" OR ")})
+		RETURNING id`);
+	const messagePage = database.query<RequestCostRow, [number, number]>(
+		"SELECT * FROM messages WHERE id > ? ORDER BY id LIMIT ?",
+	);
+	// Repricing changes no ownership evidence, but a repriced message fires the
+	// reconciliation triggers that unlink and flag gateway rows. Within each chunk
+	// a temporary trigger records a gateway row's ownership before its first such
+	// change, and the chunk restores it; ordinary message updates still dirty the
+	// rollups. The trigger exists only inside the chunk's transaction, so no other
+	// write on this connection is ever captured.
+	database.run(`CREATE TEMP TABLE IF NOT EXISTS reprice_ownership (
+		source_id TEXT PRIMARY KEY, linked_message_id INTEGER, accounting_status TEXT, needs_reconcile INTEGER
+	)`);
+	await inRepriceChunks<RequestCostRow, number>(
+		database,
+		(after, limit) => messagePage.all(after ?? 0, limit),
+		row => row.id,
+		row => {
+			let sourceCost = row.source_cost;
+			if (sourceCost === null && (row.cost_provenance === null || row.cost_provenance === "source")) {
+				const stored = {
+					input: row.cost_input,
+					output: row.cost_output,
+					cacheRead: row.cost_cache_read,
+					cacheWrite: row.cost_cache_write,
+					total: row.cost_total,
+				};
+				const wire = row.source === "gateway" || row.tokens_from_gateway === 1;
+				sourceCost = wire ? (wireCosts.get(row.id) ?? null) : null;
+				if (
+					sourceCost === null &&
+					(row.cost_total !== 0 ||
+						row.cost_input !== 0 ||
+						row.cost_output !== 0 ||
+						row.cost_cache_read !== 0 ||
+						row.cost_cache_write !== 0 ||
+						(!wire && row.cost_unpriced === 0))
+				) {
+					sourceCost = serializeSourceCost(stored);
+				}
+			}
+			const extras = row.pricing_usage
+				? (JSON.parse(row.pricing_usage) as Pick<Usage, "orchestration" | "cttl">)
+				: {};
+			const pricing = resolveRequestPricing({
+				provider: row.provider,
+				model: row.model,
+				source: row.source,
+				route: row.cost_provenance === null ? undefined : row.route,
+				rawProvider: row.raw_provider ?? undefined,
+				rawModel: row.raw_model ?? undefined,
+				timestamp: row.timestamp,
+				status: row.gateway_status,
+				stopReason: row.stop_reason,
+				tokensKnown: row.tokens_known !== 0,
+				usage: {
+					...extras,
 					input: row.input_tokens,
 					output: row.output_tokens,
 					cacheRead: row.cache_read_tokens,
 					cacheWrite: row.cache_write_tokens,
+					totalTokens: row.total_tokens,
+					cost: parseSourceCost(sourceCost),
 				},
-				row.timestamp,
-			);
-
-			if (!cost || cost.total === 0) continue;
-
-			update.run(cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total, row.id);
-		}
-		markRan.run(CATALOG_COST_BACKFILL_KEY, VERSION);
-	});
-
-	applyBackfill();
-}
-
-function backfillNoCacheInputCosts(database: Database): void {
-	const row = database.query("SELECT value FROM meta WHERE key = ?").get(NO_CACHE_INPUT_BACKFILL_KEY) as
-		| { value: string }
-		| undefined;
-	if (row?.value === BACKFILL_COMPLETE) return;
-	const markComplete = database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
-	const rows = database
-		.query(`
-			SELECT id, provider, model, timestamp, input_tokens, cache_read_tokens, cache_write_tokens
-			FROM messages
-			WHERE cost_no_cache_input IS NULL
-		`)
-		.all() as NoCacheInputCostBackfillRow[];
-
-	const update = database.query("UPDATE messages SET cost_no_cache_input = ? WHERE id = ?");
-	const applyBackfill = database.transaction(() => {
-		for (const row of rows) {
-			const cost = calculateNoCacheInputCost(
-				row.provider,
-				row.model,
-				{
-					input: row.input_tokens,
-					output: 0,
-					cacheRead: row.cache_read_tokens,
-					cacheWrite: row.cache_write_tokens,
-				},
-				row.timestamp,
-			);
-			update.run(cost ?? 0, row.id);
-		}
-		markComplete.run(NO_CACHE_INPUT_BACKFILL_KEY, BACKFILL_COMPLETE);
-	});
-	applyBackfill();
+			});
+			const values = requestPricingValues(pricing, sourceCost, row.pricing_usage);
+			count(update.get(...values, row.id, ...values));
+		},
+		{
+			begin: () =>
+				database.run(`CREATE TEMP TRIGGER reprice_ownership_capture
+					BEFORE UPDATE OF linked_message_id, accounting_status, needs_reconcile ON gateway_requests BEGIN
+						INSERT INTO reprice_ownership (source_id, linked_message_id, accounting_status, needs_reconcile)
+						SELECT OLD.source_id, OLD.linked_message_id, OLD.accounting_status, OLD.needs_reconcile
+						WHERE OLD.source_id NOT IN (SELECT source_id FROM reprice_ownership);
+					END`),
+			end: () => {
+				database.run("DROP TRIGGER temp.reprice_ownership_capture");
+				database.run(`UPDATE gateway_requests SET linked_message_id = o.linked_message_id,
+					accounting_status = o.accounting_status, needs_reconcile = o.needs_reconcile
+					FROM temp.reprice_ownership o WHERE gateway_requests.source_id = o.source_id
+						AND (gateway_requests.linked_message_id IS NOT o.linked_message_id
+							OR gateway_requests.accounting_status IS NOT o.accounting_status
+							OR gateway_requests.needs_reconcile IS NOT o.needs_reconcile)`);
+				database.run("DELETE FROM temp.reprice_ownership");
+			},
+		},
+	);
+	const stored = database
+		.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?")
+		.get(REQUEST_PRICING_FINGERPRINT_KEY);
+	if (stored?.value !== fingerprint) setMeta.run(REQUEST_PRICING_FINGERPRINT_KEY, fingerprint);
+	return changed;
 }
 
 /**
@@ -977,7 +1012,8 @@ function dropSpotlightArms(database: Database): void {
  * Spotlight rows. Keys: {@link SPOTLIGHT_EDITS_BACKFILL_KEY} (calls get
  * `edits`), {@link SPOTLIGHT_NEEDS_BACKFILL_KEY} (results get heat, kept runs,
  * plain sizes and the score-free flag, shaped reads needed lines),
- * {@link SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY} (calls get argument tokens).
+ * {@link SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY} (calls get argument tokens),
+ * {@link SPOTLIGHT_RERANKED_BACKFILL_KEY} (results get the judge's rerank or ranking).
  */
 function reparseSpotlightSessions(database: Database, key: string): void {
 	const row = database.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?").get(key);
@@ -1114,8 +1150,20 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 			let rows = result;
 			if (result.reset || rebuild || replay) {
 				const messages = database
-					.query<{ entry_id: string; timestamp: number }, [string]>(
-						"SELECT entry_id, timestamp FROM messages WHERE session_file = ?",
+					.query<
+						{
+							entry_id: string;
+							timestamp: number;
+							gateway_request_id: string | null;
+							gateway_request_ids: string | null;
+							model_selector: string | null;
+							tokens_known: number;
+							tokens_from_gateway: number;
+						},
+						[string]
+					>(
+						`SELECT entry_id, timestamp, gateway_request_id, gateway_request_ids, model_selector,
+							tokens_known, tokens_from_gateway FROM messages WHERE session_file = ?`,
 					)
 					.all(sessionFile);
 				const users = database
@@ -1125,9 +1173,17 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 					.all(sessionFile);
 				const tools = database
 					.query<
-						{ entry_id: string; timestamp: number; tool_call_id: string; result_chars: number | null },
+						{
+							entry_id: string;
+							timestamp: number;
+							tool_call_id: string;
+							result_chars: number | null;
+							is_error: number | null;
+						},
 						[string]
-					>("SELECT entry_id, timestamp, tool_call_id, result_chars FROM tool_calls WHERE session_file = ?")
+					>(
+						"SELECT entry_id, timestamp, tool_call_id, result_chars, is_error FROM tool_calls WHERE session_file = ?",
+					)
 					.all(sessionFile);
 				const replace = result.reset || rebuild;
 				if (replace) {
@@ -1152,15 +1208,51 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 				} else {
 					// A reconciliation replay only needs missing rows and unfinished links. Keep stable request
 					// IDs and avoid rewriting every table/index for transcripts whose contents did not change.
-					const messageById = new Map(messages.map(row => [row.entry_id, row.timestamp]));
+					const messageById = new Map(messages.map(row => [row.entry_id, row]));
 					const userById = new Map(users.map(row => [row.entry_id, row]));
 					const toolById = new Map(tools.map(row => [row.tool_call_id, row]));
 					const absentMessages = new Set(messageById.keys());
 					const absentUsers = new Set(userById.keys());
 					const absentTools = new Set(toolById.keys());
+					const refreshIdentity = database.query<{ id: number }, (string | number | null)[]>(`UPDATE messages
+						SET gateway_request_id = ?, gateway_request_ids = ?, model_selector = ?,
+							tokens_known = CASE WHEN tokens_from_gateway = 0 THEN ? ELSE tokens_known END
+						WHERE session_file = ? AND entry_id = ? AND timestamp = ? RETURNING id`);
 					const stats = result.stats.filter(row => {
-						if (messageById.get(row.entryId) !== row.timestamp) return true;
+						const stored = messageById.get(row.entryId);
+						if (stored?.timestamp !== row.timestamp) return true;
 						absentMessages.delete(row.entryId);
+						const requestId = row.gatewayRequestId ?? stored.gateway_request_id;
+						let requestIds = stored.gateway_request_ids;
+						if (row.gatewayRequestIds?.length) {
+							requestIds = JSON.stringify([
+								...new Set([
+									...gatewayRequestIds(requestIds ? JSON.parse(requestIds) : undefined),
+									...row.gatewayRequestIds,
+								]),
+							]);
+						}
+						const selector = row.modelSelector ?? stored.model_selector;
+						const known = row.tokensKnown === false ? 0 : 1;
+						if (
+							requestId !== stored.gateway_request_id ||
+							requestIds !== stored.gateway_request_ids ||
+							selector !== stored.model_selector ||
+							(stored.tokens_from_gateway === 0 && known !== stored.tokens_known)
+						) {
+							if (
+								refreshIdentity.get(
+									requestId,
+									requestIds,
+									selector,
+									known,
+									sessionFile,
+									row.entryId,
+									row.timestamp,
+								)
+							)
+								changes++;
+						}
 						return false;
 					});
 					const userStats = result.userStats.filter(row => {
@@ -1183,9 +1275,14 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 						userLinks: result.userLinks.filter(
 							row => absentUsers.has(row.entryId) || userById.get(row.entryId)?.model == null,
 						),
-						toolResults: result.toolResults.filter(
-							row => absentTools.has(row.toolCallId) || toolById.get(row.toolCallId)?.result_chars == null,
-						),
+						toolResults: result.toolResults.filter(row => {
+							const stored = toolById.get(row.toolCallId);
+							return (
+								absentTools.has(row.toolCallId) ||
+								stored?.result_chars !== row.resultChars ||
+								stored?.is_error !== Number(row.isError)
+							);
+						}),
 					};
 					// Repair stale owners without invalidating IDs of records still present in the transcript.
 					if (absentMessages.size > 0 || absentUsers.size > 0 || absentTools.size > 0) {
@@ -1310,6 +1407,36 @@ export function completeSessionSync(reconcile: boolean): void {
 	if (!reconcile) db?.query("DELETE FROM meta WHERE key = 'session_reconciliation'").run();
 }
 
+/** Whether pricing inputs changed since the last full {@link repriceRequestCosts}. */
+export function requestPricingChanged(database: Database): boolean {
+	const stored = database
+		.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?")
+		.get(REQUEST_PRICING_FINGERPRINT_KEY);
+	return stored?.value !== requestPricingFingerprint();
+}
+
+/**
+ * Hold {@link SYNC_PASSES_KEY} for one sync and report whether an earlier sync
+ * or reprice left the passes unsettled. Reading and holding share one write
+ * transaction, so a concurrent reprice's mark is either seen or outlives the
+ * hold's release.
+ */
+export function holdSyncPasses(database: Database): { token: string; unsettled: boolean } {
+	return database
+		.transaction(() => {
+			const unsettled = Boolean(database.query("SELECT 1 FROM meta WHERE key = ?").get(SYNC_PASSES_KEY));
+			const token = crypto.randomUUID();
+			database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(SYNC_PASSES_KEY, token);
+			return { token, unsettled };
+		})
+		.immediate();
+}
+
+/** Release a hold whose sync ran no pass that wrote rows; a newer mark stays set. */
+export function releaseSyncPasses(database: Database, token: string): void {
+	database.query("DELETE FROM meta WHERE key = ? AND value = ?").run(SYNC_PASSES_KEY, token);
+}
+
 /**
  * Insert message stats into the database.
  *
@@ -1331,59 +1458,58 @@ export function completeSessionSync(reconcile: boolean): void {
  */
 export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 	if (!db) return 0;
+
+	const columns = [
+		"session_file",
+		"entry_id",
+		"folder",
+		"api",
+		"timestamp",
+		"duration",
+		"ttft",
+		"stop_reason",
+		"error_message",
+		"input_tokens",
+		"output_tokens",
+		"cache_read_tokens",
+		"cache_write_tokens",
+		"total_tokens",
+		"premium_requests",
+		"aiu_nano",
+		"agent_type",
+		"service_tier",
+		"purpose",
+		"estimated",
+		"tokens_known",
+		"is_model_usage",
+		"model_selector",
+		"gateway_request_id",
+		"gateway_request_ids",
+		...REQUEST_PRICING_COLUMNS,
+		"tokens_from_gateway",
+		"gateway_status",
+	];
+	const mutable = columns.filter(
+		column => column !== "session_file" && column !== "entry_id" && column !== "premium_requests",
+	);
 	const writer = new ChunkedInsert(db, {
 		verb: "INSERT",
 		table: "messages",
-		columns: [
-			"session_file",
-			"entry_id",
-			"folder",
-			"model",
-			"provider",
-			"api",
-			"timestamp",
-			"duration",
-			"ttft",
-			"stop_reason",
-			"error_message",
-			"input_tokens",
-			"output_tokens",
-			"cache_read_tokens",
-			"cache_write_tokens",
-			"total_tokens",
-			"premium_requests",
-			"aiu_nano",
-			"cost_input",
-			"cost_output",
-			"cost_cache_read",
-			"cost_cache_write",
-			"cost_total",
-			"cost_no_cache_input",
-			"cost_unpriced",
-			"agent_type",
-			"service_tier",
-			"purpose",
-		],
+		columns,
 		identity: ["entry_id", "timestamp"],
+		claimWhere: "source = 'omp' AND session_file NOT LIKE 'ledger:%'",
 		upsert: `ON CONFLICT(session_file, entry_id) DO UPDATE SET
 			duration = excluded.duration,
 			ttft = excluded.ttft,
 			purpose = excluded.purpose,
 			premium_requests = MAX(messages.premium_requests, excluded.premium_requests),
-			aiu_nano = excluded.aiu_nano,
-			cost_input = excluded.cost_input,
-			cost_output = excluded.cost_output,
-			cost_cache_read = excluded.cost_cache_read,
-			cost_cache_write = excluded.cost_cache_write,
-			cost_total = excluded.cost_total,
-			cost_no_cache_input = excluded.cost_no_cache_input,
-			cost_unpriced = excluded.cost_unpriced,
-			service_tier = excluded.service_tier`,
+			${mutable.map(column => `${column} = excluded.${column}`).join(", ")}
+		WHERE messages.premium_requests < excluded.premium_requests
+			OR ${mutable.map(column => `messages.${column} IS NOT excluded.${column}`).join(" OR ")}`,
 	});
 	return atomically(db, () => {
 		for (const s of stats) {
-			const { cost, unpriced } = resolveStoredCost(s);
-			const noCacheInputCost = calculateNoCacheInputCost(s.provider, s.model, s.usage, s.timestamp) ?? 0;
+			const pricing = resolveRequestPricing({ ...s, source: "omp" });
 			const reportedNano = s.usage.aiu?.nano;
 			const aiuNano = isValidAiuNano(reportedNano) ? reportedNano : null;
 			writer.add(
@@ -1393,8 +1519,6 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 					s.sessionFile,
 					s.entryId,
 					s.folder,
-					s.model,
-					s.provider,
 					s.api,
 					s.timestamp,
 					s.duration,
@@ -1408,16 +1532,18 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 					s.usage.totalTokens,
 					s.usage.premiumRequests ?? 0,
 					aiuNano,
-					cost.input,
-					cost.output,
-					cost.cacheRead,
-					cost.cacheWrite,
-					cost.total,
-					noCacheInputCost,
-					unpriced ? 1 : 0,
 					s.agentType,
 					s.serviceTier ?? null,
 					s.purpose ?? null,
+					s.estimated === true ? 1 : 0,
+					s.tokensKnown === false ? 0 : 1,
+					s.isModelUsage === true ? 1 : 0,
+					s.modelSelector ?? null,
+					s.gatewayRequestId ?? null,
+					JSON.stringify(gatewayRequestIds(s.gatewayRequestIds)),
+					...requestPricingValues(pricing, serializeSourceCost(s.usage.cost), serializePricingUsage(s.usage)),
+					0,
+					null,
 				],
 			);
 		}
@@ -1430,8 +1556,9 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
  */
 export function getMessageCount(): number {
 	if (!db) return 0;
-	const stmt = db.query("SELECT COUNT(*) as count FROM messages");
-	const row = stmt.get() as { count: number };
+	const predicate = sourcePredicate();
+	const stmt = db.query(`SELECT COUNT(*) as count FROM messages WHERE ${predicate.sql}`);
+	const row = stmt.get(...predicate.params) as { count: number };
 	return row.count;
 }
 
@@ -1453,6 +1580,11 @@ function rowToMessageStats(row: any): MessageStats {
 		folder: row.folder,
 		model: row.model,
 		provider: row.provider,
+		route: row.route,
+		rawProvider: row.raw_provider,
+		rawModel: row.raw_model,
+		costProvenance: row.cost_provenance,
+		pricingReason: row.pricing_reason ?? null,
 		api: row.api,
 		timestamp: row.timestamp,
 		duration: row.duration,
@@ -1460,6 +1592,7 @@ function rowToMessageStats(row: any): MessageStats {
 		stopReason: row.stop_reason as StopReason,
 		errorMessage: row.error_message,
 		usage: {
+			...(row.pricing_usage ? JSON.parse(row.pricing_usage) : {}),
 			input: row.input_tokens,
 			output: row.output_tokens,
 			cacheRead: row.cache_read_tokens,
@@ -1479,37 +1612,49 @@ function rowToMessageStats(row: any): MessageStats {
 		purpose: (row.purpose as string | null) ?? null,
 		serviceTier: (row.service_tier as ServiceTier | null) ?? null,
 		costUnpriced: row.cost_unpriced === 1,
+		source: row.source ?? "omp",
+		isModelUsage: row.is_model_usage === 1,
+		tokensFromGateway: row.tokens_from_gateway === 1,
+		gatewayStatus: row.gateway_status ?? null,
+		tokensKnown: row.tokens_known !== 0,
+		estimated: row.estimated === 1,
+		gatewayRequestId: row.gateway_request_id ?? undefined,
+		gatewayRequestIds: gatewayRequestIds(row.gateway_request_ids ? JSON.parse(row.gateway_request_ids) : undefined),
+		modelSelector: row.model_selector ?? undefined,
 	};
 }
 
 export function getRecentRequests(limit = 100): MessageStats[] {
 	if (!db) return [];
+	const predicate = sourcePredicate();
 	const stmt = db.query(`
-		SELECT * FROM messages 
+		SELECT * FROM messages WHERE ${predicate.sql}
 		ORDER BY timestamp DESC 
 		LIMIT ?
 	`);
-	return stmt.all(limit).map(rowToMessageStats);
+	return stmt.all(...predicate.params, limit).map(rowToMessageStats);
 }
 
 export function getRecentErrors(limit = 100, cutoff?: number | null): MessageStats[] {
 	if (!db) return [];
 	const hasCutoff = cutoff !== undefined && cutoff !== null;
+	const predicate = sourcePredicate();
 	const stmt = db.query(`
 		SELECT * FROM messages
-		WHERE stop_reason = 'error'
+		WHERE stop_reason = 'error' AND ${predicate.sql}
 		${hasCutoff ? "AND timestamp >= ?" : ""}
 		ORDER BY timestamp DESC
 		LIMIT ?
 	`);
-	const rows = hasCutoff ? stmt.all(cutoff, limit) : stmt.all(limit);
+	const rows = hasCutoff ? stmt.all(...predicate.params, cutoff, limit) : stmt.all(...predicate.params, limit);
 	return rows.map(rowToMessageStats);
 }
 
 export function getMessageById(id: number): MessageStats | null {
 	if (!db) return null;
-	const stmt = db.query("SELECT * FROM messages WHERE id = ?");
-	const row = stmt.get(id);
+	const predicate = sourcePredicate();
+	const stmt = db.query(`SELECT * FROM messages WHERE id = ? AND ${predicate.sql}`);
+	const row = stmt.get(id, ...predicate.params);
 	return row ? rowToMessageStats(row) : null;
 }
 /**
@@ -1552,6 +1697,7 @@ function dailyActivity(database: Database, days: number): DailyActivityPoint[] {
 	const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
 	const rolled = getDailyActivityFromRollup(cutoff, database);
 	if (rolled) return rolled;
+	const predicate = sourcePredicate();
 	const stmt = database.query(`
 		SELECT
 			date(timestamp / 1000, 'unixepoch', 'localtime') as day,
@@ -1559,11 +1705,11 @@ function dailyActivity(database: Database, days: number): DailyActivityPoint[] {
 			COUNT(*) as requests,
 			SUM(total_tokens) as total_tokens
 		FROM messages
-		WHERE timestamp >= ?
+		WHERE timestamp >= ? AND ${predicate.sql}
 		GROUP BY day
 		ORDER BY day ASC
 	`);
-	const rows = stmt.all(cutoff) as Array<{
+	const rows = stmt.all(cutoff, ...predicate.params) as Array<{
 		day: string;
 		cost: number | null;
 		requests: number;
@@ -1635,12 +1781,10 @@ function backfillUserMessages(database: Database): void {
 }
 
 /**
- * One-shot wipe of `tool_calls` + `file_offsets` when the `tool_calls` table
- * is introduced (or its schema version bumps), so the next sync re-parses
- * every session and ingests historical tool calls. `messages` and
- * `user_messages` re-inserts are idempotent, so the offset reset is safe.
- * Same sentinel protocol as {@link backfillUserMessages}: the PENDING value
- * written here prevents re-wiping on subsequent inits.
+ * Introduce and sanitize historical tool calls by replaying their transcripts.
+ * Databases already on v2 need only v3 outcome reclassification: reconcile
+ * them in place so unavailable transcripts and external ledger rows survive.
+ * PENDING prevents repeating the reset on subsequent inits.
  */
 function backfillToolCalls(database: Database): void {
 	const row = database.query("SELECT value FROM meta WHERE key = ?").get(TOOL_CALLS_BACKFILL_KEY) as
@@ -1648,23 +1792,39 @@ function backfillToolCalls(database: Database): void {
 		| undefined;
 	if (!shouldResetBackfill(row?.value)) return;
 
-	database.run("DELETE FROM tool_calls");
-	database.run("DELETE FROM file_offsets");
+	const previous = database.query("SELECT value FROM meta WHERE key = 'tool_calls_v2'").get() as
+		| { value: string }
+		| undefined;
+	if (shouldResetBackfill(previous?.value)) {
+		database.run("DELETE FROM tool_calls");
+		database.run("DELETE FROM file_offsets");
+	} else {
+		database
+			.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+			.run("session_reconciliation", BACKFILL_PENDING);
+	}
 	database
 		.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
 		.run(TOOL_CALLS_BACKFILL_KEY, BACKFILL_PENDING);
 }
 
+/** Reclassify historical tool outcomes without deleting rows or invalidating parser cursors. */
+function backfillToolOutcomes(database: Database): void {
+	const row = database.query("SELECT value FROM meta WHERE key = ?").get(TOOL_OUTCOMES_BACKFILL_KEY) as
+		| { value: string }
+		| undefined;
+	if (!shouldResetBackfill(row?.value)) return;
+	const markPending = database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
+	markPending.run("session_reconciliation", BACKFILL_PENDING);
+	markPending.run(TOOL_OUTCOMES_BACKFILL_KEY, BACKFILL_PENDING);
+}
+
 /**
- * One-shot `file_offsets` wipe so the next sync re-parses every session and
- * re-prices `messages` from source. Pre-fix ingests priced subscription rows
- * from the four stored token buckets only, dropping `Usage.orchestration`
- * (never a stored column), so multi-agent Grok and any other orchestration-
- * billed model were understated and could not reach the inclusive 200K tier.
- * The re-parse reruns the orchestration-aware pricing in `resolveStoredCost`
- * and the cost-refreshing UPSERT in {@link insertMessageStats} writes it back.
- * `messages`/`user_messages`/`tool_calls` re-inserts are idempotent, so the
- * offset reset is safe. Same sentinel protocol as {@link backfillToolCalls}.
+ * Replay source transcripts once to recover original charges and pricing-only
+ * usage metadata. The v2 pass separates old catalog estimates from source costs
+ * and retains orchestration/cache-lifetime inputs for later catalog refreshes.
+ * Existing rows stay authoritative until their source files can be reread.
+ * Re-inserts are idempotent; only parser cursors are invalidated.
  */
 function backfillReingestCosts(database: Database): void {
 	const row = database.query("SELECT value FROM meta WHERE key = ?").get(COST_REINGEST_BACKFILL_KEY) as
@@ -1679,13 +1839,9 @@ function backfillReingestCosts(database: Database): void {
 }
 
 /**
- * One-shot `file_offsets` wipe so the next sync re-parses every session and
- * re-derives `cost_unpriced` from `resolveStoredCost`. Rows ingested before the
- * marker existed defaulted to 0, and `INSERT ... ON CONFLICT DO UPDATE` only
- * refreshes them when the session is re-parsed — which the spent reingest
- * sentinel above will never do again. The re-parse also re-prices the
- * previously absent legacy `cost` charges, since `resolveStoredCost` now reads
- * absence as absence. Same sentinel protocol as {@link backfillReingestCosts}.
+ * Recover the original missing-price marker migration for older databases.
+ * Requests remain stored while the next sync recovers timestamps and charges
+ * through the shared pricing resolver.
  */
 function backfillUnpricedCosts(database: Database): void {
 	const row = database.query("SELECT value FROM meta WHERE key = ?").get(COST_UNPRICED_BACKFILL_KEY) as
@@ -1697,6 +1853,20 @@ function backfillUnpricedCosts(database: Database): void {
 	database
 		.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
 		.run(COST_UNPRICED_BACKFILL_KEY, BACKFILL_PENDING);
+}
+
+/** Replay kind metadata without deleting rows whose original files may no longer be available. */
+function backfillModelUsageKind(database: Database): void {
+	database.transaction(() => {
+		const row = database
+			.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?")
+			.get(MODEL_USAGE_KIND_BACKFILL_KEY);
+		if (!shouldResetBackfill(row?.value)) return;
+		database.run("DELETE FROM file_offsets");
+		database
+			.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+			.run(MODEL_USAGE_KIND_BACKFILL_KEY, BACKFILL_PENDING);
+	})();
 }
 
 /**
@@ -1714,7 +1884,7 @@ function backfillAgentType(database: Database): void {
 		| undefined;
 	if (row?.value !== BACKFILL_PENDING) return;
 
-	const sessionFiles = database.query("SELECT DISTINCT session_file FROM messages").all() as {
+	const sessionFiles = database.query("SELECT DISTINCT session_file FROM messages WHERE source = 'omp'").all() as {
 		session_file: string;
 	}[];
 	const update = database.query("UPDATE messages SET agent_type = ? WHERE session_file = ?");
@@ -1755,8 +1925,8 @@ function backfillForkDuplicates(database: Database): void {
 	const apply = database.transaction(() => {
 		database.run(`
 			DELETE FROM messages
-			WHERE id NOT IN (
-				SELECT MIN(id) FROM messages GROUP BY entry_id, timestamp
+			WHERE source = 'omp' AND id NOT IN (
+				SELECT MIN(id) FROM messages WHERE source = 'omp' GROUP BY entry_id, timestamp
 			)
 		`);
 		database.run(`
@@ -1814,23 +1984,26 @@ function backfillPriorityPremiumRequests(database: Database): void {
 }
 
 /**
- * Settle every full-session backfill after a successful sync pass.
+ * Settle every full-session backfill after a successful sync pass. Writes only
+ * when one is unsettled, so a settled sync takes no write lock here.
  */
 export function markSessionBackfillsComplete(): void {
 	if (!db) return;
+	const keys = [
+		USER_MESSAGES_BACKFILL_KEY,
+		TOOL_CALLS_BACKFILL_KEY,
+		TOOL_OUTCOMES_BACKFILL_KEY,
+		PRIORITY_PREMIUM_REQUESTS_BACKFILL_KEY,
+		COST_REINGEST_BACKFILL_KEY,
+		COST_UNPRICED_BACKFILL_KEY,
+		MODEL_USAGE_KIND_BACKFILL_KEY,
+	];
+	const value = db.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?");
+	if (keys.every(key => value.get(key)?.value === BACKFILL_COMPLETE)) return;
 	const markComplete = db.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
-	const apply = db.transaction(() => {
-		for (const key of [
-			USER_MESSAGES_BACKFILL_KEY,
-			TOOL_CALLS_BACKFILL_KEY,
-			PRIORITY_PREMIUM_REQUESTS_BACKFILL_KEY,
-			COST_REINGEST_BACKFILL_KEY,
-			COST_UNPRICED_BACKFILL_KEY,
-		]) {
-			markComplete.run(key, BACKFILL_COMPLETE);
-		}
-	});
-	apply();
+	db.transaction(() => {
+		for (const key of keys) markComplete.run(key, BACKFILL_COMPLETE);
+	})();
 }
 
 /**
@@ -2108,6 +2281,7 @@ export function insertToolCalls(calls: Iterable<ToolCallStats>): number {
 			"is_error",
 		],
 		identity: ["entry_id", "timestamp", "tool_call_id"],
+		claimWhere: "session_file NOT LIKE 'ledger:%'",
 	});
 	return atomically(db, () => {
 		for (const c of calls) {
@@ -2138,24 +2312,25 @@ export function insertToolCalls(calls: Iterable<ToolCallStats>): number {
 /**
  * Attach result size / error flag to persisted tool-call rows. Results can
  * land in a later incremental sync pass than the call that produced them, so
- * this is an UPDATE keyed by (session_file, tool_call_id). The `IS NULL`
- * guard makes re-syncs idempotent; rows skipped by the fork guard simply
- * never match.
+ * this is an UPDATE keyed by (session_file, tool_call_id). The changed-value
+ * guard keeps re-syncs idempotent while allowing historical classifications
+ * to be repaired; rows skipped by the fork guard simply never match.
  */
 export function updateToolResults(links: Iterable<ToolResultLink>): number {
 	if (!db) return 0;
 
-	const stmt = db.query(`
+	const stmt = db.query<{ id: number }, [number, number, string, string, number, number]>(`
 		UPDATE tool_calls
 		SET result_chars = ?, is_error = ?
-		WHERE session_file = ? AND tool_call_id = ? AND result_chars IS NULL
+		WHERE session_file = ? AND tool_call_id = ? AND (result_chars IS NOT ? OR is_error IS NOT ?)
+		RETURNING id
 	`);
 
 	let updated = 0;
 	atomically(db, () => {
 		for (const link of links) {
-			const result = stmt.run(link.resultChars, link.isError ? 1 : 0, link.sessionFile, link.toolCallId);
-			updated += result.changes;
+			const error = Number(link.isError);
+			if (stmt.get(link.resultChars, error, link.sessionFile, link.toolCallId, link.resultChars, error)) updated++;
 		}
 	});
 	return updated;
@@ -2343,6 +2518,7 @@ export function upsertSpotlightShapes(rows: Iterable<SpotlightShapeRow>): number
 			"kept",
 			"gated",
 			"windows",
+			"sp_reranked",
 		],
 		identity: ["tool_call_id"],
 		upsert: `ON CONFLICT(session_file, tool_call_id) DO UPDATE SET
@@ -2351,7 +2527,8 @@ export function upsertSpotlightShapes(rows: Iterable<SpotlightShapeRow>): number
 			has_details = MAX(spotlight_results.has_details, excluded.has_details),
 			holdout = MAX(spotlight_results.holdout, excluded.holdout),
 			score_free = MAX(spotlight_results.score_free, excluded.score_free),
-			gated = MAX(spotlight_results.gated, excluded.gated)`,
+			gated = MAX(spotlight_results.gated, excluded.gated),
+			sp_reranked = MAX(spotlight_results.sp_reranked, excluded.sp_reranked)`,
 	});
 	return atomically(db, () => {
 		for (const r of rows) {
@@ -2392,6 +2569,7 @@ export function upsertSpotlightShapes(rows: Iterable<SpotlightShapeRow>): number
 					o ? JSON.stringify(o.kept) : null,
 					r.gated ? 1 : 0,
 					o && o.windows.length > 1 ? JSON.stringify(o.windows) : null,
+					r.spotlight?.reranked ? 1 : 0,
 				],
 			);
 		}

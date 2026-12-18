@@ -32,8 +32,9 @@ type SkillPromptMessage = Pick<
 };
 
 type SkillPromptOptions = {
-	streamingBehavior: "steer" | "followUp";
+	streamingBehavior?: "steer" | "followUp";
 	queueChipText: string;
+	queuedInputId?: string;
 };
 
 interface InvokeSkillCommandOptions {
@@ -41,6 +42,7 @@ interface InvokeSkillCommandOptions {
 	queueOnly?: boolean;
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
+	queuedInputId?: string;
 	richText?: readonly RichTextPart[];
 	/**
 	 * Paint the built row before the awaited dispatch so a slow preflight (memory
@@ -55,6 +57,8 @@ interface InvokeSkillCommandOptions {
 	 * If the skill fails before reaching the session, it goes back to the editor with them as one list.
 	 */
 	followUps?: DroppedPrompt["followUps"];
+	/** Durably staged queued-input ids for `followUps`, by index. */
+	followUpQueuedInputIds?: string[];
 }
 
 /** Built custom-message payload and delivery options for a `/skill:` command. */
@@ -108,8 +112,9 @@ export async function buildSkillCommandPrompt(
 		session: Pick<SkillCommandHost["session"], "buildUserSkillPrompt">;
 	},
 	text: string,
-	streamingBehavior: "steer" | "followUp",
+	streamingBehavior: "steer" | "followUp" | undefined,
 	images?: ImageContent[],
+	queuedInputId?: string,
 	context?: string,
 	richText?: readonly RichTextPart[],
 ): Promise<BuiltSkillCommandPrompt | undefined> {
@@ -135,6 +140,7 @@ export async function buildSkillCommandPrompt(
 		options: {
 			streamingBehavior,
 			queueChipText: built.details.prompt ?? richTextToPlainCopy(built.details.richText ?? ""),
+			...(queuedInputId ? { queuedInputId } : {}),
 		},
 	};
 }
@@ -154,6 +160,8 @@ export async function submitCliPrompt(
 		audios?: AudioContent[];
 		streamingBehavior?: "steer" | "followUp";
 		commandStart?: number;
+		/** The text is what a human typed (CLI arguments; never the merged stdin/`@file` message). */
+		humanTyped?: boolean;
 	} = {},
 ): Promise<void> {
 	const { commandStart = 0, ...promptOptions } = options;
@@ -162,6 +170,7 @@ export async function submitCliPrompt(
 		text.slice(commandStart),
 		options.streamingBehavior ?? "steer",
 		options.images,
+		undefined,
 		text.slice(0, commandStart),
 	);
 	if (built) await ctx.session.promptCustomMessage(built.message, built.options);
@@ -172,7 +181,7 @@ export async function submitCliPrompt(
 export async function invokeSkillCommandFromText(
 	ctx: SkillCommandHost,
 	text: string,
-	streamingBehavior: "steer" | "followUp",
+	streamingBehavior: "steer" | "followUp" | undefined,
 	options?: InvokeSkillCommandOptions,
 ): Promise<boolean> {
 	let optimistic = false;
@@ -183,6 +192,7 @@ export async function invokeSkillCommandFromText(
 			text,
 			streamingBehavior,
 			options?.images,
+			options?.queuedInputId,
 			undefined,
 			options?.richText,
 		);
@@ -192,7 +202,7 @@ export async function invokeSkillCommandFromText(
 		}
 		const promptOptions = options?.queueOnly
 			? { ...built.options, queueOnly: true, onPromptQueued: options.onPromptQueued }
-			: { ...built.options, followUps: options?.followUps };
+			: { ...built.options, followUps: options?.followUps, followUpQueuedInputIds: options?.followUpQueuedInputIds };
 		optimistic = options?.optimistic === true && !options?.queueOnly && !ctx.session.isStreaming;
 		if (optimistic) {
 			ctx.renderOptimisticSkillMessage(

@@ -1,0 +1,67 @@
+/* Session detail drawer. */
+.session-drawer-note {
+	margin: 0;
+}
+
+.session-drawer-pager {
+	padding-top: 8px;
+}
+
+.session-tree {
+	display: flex;
+	flex-direction: column;
+	border: 1px solid var(--line-1);
+	border-radius: var(--r-control);
+	overflow: hidden;
+}
+
+.session-tree-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 7px 10px;
+	text-align: left;
+	border-bottom: 1px solid var(--line-1);
+	font-size: 13px;
+	min-width: 0;
+}
+
+.session-tree-row:last-child {
+	border-bottom: 0;
+}
+
+.session-tree-row:hover:not([data-current="true"]) {
+	background: var(--hover);
+}
+
+.session-tree-row[data-current="true"] {
+	background: var(--accent-soft);
+	cursor: default;
+}
+
+.session-tree-label {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+}
+
+.session-tree-stats {
+	display: flex;
+	align-items: center;
+	gap: 14px;
+	flex-shrink: 0;
+}
+
+.session-tree-more {
+	justify-content: center;
+	color: var(--ink-2);
+	font-size: 12.5px;
+}
+
+.link-button {
+	color: var(--accent);
+	text-decoration: underline;
+	text-underline-offset: 2px;
+}

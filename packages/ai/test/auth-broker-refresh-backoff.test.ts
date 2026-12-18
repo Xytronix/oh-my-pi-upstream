@@ -199,6 +199,39 @@ describe("auth broker OAuth refresh backoff", () => {
 		expect(refreshCalls).toBe(2);
 	});
 
+	test("auth gateway recovers the rejected request's OAuth token without losing credential kind", async () => {
+		const initialKey = await brokerStorage.keys.getWithCredential(PROVIDER, "gateway");
+		if (!initialKey) throw new Error("expected initial OAuth credential");
+		const model = { provider: PROVIDER, id: "gateway-model", api: "openai-responses", baseUrl: "http://gateway" };
+		const resolve = buildGatewayApiKeyResolver(
+			{ storage: brokerStorage },
+			model as Model<Api>,
+			"gateway",
+			initialKey,
+			new AbortController().signal,
+			"openai",
+			"peer",
+		);
+		expect(initialKey).toMatchObject({ apiKey: "access-0", credentialType: "oauth", oauthAccess: "access-0" });
+		const unauthorized = httpError("401 invalid_api_key", 401);
+		expect(await resolve({ lastChance: false, error: unauthorized, previousKey: "access-0" })).toMatchObject({
+			apiKey: "access-1",
+			credentialType: "oauth",
+			oauthAccess: "access-1",
+		});
+		// A second in-flight request rejected the old token, not this newly minted one.
+		expect(await resolve({ lastChance: false, error: unauthorized, previousKey: "access-0" })).toMatchObject({
+			apiKey: "access-1",
+		});
+		expect(refreshCalls).toBe(1);
+		expect(await resolve({ lastChance: false, error: unauthorized, previousKey: "access-1" })).toMatchObject({
+			apiKey: "access-2",
+			credentialType: "oauth",
+			oauthAccess: "access-2",
+		});
+		expect(refreshCalls).toBe(2);
+	});
+
 	test("scheduled expiry refresh bypasses recent-mint reuse", async () => {
 		await brokerMint();
 		expect(refreshCalls).toBe(1);

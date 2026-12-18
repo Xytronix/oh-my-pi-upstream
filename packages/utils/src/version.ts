@@ -1,5 +1,15 @@
 const DIGITS = /^\d+$/;
 
+/** Versions accepted in build-service paths (no build metadata). */
+export const BUILD_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+export function resolveBuildVersion(override: string | undefined, packageVersion: string): string {
+	if (override === undefined) return packageVersion;
+	if (!BUILD_VERSION_PATTERN.test(override))
+		throw new Error("Invalid OMP_BUILD_VERSION: expected semver without build metadata");
+	return override;
+}
+
 /**
  * Compare two version strings.
  *

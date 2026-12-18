@@ -181,6 +181,7 @@ export class TanCommandController {
 		const toolNames = session.getEnabledToolNames();
 		const activeToolNames = session.getActiveToolNames();
 		const mountedToolNames = session.getMountedToolCommandNames();
+		const evalBridgeSnapshot = session.getEvalBridgeSnapshot();
 		const hasEditTool = session.hasEditTool;
 		// The clone renders its tools headless; it sends the owner's wording to keep the owner's cached prefix.
 		const ownerWire = session.agent.wireTools;
@@ -292,6 +293,7 @@ export class TanCommandController {
 								systemPrompt,
 								toolNames,
 								mountedToolNames,
+								evalBridgeSnapshot,
 								advertiseHeadlessAsk: activeToolNames.includes("ask"),
 								advertiseVibeTools: VIBE_TOOL_NAMES.some(name => toolNames.includes(name)),
 								hasEditTool,

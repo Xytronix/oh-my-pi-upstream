@@ -23,6 +23,8 @@ import {
 } from "@oh-my-pi/pi-catalog/discovery/devin-proto";
 import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import type { DevinCompat, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { DEVIN_CLI_VERSION } from "@oh-my-pi/pi-catalog/wire/devin";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 
 const AUTH_PAYLOAD = toBinary(GetUserJwtResponseSchema, create(GetUserJwtResponseSchema, { userJwt: "user-jwt" }));
 
@@ -172,8 +174,8 @@ describe("streamDevin router assignment", () => {
 			},
 		);
 
+		// The native CLI authenticates with `Metadata.apiKey` alone; no GetUserJwt round trip.
 		expect(recorded.paths).toEqual([
-			"/exa.auth_pb.AuthService/GetUserJwt",
 			"/exa.api_server_pb.ApiServerService/AssignModel",
 			"/exa.api_server_pb.ApiServerService/GetChatMessage",
 		]);
@@ -188,7 +190,7 @@ describe("streamDevin router assignment", () => {
 			ideName: "devin-cli",
 			ideType: "chisel",
 			extensionName: "chisel",
-			extensionVersion: "3000.12.57",
+			extensionVersion: DEVIN_CLI_VERSION,
 			apiKey: "devin-session-token$header.payload.signature",
 			userJwt: "",
 		});
@@ -196,7 +198,7 @@ describe("streamDevin router assignment", () => {
 		expect(recorded.chat?.chatModelUid).toBe("claude-sonnet-4-5");
 		expect(recorded.chat?.modelAssignmentJwt).toBe("assign-jwt");
 		expect(recorded.chat?.cascadeId).toBe("cascade-42");
-		expect(recorded.chat?.metadata).toMatchObject({ ideType: "chisel", userJwt: "user-jwt" });
+		expect(recorded.chat?.metadata).toMatchObject({ ideType: "chisel", userJwt: "" });
 		expect(result.upstreamModel).toBe("claude-sonnet-4-5");
 		expect(result.stopReason).toBe("stop");
 	});
@@ -206,10 +208,32 @@ describe("streamDevin router assignment", () => {
 		// must go out bare everywhere, without a failing prefixed probe.
 		const { result, recorded } = await run(router, { assignment }, { apiKey: "sk-ws-01-legacy" });
 
-		expect(recorded.authApiKeys).toEqual(["sk-ws-01-legacy"]);
+		expect(recorded.authApiKeys).toEqual([]);
 		expect(recorded.assignment?.metadata?.apiKey).toBe("sk-ws-01-legacy");
 		expect(recorded.chat?.metadata?.apiKey).toBe("sk-ws-01-legacy");
 		expect(result.stopReason).toBe("stop");
+	});
+
+	it("sends Devin RPCs without a client User-Agent or connect-accept-encoding, even through the transport", async () => {
+		const { fetch: fakeFetch } = fakeDevin({
+			assignment: { assignmentJwt: "assign-jwt", modelUid: "claude-sonnet-4-5" },
+		});
+		const sent: Headers[] = [];
+		const recording = (async (input: string | URL | Request, init?: RequestInit) => {
+			sent.push(new Headers(init?.headers));
+			return fakeFetch(input, init);
+		}) as typeof fetch;
+		const model = devinModel({ modelRouter: true });
+
+		await streamDevin(model, context, {
+			apiKey: "sk-ws-01-legacy",
+			fetch: transportFetch(model, recording),
+		}).result();
+
+		// The native Rust client sends no User-Agent; an empty one keeps Bun's and
+		// the transport's OpenCode defaults off the wire.
+		expect(sent.map(headers => headers.get("user-agent"))).toEqual(["", ""]);
+		expect(sent.some(headers => headers.has("connect-accept-encoding"))).toBe(false);
 	});
 
 	it("prefers the model the response actually ran on", async () => {

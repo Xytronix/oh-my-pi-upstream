@@ -1,9 +1,9 @@
 import type { AgentToolContext, AgentToolResult, ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import type { CustomToolContext } from "../extensibility/custom-tools/types";
 import type { ExtensionUIContext } from "../extensibility/extensions/types";
-import type { ApprovalBroker } from "./approval";
 import { trackUserWaits, type UserWaitTracker } from "../extensibility/extensions/user-wait";
 import type { CalledToolShaper } from "../spotlight";
+import type { ApprovalBroker, ResolvedExecuteTimeApproval } from "./approval";
 
 export interface ToolSecretBoundary {
 	prepareArguments(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
@@ -45,10 +45,16 @@ declare module "@oh-my-pi/pi-agent-core" {
 		approvalUnavailable?: string;
 		/** Arguments an ACP client approved: tier and explicit prompts are skipped while the input stays equal. */
 		acpApprovedArgs?: unknown;
+		/** The user approved `acpApprovedArgs` in a permission dialog for this call, not through a remembered answer. */
+		acpPrompted?: boolean;
 		/** Reports the approval tier resolved after an extension rewrites a tool command's input, so dispatch metadata describes the input that ran. */
 		toolCommandTierResolved?(tier: "read" | "write" | "exec"): void;
 		/** Set only after an interactive prompt approves provider computer safety checks. */
 		providerSafetyApproved?: boolean;
+		/** Set by the tool wrapper on the context a call runs with once the user approved that call in
+		 *  a prompt. A tool command the `bash` call dispatches inherits it, and while the command input
+		 *  flows through unchanged the tool guard does not screen what the user approved again. */
+		promptApproved?: boolean;
 		/** Cursor exec bridge: `:raw` reads still return images as images, not decoded bytes Cursor rejects (#15630). */
 		rawImages?: boolean;
 		/** A program consumes the result (eval's tool bridge, tool commands): no artifact spill or display notices; `:raw` reads whole. */
@@ -57,6 +63,12 @@ declare module "@oh-my-pi/pi-agent-core" {
 		parentToolCallId?: string;
 		/** Spotlight experiment: shapes the final result of each of the agent's own calls. */
 		spotlightShape?: CalledToolShaper;
+		/** Set by `resolveApproval` on the context a function-valued `approval` receives: the mode and
+		 *  `tools.approval` policies the call is resolved under. A caller may resolve under another mode
+		 *  than `settings` configures (the ACP permission gate asks under `always-ask` when `yolo` is
+		 *  only the schema default), so an approval that skips work whose answer the mode would ignore
+		 *  reads this rather than `settings`. */
+		approvalResolution?: ResolvedExecuteTimeApproval;
 		/** The session's open approvals, so a tool's own prompt (an eval prelude's) can be answered by an extension. */
 		approvalBroker?: ApprovalBroker;
 		toolSecrets?: ToolSecretBoundary;

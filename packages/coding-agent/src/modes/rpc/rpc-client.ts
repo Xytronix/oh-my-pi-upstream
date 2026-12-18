@@ -14,7 +14,7 @@ import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { TodoPhase } from "../../tools/details/todo";
 import type { FileSink } from "bun";
 import type { BashResult } from "../../exec/bash-executor";
-import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
+import type { SessionStats } from "../../session/agent-session";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
 import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
@@ -30,6 +30,7 @@ import {
 } from "./rpc-messages";
 import type {
 	RpcAbortAndRestoreQueueResult,
+	RpcAgentSessionEventFrame,
 	RpcAvailableCommandsUpdateFrame,
 	RpcBtwDeltaFrame,
 	RpcBtwHistoryRecord,
@@ -48,7 +49,9 @@ import type {
 	RpcLiveFrame,
 	RpcNavigateTreeResult,
 	RpcOpenSessionResult,
+	RpcPendingInputRecovery,
 	RpcPromptResultFrame,
+	RpcPromptSource,
 	RpcRemoveQueuedMessageResult,
 	RpcResponse,
 	RpcSessionSettledFrame,
@@ -114,7 +117,7 @@ export interface RpcClientOptions {
 export type ModelInfo = Pick<Model, "provider" | "id" | "contextWindow" | "reasoning" | "thinking">;
 
 export type RpcEventListener = (event: AgentEvent) => void;
-export type RpcSessionEventListener = (event: AgentSessionEvent) => void;
+export type RpcSessionEventListener = (event: RpcAgentSessionEventFrame) => void;
 export type RpcSubagentLifecycleListener = (payload: RpcSubagentLifecycleFrame["payload"]) => void;
 export type RpcSubagentProgressListener = (payload: RpcSubagentProgressFrame["payload"]) => void;
 export type RpcSubagentEventListener = (payload: RpcSubagentEventFrame["payload"]) => void;
@@ -179,6 +182,7 @@ const sessionEventTypes: Record<WireSessionEvent["type"], true> = {
 	retry_fallback_applied: true,
 	retry_fallback_succeeded: true,
 	model_changed: true,
+	model_switch: true,
 	config_warnings_changed: true,
 	advisor_cost_changed: true,
 	advisor_yielded: true,
@@ -223,7 +227,7 @@ function isAgentEvent(value: unknown): value is AgentEvent {
 	return Object.hasOwn(agentEventTypes, type);
 }
 
-function isAgentSessionEvent(value: unknown): value is AgentSessionEvent {
+function isAgentSessionEvent(value: unknown): value is RpcAgentSessionEventFrame {
 	if (!isRecord(value)) return false;
 	const type = value.type;
 	if (typeof type !== "string") return false;
@@ -750,8 +754,13 @@ export class RpcClient {
 	 * use onEvent() to receive streaming events and onPromptResult() to observe its
 	 * completion under that id.
 	 */
-	async prompt(message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp"): Promise<string> {
-		const response = await this.#send({ type: "prompt", message, images, streamingBehavior });
+	async prompt(
+		message: string,
+		images?: ImageContent[],
+		streamingBehavior?: "steer" | "followUp" | "aside",
+		source?: RpcPromptSource,
+	): Promise<string> {
+		const response = await this.#send({ type: "prompt", message, images, streamingBehavior, source });
 		this.#getData(response);
 		return response.id ?? "";
 	}
@@ -785,6 +794,24 @@ export class RpcClient {
 	 */
 	async promoteQueuedMessage(message: string): Promise<{ promoted: boolean }> {
 		const response = await this.#send({ type: "promote_queued_message", message });
+		return this.#getData(response);
+	}
+
+	/** List durable human input without admitting it or starting a model request. */
+	async getPendingInputRecovery(): Promise<RpcPendingInputRecovery[]> {
+		const response = await this.#send({ type: "get_pending_input_recovery" });
+		return this.#getData<{ inputs: RpcPendingInputRecovery[] }>(response).inputs;
+	}
+
+	/** Explicitly confirm selected inputs. In-flight inputs may already have been delivered. */
+	async confirmPendingInputs(ids: string[]): Promise<{ confirmed: string[] }> {
+		const response = await this.#send({ type: "confirm_pending_inputs", ids });
+		return this.#getData(response);
+	}
+
+	/** Durably discard recovered inputs without delivering them. */
+	async discardPendingInputs(ids: string[]): Promise<{ discarded: string[] }> {
+		const response = await this.#send({ type: "discard_pending_inputs", ids });
 		return this.#getData(response);
 	}
 

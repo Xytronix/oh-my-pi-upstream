@@ -6,7 +6,12 @@ import type { SessionAffinity } from "./affinity";
 import type { CredentialPool } from "./pool";
 import { isSqliteCorruptionError, resolveCredentialIdentityKey, USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
 import type { AuthCredentialStore } from "./store";
-import { isUsageLimitReached, matchesUsageAccount } from "./usage-report";
+import {
+	isUsageLimitReached,
+	matchesUsageAccount,
+	usageReportMetadataValue,
+	usageReportScopeProjectId,
+} from "./usage-report";
 import type { UsageCache, UsageRequestDescriptor } from "./usage-cache";
 import type { AuthCredential, BlocksApi, StoredCredentialBlock } from "./types";
 
@@ -794,13 +799,25 @@ export class CredentialBlocks implements BlocksApi {
 		this.reconcile(request.provider, credentialId, report);
 	}
 
-	#findStoredCredentialIdsForUsageReport(report: UsageReport): number[] {
-		if (!this.supportsHealing(report.provider)) return [];
+	/**
+	 * Stored OAuth rows this report describes. Healing is NOT gated here — the
+	 * usage service also uses the mapping to key cached reports for credentials
+	 * whose provider does not support block healing.
+	 */
+	credentialIdsForReport(report: UsageReport): number[] {
 		const matches: number[] = [];
 		for (const entry of this.#deps.pool.entries(report.provider)) {
 			const credential = entry.credential;
 			if (credential.type !== "oauth") continue;
 			if (!matchesUsageAccount(report, credential, { allowMissingOrg: true })) continue;
+			// Quota-safe attribution: a report naming an org or project never lands on a
+			// credential row that does not carry that same id (even when the email matches).
+			const orgId = usageReportMetadataValue(report, "orgId")?.toLowerCase();
+			if (orgId && credential.orgId?.trim().toLowerCase() !== orgId) continue;
+			const projectId = (
+				usageReportMetadataValue(report, "projectId") ?? usageReportScopeProjectId(report)
+			)?.toLowerCase();
+			if (projectId && credential.projectId?.trim().toLowerCase() !== projectId) continue;
 			matches.push(entry.id);
 		}
 		return matches;
@@ -809,7 +826,8 @@ export class CredentialBlocks implements BlocksApi {
 	reconcileReports(reports: UsageReport[]): void {
 		const reconciled = new Set<number>();
 		for (const report of reports) {
-			for (const credentialId of this.#findStoredCredentialIdsForUsageReport(report)) {
+			if (!this.supportsHealing(report.provider)) continue;
+			for (const credentialId of this.credentialIdsForReport(report)) {
 				if (reconciled.has(credentialId)) continue;
 				reconciled.add(credentialId);
 				this.reconcile(report.provider, credentialId, report);

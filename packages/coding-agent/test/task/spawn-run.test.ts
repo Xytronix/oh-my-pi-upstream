@@ -6,6 +6,7 @@
  */
 import { expect, it } from "bun:test";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { Semaphore } from "@oh-my-pi/pi-coding-agent/task/parallel";
 import { SpawnRun } from "@oh-my-pi/pi-coding-agent/task/spawn-run";
 import type { TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { liveAfterGc } from "../helpers/gc";
@@ -46,4 +47,84 @@ it("still aborts an unsettled run when the owner signal aborts", async () => {
 	await run.started;
 	owner.abort(new Error("owner cancelled"));
 	expect(await run.result).toBe(done);
+});
+
+function semaphorePermit(semaphore: Semaphore) {
+	return { acquire: (signal: AbortSignal) => semaphore.acquire(signal), release: () => semaphore.release() };
+}
+
+it("lends a quota-paused run's permit to a queued spawn and re-queues the run behind it", async () => {
+	const semaphore = new Semaphore(1);
+	const permit = semaphorePermit(semaphore);
+	const order: string[] = [];
+	const requeue = Promise.withResolvers<void>();
+	const finishQueued = Promise.withResolvers<void>();
+	const paused = new SpawnRun(
+		permit,
+		async ({ slot, signal }) => {
+			await slot.release();
+			order.push("paused released");
+			await requeue.promise;
+			await slot.reacquire(signal);
+			order.push("paused resumed");
+			return done;
+		},
+		{ detached: false },
+	);
+	const queued = new SpawnRun(
+		permit,
+		async () => {
+			order.push("queued started");
+			await finishQueued.promise;
+			order.push("queued done");
+			return done;
+		},
+		{ detached: false },
+	);
+	await queued.started;
+	requeue.resolve();
+	// The cap holds: the paused run waits for the permit the queued spawn now holds.
+	expect(order).toEqual(["paused released", "queued started"]);
+	finishQueued.resolve();
+	await Promise.all([paused.result, queued.result]);
+	expect(order).toEqual(["paused released", "queued started", "queued done", "paused resumed"]);
+	// Both runs gave their permit back exactly once.
+	await semaphore.acquire(AbortSignal.timeout(100));
+});
+
+it("returns a permit handed to a run that settled while re-queued", async () => {
+	const semaphore = new Semaphore(1);
+	const permit = semaphorePermit(semaphore);
+	const released = Promise.withResolvers<void>();
+	const requeue = Promise.withResolvers<void>();
+	let reacquired: Promise<void> | undefined;
+	const paused = new SpawnRun(
+		permit,
+		async ({ slot }) => {
+			await slot.release();
+			released.resolve();
+			await requeue.promise;
+			reacquired = slot.reacquire(new AbortController().signal);
+			return done;
+		},
+		{ detached: false },
+	);
+	await released.promise;
+	const finishHolder = Promise.withResolvers<void>();
+	const holder = new SpawnRun(
+		permit,
+		async () => {
+			await finishHolder.promise;
+			return done;
+		},
+		{ detached: false },
+	);
+	await holder.started;
+	requeue.resolve();
+	await paused.result;
+	finishHolder.resolve();
+	await holder.result;
+	await reacquired;
+	// The settled run released the permit it was handed instead of leaking it.
+	await semaphore.acquire(AbortSignal.timeout(100));
 });

@@ -57,6 +57,8 @@ interface TtsToolDetails {
 	voiceId: string;
 	codec: TtsCodec;
 	backend: "local-inference" | SpeechApi;
+	gatewayRequestId?: string;
+	gatewayRequestIds?: string[];
 }
 
 /** Resolve speech candidates while preserving every explicitly configured slot. */
@@ -163,6 +165,9 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 		const synthesizeCloud = async (model: Model, modelCodec: TtsCodec, api: SpeechApi): Promise<TtsResult> => {
 			const cloudPath = modelCodec === codec ? outputPath : resolveCodecPath(outputPath, modelCodec);
 			const xai = model.api === "xai-tts";
+			const sessionId = ctx.sessionManager.getSessionId();
+			const inferenceSession = await (ctx.getInferenceSessionContext?.() ??
+				ctx.sessionManager.getInferenceSessionContext?.());
 			const result = await synthesizeSpeech(
 				model,
 				{
@@ -173,7 +178,14 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 					...(xai && params.sample_rate !== undefined ? { sampleRate: params.sample_rate } : {}),
 					...(xai && params.bit_rate !== undefined ? { bitRate: params.bit_rate } : {}),
 				},
-				{ apiKey: ctx.modelRegistry.resolver(model, ctx.sessionManager.getSessionId()), fetch: ctx.fetch, signal },
+				{
+					apiKey: ctx.modelRegistry.resolver(model, sessionId),
+					fetch: ctx.fetch,
+					signal,
+					sessionId,
+					inferenceSession,
+					requestPurpose: inferenceSession?.purpose ?? "main",
+				},
 			);
 			await writeAudio(cloudPath, result.audio);
 			const voiceId = params.voice_id ?? model.voice ?? (xai ? DEFAULT_XAI_VOICE_ID : "default");
@@ -189,6 +201,8 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 					voiceId,
 					codec: modelCodec,
 					backend: api,
+					gatewayRequestId: result.gatewayRequestId,
+					gatewayRequestIds: result.gatewayRequestIds,
 				},
 			);
 		};
@@ -210,7 +224,7 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 				}
 				const modelCodec = resolveCloudCodec(model, codec);
 				if (!modelCodec) {
-					failures.push(`${label}: returns neither MP3 nor WAV`);
+					failures.push(`${label}: returns only ${model.speechFormats?.join(", ")}`);
 					continue;
 				}
 				return await synthesizeCloud(model, modelCodec, model.api);

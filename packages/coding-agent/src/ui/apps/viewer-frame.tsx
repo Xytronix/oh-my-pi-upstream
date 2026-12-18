@@ -81,6 +81,11 @@ export class ViewerFrameModel {
 			read(this.#options.height) - this.#options.headerRows - this.#options.footerRows - 4,
 		);
 
+	/** First body row shown, as the last paint resolved it. */
+	get top(): number {
+		return this.#top;
+	}
+
 	isFollowingTail(): boolean {
 		return untrack(this.#following);
 	}

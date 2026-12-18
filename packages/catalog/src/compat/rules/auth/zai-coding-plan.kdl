@@ -27,8 +27,9 @@ auth "zai-coding-plan" {
 			email "data.user.email"
 			account-id "data.user.id"
 		}
-		// Business login then issues a project token for OMP's own key.
-		// The hook replaces `expires` and stores the biz token as `refresh`.
+		// Prefer data.token for ZCode Coding Plan. Only when that subscription
+		// bearer is absent, business login issues a project token for OMP's own
+		// key; that path replaces `expires` and stores the biz token as `refresh`.
 		after-exchange hook="zai-project-token"
 	}
 	store-as "zai"

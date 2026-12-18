@@ -8,6 +8,7 @@ import { type AgentTelemetryConfig, instrumentedCompleteSimple, resolveTelemetry
 import { logger } from "@oh-my-pi/pi-utils";
 import {
 	type AssistantMessage,
+	type InferenceSessionContext,
 	type Model,
 	providerHasInFlightLimit,
 	type SimpleStreamOptions,
@@ -30,6 +31,8 @@ export interface SideRequestOptions {
 	modelRegistry: ModelRegistry;
 	/** The root session id, for session-sticky credentials and telemetry. */
 	sessionId: () => string | undefined;
+	/** Full requester attribution, independent of credential selection. */
+	inferenceSession?: () => Promise<InferenceSessionContext>;
 	telemetry?: () => AgentTelemetryConfig | undefined;
 	/** The session tree's current cost gate: refuses the request at the cap and adds its cost. */
 	costGate?: () => CostGateApi | undefined;
@@ -41,7 +44,10 @@ export interface SideRequestOptions {
 	 * run beside its stream.
 	 */
 	prepareStreamOptions?: (options: SimpleStreamOptions, provider: string) => SimpleStreamOptions;
-	/** Each completed request's assistant message (a failed one included) and the user-turn text it answered, for usage accounting. */
+	/**
+	 * Each completed request's assistant message (a failed one included) and the user-turn text it answered,
+	 * for usage accounting; an aborted one that produced and billed nothing is left out.
+	 */
 	onUsage?: (message: AssistantMessage, prompt: string) => void;
 }
 
@@ -60,6 +66,8 @@ export interface SideRequest {
 	routingSessionId?: string;
 	/** Telemetry kind of the request (`job_widget`, `job_caption`, `step_summary`). */
 	oneshotKind: string;
+	/** Gateway correlation purpose (`job-widget`, `job-caption`, `step-summary`). */
+	requestPurpose: string;
 	/**
 	 * Treat a local primary as an explicit on-device boundary, like session titles do: when the chain's first
 	 * model runs on the device (`local-inference`), it is the only one tried, so its failure never advances
@@ -81,7 +89,7 @@ export interface SideRequest {
  * tries only that model; one with `avoidCappedProviders` skips capped
  * providers. Stops at the first reply that is not an error, so one request
  * may reach several models. Every attempt passes the cost gate and reaches
- * `onUsage`. Offline mode (`models.offline`) keeps the chain on
+ * `onUsage`, except an aborted one that produced and billed nothing. Offline mode (`models.offline`) keeps the chain on
  * `getSessionProvider`'s provider, and tries none without one.
  *
  * Resolves `undefined` when no candidate is left to try or has a credential.
@@ -96,6 +104,7 @@ export async function completeSideRequest(
 	const { settings, modelRegistry } = options;
 	const sessionId = options.sessionId();
 	const costGate = options.costGate?.();
+	let inferenceSession: InferenceSessionContext | undefined;
 	let failure: AssistantMessage | undefined;
 	const message: UserMessage = {
 		role: "user",
@@ -127,11 +136,15 @@ export async function completeSideRequest(
 			continue;
 		}
 		if (!(await modelRegistry.getApiKey(model, sessionId, { signal }))) continue;
+		inferenceSession ??= await options.inferenceSession?.();
 		costGate?.admit();
 		const streamOptions: SimpleStreamOptions = {
 			apiKey: modelRegistry.resolver(model, sessionId),
 			signal,
-			sessionId: request.routingSessionId,
+			// The session's own id unless the request keeps a routing id of its own.
+			sessionId: request.routingSessionId ?? sessionId,
+			inferenceSession,
+			requestPurpose: request.requestPurpose,
 			// Side requests are formatting work; a forced tool call also rules out thinking on some providers.
 			disableReasoning: true,
 			maxTokens: request.maxTokens,
@@ -145,8 +158,13 @@ export async function completeSideRequest(
 			{ telemetry: resolveTelemetry(options.telemetry?.(), sessionId), oneshotKind: request.oneshotKind },
 		);
 		costGate?.record(response.usage.cost.total);
-		options.onUsage?.(response, request.prompt);
-		if (response.stopReason === "aborted" || signal.aborted) {
+		const aborted = response.stopReason === "aborted" || signal.aborted;
+		// A request the caller cancelled before it produced or billed anything is
+		// not a model failure; journaling it would count toward the role's
+		// failure rate. Billed aborts are still journaled for their cost.
+		if (!aborted || response.usage.output > 0 || response.usage.cost.total > 0)
+			options.onUsage?.(response, request.prompt);
+		if (aborted) {
 			throw new Error(response.errorMessage ?? `${request.oneshotKind} request aborted`);
 		}
 		if (response.stopReason !== "error") return response;

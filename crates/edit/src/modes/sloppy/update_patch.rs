@@ -111,6 +111,11 @@ pub(super) fn inspect(input: &str, parsed: EditResult<Vec<Update<'_>>>) -> Inspe
 			digest.push_str(row);
 		}
 		inspection.entries.push((update.path.to_owned(), digest));
+		crate::modes::push_section(
+			&mut inspection.sections,
+			update.path,
+			&format!("{UPDATE}{}\n{}", update.path, update.rows.join("\n")),
+		);
 	}
 	inspection
 }

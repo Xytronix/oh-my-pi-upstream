@@ -11,14 +11,30 @@ import {
 	isCollapsedVariantSpec,
 	resolveBareVariantSelector,
 	resolveVariantSelector,
+	resolveVariantSelectorIntent,
 	reviewedCollapseTable,
 	type VariantCollapseTable,
 } from "@oh-my-pi/pi-catalog/compat/collapse";
 import { stripThinkingVariantSuffix } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import {
+	ANTIGRAVITY_PRIMARY_ENDPOINT,
+	type AntigravityRowReference,
+	antigravityRowReference,
+	buildAntigravityFetchModelsBody,
+	fetchAntigravityDiscoveryModels,
+} from "@oh-my-pi/pi-catalog/discovery/antigravity";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
-import { defaultSupportedEffort, resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
+import {
+	defaultSupportedEffort,
+	getSupportedEfforts,
+	mapEffortToGoogleThinkingLevel,
+	resolveWireModelId,
+} from "@oh-my-pi/pi-catalog/model-thinking";
+import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { googleAntigravityModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/google";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { applyPricingPeerFallback } from "../scripts/generated-policies";
 
 function requireReviewedTable(provider: string): VariantCollapseTable {
 	const table = reviewedCollapseTable(provider);
@@ -26,6 +42,7 @@ function requireReviewedTable(provider: string): VariantCollapseTable {
 	return table;
 }
 
+const antigravityTable = requireReviewedTable("google-antigravity");
 const cursorTable = requireReviewedTable("cursor");
 const devinTable = requireReviewedTable("devin");
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -55,6 +72,12 @@ function specBuilder<TApi extends Api>(
 const pairSpec = specBuilder("openai-completions", "venice", "https://api.venice.ai/api/v1", {
 	cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0 },
 });
+const memberSpec = specBuilder("google-gemini-cli", "google-antigravity", "https://daily-cloudcode-pa.googleapis.com", {
+	reasoning: true,
+	input: ["text", "image"],
+	contextWindow: 1_048_576,
+	maxTokens: 65_535,
+});
 const cursorMemberSpec = specBuilder("cursor-agent", "cursor", "https://api2.cursor.sh", {});
 const devinMemberSpec = specBuilder("devin-agent", "devin", "https://server.codeium.com", {
 	reasoning: true,
@@ -78,6 +101,458 @@ const collapseDevin = (rawIds: readonly string[]) =>
 		{ table: devinTable },
 	);
 const wire = (spec: ModelSpec, effort: Effort | undefined) => resolveWireModelId(buildModel(spec), effort);
+
+const FLASH_TRIPLET = () => [
+	memberSpec("gemini-3.5-flash-extra-low", { maxTokens: 32_000 }),
+	memberSpec("gemini-3.5-flash-low"),
+	memberSpec("gemini-3-flash-agent", { input: ["text"] }),
+];
+
+describe("collapseVariants with a reviewed table", () => {
+	it("collapses the 3.5-flash triplet into one routed logical spec", () => {
+		const out = collapseVariants([...FLASH_TRIPLET(), memberSpec("gemini-2.5-flash-lite")], {
+			table: antigravityTable,
+		});
+
+		expect(out.map(m => m.id).sort()).toEqual(["gemini-2.5-flash-lite", "gemini-3.5-flash"]);
+		// Non-family specs pass through by reference.
+		expect(out.find(m => m.id === "gemini-2.5-flash-lite")?.thinking).toBeUndefined();
+		const flash = out.find(m => m.id === "gemini-3.5-flash");
+		expect(flash?.name).toBe("Gemini 3.5 Flash");
+		expect(flash?.requestModelId).toBe("gemini-3.5-flash-extra-low");
+		// Capability union: max caps, image support from any member.
+		expect(flash?.maxTokens).toBe(65_535);
+		expect(flash?.input).toEqual(["text", "image"]);
+		expect(flash?.thinking?.mode).toBe("budget");
+		expect(flash?.thinking?.efforts).toEqual([Effort.Minimal, Effort.Low, Effort.Medium, Effort.High]);
+		expect(flash?.thinking?.effortBudgets).toEqual({
+			minimal: 1000,
+			low: 1000,
+			medium: 4000,
+			high: 10000,
+		});
+		expect(flash?.thinking?.suppressWhenOff).toBe(true);
+		expect(flash?.thinking?.effortRouting).toEqual({
+			off: "gemini-3.5-flash-extra-low",
+			minimal: "gemini-3.5-flash-extra-low",
+			low: "gemini-3.5-flash-extra-low",
+			medium: "gemini-3.5-flash-low",
+			high: "gemini-3-flash-agent",
+		});
+	});
+
+	it("collapses Gemini 3.6 Flash tiers into one routed logical spec", () => {
+		const out = collapseVariants(
+			[
+				memberSpec("gemini-3.6-flash-high"),
+				memberSpec("gemini-3.6-flash-low"),
+				memberSpec("gemini-3.6-flash-medium"),
+				memberSpec("gemini-3.6-flash-tiered"),
+			],
+			{ table: antigravityTable },
+		);
+
+		expect(out).toHaveLength(1);
+		const flash = out[0];
+		expect(flash?.id).toBe("gemini-3.6-flash");
+		expect(flash?.name).toBe("Gemini 3.6 Flash");
+		expect(flash?.requestModelId).toBe("gemini-3.6-flash-low");
+		expect(flash?.thinking).toEqual({
+			mode: "google-level",
+			efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
+			requiresEffort: true,
+			effortRouting: {
+				minimal: "gemini-3.6-flash-low",
+				low: "gemini-3.6-flash-low",
+				medium: "gemini-3.6-flash-medium",
+				high: "gemini-3.6-flash-high",
+			},
+		});
+
+		const model = buildModel(flash as ModelSpec<"google-gemini-cli">);
+		expect(resolveWireModelId(model, Effort.Minimal)).toBe("gemini-3.6-flash-low");
+		expect(resolveWireModelId(model, Effort.Low)).toBe("gemini-3.6-flash-low");
+		expect(resolveWireModelId(model, Effort.Medium)).toBe("gemini-3.6-flash-medium");
+		expect(resolveWireModelId(model, Effort.High)).toBe("gemini-3.6-flash-high");
+	});
+
+	it("folds the gemini-3.7-flash-tiered alias into gemini-3.7-flash so :minimal sends LOW not MINIMAL (#10016)", () => {
+		const out = collapseVariants(
+			[
+				memberSpec("gemini-3.7-flash-high"),
+				memberSpec("gemini-3.7-flash-low"),
+				memberSpec("gemini-3.7-flash-medium"),
+				memberSpec("gemini-3.7-flash-tiered"),
+			],
+			{ table: antigravityTable },
+		);
+
+		expect(out).toHaveLength(1);
+		const flash = out[0];
+		expect(flash?.id).toBe("gemini-3.7-flash");
+		expect(flash?.thinking?.effortRouting).toEqual({
+			minimal: "gemini-3.7-flash-low",
+			low: "gemini-3.7-flash-low",
+			medium: "gemini-3.7-flash-medium",
+			high: "gemini-3.7-flash-high",
+		});
+
+		// The actual regression: Cloud Code Assist rejects thinkingLevel MINIMAL on
+		// this SKU with HTTP 400, so the collapsed routing must downgrade both :off
+		// (floored to minimal by requiresEffort) and :minimal to LOW on the wire.
+		const model = buildModel(flash as ModelSpec<"google-gemini-cli">);
+		expect(mapEffortToGoogleThinkingLevel(Effort.Minimal, model)).toBe("LOW");
+		expect(mapEffortToGoogleThinkingLevel(Effort.Low, model)).toBe("LOW");
+		expect(resolveWireModelId(model, Effort.Minimal)).toBe("gemini-3.7-flash-low");
+	});
+
+	it("dedupes a stale standalone gemini-3.7-flash-tiered snapshot into the collapsed gemini-3.7-flash (#10016)", () => {
+		// Mirrors the bundled catalog snapshot: the already-collapsed logical id
+		// plus a raw -tiered alias that older snapshots emitted as its own
+		// MINIMAL-sending model. Runtime collapse must fold the alias away.
+		const collapsedFlash = memberSpec("gemini-3.7-flash", {
+			requestModelId: "gemini-3.7-flash-low",
+			thinking: {
+				mode: "google-level",
+				efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
+				requiresEffort: true,
+				effortRouting: {
+					minimal: "gemini-3.7-flash-low",
+					low: "gemini-3.7-flash-low",
+					medium: "gemini-3.7-flash-medium",
+					high: "gemini-3.7-flash-high",
+				},
+			},
+		});
+		const staleTiered = memberSpec("gemini-3.7-flash-tiered", {
+			thinking: {
+				mode: "google-level",
+				efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
+				requiresEffort: true,
+			},
+		});
+
+		const out = collapseVariants([collapsedFlash, staleTiered], { table: antigravityTable });
+		expect(out.map(m => m.id)).toEqual(["gemini-3.7-flash"]);
+		expect(out[0]?.thinking?.effortRouting?.minimal).toBe("gemini-3.7-flash-low");
+	});
+
+	it("bundles only the routed gemini-3.7-flash model after generation (#10016)", () => {
+		const models = getBundledModels("google-antigravity");
+		expect(models.some(model => model.id === "gemini-3.7-flash-tiered")).toBe(false);
+
+		const flash = getBundledModel("google-antigravity", "gemini-3.7-flash");
+		expect(flash?.thinking?.effortRouting?.minimal).toBe("gemini-3.7-flash-low");
+		expect(flash ? mapEffortToGoogleThinkingLevel(Effort.Minimal, flash) : undefined).toBe("LOW");
+	});
+
+	it("instantiates the gemini-{rev}-flash template for a generation no reviewed entry names", () => {
+		// Discovery advertises a brand-new Flash revision: the template must
+		// collapse it like 3.6/3.7 without a per-revision KDL entry, while a
+		// pre-3.6 sibling set (outside `revision=">=3.6"`) stays expanded and the
+		// concrete 3.5 family keeps precedence over the template.
+		const out = collapseVariants(
+			[
+				memberSpec("gemini-3.9-flash-high"),
+				memberSpec("gemini-3.9-flash-low"),
+				memberSpec("gemini-3.9-flash-medium"),
+				memberSpec("gemini-3.9-flash-tiered"),
+				memberSpec("gemini-2.9-flash-low"),
+				memberSpec("gemini-2.9-flash-high"),
+				memberSpec("gemini-3.5-flash-low"),
+			],
+			{ table: antigravityTable },
+		);
+
+		expect(out.map(m => m.id)).toEqual([
+			"gemini-3.9-flash",
+			"gemini-2.9-flash-low",
+			"gemini-2.9-flash-high",
+			"gemini-3.5-flash",
+		]);
+		const flash = out[0];
+		expect(flash?.name).toBe("Gemini 3.9 Flash");
+		expect(flash?.requestModelId).toBe("gemini-3.9-flash-low");
+		expect(flash?.thinking?.effortRouting).toEqual({
+			minimal: "gemini-3.9-flash-low",
+			low: "gemini-3.9-flash-low",
+			medium: "gemini-3.9-flash-medium",
+			high: "gemini-3.9-flash-high",
+		});
+		expect(out[3]?.thinking?.effortRouting).toEqual({ medium: "gemini-3.5-flash-low" });
+
+		const model = buildModel(flash as ModelSpec<"google-gemini-cli">);
+		expect(model.thinking?.mode).toBe("google-level");
+		expect(resolveWireModelId(model, Effort.Minimal)).toBe("gemini-3.9-flash-low");
+		expect(resolveVariantSelector("google-antigravity", "gemini-3.9-flash-tiered")).toBe("gemini-3.9-flash");
+		expect(resolveVariantSelector("google-antigravity", "gemini-2.9-flash-low")).toBeUndefined();
+	});
+
+	it("drops routes whose target member is absent", () => {
+		const out = collapseVariants([memberSpec("gemini-3.5-flash-extra-low")], { table: antigravityTable });
+
+		expect(out).toHaveLength(1);
+		expect(out[0]?.id).toBe("gemini-3.5-flash");
+		expect(out[0]?.requestModelId).toBe("gemini-3.5-flash-extra-low");
+		// minimal+low route to extra-low (present); medium (flash-low) and high
+		// (flash-agent) targets are absent and drop.
+		expect(out[0]?.thinking?.effortRouting).toEqual({
+			off: "gemini-3.5-flash-extra-low",
+			minimal: "gemini-3.5-flash-extra-low",
+			low: "gemini-3.5-flash-extra-low",
+		});
+	});
+
+	it("routes both bare and -thinking sonnet 4.6 ids to the bare wire id (backend has no -thinking twin)", () => {
+		const out = collapseVariants(
+			[
+				memberSpec("claude-sonnet-4-6", { maxTokens: 64_000 }),
+				memberSpec("claude-sonnet-4-6-thinking", { maxTokens: 64_000 }),
+			],
+			{ table: antigravityTable },
+		);
+
+		expect(out).toHaveLength(1);
+		const spec = out[0];
+		expect(spec?.id).toBe("claude-sonnet-4-6");
+		// Default wire id equals the logical id — requestModelId is omitted and
+		// no effortRouting is needed; the request-body `thinkingBudget` carries
+		// per-effort behavior on a single shared wire id.
+		expect(spec?.requestModelId).toBeUndefined();
+		expect(spec?.thinking?.effortRouting).toBeUndefined();
+		expect(spec?.thinking?.mode).toBe("budget");
+
+		const model = buildModel(spec as ModelSpec<"google-gemini-cli">);
+		expect(resolveWireModelId(model, undefined)).toBe("claude-sonnet-4-6");
+		expect(resolveWireModelId(model, Effort.High)).toBe("claude-sonnet-4-6");
+	});
+
+	it("collapses a bare-only sonnet 4.6 discovery to the bare wire id", () => {
+		const out = collapseVariants([memberSpec("claude-sonnet-4-6", { maxTokens: 64_000 })], {
+			table: antigravityTable,
+		});
+
+		expect(out).toHaveLength(1);
+		const spec = out[0];
+		expect(spec?.id).toBe("claude-sonnet-4-6");
+		expect(spec?.requestModelId).toBeUndefined();
+		expect(spec?.thinking?.effortRouting).toBeUndefined();
+
+		const model = buildModel(spec as ModelSpec<"google-gemini-cli">);
+		// Regression: previously this routed thinking efforts to a non-existent
+		// `claude-sonnet-4-6-thinking` wire id and 404'd on the backend.
+		expect(resolveWireModelId(model, Effort.High)).toBe("claude-sonnet-4-6");
+		expect(resolveWireModelId(model, undefined)).toBe("claude-sonnet-4-6");
+	});
+
+	it("routes every opus 4.6 request to the -thinking wire id (the only one the backend exposes)", () => {
+		const out = collapseVariants([memberSpec("claude-opus-4-6-thinking")], { table: antigravityTable });
+
+		expect(out).toHaveLength(1);
+		const spec = out[0];
+		expect(spec?.id).toBe("claude-opus-4-6");
+		expect(spec?.requestModelId).toBe("claude-opus-4-6-thinking");
+		expect(spec?.thinking?.effortRouting).toBeUndefined();
+
+		const model = buildModel(spec as ModelSpec<"google-gemini-cli">);
+		// Thinking-off and every effort fall back through requestModelId to
+		// the only wire id the backend actually serves.
+		expect(resolveWireModelId(model, undefined)).toBe("claude-opus-4-6-thinking");
+		expect(resolveWireModelId(model, Effort.High)).toBe("claude-opus-4-6-thinking");
+	});
+
+	it("reconciles a stale Sonnet 4.6 snapshot whose routing still targets the dead -thinking wire id", () => {
+		// Bundled `models.json` and SQLite cache rows written before #3071
+		// route every effort to `claude-sonnet-4-6-thinking` (a wire id
+		// `daily-cloudcode-pa` does not expose). The `retiredMembers` entry
+		// triggers `reconcileRetiredRouting`, which re-points every retired
+		// route to the live bare wire id.
+		const stale: ModelSpec<"google-gemini-cli"> = {
+			...memberSpec("claude-sonnet-4-6", { maxTokens: 64_000 }),
+			requestModelId: "claude-sonnet-4-6",
+			thinking: {
+				mode: "budget",
+				efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
+				effortRouting: {
+					off: "claude-sonnet-4-6",
+					[Effort.Minimal]: "claude-sonnet-4-6-thinking",
+					[Effort.Low]: "claude-sonnet-4-6-thinking",
+					[Effort.Medium]: "claude-sonnet-4-6-thinking",
+					[Effort.High]: "claude-sonnet-4-6-thinking",
+				},
+			},
+		};
+		const out = collapseVariants([stale], { table: antigravityTable });
+
+		expect(out).toHaveLength(1);
+		const spec = out[0];
+		expect(spec?.id).toBe("claude-sonnet-4-6");
+		expect(spec?.thinking?.effortRouting).toEqual({
+			off: "claude-sonnet-4-6",
+			minimal: "claude-sonnet-4-6",
+			low: "claude-sonnet-4-6",
+			medium: "claude-sonnet-4-6",
+			high: "claude-sonnet-4-6",
+		});
+
+		const model = buildModel(spec as ModelSpec<"google-gemini-cli">);
+		expect(resolveWireModelId(model, Effort.High)).toBe("claude-sonnet-4-6");
+	});
+
+	it("reconciles a stale Opus 4.6 snapshot whose routing still targets the dead bare wire id", () => {
+		// Defensive: a stale snapshot with `off`/efforts pointing at the bare
+		// `claude-opus-4-6` (never exposed by Antigravity) is re-pointed to
+		// the live `-thinking` wire id by `reconcileRetiredRouting`.
+		const stale: ModelSpec<"google-gemini-cli"> = {
+			...memberSpec("claude-opus-4-6"),
+			requestModelId: "claude-opus-4-6",
+			thinking: {
+				mode: "budget",
+				efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
+				effortRouting: {
+					off: "claude-opus-4-6",
+					[Effort.Minimal]: "claude-opus-4-6",
+					[Effort.Low]: "claude-opus-4-6",
+					[Effort.Medium]: "claude-opus-4-6",
+					[Effort.High]: "claude-opus-4-6",
+				},
+			},
+		};
+		const out = collapseVariants([stale], { table: antigravityTable });
+
+		expect(out).toHaveLength(1);
+		const spec = out[0];
+		expect(spec?.id).toBe("claude-opus-4-6");
+		expect(spec?.requestModelId).toBe("claude-opus-4-6-thinking");
+		expect(spec?.thinking?.effortRouting).toEqual({
+			off: "claude-opus-4-6-thinking",
+			minimal: "claude-opus-4-6-thinking",
+			low: "claude-opus-4-6-thinking",
+			medium: "claude-opus-4-6-thinking",
+			high: "claude-opus-4-6-thinking",
+		});
+
+		const model = buildModel(spec as ModelSpec<"google-gemini-cli">);
+		expect(resolveWireModelId(model, undefined)).toBe("claude-opus-4-6-thinking");
+		expect(resolveWireModelId(model, Effort.High)).toBe("claude-opus-4-6-thinking");
+	});
+
+	it("renames single-member families through requestModelId with no routing", () => {
+		const out = collapseVariants([memberSpec("gpt-oss-120b-medium", { input: ["text"] })], {
+			table: antigravityTable,
+		});
+
+		expect(out[0]?.id).toBe("gpt-oss-120b");
+		expect(out[0]?.requestModelId).toBe("gpt-oss-120b-medium");
+		expect(out[0]?.thinking?.effortRouting).toBeUndefined();
+		expect(out[0]?.thinking?.mode).toBe("budget");
+	});
+
+	it("is idempotent and dedupes mixed raw+collapsed input", () => {
+		const once = collapseVariants(FLASH_TRIPLET(), { table: antigravityTable });
+		expect(collapseVariants(once, { table: antigravityTable })).toEqual(once);
+
+		// Stale raw members beside the live collapsed entry dedupe away; the
+		// collapsed entry wins verbatim.
+		const mixed = [...once, memberSpec("gemini-3.5-flash-low"), memberSpec("gemini-3-flash-agent")];
+		const deduped = collapseVariants(mixed, { table: antigravityTable });
+		expect(deduped).toEqual(once);
+	});
+
+	it("keeps every routed member's Antigravity wire profile on the collapsed row", () => {
+		const profiled = (id: string, modelEnum: string) =>
+			memberSpec(id, { antigravityWireProfiles: { [id]: { modelEnum, thinkingBudget: 1000 } } });
+		const fresh = collapseVariants(
+			[profiled("gemini-3.5-flash-extra-low", "M1"), profiled("gemini-3.5-flash-low", "M2")],
+			{ table: antigravityTable },
+		);
+		expect(fresh[0]?.antigravityWireProfiles).toEqual({
+			"gemini-3.5-flash-extra-low": { modelEnum: "M1", thinkingBudget: 1000 },
+			"gemini-3.5-flash-low": { modelEnum: "M2", thinkingBudget: 1000 },
+		});
+
+		// A collapsed snapshot that predates profiles takes the live members' own.
+		const snapshot = collapseVariants(FLASH_TRIPLET(), { table: antigravityTable });
+		const merged = collapseVariants([...snapshot, profiled("gemini-3-flash-agent", "M3")], {
+			table: antigravityTable,
+		});
+		expect(merged).toHaveLength(1);
+		expect(merged[0]?.antigravityWireProfiles).toEqual({
+			"gemini-3-flash-agent": { modelEnum: "M3", thinkingBudget: 1000 },
+		});
+	});
+
+	it("collapses the 3.1-pro family on the budget transport with the +1 budgets", () => {
+		const out = collapseVariants([memberSpec("gemini-3.1-pro-low"), memberSpec("gemini-pro-agent")], {
+			table: antigravityTable,
+		});
+		const pro = out.find(m => m.id === "gemini-3.1-pro");
+		expect(pro?.thinking?.mode).toBe("budget");
+		expect(pro?.thinking?.effortBudgets).toEqual({ low: 1001, high: 10001 });
+		expect(pro?.thinking?.effortRouting).toEqual({
+			off: "gemini-3.1-pro-low",
+			low: "gemini-3.1-pro-low",
+			high: "gemini-pro-agent",
+		});
+	});
+
+	it("refreshes a stale alias-keyed flash snapshot in place to the budget contract", () => {
+		// Bundled snapshots key the flash family under the recycled `gemini-3-flash`
+		// id on the old level transport. That exact id is load-bearing, so it is
+		// refreshed in place (same id) rather than re-keyed to `gemini-3.5-flash`.
+		const stale: ModelSpec<"google-gemini-cli"> = {
+			...memberSpec("gemini-3-flash"),
+			reasoning: true,
+			thinking: { mode: "google-level", efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High] },
+		};
+		const out = collapseVariants([stale], { table: antigravityTable });
+		const flash = out.find(m => m.id === "gemini-3-flash");
+		expect(flash).toBeDefined();
+		expect(flash?.thinking?.mode).toBe("budget");
+		expect(flash?.thinking?.effortBudgets).toEqual({ minimal: 1000, low: 1000, medium: 4000, high: 10000 });
+		expect(flash?.thinking?.effortRouting?.high).toBe("gemini-3-flash-agent");
+		expect(flash?.requestModelId).toBe("gemini-3.5-flash-extra-low");
+	});
+
+	it("heals a stale alias row alongside the canonical row (merge coexistence)", () => {
+		// The model-manager merge keeps both the bundled exact `gemini-3-flash`
+		// and the discovered canonical `gemini-3.5-flash` (exact-id merge); both
+		// must land on the budget transport and neither is dropped.
+		const stale: ModelSpec<"google-gemini-cli"> = {
+			...memberSpec("gemini-3-flash"),
+			reasoning: true,
+			thinking: { mode: "google-level", efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High] },
+		};
+		const canonical = collapseVariants(FLASH_TRIPLET(), { table: antigravityTable }).find(
+			m => m.id === "gemini-3.5-flash",
+		);
+		expect(canonical).toBeDefined();
+		const out = collapseVariants([stale, canonical as ModelSpec<"google-gemini-cli">], { table: antigravityTable });
+		expect(out.map(m => m.id).sort()).toEqual(["gemini-3-flash", "gemini-3.5-flash"]);
+		expect(out.find(m => m.id === "gemini-3-flash")?.thinking?.mode).toBe("budget");
+		expect(out.find(m => m.id === "gemini-3.5-flash")?.thinking?.mode).toBe("budget");
+	});
+
+	it("refreshes a stale family.id-keyed 3.1-pro snapshot in place to the budget contract", () => {
+		// Pass-through branch: a bundled collapsed `gemini-3.1-pro` on the old level
+		// transport with no live members refreshes from the hand table.
+		const stale: ModelSpec<"google-gemini-cli"> = {
+			...memberSpec("gemini-3.1-pro"),
+			reasoning: true,
+			requestModelId: "gemini-3.1-pro-low",
+			thinking: {
+				mode: "google-level",
+				efforts: [Effort.Low, Effort.High],
+				effortRouting: { off: "gemini-3.1-pro-low", low: "gemini-3.1-pro-low", high: "gemini-pro-agent" },
+				suppressWhenOff: true,
+			},
+		};
+		const out = collapseVariants([stale], { table: antigravityTable });
+		const pro = out.find(m => m.id === "gemini-3.1-pro");
+		expect(pro?.thinking?.mode).toBe("budget");
+		expect(pro?.thinking?.effortBudgets).toEqual({ low: 1001, high: 10001 });
+	});
+});
 
 describe("stripThinkingVariantSuffix", () => {
 	it.each([
@@ -181,9 +656,18 @@ describe("deriveThinkingPairFamilies", () => {
 		expect(deriveThinkingPairFamilies(specs)).toEqual([]);
 	});
 
+	it("defers to hand-table families for claimed ids", () => {
+		const specs = [
+			memberSpec("claude-sonnet-4-6"),
+			memberSpec("claude-sonnet-4-6-thinking", { thinking: PAIR_THINKING }),
+		];
+		expect(deriveThinkingPairFamilies(specs, antigravityTable)).toEqual([]);
+	});
+
 	it("applies hand tables and derived pairs per provider", () => {
 		const out = collapseVariants([
 			devinMemberSpec("claude-opus-5-low"),
+			memberSpec("gemini-3.5-flash-extra-low"),
 			pairSpec("kimi-k2"),
 			thinkingTwin("kimi-k2-thinking"),
 			// Same ids on a provider without a table or a live bare twin stay.
@@ -192,6 +676,7 @@ describe("deriveThinkingPairFamilies", () => {
 		expect(out.map(m => `${m.provider}/${m.id}`).sort()).toEqual([
 			"aimlapi/qwen3-vl-32b-thinking",
 			"devin/claude-opus-5",
+			"google-antigravity/gemini-3.5-flash",
 			"venice/kimi-k2",
 		]);
 	});
@@ -244,6 +729,25 @@ describe("Devin tier routing", () => {
 		expect(spec?.reasoning).toBe(true);
 		expect(spec?.thinking).toBeUndefined();
 		expect(spec && buildModel(spec).thinking).toBeUndefined();
+	});
+
+	it("collapses the three 200K GLM-5.2 variants into one logical entry routing all efforts to the free glm-5-2 wire UID", () => {
+		const out = collapseVariants(
+			[
+				devinMemberSpec("glm-5-2"),
+				devinMemberSpec("glm-5-2-max"),
+				devinMemberSpec("glm-5-2-none", { reasoning: false }),
+			],
+			{ table: devinTable },
+		);
+
+		expect(out).toHaveLength(1);
+		const spec = out[0];
+		expect(spec?.id).toBe("glm-5-2");
+		expect(spec?.thinking?.effortRouting).toEqual({
+			high: "glm-5-2",
+			xhigh: "glm-5-2",
+		});
 	});
 
 	it("collapses the 1M GLM-5.2 variants into one entry with proper effort routing", () => {
@@ -568,6 +1072,24 @@ describe("variant aliases", () => {
 		expect(getVariantAliasSources("openai", "gpt-4o")).toEqual([]);
 	});
 
+	it("resolves Antigravity members and recycled ids per provider, in bare lookups, and in reverse", () => {
+		expect(resolveVariantSelector("google-antigravity", "gemini-3.5-flash-low")).toBe("gemini-3.5-flash");
+		expect(resolveVariantSelector("google-antigravity", "gemini-3.7-flash-tiered")).toBe("gemini-3.7-flash");
+		expect(resolveVariantSelector("google-antigravity", "gemini-3-flash")).toBe("gemini-3.5-flash");
+		expect(resolveVariantSelector("google-antigravity", "gemini-2.5-flash-thinking")).toBe("gemini-2.5-flash");
+		expect(resolveVariantSelector("google-antigravity", "gemini-2.5-flash-lite")).toBeUndefined();
+		expect(resolveVariantSelector("anthropic", "claude-sonnet-4-6-thinking")).toBeUndefined();
+
+		const hit = resolveBareVariantSelector("GEMINI-3.5-FLASH-LOW");
+		expect(hit?.id).toBe("gemini-3.5-flash");
+		expect(hit?.providers).toContain("google-antigravity");
+
+		const sources = getVariantAliasSources("google-antigravity", "gemini-3.5-flash");
+		expect(sources).toContain("gemini-3.5-flash-extra-low");
+		expect(sources).toContain("gemini-3.5-flash-low");
+		expect(sources).toContain("gemini-3-flash");
+	});
+
 	it("registers selector aliases for dynamically collapsed Cursor tier families", () => {
 		const collapsed = collapseVariants(
 			["low", "high", "low-fast", "high-fast"].map(tier => cursorMemberSpec(`review-model-9237-${tier}`)),
@@ -578,6 +1100,7 @@ describe("variant aliases", () => {
 		expect(resolveBareVariantSelector("review-model-9237-high")).toEqual({
 			id: "review-model-9237",
 			providers: ["cursor"],
+			effort: Effort.High,
 		});
 		expect(getVariantAliasSources("cursor", "review-model-9237")).toEqual([
 			"review-model-9237-low",
@@ -592,8 +1115,12 @@ describe("variant aliases", () => {
 	it("keeps provider-scoped aliases out of bare-id and reverse lookups", () => {
 		const aliases = {
 			opus: "claude-opus-5",
+			claude: "claude-sonnet-5",
+			sonnet: "claude-sonnet-5",
 			haiku: "claude-haiku-4-5",
+			gemini: "gemini-3-7-flash",
 			gpt: "gpt-5-6-terra",
+			codex: "gpt-5-3-codex",
 			swe: "swe-1-7-lightning",
 		};
 		expect(resolveVariantSelector("devin", "SWE")).toBe("swe-1-7-lightning");
@@ -602,6 +1129,7 @@ describe("variant aliases", () => {
 			// Generic labels must stay meaningless without a provider.
 			expect(resolveBareVariantSelector(alias)).toBeUndefined();
 			expect(resolveVariantSelector("cursor", alias)).toBeUndefined();
+			expect(resolveVariantSelector("google-antigravity", alias)).toBeUndefined();
 		}
 		// ...and must never re-key config off the collapsed model.
 		expect(getVariantAliasSources("devin", "claude-opus-5")).not.toContain("opus");
@@ -609,12 +1137,22 @@ describe("variant aliases", () => {
 
 	it.each([
 		["gpt-5.6-terra", "gpt-5-6-terra"],
+		["gpt-5.6-sol", "gpt-5-6-sol"],
+		["gpt-5.6-luna", "gpt-5-6-luna"],
+		["gemini-3.7-flash", "gemini-3-7-flash"],
+		["swe-1.7", "swe-1-7"],
 		["swe-1.7-lightning", "swe-1-7-lightning"],
+		["grok-4.6", "grok-4-6"],
+		["glm-5.2", "glm-5-2"],
 		["claude-haiku-4.5", "claude-haiku-4-5"],
 		// Members still win over provider aliases.
 		["claude-opus-5-max", "claude-opus-5"],
 	])("resolves the native Devin spelling %s to %s", (selector, logical) => {
 		expect(resolveVariantSelector("devin", selector)).toBe(logical);
+	});
+
+	it("keeps Devin members bare-resolvable", () => {
+		expect(resolveBareVariantSelector("claude-opus-5-max")?.id).toBe("claude-opus-5");
 	});
 
 	it("scopes collapsed-spec detection to routing and hand-table families", () => {
@@ -645,6 +1183,21 @@ describe("resolveWireModelId", () => {
 		expect(partial && wire(partial, Effort.High)).toBe("claude-opus-5-low");
 		// Models without routing serialize their own id.
 		expect(wire(pairSpec("kimi-k2"), Effort.High)).toBe("kimi-k2");
+	});
+});
+
+describe("resolveWireModelId on the Antigravity table", () => {
+	it("routes the collapsed flash triplet per effort and suppresses thinking when off", () => {
+		const collapsed = collapseVariants(FLASH_TRIPLET(), { table: antigravityTable })[0];
+		const model = buildModel(collapsed as ModelSpec<"google-gemini-cli">);
+		expect(model.thinking?.effortRouting).toEqual(collapsed?.thinking?.effortRouting);
+		expect(model.thinking?.suppressWhenOff).toBe(true);
+		expect(resolveWireModelId(model, Effort.High)).toBe("gemini-3-flash-agent");
+		expect(resolveWireModelId(model, Effort.Medium)).toBe("gemini-3.5-flash-low");
+		expect(resolveWireModelId(model, Effort.Minimal)).toBe("gemini-3.5-flash-extra-low");
+		expect(resolveWireModelId(model, undefined)).toBe("gemini-3.5-flash-extra-low");
+		const [partial] = collapseVariants([memberSpec("gemini-3.5-flash-extra-low")], { table: antigravityTable });
+		expect(partial && wire(partial, Effort.High)).toBe("gemini-3.5-flash-extra-low");
 	});
 });
 
@@ -687,5 +1240,674 @@ describe("merge-point collapsing (resolveProviderModels)", () => {
 		expect(model?.reasoning).toBe(true);
 		expect(model && resolveWireModelId(model, Effort.High)).toBe("kimi-k2-thinking");
 		expect(model && resolveWireModelId(model, undefined)).toBe("kimi-k2");
+	});
+});
+
+describe("antigravity discovery collapsing", () => {
+	const payload = {
+		models: {
+			"gemini-3.5-flash-extra-low": {
+				displayName: "Gemini 3.5 Flash (Extra Low)",
+				supportsThinking: true,
+				supportsImages: true,
+				maxTokens: 1_048_576,
+				maxOutputTokens: 65_536,
+			},
+			"gemini-3.5-flash-low": {
+				displayName: "Gemini 3.5 Flash (Low)",
+				supportsThinking: true,
+				supportsImages: true,
+				maxTokens: 1_048_576,
+				maxOutputTokens: 65_536,
+			},
+			"gemini-3-flash-agent": {
+				displayName: "Gemini 3 Flash Agent",
+				supportsThinking: true,
+				supportsImages: true,
+				thinkingBudget: 10_000,
+			},
+			"gemini-3.7-flash-low": {
+				displayName: "Gemini 3.7 Flash Low",
+				supportsThinking: true,
+				supportsImages: true,
+				maxTokens: 1_048_576,
+				maxOutputTokens: 65_536,
+			},
+			"gemini-3.7-flash-medium": {
+				displayName: "Gemini 3.7 Flash Medium",
+				supportsThinking: true,
+				supportsImages: true,
+				maxTokens: 1_048_576,
+				maxOutputTokens: 65_536,
+			},
+			"gemini-3.7-flash-high": {
+				displayName: "Gemini 3.7 Flash High",
+				supportsThinking: true,
+				supportsImages: true,
+				maxTokens: 1_048_576,
+				maxOutputTokens: 65_536,
+			},
+			"claude-sonnet-4-6": { displayName: "Claude Sonnet 4.6", supportsThinking: true, supportsImages: true },
+			"claude-sonnet-4-6-thinking": {
+				displayName: "Claude Sonnet 4.6 Thinking",
+				supportsThinking: true,
+				supportsImages: true,
+			},
+			"gemini-2.5-flash": { displayName: "Gemini 2.5 Flash", supportsThinking: true, supportsImages: true },
+			"gemini-2.5-flash-thinking": { displayName: "Gemini 2.5 Flash Thinking", supportsThinking: true },
+			chat_20706: { displayName: "Chat Internal" },
+			"internal-model": { displayName: "Internal", isInternal: true },
+		},
+	};
+	const fetcher = Object.assign(
+		(_input: Parameters<typeof fetch>[0], _init?: Parameters<typeof fetch>[1]) =>
+			Promise.resolve(new Response(JSON.stringify(payload), { status: 200 })),
+		{ preconnect: fetch.preconnect },
+	);
+
+	it("returns collapsed logical entries and keeps the denylist", async () => {
+		const models = (await fetchAntigravityDiscoveryModels({ token: "t", endpoint: "https://cca.test", fetcher }))
+			?.models;
+
+		expect(models?.map(m => m.id).sort()).toEqual([
+			"claude-sonnet-4-6",
+			"gemini-2.5-flash",
+			"gemini-3.5-flash",
+			"gemini-3.7-flash",
+		]);
+		const flash = models?.find(m => m.id === "gemini-3.5-flash");
+		expect(flash?.requestModelId).toBe("gemini-3.5-flash-extra-low");
+		expect(flash?.thinking?.effortRouting?.[Effort.High]).toBe("gemini-3-flash-agent");
+		expect(flash?.thinking?.effortRouting?.[Effort.Medium]).toBe("gemini-3.5-flash-low");
+		expect(flash?.thinking?.suppressWhenOff).toBe(true);
+		// The 2.5 pair collapses instead of denylisting the -thinking twin.
+		const flash25 = models?.find(m => m.id === "gemini-2.5-flash");
+		expect(flash25?.thinking?.effortRouting?.[Effort.High]).toBe("gemini-2.5-flash-thinking");
+		expect(flash25?.thinking?.effortRouting?.off).toBe("gemini-2.5-flash");
+		const flash37 = models?.find(m => m.id === "gemini-3.7-flash");
+		expect(flash37?.requestModelId).toBe("gemini-3.7-flash-low");
+		expect(flash37?.thinking).toEqual({
+			mode: "google-level",
+			efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
+			requiresEffort: true,
+			effortRouting: {
+				minimal: "gemini-3.7-flash-low",
+				low: "gemini-3.7-flash-low",
+				medium: "gemini-3.7-flash-medium",
+				high: "gemini-3.7-flash-high",
+			},
+		});
+	});
+
+	describe("sparse roster rows", () => {
+		const sparseFetcherFor = (models: Record<string, Record<string, unknown>>) =>
+			Object.assign(
+				(_input: string | URL | Request, _init?: RequestInit) =>
+					Promise.resolve(new Response(JSON.stringify({ models }), { status: 200 })),
+				{ preconnect: fetch.preconnect },
+			);
+		// Antigravity serves Gemini 3.5 Flash-Lite with no capability keys at all,
+		// while other rows answer `supportsThinking`/`supportsImages: false` on purpose.
+		// Tier SKUs arrive under their wire ids and collapse into one logical row.
+		const sparseRoster = {
+			"gemini-3.5-flash-lite": { displayName: "Gemini 3.5 Flash Lite", maxTokens: 1_048_576 },
+			"claude-haiku-4-5": { displayName: "Claude Haiku 4.5", supportsThinking: false, supportsImages: false },
+			"claude-opus-5-5-low": { displayName: "Claude Opus 5.5 (Low)" },
+			"claude-opus-5-5-high": { displayName: "Claude Opus 5.5 (High)" },
+			"gemini-3.1-pro-low": { displayName: "Gemini 3.1 Pro (Low)" },
+			"gemini-3.1-pro-high": { displayName: "Gemini 3.1 Pro (High)" },
+		};
+		const fixtureCost = { input: 7, output: 70, cacheRead: 0.7, cacheWrite: 0 };
+		const fixtureReference = { reasoning: true, input: ["text", "image"] as const, cost: fixtureCost };
+		const discover = async (resolveReference?: (id: string) => AntigravityRowReference | undefined) =>
+			(
+				await fetchAntigravityDiscoveryModels({
+					token: "t",
+					endpoint: "https://cca.test",
+					userAgent: "test",
+					fetcher: sparseFetcherFor(sparseRoster),
+					resolveReference,
+				})
+			)?.models ?? [];
+
+		it("treats an omitted capability as unknown but honors an explicit denial", async () => {
+			const models = await discover(() => fixtureReference);
+
+			const lite = models.find(m => m.id === "gemini-3.5-flash-lite");
+			expect(lite?.reasoning).toBe(true);
+			expect(lite?.input).toEqual(["text", "image"]);
+			expect(lite?.cost).toEqual(fixtureCost);
+			const builtLite = buildModel(lite!);
+			expect(builtLite.thinking?.mode).toBe("google-level");
+			expect(builtLite.thinking?.efforts).toEqual([Effort.Minimal, Effort.Low, Effort.Medium, Effort.High]);
+
+			const haiku = models.find(m => m.id === "claude-haiku-4-5");
+			expect(haiku?.reasoning).toBe(false);
+			expect(haiku?.input).toEqual(["text"]);
+			expect(buildModel(haiku!).thinking).toBeUndefined();
+		});
+
+		it("resolves tiered SKUs through their collapsed family id", async () => {
+			const asked: string[] = [];
+			const models = await discover(id => {
+				asked.push(id);
+				return fixtureReference;
+			});
+
+			expect(asked).not.toContain("claude-opus-5-5-low");
+			expect(asked).not.toContain("gemini-3.1-pro-high");
+			for (const id of ["claude-opus-5-5", "gemini-3.1-pro"]) {
+				expect(asked).toContain(id);
+				const family = models.find(m => m.id === id);
+				expect(family?.cost).toEqual(fixtureCost);
+				expect(family?.input).toEqual(["text", "image"]);
+			}
+			expect(models.some(m => m.id.endsWith("-low") || m.id.endsWith("-high"))).toBe(false);
+		});
+
+		it("keeps upstream behavior without a reference: absent flags are false and rows stay unpriced", async () => {
+			const models = await discover();
+
+			const lite = models.find(m => m.id === "gemini-3.5-flash-lite");
+			expect(lite?.reasoning).toBe(false);
+			expect(lite?.input).toEqual(["text"]);
+			for (const model of models) {
+				expect(model.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true });
+			}
+		});
+
+		it("prices Antigravity rows through the shared pricing-peer rule", async () => {
+			const models = await discover(antigravityRowReference);
+			// The generator prices the same zero-cost logical rows from the same rule.
+			const peers = ["google", "google-vertex", "anthropic"].flatMap(provider => getBundledModels(provider));
+			const generated = applyPricingPeerFallback([
+				...peers,
+				...models.map(model => ({ ...model, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } })),
+			]).slice(peers.length);
+
+			for (const id of ["claude-opus-5-5", "gemini-3.1-pro", "gemini-3.5-flash-lite"]) {
+				const discovered = models.find(m => m.id === id);
+				expect(discovered?.cost.input).toBeGreaterThan(0);
+				expect(discovered?.cost).toEqual(generated.find(m => m.id === id)!.cost);
+			}
+		});
+
+		it("keeps an explicit supportsImages: false for Flash-Lite in discovery", async () => {
+			const models = (
+				await fetchAntigravityDiscoveryModels({
+					token: "t",
+					endpoint: "https://cca.test",
+					userAgent: "test",
+					fetcher: sparseFetcherFor({
+						"gemini-3.5-flash-lite": { displayName: "Gemini 3.5 Flash Lite", supportsImages: false },
+					}),
+					resolveReference: antigravityRowReference,
+				})
+			)?.models;
+			const lite = models?.find(m => m.id === "gemini-3.5-flash-lite");
+			// The reviewed `family "lite" revision ">=3.5"` rule in
+			// google-antigravity.kdl declares the modalities at build time, so only
+			// the discovered row is checked here.
+			expect(lite?.input).toEqual(["text"]);
+		});
+	});
+
+	describe("discovery request body", () => {
+		const ENV_NAMES = [
+			"ANTIGRAVITY_PROJECT_ID",
+			"PI_AI_ANTIGRAVITY_USER_TIER",
+			"AICODE_USER_TIER",
+			"PI_AI_ANTIGRAVITY_LOCATION",
+			"GOOGLE_CLOUD_LOCATION",
+			"GOOGLE_CLOUD_REGION",
+			"AICODE_ENDPOINT_URL",
+		] as const;
+		const NATIVE_REQUEST_ID = /^agent\/[0-9a-f-]{36}\/\d+\/[0-9a-f-]{36}\/1$/;
+
+		/** Runs `body` with every discovery env override cleared, then `env` applied; restores them after. */
+		async function withEnv<T>(env: Partial<Record<(typeof ENV_NAMES)[number], string>>, body: () => Promise<T> | T) {
+			const saved = ENV_NAMES.map(name => [name, process.env[name]] as const);
+			for (const name of ENV_NAMES) delete process.env[name];
+			Object.assign(process.env, env);
+			try {
+				return await body();
+			} finally {
+				for (const [name, value] of saved) {
+					if (value === undefined) delete process.env[name];
+					else process.env[name] = value;
+				}
+			}
+		}
+
+		function recordingFetcher() {
+			const requests: { url: string; body: Record<string, unknown> }[] = [];
+			const fetcher = Object.assign(
+				(input: string | URL | Request, init?: RequestInit) => {
+					if (String(input).includes(":fetchAvailableModels"))
+						requests.push({ url: String(input), body: JSON.parse(String(init?.body)) });
+					return Promise.resolve(new Response(JSON.stringify(payload), { status: 200 }));
+				},
+				{ preconnect: fetch.preconnect },
+			);
+			return { requests, fetcher };
+		}
+
+		it("sends the Cloud Code Assist project only when known, with a native-shaped request id", async () => {
+			const { requests, fetcher } = recordingFetcher();
+			await withEnv({}, async () => {
+				await fetchAntigravityDiscoveryModels({
+					token: "t",
+					endpoint: "https://cca.test",
+					projectId: "p-1",
+					userAgent: "test",
+					fetcher,
+				});
+				await fetchAntigravityDiscoveryModels({
+					token: "t",
+					endpoint: "https://cca.test",
+					userAgent: "test",
+					fetcher,
+				});
+			});
+
+			expect(requests.map(request => request.body)).toEqual([
+				{ project: "p-1", requestId: expect.stringMatching(NATIVE_REQUEST_ID) },
+				{ requestId: expect.stringMatching(NATIVE_REQUEST_ID) },
+			]);
+			expect(requests[0]!.body.requestId).not.toBe(requests[1]!.body.requestId);
+		});
+
+		it("adds entitlement and location only when a tier or location is known", async () => {
+			await withEnv({}, () => {
+				expect(buildAntigravityFetchModelsBody({ projectId: "p-1", requestId: "r" })).toEqual({
+					project: "p-1",
+					requestId: "r",
+				});
+				expect(
+					buildAntigravityFetchModelsBody({
+						projectId: "p-1",
+						userTier: "standard-tier",
+						location: "us-central1",
+						requestId: "r",
+					}),
+				).toEqual({
+					project: "p-1",
+					requestId: "r",
+					entitlement: { userTier: "standard-tier" },
+					location: "us-central1",
+				});
+			});
+		});
+
+		it("resolves tier, location and project through the native env overrides", async () => {
+			await withEnv({ AICODE_USER_TIER: "aicode-tier", GOOGLE_CLOUD_REGION: "europe-west4" }, () => {
+				expect(buildAntigravityFetchModelsBody({ projectId: "p-1", requestId: "r" })).toEqual({
+					project: "p-1",
+					requestId: "r",
+					entitlement: { userTier: "aicode-tier" },
+					location: "europe-west4",
+				});
+			});
+			await withEnv(
+				{
+					ANTIGRAVITY_PROJECT_ID: "env-project",
+					PI_AI_ANTIGRAVITY_USER_TIER: "pi-tier",
+					AICODE_USER_TIER: "aicode-tier",
+					PI_AI_ANTIGRAVITY_LOCATION: "pi-location",
+					GOOGLE_CLOUD_LOCATION: "gcp-location",
+				},
+				() => {
+					// The native client reads ANTIGRAVITY_PROJECT_ID per request, so it beats the stored project.
+					expect(buildAntigravityFetchModelsBody({ projectId: "p-1", requestId: "r" })).toEqual({
+						project: "env-project",
+						requestId: "r",
+						entitlement: { userTier: "pi-tier" },
+						location: "pi-location",
+					});
+					// An account's own tier and an explicit location beat the env.
+					expect(
+						buildAntigravityFetchModelsBody({ userTier: "own-tier", location: "own-location", requestId: "r" }),
+					).toEqual({
+						project: "env-project",
+						requestId: "r",
+						entitlement: { userTier: "own-tier" },
+						location: "own-location",
+					});
+				},
+			);
+		});
+
+		it("targets AICODE_ENDPOINT_URL when no endpoint is passed", async () => {
+			const { requests, fetcher } = recordingFetcher();
+			await withEnv({ AICODE_ENDPOINT_URL: "https://aicode.test/" }, async () => {
+				await fetchAntigravityDiscoveryModels({ token: "t", userAgent: "test", fetcher });
+				await fetchAntigravityDiscoveryModels({
+					token: "t",
+					endpoint: "https://cca.test",
+					userAgent: "test",
+					fetcher,
+				});
+			});
+			expect(requests.map(request => request.url)).toEqual([
+				"https://aicode.test/v1internal:fetchAvailableModels",
+				"https://cca.test/v1internal:fetchAvailableModels",
+			]);
+		});
+
+		it("sends each account's tier with its own roster request", async () => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "antigravity-roster-tier-"));
+			const bodies = new Map<string, Record<string, unknown>>();
+			const fetcher = Object.assign(
+				(input: string | URL | Request, init?: RequestInit) => {
+					if (!String(input).includes(":fetchAvailableModels"))
+						return Promise.resolve(new Response("version: 2.19.1\n"));
+					bodies.set(new Headers(init?.headers).get("Authorization")!, JSON.parse(String(init?.body)));
+					return Promise.resolve(new Response(JSON.stringify(payload), { status: 200 }));
+				},
+				{ preconnect: fetch.preconnect },
+			);
+			try {
+				await withEnv({}, async () => {
+					const options = googleAntigravityModelManagerOptions({
+						resolveAccounts: async () => ({
+							accounts: [
+								{
+									accessToken: "paid",
+									accountKey: "paid@example.com",
+									projectId: "p-paid",
+									userTier: "standard-tier",
+								},
+								{ accessToken: "unknown", accountKey: "unknown@example.com", projectId: "p-unknown" },
+							],
+						}),
+						endpoint: "https://cca.test",
+						fetch: fetcher,
+					});
+					await resolveProviderModels({ ...options, cacheDbPath: path.join(dir, "models.db") }, "online");
+				});
+			} finally {
+				await fs.rm(dir, { recursive: true, force: true });
+			}
+			expect(bodies.get("Bearer paid")).toMatchObject({
+				project: "p-paid",
+				entitlement: { userTier: "standard-tier" },
+			});
+			expect(bodies.get("Bearer unknown")).toEqual({
+				project: "p-unknown",
+				requestId: expect.stringMatching(NATIVE_REQUEST_ID),
+			});
+		});
+	});
+
+	it("uses the primary daily endpoint by default", async () => {
+		const requestedUrls: string[] = [];
+		const defaultFetcher = Object.assign(
+			(input: string | URL | Request, _init?: RequestInit) => {
+				requestedUrls.push(String(input));
+				return Promise.resolve(new Response(JSON.stringify(payload), { status: 200 }));
+			},
+			{ preconnect: fetch.preconnect },
+		);
+
+		const models = (
+			await fetchAntigravityDiscoveryModels({
+				token: "t",
+				fetcher: defaultFetcher,
+			})
+		)?.models;
+
+		const discoveryUrl = requestedUrls.find(url => url.includes("/v1internal:fetchAvailableModels"));
+		expect(discoveryUrl).toBeDefined();
+		expect(discoveryUrl).toContain(ANTIGRAVITY_PRIMARY_ENDPOINT);
+		expect(models?.[0]?.baseUrl).toBe(ANTIGRAVITY_PRIMARY_ENDPOINT);
+	});
+
+	it("drops roster rows the backend marks disabled", async () => {
+		// Antigravity lists unservable models with `disabled: true`, a
+		// `MODEL_PLACEHOLDER_*` enum and `tagTitle: "Unavailable"` (e.g.
+		// `gemini-4-argon-disabled` on accounts without Argon); requesting one
+		// answers "Cloud Code Assist API error (404): Requested entity was not found."
+		const fetcher = Object.assign(
+			(input: string | URL | Request, _init?: RequestInit) =>
+				Promise.resolve(
+					String(input).includes(":fetchAvailableModels")
+						? Response.json({
+								models: {
+									"gemini-4-argon-disabled": {
+										displayName: "Gemini 4 Argon",
+										disabled: true,
+										tagTitle: "Unavailable",
+										model: "MODEL_PLACEHOLDER_M421",
+										supportsThinking: true,
+									},
+									"gemini-3.1-flash-lite": { displayName: "Gemini 3.1 Flash Lite", supportsThinking: true },
+								},
+							})
+						: new Response("version: 2.19.1\n"),
+				),
+			{ preconnect: fetch.preconnect },
+		);
+
+		const models = (await fetchAntigravityDiscoveryModels({ token: "t", fetcher }))?.models;
+
+		expect(models?.some(model => model.id.includes("argon"))).toBe(false);
+		expect(models?.some(model => model.id === "gemini-3.1-flash-lite")).toBe(true);
+	});
+
+	it("folds Gemini 4 Hydrogen's four SKUs into one row that routes xhigh to the -xhigh SKU", async () => {
+		const fetcher = Object.assign(
+			(input: string | URL | Request, _init?: RequestInit) =>
+				Promise.resolve(
+					String(input).includes(":fetchAvailableModels")
+						? Response.json({
+								models: Object.fromEntries(
+									["low", "medium", "high", "xhigh"].map(tier => [
+										`gemini-4-hydrogen-${tier}`,
+										{ displayName: `Gemini 4 Hydrogen (${tier})`, supportsThinking: true },
+									]),
+								),
+							})
+						: new Response("version: 2.19.1\n"),
+				),
+			{ preconnect: fetch.preconnect },
+		);
+
+		const models = (await fetchAntigravityDiscoveryModels({ token: "t", fetcher }))?.models;
+
+		expect(models?.filter(model => model.id.includes("hydrogen")).map(model => model.id)).toEqual([
+			"gemini-4-hydrogen",
+		]);
+		const hydrogen = models?.find(model => model.id === "gemini-4-hydrogen");
+		expect(hydrogen?.thinking?.efforts).toEqual([Effort.Low, Effort.Medium, Effort.High, Effort.XHigh]);
+		expect(hydrogen?.thinking?.effortRouting?.[Effort.XHigh]).toBe("gemini-4-hydrogen-xhigh");
+		expect(hydrogen?.thinking?.effortRouting?.[Effort.Low]).toBe("gemini-4-hydrogen-low");
+	});
+
+	it("drops bundled rows the account roster does not serve, and keeps them when discovery fails", async () => {
+		const roster = {
+			models: {
+				"claude-sonnet-4-6": { displayName: "Claude Sonnet 4.6", supportsThinking: true, maxTokens: 250_000 },
+				"gemini-3.1-pro-low": { displayName: "Gemini 3.1 Pro (Low)", supportsThinking: true },
+			},
+		};
+		const resolve = async (discovery: () => Response) => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "antigravity-roster-"));
+			const fetcher = Object.assign(
+				(input: string | URL | Request, _init?: RequestInit) =>
+					Promise.resolve(
+						String(input).includes(":fetchAvailableModels") ? discovery() : new Response("version: 2.19.1\n"),
+					),
+				{ preconnect: fetch.preconnect },
+			);
+			const options = googleAntigravityModelManagerOptions({
+				resolveAccounts: async () => ({ accounts: [{ accessToken: "t" }] }),
+				fetch: fetcher,
+			});
+			const result = await resolveProviderModels({ ...options, cacheDbPath: path.join(dir, "models.db") }, "online");
+			return result.models.map(m => m.id);
+		};
+
+		// Bundled Claude 5.5 rows 404 on accounts whose roster omits them (#14328).
+		const served = await resolve(() => Response.json(roster));
+		expect(served).toContain("claude-sonnet-4-6");
+		expect(served).toContain("gemini-3.1-pro");
+		expect(served).not.toContain("claude-sonnet-5-5");
+		expect(served).not.toContain("claude-opus-5-5");
+		// Image SKUs are not chat rows and stay available to the image role.
+		expect(served).toContain("gemini-3-pro-image");
+
+		const unreachable = await resolve(() => new Response("Forbidden", { status: 403 }));
+		expect(unreachable).toContain("claude-sonnet-5-5");
+		expect(unreachable).toContain("claude-opus-5-5");
+	});
+
+	it("drops the retired Gemini 3.5 Flash family and its recycled alias from the Antigravity roster", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "antigravity-retired-flash-"));
+		const flash = { supportsThinking: true, supportsImages: true, maxTokens: 1_048_576, maxOutputTokens: 65_536 };
+		const fetcher = Object.assign(
+			(input: string | URL | Request, _init?: RequestInit) =>
+				Promise.resolve(
+					String(input).includes(":fetchAvailableModels")
+						? Response.json({
+								models: {
+									"gemini-3-flash": { displayName: "Gemini 3 Flash", ...flash },
+									"gemini-3-flash-agent": { displayName: "Gemini 3.5 Flash (High)", ...flash },
+									"gemini-3.5-flash-extra-low": { displayName: "Gemini 3.5 Flash (Low)", ...flash },
+									"gemini-3.5-flash-low": { displayName: "Gemini 3.5 Flash (Medium)", ...flash },
+									"gemini-3.5-flash-lite": { displayName: "Gemini 3.5 Flash Lite", ...flash },
+									"gemini-3.7-flash-low": { displayName: "Gemini 3.7 Flash (Low)", ...flash },
+									"gemini-3.7-flash-medium": { displayName: "Gemini 3.7 Flash (Medium)", ...flash },
+									"gemini-3.7-flash-high": { displayName: "Gemini 3.7 Flash (High)", ...flash },
+								},
+							})
+						: new Response("version: 2.19.1\n"),
+				),
+			{ preconnect: fetch.preconnect },
+		);
+		const options = googleAntigravityModelManagerOptions({
+			resolveAccounts: async () => ({ accounts: [{ accessToken: "t" }] }),
+			fetch: fetcher,
+		});
+		const result = await resolveProviderModels({ ...options, cacheDbPath: path.join(dir, "models.db") }, "online");
+		const ids = result.models.map(m => m.id);
+
+		expect(ids).not.toContain("gemini-3.5-flash");
+		expect(ids).not.toContain("gemini-3-flash");
+		expect(ids).toContain("gemini-3.5-flash-lite");
+		expect(ids).toContain("gemini-3.7-flash");
+	});
+
+	it("skips rejected Antigravity accounts while installing the healthy sibling's roster", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "antigravity-rejected-roster-"));
+		const fetcher = Object.assign(
+			(input: string | URL | Request, init?: RequestInit) => {
+				if (!String(input).includes(":fetchAvailableModels"))
+					return Promise.resolve(new Response("version: 2.19.1\n"));
+				const token = new Headers(init?.headers).get("Authorization");
+				if (token === "Bearer revoked") return Promise.resolve(new Response("Unauthorized", { status: 401 }));
+				if (token === "Bearer forbidden") return Promise.resolve(new Response("Forbidden", { status: 403 }));
+				return Promise.resolve(
+					Response.json({
+						models: { "claude-opus-5-5-low": { displayName: "Claude Opus 5.5", supportsThinking: true } },
+					}),
+				);
+			},
+			{ preconnect: fetch.preconnect },
+		);
+		const options = googleAntigravityModelManagerOptions({
+			resolveAccounts: async () => ({
+				accounts: [
+					{ accessToken: "revoked", accountKey: "revoked@example.com" },
+					{ accessToken: "forbidden", accountKey: "forbidden@example.com" },
+					{ accessToken: "healthy", accountKey: "healthy@example.com" },
+				],
+			}),
+			endpoint: "https://cca.test",
+			fetch: fetcher,
+		});
+		const result = await resolveProviderModels({ ...options, cacheDbPath: path.join(dir, "models.db") }, "online");
+		expect(result.models.find(model => model.id === "claude-opus-5-5")?.accountAccess).toEqual({
+			"healthy@example.com": {},
+		});
+		expect(result.models.some(model => model.id === "claude-sonnet-5-5")).toBe(false);
+	});
+
+	it("keeps the previous Antigravity catalog when a sibling fetch fails transiently", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "antigravity-transient-roster-"));
+		const fetcher = Object.assign(
+			(input: string | URL | Request, init?: RequestInit) => {
+				if (!String(input).includes(":fetchAvailableModels"))
+					return Promise.resolve(new Response("version: 2.19.1\n"));
+				if (new Headers(init?.headers).get("Authorization") === "Bearer unavailable") {
+					return Promise.resolve(
+						new Response("Unavailable", { status: String(input).includes(".sandbox.") ? 503 : 401 }),
+					);
+				}
+				return Promise.resolve(Response.json({ models: { "gemini-3.1-pro-low": { supportsThinking: true } } }));
+			},
+			{ preconnect: fetch.preconnect },
+		);
+		const options = googleAntigravityModelManagerOptions({
+			resolveAccounts: async () => ({
+				accounts: [
+					{ accessToken: "unavailable", accountKey: "unavailable@example.com" },
+					{ accessToken: "healthy", accountKey: "healthy@example.com" },
+				],
+			}),
+			fetch: fetcher,
+		});
+		const result = await resolveProviderModels({ ...options, cacheDbPath: path.join(dir, "models.db") }, "online");
+		expect(result.models.some(model => model.id === "claude-opus-5-5")).toBe(true);
+	});
+});
+
+describe("Cursor live effort siblings", () => {
+	it("collapses built grok-4.7 tier rows so each selected effort maps to its slug", () => {
+		const built = ["grok-4.7-low", "grok-4.7-medium", "grok-4.7-high", "grok-4.7-xhigh"].map(id =>
+			buildModel(cursorMemberSpec(id, { name: id, reasoning: true })),
+		);
+		for (const row of built) {
+			expect(row.thinking?.effortRouting).toBeUndefined();
+		}
+		const collapsed = collapseBuiltVariants(built);
+		expect(collapsed.map(model => model.id)).toEqual(["grok-4.7"]);
+		const model = collapsed[0];
+		if (!model) throw new Error("grok-4.7 did not collapse");
+		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.Medium, Effort.High, Effort.XHigh]);
+		expect(resolveWireModelId(model, Effort.Medium)).toBe("grok-4.7-medium");
+		expect(resolveWireModelId(model, Effort.XHigh)).toBe("grok-4.7-xhigh");
+		expect(getSupportedEfforts(model)).not.toContain(Effort.Minimal);
+		expect(resolveVariantSelectorIntent("cursor", "grok-4.7-xhigh")).toEqual({
+			id: "grok-4.7",
+			effort: Effort.XHigh,
+		});
+		expect(resolveVariantSelectorIntent("cursor", "grok-4.7-low")).toEqual({
+			id: "grok-4.7",
+			effort: Effort.Low,
+		});
+		expect(resolveVariantSelectorIntent("cursor", "grok-4.7")).toBeUndefined();
+		expect(resolveVariantSelector("cursor", "grok-4.7-xhigh")).toBe("grok-4.7");
+	});
+
+	it("advertises only the encoded tier when a grok-4.7 sibling is alone", () => {
+		const model = buildModel(cursorMemberSpec("grok-4.7-xhigh", { name: "Grok 4.7 Extra High", reasoning: true }));
+		expect(getSupportedEfforts(model)).toEqual([Effort.XHigh]);
+		expect(resolveWireModelId(model, Effort.XHigh)).toBe("grok-4.7-xhigh");
+	});
+
+	it("does not advertise a claude thinking-pair ladder that all hits one slug", () => {
+		const plain = buildModel(
+			cursorMemberSpec("claude-opus-4-7-high", { name: "Claude Opus 4.7 High", reasoning: true }),
+		);
+		const thinking = buildModel(
+			cursorMemberSpec("claude-opus-4-7-thinking-high", { name: "Claude Opus 4.7 Thinking High", reasoning: true }),
+		);
+		const collapsed = collapseBuiltVariants([plain, thinking]);
+		const model = collapsed.find(row => row.id === "claude-opus-4-7-high");
+		if (!model) throw new Error("claude pair did not collapse");
+		expect(getSupportedEfforts(model)).toEqual([Effort.High]);
+		expect(resolveWireModelId(model, Effort.High)).toBe("claude-opus-4-7-thinking-high");
+		expect(resolveWireModelId(model, undefined)).toBe("claude-opus-4-7-high");
+		expect(getSupportedEfforts(model)).not.toContain(Effort.Low);
 	});
 });

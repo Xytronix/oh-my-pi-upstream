@@ -70,14 +70,22 @@ describe("auth-gateway stdio transport", () => {
 			responses: [{ content: ["hello"] }],
 		});
 		const output = await serveChat({ "mock/stdio-model": mock }, { openrouter: "test-key" });
-		expect(output).toMatchObject([
-			{ ready: true, version: "test" },
-			{
+		expect(output[0]).toEqual({ ready: true, version: "test" });
+		// Fork: the gateway may write extra lines around the answer, so match the answer anywhere.
+		expect(output).toContainEqual(
+			expect.objectContaining({
 				id: 0,
 				status: 200,
-				body: { object: "chat.completion", choices: [{ message: { role: "assistant", content: "hello" } }] },
-			},
-		]);
+				body: expect.objectContaining({
+					object: "chat.completion",
+					choices: [
+						expect.objectContaining({
+							message: expect.objectContaining({ role: "assistant", content: "hello" }),
+						}),
+					],
+				}),
+			}),
+		);
 	});
 
 	it("serves Apple chat without a stored credential while rejecting credential-required providers", async () => {

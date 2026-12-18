@@ -755,8 +755,27 @@ function readTitles(historyDbPath: string, ids: Set<string>): Map<string, string
 	return titles;
 }
 
-/** `folder` without its encoding's leading/trailing `/` and `-`. */
+/**
+ * `folder` without its encoding's leading/trailing `/` and `-`. A row whose session header names a
+ * cwd carries that path as its folder (`parseSessionFile`), so an absolute path reads as the name its
+ * session directory gets: `tmp-…` under the temp root, the relative path under home, else the whole
+ * path, with `-` for each separator.
+ */
 function trimFolder(folder: string): string {
+	if (path.isAbsolute(folder)) {
+		let name = folder;
+		// The temp root first: it can nest inside home.
+		for (const [root, prefix] of [
+			[os.tmpdir(), "tmp-"],
+			[os.homedir(), ""],
+		]) {
+			const relative = path.relative(root, folder);
+			if (relative !== "" && (relative.startsWith("..") || path.isAbsolute(relative))) continue;
+			name = `${prefix}${relative}`;
+			break;
+		}
+		folder = name.replace(/[/\\:]/g, "-");
+	}
 	let from = 0;
 	let to = folder.length;
 	while (from < to && (folder[from] === "/" || folder[from] === "-")) from++;

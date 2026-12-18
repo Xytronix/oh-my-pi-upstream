@@ -2,7 +2,7 @@ import type { Api, AuthStorage, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import type { ModelRegistry } from "../../../config/model-registry";
 import type { StructuredQuery } from "../query";
-import type { SearchProviderId, SearchResponse } from "../types";
+import type { AnySearchProviderId, SearchResponse } from "../types";
 
 /**
  * Shared web search parameters passed to providers.
@@ -46,6 +46,12 @@ export interface SearchParams {
 	 * any other request parameter.
 	 */
 	recency?: "day" | "week" | "month" | "year";
+	/**
+	 * The caller's goal beyond the query: which documents should rank first, which to exclude, and
+	 * what facts to pull from them. Providers with a native goal field (Exa `objective`, Parallel
+	 * `objective`) send it; every other provider ignores it.
+	 */
+	objective?: string;
 	systemPrompt: string;
 	signal?: AbortSignal;
 	/** Hard timeout for this provider's search transport, in milliseconds. */
@@ -79,11 +85,12 @@ export interface SearchParams {
 	 * caller's agent session when available; otherwise omit.
 	 */
 	sessionId?: string;
+	antigravityEndpointMode?: "auto" | "production" | "sandbox";
 }
 
 /** Base class for web search providers. */
 export abstract class SearchProvider {
-	abstract readonly id: SearchProviderId;
+	abstract readonly id: AnySearchProviderId;
 	abstract readonly label: string;
 
 	/**

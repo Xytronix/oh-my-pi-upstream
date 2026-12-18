@@ -12,6 +12,7 @@
  * | question id                        | positional key `q<index>`                            |
  * | `noul` criteria `{ true, false }`  | `{ true_description, false_description }`            |
  * | `choice` criteria option → `null`  | option → `""`                                        |
+ * | structured instructions/criteria   | JSON-serialized text                                 |
  *
  * Question keys are limited to 64 characters of `[A-Za-z0-9_-]`, which caller
  * ids need not satisfy, so each question travels under its position and its
@@ -21,7 +22,7 @@
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import { type Answer, idMap, type Question, tokenUsage } from "./types";
+import { type Answer, idMap, type JudgmentContent, type Question, tokenUsage } from "./types";
 import { finiteNumber, type JudgmentWire } from "./wire";
 
 /** Wire key of the question at `index` in request order. */
@@ -29,28 +30,41 @@ function questionKey(index: number): string {
 	return `q${index}`;
 }
 
+/** `content` as wire text: Gemini Decisions takes only text instructions, descriptions, and levels. */
+function contentText(content: JudgmentContent): string {
+	return typeof content === "string" ? content : JSON.stringify(content);
+}
+
 function encodeQuestion(id: string, question: Question): Record<string, unknown> {
 	switch (question.type) {
 		case "noul": {
+			const instructions = contentText(question.instructions);
 			const yes = question.criteria?.true;
 			const no = question.criteria?.false;
-			if (yes === undefined && no === undefined) return { type: "noul", instructions: question.instructions };
+			if (yes == null && no == null) return { type: "noul", instructions };
 			return {
 				type: "noul",
-				instructions: question.instructions,
+				instructions,
 				criteria: {
-					...(yes !== undefined && { true_description: yes }),
-					...(no !== undefined && { false_description: no }),
+					...(yes != null && { true_description: contentText(yes) }),
+					...(no != null && { false_description: contentText(no) }),
 				},
 			};
 		}
 		case "choice": {
 			const criteria: Record<string, string> = {};
-			for (const option in question.criteria) criteria[option] = question.criteria[option] ?? "";
-			return { type: "choice", instructions: question.instructions, criteria };
+			for (const option in question.criteria) {
+				const description = question.criteria[option];
+				criteria[option] = description === null ? "" : contentText(description);
+			}
+			return { type: "choice", instructions: contentText(question.instructions), criteria };
 		}
 		case "score":
-			return { type: "score", instructions: question.instructions, criteria: question.criteria };
+			return {
+				type: "score",
+				instructions: contentText(question.instructions),
+				criteria: question.criteria.map(contentText),
+			};
 		case "box":
 			throw new AIError.ValidationError(`Gemini Decisions has no box question type (question "${id}")`);
 	}
@@ -94,6 +108,9 @@ function decodeAnswer(entry: Record<string, unknown>): Answer | undefined {
 
 /** The Gemini API's `/v1beta/decisions` route. */
 export const googleDecisionsWire: JudgmentWire = {
+	label: "Gemini Decisions",
+	path: "/decisions",
+	rootHelp: "Google's native root is https://generativelanguage.googleapis.com/v1beta.",
 	// https://aistudio.google.com/docs/decisions-api#input: inline data up to 100 MB per request, counted as
 	// base64. `maxTotalBytes` counts decoded bytes, which base64 grows by 4/3.
 	images: {
@@ -110,6 +127,7 @@ export const googleDecisionsWire: JudgmentWire = {
 		maxTotalBytes: 75_000_000,
 	},
 	ignoresImageDetail: true,
+	omitsResponseModel: true,
 	target: (baseUrl, _model, key) => ({ url: `${baseUrl}/decisions`, token: key, tokenHeader: "x-goog-api-key" }),
 	encode: (request, model) => {
 		const state = typeof request.state === "string" ? request.state : JSON.stringify(request.state);

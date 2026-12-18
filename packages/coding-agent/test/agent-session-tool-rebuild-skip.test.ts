@@ -670,9 +670,16 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		};
 
 		const extensionFirst = await launch(["extension", "reminders", "nucleus"]);
-		expect(extensionFirst.evalToolNames).toEqual(["read", "bash", SEARCH.name, snooze.name, channel.name]);
-		expect(await launch(["reminders", "extension", "nucleus"])).toEqual(extensionFirst);
-		expect(await launch(["nucleus", "reminders", "extension"])).toEqual(extensionFirst);
+		const extensionBetween = await launch(["reminders", "extension", "nucleus"]);
+		const extensionLast = await launch(["nucleus", "reminders", "extension"]);
+
+		// Eval advertises the bounded snapshot taken at startup; tools discovered later stay
+		// callable from cells without rewriting it, so registration timing cannot reach it.
+		expect(extensionFirst.evalToolNames).toEqual(["read", "bash", SEARCH.name]);
+		// Non-built-in tools present in name order whichever arrived first.
+		expect(extensionFirst.mounted).toEqual([SEARCH.name, snooze.name, channel.name]);
+		expect(extensionBetween).toEqual(extensionFirst);
+		expect(extensionLast).toEqual(extensionFirst);
 	});
 
 	it("suppresses routed mount notices; mid-conversation mounts and unmounts ride notices", async () => {

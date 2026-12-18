@@ -71,6 +71,64 @@ describe("SessionManager usage statistics", () => {
 		expect(session.getEntry(next)?.parentId).toBe(usageId);
 	});
 
+	it("can journal an auxiliary call without advancing the active conversation", () => {
+		const session = SessionManager.inMemory();
+		const leafId = session.appendMessage(userMsg("main turn"));
+		const branch = session.getBranch();
+		const usageId = session.appendModelUsage(
+			{ ...modelUsage, gatewayRequestId: "auxiliary-request" },
+			{ sessionId: session.getSessionId(), parentId: leafId, preserveActiveLeaf: true },
+		);
+
+		expect(session.getLeafId()).toBe(leafId);
+		expect(resolveSessionLeafId(session.getEntries())).toBe(leafId);
+		expect(branch.map(entry => entry.id)).toEqual([leafId]);
+		expect(session.getEntry(usageId!)).toMatchObject({
+			type: "model_usage",
+			activeLeafId: leafId,
+			gatewayRequestId: "auxiliary-request",
+		});
+		expect(session.getUsageStatistics().cost).toBe(modelUsage.usage.cost.total);
+	});
+
+	it("persists gateway correlation separately on assistant and off-transcript usage entries", async () => {
+		using directory = TempDir.createSync("@pi-gateway-journal-");
+		const session = SessionManager.create(directory.path(), directory.path());
+		let restored: SessionManager | undefined;
+		try {
+			session.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: "answer" }],
+				api: "anthropic-messages",
+				provider: modelUsage.provider,
+				model: modelUsage.model,
+				usage: modelUsage.usage,
+				stopReason: "stop",
+				timestamp: 1,
+				gatewayRequestId: "main-final",
+				gatewayRequestIds: ["main-first", "main-final"],
+			});
+			session.appendModelUsage(
+				{ ...modelUsage, gatewayRequestId: "judge-final", gatewayRequestIds: ["judge-first", "judge-final"] },
+				{ sessionId: session.getSessionId(), parentId: session.getLeafId() },
+			);
+			await session.flush();
+			const sessionFile = session.getSessionFile();
+			if (!sessionFile) throw new Error("Expected persisted correlation entries");
+			restored = await SessionManager.open(sessionFile, undefined, undefined, { suppressBreadcrumb: true });
+			expect(restored.getEntries().find(entry => entry.type === "message")).toMatchObject({
+				message: { gatewayRequestId: "main-final", gatewayRequestIds: ["main-first", "main-final"] },
+			});
+			expect(restored.getEntries().find(entry => entry.type === "model_usage")).toMatchObject({
+				gatewayRequestId: "judge-final",
+				gatewayRequestIds: ["judge-first", "judge-final"],
+			});
+		} finally {
+			await restored?.close();
+			await session.close();
+		}
+	});
+
 	it("restores the captured active leaf after late usage: explicit null when cleared, warm view when replicated", () => {
 		const { session, owner, successor } = withSuccessor();
 		session.resetLeaf();

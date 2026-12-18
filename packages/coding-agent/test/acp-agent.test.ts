@@ -7,7 +7,7 @@ import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
-import type { Message, Model } from "@oh-my-pi/pi-ai";
+import type { InferenceSessionContext, Message, Model } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -215,6 +215,11 @@ class FakeAgentSession {
 
 	get settings(): Settings {
 		return Settings.instance;
+	}
+
+	/** The fork's judge callers (`/stats` frustration scoring) attribute requests to the session. */
+	async getInferenceSessionContext(): Promise<InferenceSessionContext> {
+		return { id: this.sessionId };
 	}
 
 	get sessionName(): string {
@@ -1412,7 +1417,8 @@ describe("ACP agent", () => {
 		expect(configValue(response, configId)).toBe(value);
 	});
 
-	it("delivers a single /effort config update before resolving the command", async () => {
+	// `/thinking` is the alias of `/effort`; both must push exactly one update through the same path.
+	it.each(["/effort", "/thinking"])("delivers one %s config update before resolving the command", async command => {
 		const blocked = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		let holdConfig = false;
@@ -1427,7 +1433,7 @@ describe("ACP agent", () => {
 		vi.useRealTimers();
 		holdConfig = true;
 		const before = harness.updates.length;
-		const prompt = promptText(harness, sessionId, "/effort high");
+		const prompt = promptText(harness, sessionId, `${command} high`);
 		await blocked.promise;
 		try {
 			expect(await settlesThisTick(prompt)).toBe(false);
@@ -2186,9 +2192,10 @@ describe("ACP agent", () => {
 		await promptText(harness, sessionId, "/reload keep");
 
 		const names = advertisedCommands(harness, sessionId).map(command => command.name);
-		expect(names).toEqual(expect.arrayContaining(["fast", "retry", "force", "handoff", "skill:sample"]));
+		expect(names).toEqual(expect.arrayContaining(["fast", "retry", "force", "handoff", "agents", "skill:sample"]));
 		const hidden = ["settings", "copy", "plan", "loop", "login", "new", "fork", "btw", "delete", "resume"];
-		hidden.push("agents", "extensions", "hotkeys");
+		// `/agents model` has a text-mode handler; only its dashboard is TUI-only.
+		hidden.push("extensions", "hotkeys");
 		expect(names.filter(name => hidden.includes(name))).toEqual([]);
 	});
 
@@ -3828,7 +3835,8 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			expect(refreshSpy.mock.calls).toHaveLength(1);
 			expect(namesOf(refreshSpy.mock.calls[0]?.[0])).toEqual([]);
 			await pollUntil(() => refreshSpy.mock.calls.length > 1);
-			expect(namesOf(refreshSpy.mock.calls.at(-1)?.[0])).toEqual([`mcp__delayed_${DELAYED_MCP_TOOL_NAME}`]);
+			// The fork's Codex-style MCP names separate server and tool with `__`.
+			expect(namesOf(refreshSpy.mock.calls.at(-1)?.[0])).toEqual([`mcp__delayed__${DELAYED_MCP_TOOL_NAME}`]);
 		} finally {
 			refreshSpy.mockRestore();
 		}
@@ -3854,8 +3862,8 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 		try {
 			await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [delayedServer] });
 			expect(namesOf(refreshSpy.mock.calls[0]?.[0]).sort()).toEqual([
-				`mcp__delayed_${DELAYED_MCP_TOOL_NAME}`,
-				`mcp__omp_acp_disk_16783_${DELAYED_MCP_TOOL_NAME}`,
+				`mcp__delayed__${DELAYED_MCP_TOOL_NAME}`,
+				`mcp__omp_acp_disk_16783__${DELAYED_MCP_TOOL_NAME}`,
 			]);
 		} finally {
 			refreshSpy.mockRestore();
@@ -3868,7 +3876,7 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 		const refreshSpy = spyOn(FakeAgentSession.prototype, "refreshMCPTools");
 		try {
 			await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [delayedServer] });
-			expect(namesOf(refreshSpy.mock.calls[0]?.[0])).toEqual([`mcp__delayed_${DELAYED_MCP_TOOL_NAME}`]);
+			expect(namesOf(refreshSpy.mock.calls[0]?.[0])).toEqual([`mcp__delayed__${DELAYED_MCP_TOOL_NAME}`]);
 		} finally {
 			refreshSpy.mockRestore();
 		}
@@ -3973,7 +3981,7 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 				const names = namesOf(tools);
 				if (names.length === 0) return;
 				events.push(`refresh:start:${names.join(",")}`);
-				if (names.includes("mcp__expired_recovered_tool")) refreshStarted.resolve();
+				if (names.includes("mcp__expired__recovered_tool")) refreshStarted.resolve();
 				await refreshGate.promise;
 				events.push("refresh:done");
 			};

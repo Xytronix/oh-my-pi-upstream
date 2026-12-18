@@ -14,20 +14,31 @@ import {
 	createToolScopedAbortReason,
 } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Judge, ToolCall } from "@oh-my-pi/pi-ai";
-import { logger, prompt, relativePathWithinRoot, withTimeout } from "@oh-my-pi/pi-utils";
+import { takeNativeCapabilityWarning } from "@oh-my-pi/pi-natives/provenance";
+import { isRecord, logger, prompt, ptree, relativePathWithinRoot, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { BUILTIN_DEFAULTS_PROVIDER_ID, type Rule } from "../capability/rule";
 import type { Settings } from "../config/settings";
+import type { ToolGuardCall } from "../extensibility/extensions/runner";
 import {
+	type GateCandidate,
+	type JudgedCandidate,
+	type JudgedSession,
+	JUDGED_RULE_THRESHOLD,
+	judgeRuleProbabilities,
 	judgeRules,
+	type RuleProbabilities,
 	type TtsrCheckOptions,
 	type TtsrManager,
 	type TtsrMatchContext,
 	type TtsrOutput,
 } from "../export/ttsr";
+import { gateTimeoutMs } from "../export/ttsr-settings";
+import ttsrGateRefusedTemplate from "../prompts/system/ttsr-gate-refused.md" with { type: "text" };
 import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { type: "text" };
 import ttsrProseNoticeTemplate from "../prompts/system/ttsr-prose-notice.md" with { type: "text" };
 import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" with { type: "text" };
 import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type: "text" };
+import { type GateVerdict, guardSessionCut } from "../tools/tool-guard";
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
 import type { SessionManager } from "./session-manager";
@@ -75,6 +86,104 @@ interface TtsrContinueOptions {
 	onError?: () => void;
 }
 
+/** What a gate judges of one call: its tool, arguments and id, and the name the model called it by. */
+export type GatedCall = Pick<ToolGuardCall, "toolCallId" | "tool" | "args" | "name">;
+
+/** Rules a human's `/ttsr` suspends, every rule or by name, in the session generation it was set in. */
+interface Suspension {
+	rules: "all" | ReadonlySet<string>;
+	generation: number;
+}
+
+function suspends(suspension: Suspension | undefined, ruleName: string, generation: number): boolean {
+	return (
+		suspension !== undefined &&
+		suspension.generation === generation &&
+		(suspension.rules === "all" || suspension.rules.has(ruleName))
+	);
+}
+
+/** What `/ttsr once` or `/ttsr suspend` picked: the suspended rules, plus given names matching no active rule. */
+export interface TtsrRuleSelection {
+	rules: "all" | ReadonlySet<string>;
+	unknown: string[];
+}
+
+/** One active stream rule and the suspension holding it now, if any. */
+export interface TtsrRuleState {
+	rule: Rule;
+	suspended: "turn" | "next-turn" | "session" | undefined;
+}
+
+/**
+ * The rules `names` picks among `active`: every rule when none is named. A name matching no active rule
+ * is skipped and reported in `unknown`, so names that are all typos suspend every rule.
+ */
+function selectRules(names: readonly string[], active: ReadonlySet<string>): TtsrRuleSelection {
+	const rules = new Set<string>();
+	const unknown: string[] = [];
+	for (const name of names) {
+		if (active.has(name)) rules.add(name);
+		else unknown.push(name);
+	}
+	return { rules: rules.size > 0 ? rules : "all", unknown };
+}
+
+function describeSuspension(rules: Suspension["rules"]): string {
+	return rules === "all" ? "all" : [...rules].join(", ");
+}
+
+const NOTHING_SUSPENDED = (_ruleName: string): boolean => false;
+
+/** A gate `command` probe's answer: exit 0 allows, another exit refuses, no exit (timeout, abort, spawn error) failed. */
+type ProbeVerdict = "allow" | "refuse" | "failed";
+
+/**
+ * Runs a gate rule's `command` under `/bin/sh -c` in `cwd`, writing the call to its stdin as one JSON
+ * object `{"tool", "toolCallId", "arguments"}`. Killed with its process tree when `signal` aborts.
+ */
+async function runGateProbe(
+	rule: Rule,
+	command: string,
+	call: ToolCall,
+	cwd: string,
+	settings: Settings,
+	signal: AbortSignal,
+): Promise<ProbeVerdict> {
+	const input = JSON.stringify({ tool: call.name, toolCallId: call.id, arguments: call.arguments });
+	try {
+		// Operator layers only, like the gate's wait: a project cannot pick the shell that runs the probe.
+		const { shell, args, env } = (settings.grantAuthority?.() ?? settings).getShellConfig();
+		const result = await ptree.exec([shell, ...args, command], {
+			cwd,
+			env,
+			input,
+			signal,
+			allowNonZero: true,
+			allowAbort: true,
+			detached: true,
+			subreaper: process.platform === "linux",
+		});
+		if (result.exitError?.aborted) {
+			logger.warn("TTSR gate probe did not finish; onJudgeError decides", { rule: rule.name });
+			return "failed";
+		}
+		if (result.exitCode === 0) return "allow";
+		logger.debug("TTSR gate probe refused the call", {
+			rule: rule.name,
+			exitCode: result.exitCode,
+			stderr: result.stderr.slice(-2_000),
+		});
+		return "refuse";
+	} catch (error) {
+		logger.warn("TTSR gate probe failed to run; onJudgeError decides", {
+			rule: rule.name,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return "failed";
+	}
+}
+
 /** Capabilities the TTSR coordinator borrows from its owning session. */
 export interface TtsrCoordinatorHost {
 	agent: Agent;
@@ -89,6 +198,12 @@ export interface TtsrCoordinatorHost {
 	promptGeneration(): number;
 	/** Judge for `question` rules, or `undefined` while judged rules are off (`ttsr.judge`). */
 	ruleJudge(): Judge | undefined;
+	/**
+	 * Judge for `judgeContext: session` gates, which send the session (user text, tool results) to the
+	 * judge: under the session's credential redaction, with the context window of the model it routes
+	 * to first when known. `undefined` while judged rules are off.
+	 */
+	sessionRuleJudge(): { judge: Judge; contextWindow?: number } | undefined;
 	/** Delivers a judged-rule warning without interrupting the run. */
 	deliverRuleWarning(content: string, ruleNames: string[]): Promise<void>;
 	/** Changes when the session is replaced; verdicts from an older generation are dropped. */
@@ -119,6 +234,16 @@ export class TtsrCoordinator {
 	#pendingJudgments = new Set<Promise<void>>();
 	/** Content indices of the current response's tool calls that reached `toolcall_end`. */
 	#endedToolCalls = new Set<number>();
+	/** Prompts a human typed: only one of them claims what `/ttsr once` armed. */
+	readonly #humanPrompts = new WeakSet<AgentMessage>();
+	/** What `/ttsr once` armed for the turn of the next prompt a human types. */
+	#nextTurnSuspension: Suspension | undefined;
+	/** What the latest user message's turn suspends until the reply to it ends. */
+	#turnSuspension: Suspension | undefined;
+	/** What `/ttsr suspend` suspends until `/ttsr resume` or a session replacement. */
+	#sessionSuspension: Suspension | undefined;
+	/** Suspended matches already audited, by stream and rule: an output's end and its message's end both check it. */
+	#auditedOverrides = new Set<string>();
 	/** Partial-check pacing of the current response's streaming tool calls, by content index. */
 	#toolStreams = new Map<number, ToolStreamPace>();
 
@@ -128,7 +253,21 @@ export class TtsrCoordinator {
 		this.#inspector = new TtsrToolInspector(
 			() => host.agent.state.tools,
 			() => host.sessionManager.getCwd(),
+			// Gates and interrupt rules still see the call, but only its serialized arguments: a
+			// file-globbed rule may now miss it, so say so where the user looks, not only in the log.
+			(toolName, hook, error) => {
+				const reason = error instanceof Error ? error.message : String(error);
+				host
+					.emitSessionEvent({
+						type: "notice",
+						level: "warning",
+						message: `TTSR: the ${toolName} tool's ${hook} hook failed (${reason}); its calls are matched and gated on their raw arguments, so file-scoped rules may not apply to them.`,
+						source: "ttsr",
+					})
+					.catch(() => {});
+			},
 		);
+		manager?.setSuspension(rule => this.isSuspended(rule.name));
 	}
 
 	/** Configured TTSR manager, when stream rules are enabled. */
@@ -161,6 +300,7 @@ export class TtsrCoordinator {
 	onAssistantMessageStart(): void {
 		this.#manager?.resetBuffer();
 		this.#endedToolCalls.clear();
+		this.#auditedOverrides.clear();
 		this.#toolStreams.clear();
 	}
 
@@ -179,6 +319,140 @@ export class TtsrCoordinator {
 			if (!this.#bridgedToolCalls.has(toolCallId)) this.#perToolInjections.delete(toolCallId);
 		}
 	}
+
+	/**
+	 * Marks `message` as a prompt a human typed. Only such a prompt claims an armed `/ttsr once`, so
+	 * assistant output, tool results, files, extension messages and agent-authored prompts never start a
+	 * suspended turn.
+	 */
+	noteHumanPrompt(message: AgentMessage): void {
+		if (this.#manager) this.#humanPrompts.add(message);
+	}
+
+	/**
+	 * A user message entered the conversation. The previous turn suspension ends; a prompt a human typed
+	 * claims what `/ttsr once` armed in this session generation, which then suspends that turn only.
+	 */
+	onUserMessageStart(message: AgentMessage): void {
+		this.#turnSuspension = undefined;
+		const armed = this.#nextTurnSuspension;
+		if (!armed || !this.#humanPrompts.has(message)) return;
+		this.#nextTurnSuspension = undefined;
+		if (armed.generation !== this.#host.sessionGeneration()) return;
+		this.#turnSuspension = armed;
+		logger.info("TTSR rules suspended for this turn", { rules: describeSuspension(armed.rules) });
+	}
+
+	/** The active stream rules with the suspension holding each now; undefined while stream rules are off. */
+	ruleStates(): TtsrRuleState[] | undefined {
+		if (!this.#manager) return undefined;
+		const generation = this.#host.sessionGeneration();
+		return this.#manager.getRules().map(rule => {
+			let suspended: TtsrRuleState["suspended"];
+			if (suspends(this.#sessionSuspension, rule.name, generation)) suspended = "session";
+			else if (suspends(this.#turnSuspension, rule.name, generation)) suspended = "turn";
+			else if (suspends(this.#nextTurnSuspension, rule.name, generation)) suspended = "next-turn";
+			return { rule, suspended };
+		});
+	}
+
+	/**
+	 * Arms a suspension of the rules `names` picks (every rule when empty) for the turn of the next prompt
+	 * a human types, replacing an earlier armed one. Undefined while stream rules are off.
+	 */
+	suspendNextTurn(names: readonly string[]): TtsrRuleSelection | undefined {
+		const selection = this.#select(names);
+		if (!selection) return undefined;
+		this.#nextTurnSuspension = { rules: selection.rules, generation: this.#host.sessionGeneration() };
+		logger.info("TTSR rules suspended for the next turn", { rules: describeSuspension(selection.rules) });
+		return selection;
+	}
+
+	/**
+	 * Suspends the rules `names` picks (every rule when empty) for the rest of this session generation,
+	 * replacing an earlier session suspension. Undefined while stream rules are off.
+	 */
+	suspendSession(names: readonly string[]): TtsrRuleSelection | undefined {
+		const selection = this.#select(names);
+		if (!selection) return undefined;
+		this.#sessionSuspension = { rules: selection.rules, generation: this.#host.sessionGeneration() };
+		logger.info("TTSR rules suspended for this session", { rules: describeSuspension(selection.rules) });
+		return selection;
+	}
+
+	/** Ends every suspension: the session's and an armed or running `/ttsr once`. Whether one was in force. */
+	resumeRules(): boolean {
+		const generation = this.#host.sessionGeneration();
+		const active = [this.#sessionSuspension, this.#turnSuspension, this.#nextTurnSuspension].some(
+			suspension => suspension?.generation === generation,
+		);
+		this.#sessionSuspension = undefined;
+		this.#turnSuspension = undefined;
+		this.#nextTurnSuspension = undefined;
+		if (active) logger.info("TTSR suspension ended");
+		return active;
+	}
+
+	#select(names: readonly string[]): TtsrRuleSelection | undefined {
+		if (!this.#manager) return undefined;
+		const selection = selectRules(names, new Set(this.#manager.getRules().map(rule => rule.name)));
+		if (selection.unknown.length > 0) logger.warn("TTSR /ttsr names no active rule", { rules: selection.unknown });
+		return selection;
+	}
+
+	/** The reply to the latest user message ended: the turn suspension lapses. */
+	onRunEnd(): void {
+		this.#turnSuspension = undefined;
+	}
+
+	/** Whether a human's `/ttsr` suspends the rule named `ruleName` now: the turn's set plus the session's. */
+	isSuspended(ruleName: string): boolean {
+		// Matching asks per rule and delta; with no suspension in force that is all it costs.
+		if (!this.#turnSuspension && !this.#sessionSuspension) return false;
+		const generation = this.#host.sessionGeneration();
+		return (
+			suspends(this.#turnSuspension, ruleName, generation) || suspends(this.#sessionSuspension, ruleName, generation)
+		);
+	}
+
+	/** {@link isSuspended} as of now, for verdicts that arrive after the turn may have ended. */
+	#suspensionSnapshot(): (ruleName: string) => boolean {
+		const turn = this.#turnSuspension;
+		const session = this.#sessionSuspension;
+		if (!turn && !session) return NOTHING_SUSPENDED;
+		const generation = this.#host.sessionGeneration();
+		return ruleName => suspends(turn, ruleName, generation) || suspends(session, ruleName, generation);
+	}
+
+	/**
+	 * Sets aside the matches a human's `/ttsr` suspends, auditing each once per stream; returns the
+	 * rest. A suspended rule is not marked injected, so it fires again once the suspension ends.
+	 */
+	#withoutSuspended(matches: Rule[], context: TtsrMatchContext): Rule[] {
+		if (!this.#turnSuspension && !this.#sessionSuspension) return matches;
+		const kept: Rule[] = [];
+		const overridden: Rule[] = [];
+		for (const rule of matches) {
+			if (!this.isSuspended(rule.name)) {
+				kept.push(rule);
+				continue;
+			}
+			const key = `${context.streamKey ?? context.source}\0${rule.name}`;
+			if (this.#auditedOverrides.has(key)) continue;
+			this.#auditedOverrides.add(key);
+			overridden.push(rule);
+		}
+		this.#auditOverridden(overridden, { source: context.source, toolName: context.toolName });
+		return kept;
+	}
+
+	/** A suspended rule that would have fired: one log line and an overridden `ttsr_triggered`. */
+	#auditOverridden(rules: Rule[], where: Record<string, unknown>): void {
+		if (rules.length === 0) return;
+		logger.info("TTSR rules suppressed by /ttsr", { rules: rules.map(rule => rule.name), ...where });
+		this.#host.emitSessionEvent({ type: "ttsr_triggered", rules, overridden: true }).catch(() => {});
+	}
+
 	/** Checks one streamed message update and reports whether TTSR consumed it by aborting. */
 	async checkMessageUpdate(event: AgentEvent): Promise<boolean> {
 		if (event.type !== "message_update" || !this.#manager?.hasRules()) return false;
@@ -270,6 +544,7 @@ export class TtsrCoordinator {
 		} finally {
 			if (matchContext.streamKey) this.#manager.clearStream(matchContext.streamKey);
 		}
+		matches = this.#withoutSuspended(matches, matchContext);
 		if (matches.length === 0) return undefined;
 
 		this.#emitTriggerOnce(matchContext, matches);
@@ -666,8 +941,10 @@ export class TtsrCoordinator {
 			return;
 		}
 		const generation = this.#host.sessionGeneration();
+		// The suspension in force when the output completed decides, however late its verdict arrives.
+		const suspended = this.#suspensionSnapshot();
 		for (const output of this.#inspector.outputs(message)) {
-			const pending: Promise<void> = this.#judgeOutput(output, generation)
+			const pending: Promise<void> = this.#judgeOutput(output, generation, suspended)
 				.catch(error => {
 					logger.warn("TTSR judged rule check failed", {
 						subject: output.subject,
@@ -679,8 +956,11 @@ export class TtsrCoordinator {
 		}
 	}
 
-	/** One judge request per output: every eligible rule's question shares the billed state. */
-	async #judgeOutput(output: TtsrOutput, generation: number): Promise<void> {
+	/**
+	 * One judge request per output: every eligible rule's question shares the billed state. A flagged
+	 * rule `suspended` holds for is only audited.
+	 */
+	async #judgeOutput(output: TtsrOutput, generation: number, suspended: (ruleName: string) => boolean): Promise<void> {
 		const manager = this.#manager;
 		if (!manager) return;
 		const candidates = await manager.judgedCandidates(output.content, output.context);
@@ -689,7 +969,11 @@ export class TtsrCoordinator {
 		if (!judge) return;
 		const flagged = await judgeRules(judge, output, candidates);
 		if (flagged.length === 0 || this.#host.sessionGeneration() !== generation) return;
-		const rules = manager.claim(flagged);
+		this.#auditOverridden(
+			flagged.filter(rule => suspended(rule.name)),
+			{ subject: output.subject },
+		);
+		const rules = manager.claim(flagged.filter(rule => !suspended(rule.name)));
 		if (rules.length === 0) return;
 		this.#host.emitSessionEvent({ type: "ttsr_triggered", rules }).catch(() => {});
 		const warning = rules
@@ -706,6 +990,214 @@ export class TtsrCoordinator {
 			warning,
 			rules.map(rule => rule.name),
 		);
+	}
+
+	/**
+	 * Judges a call against `gate: before` rules before it runs: the refusal shown in place of its
+	 * result, or none to run it, and whether any gate rule covered the call at all. The call keeps the
+	 * name the model called the tool by, which rule scopes name; a call without one (bridged from an
+	 * eval cell, which reaches a tool by either name) matches scopes naming the tool or its wire name.
+	 * A rule with a `command` is probed by running it instead of asking the judge, once per call. When
+	 * the judge or a probe is off, fails, outlasts `ttsr.gateTimeoutMs`, answers no probability in 0..1
+	 * or (judge) can read only part of the call, each rule's `onJudgeError` decides. A rule a human's
+	 * `/ttsr` suspends never refuses; a refusal it would have made is audited. Rejects when `signal`
+	 * aborts the gate at any point: an aborted call is neither refused nor run.
+	 */
+	async gateToolCall(call: GatedCall, signal?: AbortSignal): Promise<GateVerdict> {
+		const manager = this.#manager;
+		if (!manager?.hasGateRules()) return { covered: false };
+		// Per-file gating needs a fork native capability; a launch through main.ts has already
+		// shown this, any other host (SDK, ACP) shows it at the first gated call instead.
+		const nativeCapabilityWarning = takeNativeCapabilityWarning();
+		if (nativeCapabilityWarning) {
+			this.#host
+				.emitSessionEvent({ type: "notice", level: "warning", message: nativeCapabilityWarning, source: "natives" })
+				.catch(() => {});
+		}
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: call.toolCallId,
+			name: call.name ?? call.tool.name,
+			arguments: isRecord(call.args) ? call.args : {},
+		};
+		const settings = this.#host.settings;
+		// Read from the operator layers only; a project layer does not set the gate's wait.
+		const timeout = AbortSignal.timeout(gateTimeoutMs(settings.grantAuthority?.() ?? settings));
+		const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+		const suspended = this.#suspensionSnapshot();
+		// Built once per call, and only when a `judgeContext: session` gate is judged.
+		let excerpt: string | undefined;
+		const sessionExcerpt = (): string => {
+			excerpt ??= guardSessionCut(this.#host.agent.state.messages);
+			return excerpt;
+		};
+		// One probe run per rule and call, however many of the call's outputs the rule covers.
+		const probes = new Map<Rule, Promise<ProbeVerdict>>();
+		// No name from the model: a bridged call matches scopes under its wire name too.
+		const wireName = call.name === undefined ? call.tool.customWireName?.toLowerCase() : undefined;
+		const toolAliases = wireName ? [wireName] : undefined;
+		const verdicts = await Promise.all(
+			this.#inspector
+				.gateOutputs(toolCall)
+				.map(output =>
+					this.#gateOutput(
+						manager,
+						toolCall,
+						output,
+						probes,
+						signal,
+						deadline,
+						suspended,
+						sessionExcerpt,
+						toolAliases,
+					),
+				),
+		);
+		// Prefiltering or a judge-less rule settles without waiting on the signal: an abort in
+		// between still rejects.
+		signal?.throwIfAborted();
+		const overridden = new Map(verdicts.flatMap(verdict => verdict?.overridden ?? []).map(rule => [rule.name, rule]));
+		this.#auditOverridden([...overridden.values()], { subject: toolCall.name, toolCallId: call.toolCallId });
+		const covered = verdicts.some(verdict => verdict !== undefined);
+		const refused = verdicts.find(verdict => verdict?.rule !== undefined);
+		if (!refused?.rule) return { covered };
+		const { rule, output, unjudged, truncated, probed } = refused;
+		this.#host.emitSessionEvent({ type: "ttsr_triggered", rules: [rule] }).catch(() => {});
+		return {
+			covered,
+			refusal: prompt.render(ttsrGateRefusedTemplate, {
+				name: rule.name,
+				path: this.#displayRulePath(rule.path),
+				subject: output.subject,
+				content: rule.content,
+				unjudged,
+				truncated,
+				probed,
+			}),
+		};
+	}
+
+	/**
+	 * Undefined when no gate rule covers `output`; else the first gate rule, in rule order, that refuses
+	 * it (`unjudged` when the judge or probe gave no answer, `truncated` when the judge read only a
+	 * prefix of `output`, `probed` when the rule's `command` decided), or no rule when every one allows
+	 * it. Rules `suspended` holds for never refuse: those that would have are listed in `overridden`.
+	 * `judgeContext: session` gates are judged in their own request, which adds `sessionExcerpt()` as
+	 * its own state key; the rest send the call alone. Tool scopes also match `toolAliases`.
+	 */
+	async #gateOutput(
+		manager: TtsrManager,
+		call: ToolCall,
+		output: TtsrOutput,
+		probes: Map<Rule, Promise<ProbeVerdict>>,
+		signal: AbortSignal | undefined,
+		deadline: AbortSignal,
+		suspended: (ruleName: string) => boolean,
+		sessionExcerpt: () => string,
+		toolAliases: readonly string[] | undefined,
+	): Promise<
+		| {
+				output: TtsrOutput;
+				rule?: Rule;
+				unjudged?: boolean;
+				truncated?: boolean;
+				probed?: boolean;
+				overridden: Rule[];
+		  }
+		| undefined
+	> {
+		const candidates = await untilAborted(signal, () =>
+			manager.gateCandidates(output.content, output.context, toolAliases),
+		);
+		if (candidates.length === 0) return undefined;
+		const verdictOf = (candidate: GateCandidate): Promise<ProbeVerdict> | undefined => {
+			if (!("command" in candidate)) return undefined;
+			let probe = probes.get(candidate.rule);
+			if (!probe) {
+				const cwd = this.#host.sessionManager.getCwd();
+				probe = runGateProbe(candidate.rule, candidate.command, call, cwd, this.#host.settings, deadline);
+				probes.set(candidate.rule, probe);
+			}
+			return probe;
+		};
+		// Probes start before the judge is asked, so the two share the deadline instead of adding up.
+		const probeVerdicts = candidates.map(verdictOf);
+		const asked = candidates.filter((candidate): candidate is JudgedCandidate => !("command" in candidate));
+		const callOnly = asked.filter(candidate => !candidate.judgeSession);
+		const withSession = asked.filter(candidate => candidate.judgeSession);
+		const judgeGroup = async (
+			group: JudgedCandidate[],
+			judge: Judge | undefined,
+			session?: JudgedSession,
+		): Promise<RuleProbabilities | undefined> => {
+			if (group.length === 0 || !judge) return undefined;
+			try {
+				return await untilAborted(deadline, () =>
+					judgeRuleProbabilities(judge, output, group, { signal: deadline }, session),
+				);
+			} catch (error) {
+				// A call the user aborted says nothing about the judge.
+				if (signal?.aborted) throw error;
+				logger.warn("TTSR gate judge failed; onJudgeError decides", {
+					subject: output.subject,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return undefined;
+			}
+		};
+		const sessionJudge = withSession.length > 0 ? this.#host.sessionRuleJudge() : undefined;
+		const [callOnlyJudged, withSessionJudged] = await Promise.all([
+			judgeGroup(callOnly, callOnly.length > 0 ? this.#host.ruleJudge() : undefined),
+			judgeGroup(
+				withSession,
+				sessionJudge?.judge,
+				sessionJudge && { excerpt: sessionExcerpt(), contextWindow: sessionJudge.contextWindow },
+			),
+		]);
+		const overridden: Rule[] = [];
+		for (const [index, candidate] of candidates.entries()) {
+			const { rule } = candidate;
+			if ("command" in candidate) {
+				const verdict = await probeVerdicts[index];
+				const refusal =
+					verdict === "refuse"
+						? { unjudged: false, probed: true }
+						: verdict === "failed" && rule.onJudgeError === "block"
+							? { unjudged: true, probed: true }
+							: undefined;
+				if (refusal && suspended(rule.name)) overridden.push(rule);
+				else if (refusal) return { rule, output, ...refusal, overridden };
+				continue;
+			}
+			const group = candidate.judgeSession ? withSession : callOnly;
+			const judged = candidate.judgeSession ? withSessionJudged : callOnlyJudged;
+			const truncated = judged?.truncated === true;
+			const probability = judged?.probabilities[group.indexOf(candidate)];
+			// A probability outside 0..1 is no answer.
+			const answered = probability !== undefined && probability >= 0 && probability <= 1;
+			// A yes about the part the judge read refuses; a no covers only that part.
+			const refusal =
+				answered && probability >= JUDGED_RULE_THRESHOLD
+					? { unjudged: false }
+					: (!answered || truncated) && rule.onJudgeError === "block"
+						? { unjudged: true, truncated }
+						: undefined;
+			if (refusal && suspended(rule.name)) {
+				overridden.push(rule);
+				continue;
+			}
+			if (refusal) return { rule, output, ...refusal, overridden };
+			if (answered && !truncated) continue;
+			if (truncated) {
+				logger.warn("TTSR gate judge read only part of the call; running it", {
+					rule: rule.name,
+					subject: output.subject,
+				});
+			} else if (judged) {
+				logger.warn("TTSR gate judge gave no answer; running the call", { rule: rule.name });
+			}
+		}
+		return { output, overridden };
 	}
 
 	/**
@@ -750,17 +1242,18 @@ export class TtsrCoordinator {
 		if (!this.#manager) return [];
 		const entries = this.#inspector.entries(toolCall);
 		if (entries) {
-			const matches: Rule[] = [];
+			const matches = new Set<Rule>();
 			for (const entry of entries) {
-				matches.push(
-					...this.#manager.checkSnapshot(
-						entry.digest,
-						this.#inspector.perFileContext(matchContext, entry.path),
-						options,
-					),
-				);
+				const fileContext = this.#inspector.perFileContext(matchContext, entry.path);
+				for (const rule of this.#manager.checkSnapshot(entry.digest, fileContext, options)) matches.add(rule);
 			}
-			return matches;
+			// The digests are added lines only, so a rule on edit syntax (a file header naming a
+			// placeholder snapshot tag) reads each file's patch grammar, scoped to that file.
+			for (const grammar of this.#inspector.patchGrammar(toolCall) ?? []) {
+				const grammarContext = this.#inspector.grammarContext(matchContext, grammar.path);
+				for (const rule of this.#manager.checkSnapshot(grammar.text, grammarContext, options)) matches.add(rule);
+			}
+			return [...matches];
 		}
 		const digest = this.#inspector.digest(toolCall);
 		if (digest !== undefined) return this.#manager.checkSnapshot(digest, matchContext, options);
@@ -796,6 +1289,8 @@ export class TtsrCoordinator {
 	}
 
 	#handleMatches(matches: Rule[], matchContext: TtsrMatchContext, targetTimestamp: number | undefined): boolean {
+		matches = this.#withoutSuspended(matches, matchContext);
+		if (matches.length === 0) return false;
 		const shouldInterrupt = this.#shouldInterrupt(matches, matchContext);
 		const matchedToolId = this.#extractToolCallId(matchContext);
 		const perToolId = shouldInterrupt ? undefined : matchedToolId;

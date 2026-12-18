@@ -11,6 +11,9 @@
  *   - `migrate --from-local [--include-env] [--include-oauth] [--dry-run]` —
  *     uploads local SQLite + env API keys to the broker, skipping anything
  *     the broker already has.
+ *   - `refresh [provider]` — force-refreshes stored OAuth credentials, including
+ *     providers the sweep leaves alone (`refresh { on-use-only #true }`); an
+ *     explicit request is the "about to use" those providers gate on.
  *   - `status` — health-pings the configured remote broker.
  */
 import * as fs from "node:fs/promises";
@@ -26,6 +29,7 @@ import {
 	isLoginListed,
 	isSameOAuthAccount,
 	listProvidersWithEnvKey,
+	REMOTE_REFRESH_SENTINEL,
 	matchesReplacementCredential,
 	type OAuthCredential,
 	SqliteAuthCredentialStore,
@@ -36,7 +40,7 @@ import {
 	openLocalAuthCredentialStore,
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
-import { refreshOAuthToken } from "@oh-my-pi/pi-ai/oauth";
+import { getOAuthCredentialProvider, refreshOAuthToken } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { BROKER_CALLBACK_PORT_ENV, resolveCallbackPort } from "@oh-my-pi/pi-ai/registry/engine/oauth-code";
 import { authPolicyFor, providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -44,10 +48,11 @@ import { $which, APP_NAME, getAgentDbPath, getConfigRootDir, logger, postmortem,
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { setTransports as setLoggerTransports } from "@oh-my-pi/pi-utils/logger";
 import { $ } from "bun";
+import { ModelRegistry } from "../config/model-registry";
 import { refreshManagedMcpOAuthCredential } from "../mcp/oauth-credentials";
 import { isManagedMCPOAuthCredentialId, mcpOAuthServerUrlFromCredentialId } from "../mcp/oauth-flow";
 import {
-	applyUnpausedProviders,
+	applyOperatorAuthSettings,
 	resolveAuthBrokerConfig,
 	resolveEffectiveSettings,
 } from "../session/auth-broker-config";
@@ -55,7 +60,16 @@ import { pickIndex, pickOAuthProvider, runTerminalOAuthLogin } from "./oauth-ter
 import { untilShutdownSignal } from "./shutdown-signal";
 import { generateToken, printTokenFile, readTokenFile, writeTokenFile } from "./token-file";
 
-export type AuthBrokerAction = "serve" | "token" | "login" | "logout" | "status" | "import" | "migrate" | "list";
+export type AuthBrokerAction =
+	| "serve"
+	| "token"
+	| "login"
+	| "logout"
+	| "status"
+	| "import"
+	| "migrate"
+	| "list"
+	| "refresh";
 
 export interface AuthBrokerCommandArgs {
 	action: AuthBrokerAction;
@@ -89,6 +103,7 @@ const ACTIONS: readonly AuthBrokerAction[] = [
 	"migrate",
 	"status",
 	"list",
+	"refresh",
 ];
 
 function getTokenFilePath(): string {
@@ -151,7 +166,7 @@ async function runServe(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 
 	const bind = flags.bind ?? DEFAULT_AUTH_BROKER_BIND;
 	const token = await ensureToken();
-	applyUnpausedProviders(await resolveEffectiveSettings());
+	applyOperatorAuthSettings(await resolveEffectiveSettings());
 	const store = await openLocalAuthCredentialStore();
 	const storage = createBrokerAuthStorage(store);
 	await storage.credentials.reload();
@@ -183,7 +198,7 @@ async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	if (flags.via && !flags.provider) {
 		throw new Error("Usage: omp auth-broker login <provider> --via=user@host (provider required for remote login)");
 	}
-	applyUnpausedProviders(await resolveEffectiveSettings());
+	applyOperatorAuthSettings(await resolveEffectiveSettings());
 	const providers = getOAuthProviders();
 	// One interface for picker + login prompts; closed before `--via` hands
 	// stdin to ssh.
@@ -222,6 +237,9 @@ async function runLocalLogin(rl: readline.Interface, provider: string): Promise<
 	await storage.credentials.reload();
 	try {
 		await runTerminalOAuthLogin(rl, storage, provider);
+		const credentialProvider = getOAuthCredentialProvider(provider);
+		const modelRegistry = new ModelRegistry(storage);
+		await modelRegistry.refreshProvider(credentialProvider, "online");
 		process.stdout.write(`\nCredentials saved to ${getAgentDbPath()}\n`);
 	} finally {
 		store.close();
@@ -299,7 +317,7 @@ async function runLogout(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 }
 
 async function runList(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
-	applyUnpausedProviders(await resolveEffectiveSettings());
+	applyOperatorAuthSettings(await resolveEffectiveSettings());
 	const providers = getOAuthProviders().filter(p => isLoginListed(p));
 	if (flags.json) {
 		process.stdout.write(`${JSON.stringify(providers.map(p => ({ id: p.id, name: p.name })))}\n`);
@@ -321,6 +339,7 @@ async function runList(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 const CLIPROXY_TYPE_TO_PROVIDER: Record<string, string> = {
 	claude: "anthropic",
 	codex: "openai-codex",
+	antigravity: "google-antigravity",
 };
 
 interface CliProxyCredentialJson {
@@ -738,6 +757,65 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 	}
 }
 
+async function runRefresh(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
+	const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
+	// Broker storage, not the default local one: the vault also holds managed
+	// MCP OAuth rows, which only this refresher knows how to re-mint.
+	const storage = createBrokerAuthStorage(store);
+	try {
+		await storage.credentials.reload();
+		const targets = store
+			.listAuthCredentials(flags.provider)
+			.filter(entry => entry.credential.type === "oauth" && entry.credential.refresh !== REMOTE_REFRESH_SENTINEL);
+		if (targets.length === 0) {
+			const message = flags.provider
+				? `No refreshable OAuth credentials for ${flags.provider}.`
+				: "No refreshable OAuth credentials to refresh.";
+			if (flags.json) process.stdout.write(`${JSON.stringify({ ok: true, results: [] })}\n`);
+			else process.stdout.write(`${message}\n`);
+			return;
+		}
+		const results = await Promise.all(
+			targets.map(async entry => {
+				try {
+					const refreshed = await storage.oauth.refresh(entry.id);
+					return {
+						ok: true as const,
+						provider: entry.provider,
+						id: entry.id,
+						email: refreshed.credential.type === "oauth" ? (refreshed.credential.email ?? null) : null,
+						expires: refreshed.credential.type === "oauth" ? refreshed.credential.expires : null,
+					};
+				} catch (error) {
+					return {
+						ok: false as const,
+						provider: entry.provider,
+						id: entry.id,
+						error: error instanceof Error ? error.message : String(error),
+					};
+				}
+			}),
+		);
+		if (flags.json) {
+			process.stdout.write(`${JSON.stringify({ ok: results.every(result => result.ok), results })}\n`);
+		} else {
+			for (const result of results) {
+				if (result.ok) {
+					const account = result.email ? ` ${result.email}` : "";
+					process.stdout.write(`Refreshed ${result.provider}${account} (credential #${result.id})\n`);
+				} else {
+					process.stdout.write(
+						`${chalk.red("FAILED")} ${result.provider} (credential #${result.id}): ${result.error}\n`,
+					);
+				}
+			}
+		}
+		if (!results.every(result => result.ok)) process.exitCode = 1;
+	} finally {
+		store.close();
+	}
+}
+
 async function runStatus(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	const cfg = await resolveAuthBrokerConfig();
 	if (!cfg) {
@@ -794,6 +872,9 @@ export async function runAuthBrokerCommand(cmd: AuthBrokerCommandArgs): Promise<
 			return;
 		case "list":
 			await runList(cmd.flags);
+			return;
+		case "refresh":
+			await runRefresh(cmd.flags);
 			return;
 		default: {
 			// Exhaustive check.

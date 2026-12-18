@@ -2,6 +2,7 @@ import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { createMediaGatewayRequest } from "../images/gateway-request";
 import {
 	decodeTranscriptionUsage,
 	type TranscriptionOptions,
@@ -41,18 +42,24 @@ export async function transcribeXai(
 
 	// xAI ignores option fields that follow `file`, so `file` goes last.
 	const form = new FormData();
-	form.append("model", model.id);
+	form.append("model", model.requestModelId ?? model.id);
 	if (request.language !== undefined) form.append("language", request.language);
 	const fileName = request.fileName?.trim() || "audio";
 	form.append("file", new File([request.audio], fileName, { type: request.mimeType }));
 
-	const fetchImpl = options.fetch ?? fetch;
+	const gateway = createMediaGatewayRequest(model, options, "transcription");
+	const fetchImpl = gateway.fetch;
 	const response = await withAuth(
 		options.apiKey,
 		async key => {
+			const configuredHeaders = model.resolveHeaders ? await model.resolveHeaders(options.signal) : model.headers;
+			const headers = new Headers(configuredHeaders);
+			headers.set("Authorization", `Bearer ${key}`);
+			headers.set("Accept", "application/json");
+			headers.delete("Content-Type");
 			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/stt`, {
 				method: "POST",
-				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+				headers,
 				body: form,
 				signal: options.signal,
 			});
@@ -69,19 +76,19 @@ export async function transcribeXai(
 	for (const raw of parsed.words ?? []) {
 		const word = xaiWordSchema(raw);
 		if (word instanceof type.errors) throw malformed(model, `word ${words.length}: ${word.summary}`);
-		const { text, ...rest } = word;
-		words.push({ ...rest, word: text });
+		const { text, ...rest } = raw as Record<string, unknown> & { text: string };
+		words.push({ ...rest, word: text, start: word.start, end: word.end });
 	}
 	// xAI bills the audio duration; report it as usage seconds for per-second pricing.
 	const decoded = decodeTranscriptionUsage(model, { seconds: parsed.duration });
-	return {
+	return gateway.result({
 		text: parsed.text,
 		...(parsed.language !== undefined && { language: parsed.language }),
 		...(parsed.duration !== undefined && { duration: parsed.duration }),
 		...(parsed.words !== undefined && { words }),
 		...(decoded.seconds !== undefined && { seconds: decoded.seconds }),
 		usage: decoded.usage,
-	};
+	});
 }
 
 function malformed(model: Model<Api>, detail: string): AIError.ProviderResponseError {

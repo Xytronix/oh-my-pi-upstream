@@ -2,13 +2,14 @@
  * Host-side handler for the eval `agent()` helper.
  */
 import { type } from "@oh-my-pi/omptype";
+import { Effort } from "@oh-my-pi/pi-ai";
+import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
+import { invalidModelSelectorReason, normalizeModelSelector } from "../task/per-call-model";
 import {
 	buildStructuredSubagentRecoveryHint,
-	invalidModelSelectorReason,
-	normalizeModelSelector,
 	reserveStructuredSubagentId,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
@@ -22,6 +23,7 @@ import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import { assertEvalSpawnBudget } from "./budget-bridge";
 import type { JsStatusEvent } from "./js/shared/types";
+import { formatModelReportLine } from "../session/model-report";
 
 /** Synthetic bridge name reserved for the `agent()` helper across both runtimes. */
 export const EVAL_AGENT_BRIDGE_NAME = "__agent__";
@@ -29,7 +31,9 @@ export const EVAL_AGENT_BRIDGE_NAME = "__agent__";
 const agentArgsSchema = type({
 	prompt: "string>0",
 	"agent?": "string>0",
-	"model?": "string",
+	"model?": "string | string[]",
+	"fallback?": "'none'",
+	"effort?": type.enumerated(Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max),
 	"label?": "string",
 	"schema?": "unknown",
 	"schemaMode?": "'permissive' | 'strict'",
@@ -37,13 +41,15 @@ const agentArgsSchema = type({
 	"apply?": "boolean",
 	"merge?": "boolean",
 	"tools?": "string[]",
-	"+": "delete",
+	"+": "reject",
 });
 
 interface EvalAgentArgs {
 	prompt: string;
 	agent?: string;
-	model?: string;
+	model?: string | string[];
+	fallback?: "none";
+	effort?: Effort;
 	label?: string;
 	schema?: unknown;
 	schemaMode?: StructuredSubagentSchemaMode;
@@ -73,6 +79,12 @@ export interface EvalAgentResult {
 		agent: string;
 		id: string;
 		model?: string | string[];
+		modelOverride?: string | string[];
+		modelRole?: string;
+		resolvedModelIdentity?: string;
+		resolvedThinkingLevel?: SingleResult["resolvedThinkingLevel"];
+		/** Requested versus served model and effort of the child. */
+		modelReport?: SingleResult["modelReport"];
 		structured: boolean;
 		schemaSource?: "caller" | "agent" | "session";
 		schemaMode?: StructuredSubagentSchemaMode;
@@ -145,7 +157,9 @@ async function buildEvalAgentResult(execution: StructuredSubagentResult): Promis
 
 	const hasData = structured && structuredOutput !== undefined && Object.hasOwn(structuredOutput, "data");
 	const data = structuredOutput?.data;
-	const text = structured ? result.output : result.output + mergeSummary;
+	// Unstructured text gains the `<model .../>` line; structured data stays parseable as returned.
+	const output = structured ? result.output : result.output + mergeSummary;
+	const text = structured || !result.modelReport ? output : `${output}\n${formatModelReportLine(result.modelReport)}`;
 	const schemaSource = structuredOutput?.source === "none" ? undefined : structuredOutput?.source;
 	const schemaMode = structured ? structuredOutput?.mode : undefined;
 	const schemaStatus = structuredOutput?.status === "unavailable" ? undefined : structuredOutput?.status;
@@ -159,6 +173,13 @@ async function buildEvalAgentResult(execution: StructuredSubagentResult): Promis
 			agent: result.agent,
 			id: result.id,
 			...(model !== undefined ? { model } : {}),
+			...((result.modelOverride ?? policy.modelOverride)
+				? { modelOverride: result.modelOverride ?? policy.modelOverride }
+				: {}),
+			...((result.modelRole ?? policy.modelRole) ? { modelRole: result.modelRole ?? policy.modelRole } : {}),
+			...(result.resolvedModelIdentity ? { resolvedModelIdentity: result.resolvedModelIdentity } : {}),
+			...(result.resolvedThinkingLevel !== undefined ? { resolvedThinkingLevel: result.resolvedThinkingLevel } : {}),
+			...(result.modelReport ? { modelReport: result.modelReport } : {}),
 			structured,
 			...(schemaSource !== undefined ? { schemaSource } : {}),
 			...(schemaMode !== undefined ? { schemaMode } : {}),
@@ -199,8 +220,11 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 			session: options.session,
 			invocationKind: "eval",
 			assignment: parsed.prompt,
+			signal: options.signal,
 			...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
 			...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
+			fallback: parsed.fallback,
+			...(parsed.effort !== undefined ? { effort: parsed.effort } : {}),
 			...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
 			...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
 			...(isolation ? { isolation } : {}),
@@ -215,7 +239,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		manager.register(
 			"task",
 			id,
-			async ({ signal, reportProgress, markRunning }) => {
+			async ({ signal, reportProgress, markRunning, suspendRunning, resumeRunning }) => {
 				markRunning();
 				let latestProgress: AgentProgress | undefined;
 				try {
@@ -225,6 +249,8 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 						assignment: parsed.prompt,
 						...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
 						...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
+						fallback: parsed.fallback,
+						...(parsed.effort !== undefined ? { effort: parsed.effort } : {}),
 						...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
 						...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
 						identity: { id, label: parsed.label },
@@ -232,6 +258,8 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 						...(customTools ? { customTools } : {}),
 						retainArtifacts: true,
 						keepAlive: true,
+						// A quota-paused run stops counting toward the background-job cap until it resumes.
+						executionSlot: { release: suspendRunning, reacquire: wait => untilAborted(wait, resumeRunning) },
 						signal,
 						onProgress: progress => {
 							latestProgress = progress;

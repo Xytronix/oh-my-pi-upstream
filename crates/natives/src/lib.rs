@@ -322,6 +322,34 @@ pub fn pi_natives_build_version() -> Option<String> {
 	String::from_utf8(payload).ok()
 }
 
+/// Fork capability manifest: comma-separated capability ids, NUL-terminated,
+/// behind a magic prefix. Build tooling reads it from the raw `.node` bytes
+/// (`packages/natives/native/capabilities.js`, no `dlopen` needed for cross
+/// targets) and the loader through [`pi_natives_capabilities`]. An addon
+/// without it (an upstream npm prebuilt of the same release) is reported as
+/// lacking every fork capability the TypeScript side declares.
+///
+/// Add an id here when a fork-only native behavior lands, together with its
+/// entry in `EXPECTED_NATIVE_CAPABILITIES` (`capabilities.js`).
+#[used]
+static CAPABILITY_MANIFEST: &[u8] = b"PI_NATIVES_CAPABILITIES:edit-sections\0";
+
+/// Length of the `PI_NATIVES_CAPABILITIES:` magic prefix.
+const CAPABILITY_MAGIC_LEN: usize = 24;
+
+/// Fork capability ids this addon implements (see [`CAPABILITY_MANIFEST`]).
+#[napi(js_name = "__piNativesCapabilities")]
+pub fn pi_natives_capabilities() -> Vec<String> {
+	let body = &CAPABILITY_MANIFEST[CAPABILITY_MAGIC_LEN..];
+	let body = body.strip_suffix(b"\0").unwrap_or(body);
+	std::str::from_utf8(body)
+		.unwrap_or_default()
+		.split(',')
+		.filter(|id| !id.is_empty())
+		.map(str::to_owned)
+		.collect()
+}
+
 /// Native module entry point: install crash diagnostics before any tool can
 /// invoke a panicking or allocating native call, and make the programs the
 /// shell starts for the model the out-of-memory killer's first pick

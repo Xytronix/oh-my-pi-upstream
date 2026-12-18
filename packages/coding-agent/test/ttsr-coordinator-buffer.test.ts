@@ -1,13 +1,15 @@
 import { afterEach, describe, expect, it, type Mock, setSystemTime, vi } from "bun:test";
 import type { AfterToolCallContext, Agent, AgentEvent, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ToolCall } from "@oh-my-pi/pi-ai";
-import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { TtsrTool } from "@oh-my-pi/pi-coding-agent/session/ttsr-outputs";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
 const CONDITION = "FORBIDDEN";
 
@@ -681,6 +683,81 @@ describe("TTSR tool stream pacing", () => {
 		setSystemTime(1_250);
 		await coordinator.checkMessageUpdate(toolDelta(message, "ls"));
 		expect(emitSessionEvent).toHaveBeenCalledTimes(1);
+	});
+});
+
+/**
+ * An edit's per-file digests are its added lines only, so a rule on edit syntax, such as a file
+ * header naming a placeholder snapshot tag, used to see the call only while its partial arguments
+ * fell back to raw text: a call whose first checked arguments already parsed, or that arrived
+ * whole at `toolcall_end`, slipped past it.
+ */
+describe("TTSR edit patch grammar", () => {
+	// Built at runtime so this file's own source never holds a placeholder header.
+	const PLACEHOLDER = `#${"0".repeat(4)}]`;
+
+	function tagRule(scope: string): Rule {
+		return {
+			name: "no-invented-edit-tag",
+			path: "no-invented-edit-tag.md",
+			content: "Use the real snapshot tag.",
+			condition: ["\\[[^\\]\\n]+#(?:0000|XXXX)\\]"],
+			scope: [scope],
+			_source: { provider: "test", providerName: "test", path: "no-invented-edit-tag.md", level: "project" },
+		};
+	}
+
+	function editCoordinator(mode: "hashline" | "apply_patch", rule: Rule) {
+		const edit = new EditTool({ cwd: "/work", settings: Settings.isolated() } as unknown as ToolSession, mode);
+		const { host } = makeHost([edit as AgentTool]);
+		const manager = new TtsrManager({ enabled: true, contextMode: "discard", interruptMode: "always" });
+		expect(manager.addRule(rule)).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		coordinator.onAssistantMessageStart();
+		return coordinator;
+	}
+
+	function toolCallEnd(args: Record<string, unknown>): AgentEvent {
+		const toolCall: ToolCall = { type: "toolCall", id: "call-1", name: "edit", arguments: args };
+		const message = assistantMessage([toolCall]);
+		return update(message, { type: "toolcall_end", contentIndex: 0, partial: message as AssistantMessage, toolCall });
+	}
+
+	it("interrupts a complete edit call whose file header names a placeholder tag", async () => {
+		const coordinator = editCoordinator("hashline", tagRule("tool:edit"));
+		const args = { input: `[src/a.ts${PLACEHOLDER}\nPUT 1.=1:\n+const a = 1;\n` };
+
+		expect(await coordinator.checkMessageUpdate(toolCallEnd(args))).toBe(true);
+	});
+
+	it("interrupts a streamed edit call whose first delta already parses with a placeholder header", async () => {
+		const coordinator = editCoordinator("hashline", tagRule("tool:edit"));
+		const args = { input: `[src/a.ts${PLACEHOLDER}\nPUT 1.=1:\n+const a = 1;\n` };
+		const message = assistantMessage([{ type: "toolCall", id: "call-1", name: "edit", arguments: args }]);
+
+		expect(await coordinator.checkMessageUpdate(toolDelta(message, JSON.stringify(args)))).toBe(true);
+	});
+
+	it("matches a file's header only under that file's scope", async () => {
+		const coordinator = editCoordinator("hashline", tagRule("tool:edit(*.md)"));
+		const args = { input: `[src/a.ts${PLACEHOLDER}\nPUT 1.=1:\n+const a = 1;\n[README.md#7E51]\nPUT 1.=1:\n+# A\n` };
+
+		expect(await coordinator.checkMessageUpdate(toolCallEnd(args))).toBe(false);
+	});
+
+	it("does not match code the call removes or anchors on", async () => {
+		const coordinator = editCoordinator("apply_patch", makeRule("tool:edit"));
+		const input = [
+			"*** Begin Patch",
+			"*** Update File: src/a.ts",
+			"@@",
+			` const keep = "${CONDITION}";`,
+			`-const a = "${CONDITION}";`,
+			"+const a = 1;",
+			"*** End Patch",
+		].join("\n");
+
+		expect(await coordinator.checkMessageUpdate(toolCallEnd({ input }))).toBe(false);
 	});
 });
 

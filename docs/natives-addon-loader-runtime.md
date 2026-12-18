@@ -88,14 +88,17 @@ For each candidate:
 2. Open `candidate` with `openNativeAddon`, which calls `process.dlopen` once per path. Bun's `require` cannot load a module from a path that contains `?`, which a `HOME`, `PI_NATIVES_DIR` or install directory can hold; `dlopen` takes the path as it is. A failed open records `dlopen`'s reason for the candidate, caches nothing, and the next candidate is tried.
 3. Unless this is workspace development, require `__piNativesBuildVersion()` to return the package version. The build pipeline writes that version into a fixed 64-byte slot (`PI_NATIVES_VERSION_STAMP:<version>` + NUL padding) after linking (`scripts/stamp-native-version.ts`, called from every `scripts/bazel-natives.ts` install, the local cargo build, and the Nix package build), so a release bump edits no Rust input. Addons published before the stamp expose a per-release `__piNativesV<version_with_underscores>` export instead; those are still read as their release for diagnosis.
 4. Call `__ompInstallTokioRuntime()` if the addon provides it.
-5. Best-effort remove valid semantic-version cache directories older than the current version.
-6. Return the bindings.
+5. Call `__ompSetGrammarDir(<nativesDir>/grammars)` if the addon provides it.
+6. Best-effort remove valid semantic-version cache directories older than the current version.
+7. Return the bindings.
 
 The version error distinguishes a previous addon still resident in the current process from a stale file on disk. If the loaded exports report an older release but the candidate bytes contain the current stamp (`PI_NATIVES_VERSION_STAMP:<packageVersion>\0`), the diagnostic says to restart. Otherwise it says to reinstall. The loader does not validate all public exports. As a compatibility exception, an addon with no release identity is accepted if it has `countTokens`, `executeShell`, `visibleWidth`, and a `DesktopSession` with `capture`, `execute`, and `close`, and the candidate bytes do not carry the expected current stamp. An unstamped current addon that exposes the stamp reader is not eligible.
 
 Workspace development skips the version check entirely, so a checkout that pulled a newer release boots before its rebuild. That tolerance is not silent: `native/index.js` uses `missingNativeExport(symbol)` for missing ordinary function exports (release-identity functions remain raw passthroughs), which is `undefined` on a current addon and a throwing stub on a stale one naming the symbol, the addon path, the loaded and expected releases, and `bun run build:native`. `nativeAddonStatus()` reports the same identity (`path`, `version`, `packageVersion`, `stale`) for callers that surface it themselves.
 
 Rust module initialization installs crash diagnostics but does not spawn runtime threads under the dynamic-loader lock. The optional post-load hook installs bounded Windows Tokio and Rayon pools. It is best-effort; older addons or hook failures fall back to napi-rs behavior. Set `PI_DEBUG_STARTUP` to emit synchronous `[startup]` markers to stderr, including hook success/failure.
+
+The grammar directory is shared across release-version caches. The addon loads installed WebAssembly grammars on demand, and version cleanup never touches `grammars/`. Older addons without `__ompSetGrammarDir` keep their linked grammar behavior.
 
 Cache cleanup ignores read/delete failures and removes only directories named with an older `major.minor.patch` release and an mtime at least ten minutes old that no running process still uses: on Linux, a mapping in a readable `/proc/<pid>/maps`; on macOS, any `lsof` result or failed probe. Other users' processes cannot be inspected on Linux and do not keep a directory. A directory found in use gets its mtime refreshed so later starts skip the scan for the grace period. `prepareNativeVersionDir()` refreshes the directory mtime before extraction or staging to protect concurrent starts. Cleanup preserves current/future versions, prerelease/non-version names, ordinary files, and recently active or in-use directories.
 
@@ -117,7 +120,7 @@ entrypoint evaluates or lazy wrapper is invoked
   -> otherwise stage Windows node_modules addon, if applicable
   -> open candidates in deterministic order (process.dlopen, once per path)
        -> validate release stamp outside workspace development
-       -> install optional post-load runtime; record addon identity
+       -> install optional post-load runtime; configure grammar directory; record addon identity
        -> best-effort clean older version caches
        -> return bindings
   -> no success: throw unsupported-platform or aggregated load error

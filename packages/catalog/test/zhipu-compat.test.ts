@@ -123,6 +123,12 @@ it("uses the PAYG prices and chooses each GLM's native or Anthropic wire during 
 	expect(models.find(model => model.id === "glm-5.3-flash")).toMatchObject(native);
 });
 
+// models.dev `zai-coding-plan` reports all-$0 subscription rates; the `zai` (PAYG) key carries the real rates.
+it("maps the zai descriptor to the PAYG `zai` models.dev key, not `zai-coding-plan`", () => {
+	const descriptor = MODELS_DEV_PROVIDER_DESCRIPTORS.find(d => d.providerId === "zai");
+	expect(descriptor).toMatchObject({ modelsDevKey: "zai", ...messages });
+});
+
 it("routes Z.AI discoveries without losing limits, PAYG prices, or bundled-only SKUs", async () => {
 	const { setup, requests } = host("glm-5.3", "glm-5.3-flash", "glm-5.4");
 	const options = zaiModelManagerOptions(setup);

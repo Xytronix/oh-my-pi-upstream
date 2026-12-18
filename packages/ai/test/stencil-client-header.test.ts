@@ -4,7 +4,11 @@ import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
 
-/** Each router protocol with the first-party provider that also speaks it, which sends no `x-session-id`. */
+/**
+ * Each router protocol with the first-party provider that also speaks it. The fork sends the session
+ * affinity (`X-Session-Id`) to every host (see opencode-session-header.test.ts), so only the Stencil
+ * client header separates the stencil provider from them.
+ */
 const ROUTER_APIS = [
 	["openai-completions", "openai", "https://api.openai.com/v1"],
 	["openai-responses", "openai", "https://api.openai.com/v1"],
@@ -51,10 +55,9 @@ describe("Stencil Cloud client identity", () => {
 			}
 		});
 
-		it(`keeps both headers from ${thirdParty} over ${api}`, async () => {
+		it(`keeps X-Stencil-Client from ${thirdParty} over ${api}`, async () => {
 			for (const headers of await sentHeaders(model(api, thirdParty, thirdPartyUrl))) {
 				expect(headers.get("x-stencil-client")).toBeNull();
-				expect(headers.get("x-session-id")).toBeNull();
 			}
 		});
 	}

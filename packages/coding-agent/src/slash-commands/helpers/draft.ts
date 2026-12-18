@@ -59,6 +59,7 @@ export async function runWithDetachedDraft(
 	if (!runtime.draftDetached) composer.clearDraft();
 	try {
 		const submitted = await run();
+		if (submitted) runtime.onPromptSubmitted?.();
 		const hasAttachments = (runtime.input?.images?.length ?? 0) > 0 || (runtime.input?.imageLinks?.length ?? 0) > 0;
 		if (submitted || !(hasAttachments || options?.restoreText)) return;
 		if (runtime.draftDetached || options?.restoreText) {

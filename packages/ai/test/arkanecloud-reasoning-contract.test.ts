@@ -155,4 +155,10 @@ describe("ArkaneCloud inference request routing", () => {
 			...expected,
 		});
 	});
+
+	// Fork: ArkaneCloud publishes no accepted reasoning_effort values here, so no ladder is derived from the identity.
+	test("derives no thinking ladder for a model without an effort dial", async () => {
+		const model = await discoverModel(dial(true, true, []));
+		expect(model.thinking).toBeUndefined();
+	});
 });

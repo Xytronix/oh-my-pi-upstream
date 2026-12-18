@@ -48,13 +48,15 @@ it("materializes the SuperGrok multi-agent alias's public tariff and doubled 200
 		output: 2.5,
 		cacheRead: 0.2,
 		cacheWrite: 0,
-		longContext: {
-			inputThreshold: 200_000,
-			inputThresholdInclusive: true,
-			input: 2.5,
-			output: 5,
-			cacheRead: 0.4,
-			cacheWrite: 0,
-		},
+		longContext: [
+			{
+				inputThreshold: 200_000,
+				inputThresholdInclusive: true,
+				input: 2.5,
+				output: 5,
+				cacheRead: 0.4,
+				cacheWrite: 0,
+			},
+		],
 	});
 });

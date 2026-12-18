@@ -259,8 +259,13 @@ describe("RPC Pi-compatible primitives (live server)", () => {
 		);
 
 		// set_slow_mode rejects a non-boolean before touching the persisted Claude setting.
+		// get_state also reports the model that runs the session.
 		expect(await request({ type: "get_state", id: "slow-state" })).toMatchObject({
-			data: { slowModeSupported: true, slowModeScope: "global" },
+			data: {
+				slowModeSupported: true,
+				slowModeScope: "global",
+				modelReport: { ran: "anthropic/claude-sonnet-4-5", switches: [] },
+			},
 		});
 		expect(await request({ type: "set_slow_mode", id: "slow-bad", enabled: "false" })).toEqual({
 			...failed("slow-bad", "set_slow_mode"),

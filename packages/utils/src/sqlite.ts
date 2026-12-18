@@ -1,11 +1,11 @@
 /** Shared SQLite opening, error attribution, and result-code classification for persistent stores. */
-import { Database } from "bun:sqlite";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { getDbBusyTimeoutMs } from "./env";
-import { withFileLockSync } from "./file-lock";
+import { tryAcquireFileLock, withFileLockSync } from "./file-lock";
 import { isEnoent } from "./fs-error";
 import { toError } from "./type-guards";
 import * as logger from "./logger";
@@ -425,6 +425,195 @@ export function openSqliteDatabaseSync<T>(
 	}
 }
 
+/** Outcome of {@link rebuildCorruptSqliteStore}. */
+export type SqliteRebuildResult =
+	| { status: "healthy" }
+	| { status: "rebuilt"; backupPath: string }
+	/** Another connection or rebuild holds the store; retry once it is released. */
+	| { status: "busy" }
+	| { status: "unrepairable"; reason: string };
+
+interface SqliteSchemaRow {
+	type: string;
+	name: string;
+	sql: string;
+}
+
+function quoteSqliteIdentifier(name: string): string {
+	return `"${name.replaceAll('"', '""')}"`;
+}
+
+/**
+ * Rebuilds a damaged store from its readable primary rows and writes the clean
+ * image over the original file, keeping its inode. Corruption confined to
+ * indexes and external-content FTS5 tables (the usual result of two writers
+ * racing through lost POSIX locks) loses nothing; rows are copied with their
+ * rowids and every index, trigger, and view is recreated from its DDL.
+ *
+ * Runs only while it is the store's sole connection in any process: leaving
+ * WAL mode needs every other connection closed, and the rollback-mode
+ * `EXCLUSIVE` lock then blocks new ones until the image is durable. A busy
+ * store is left untouched once `waitMs` passes without exclusive access;
+ * SQLite's busy handler does not cover leaving WAL mode, so this polls. The
+ * damaged file is preserved beside the store.
+ */
+export function rebuildCorruptSqliteStore(dbPath: string, options: { waitMs?: number } = {}): SqliteRebuildResult {
+	const lock = tryAcquireFileLock(`${dbPath}.recovery`);
+	if (!lock) return { status: "busy" };
+	try {
+		return rebuildExclusively(dbPath, Date.now() + (options.waitMs ?? 0));
+	} finally {
+		lock.release();
+	}
+}
+
+function rebuildExclusively(dbPath: string, deadline: number): SqliteRebuildResult {
+	let db: Database;
+	try {
+		db = new Database(dbPath, { readwrite: true, create: false });
+	} catch (error) {
+		return { status: "unrepairable", reason: String(error) };
+	}
+	// Opened only once SQLite holds the exclusive lock, and closed only after
+	// SQLite releases it: closing a raw descriptor of the store would cancel
+	// every POSIX lock this process holds on it.
+	let fd: number | undefined;
+	try {
+		db.run("PRAGMA busy_timeout = 0");
+		for (;;) {
+			try {
+				const mode = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode = DELETE").get();
+				if (mode?.journal_mode !== "delete") return { status: "busy" };
+				db.run("BEGIN EXCLUSIVE");
+				break;
+			} catch (error) {
+				if (!isSqliteBusyError(error)) throw error;
+				if (Date.now() >= deadline) return { status: "busy" };
+				Bun.sleepSync(50);
+			}
+		}
+		// A peer may have reopened in WAL mode between the two statements; WAL
+		// readers ignore the rollback-mode lock, so only rollback mode is safe.
+		const locked = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get();
+		if (locked?.journal_mode !== "delete") return { status: "busy" };
+		try {
+			const check = db.query<{ integrity_check: string }, []>("PRAGMA integrity_check(1)").all();
+			if (check.length === 1 && check[0]?.integrity_check === "ok") return { status: "healthy" };
+		} catch (error) {
+			if (!isSqliteCorruptionError(error)) throw error;
+		}
+
+		const image = buildCleanSqliteImage(db);
+		fd = fs.openSync(dbPath, "r+");
+		const original = Buffer.alloc(fs.fstatSync(fd).size);
+		fs.readSync(fd, original, 0, original.length, 0);
+		const backupPath = `${dbPath}.corrupt-${Date.now()}-${crypto.randomUUID()}`;
+		const backupFd = fs.openSync(backupPath, "wx", 0o600);
+		try {
+			fs.writeSync(backupFd, original);
+			fs.fsyncSync(backupFd);
+		} finally {
+			fs.closeSync(backupFd);
+		}
+		fs.writeSync(fd, image, 0, image.length, 0);
+		fs.ftruncateSync(fd, image.length);
+		fs.fsyncSync(fd);
+		return { status: "rebuilt", backupPath };
+	} catch (error) {
+		return { status: "unrepairable", reason: String(error) };
+	} finally {
+		// Nothing was written through SQLite, so ending the transaction only
+		// releases the lock; peers then read the replacement image.
+		try {
+			if (db.inTransaction) db.run("ROLLBACK");
+		} finally {
+			db.close();
+			if (fd !== undefined) fs.closeSync(fd);
+		}
+	}
+}
+
+/** Serializes an in-memory copy of `source` rebuilt from its table rows; throws when a row or object cannot be carried over. */
+function buildCleanSqliteImage(source: Database): Uint8Array {
+	const schema = source
+		.query<SqliteSchemaRow, []>(
+			"SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' ORDER BY rowid",
+		)
+		.all();
+	const virtualTables = schema.filter(row => row.type === "table" && /^CREATE\s+VIRTUAL\s+TABLE/i.test(row.sql));
+	const tables = schema.filter(
+		row =>
+			row.type === "table" &&
+			!virtualTables.includes(row) &&
+			// Shadow tables belong to their virtual table, which recreates them.
+			!virtualTables.some(vtab => row.name.startsWith(`${vtab.name}_`)),
+	);
+	for (const vtab of virtualTables) {
+		const content = /\bcontent\s*=\s*(?:'([^']*)'|"([^"]*)"|(\w+))/i.exec(vtab.sql);
+		const contentTable = content?.[1] ?? content?.[2] ?? content?.[3];
+		if (!/\bUSING\s+fts5\b/i.test(vtab.sql) || !tables.some(table => table.name === contentTable)) {
+			throw new Error(`cannot rebuild virtual table ${vtab.name}: only external-content FTS5 is supported`);
+		}
+	}
+
+	const image = new Database(":memory:");
+	try {
+		const pragma = (name: string) => source.query<Record<string, number>, []>(`PRAGMA ${name}`).get()?.[name] ?? 0;
+		image.run(`PRAGMA page_size = ${pragma("page_size")}`);
+		image.transaction(() => {
+			for (const table of tables) {
+				image.run(table.sql);
+				const name = quoteSqliteIdentifier(table.name);
+				const columns = source
+					.query<{ name: string; hidden: number }, []>(`PRAGMA table_xinfo(${name})`)
+					.all()
+					.filter(column => column.hidden === 0)
+					.map(column => quoteSqliteIdentifier(column.name));
+				const withoutRowid = /\bWITHOUT\s+ROWID\b/i.test(table.sql);
+				const selected = withoutRowid ? columns : ["rowid", ...columns];
+				const placeholders = selected.map(() => "?").join(", ");
+				// NOT INDEXED reads the table b-tree itself, never a damaged index.
+				using read = source.prepare(
+					`SELECT ${selected.join(", ")} FROM ${name}${withoutRowid ? "" : " NOT INDEXED ORDER BY rowid"}`,
+				);
+				// A damaged unique index may have admitted duplicates; the newest row wins.
+				using write = image.prepare(
+					`INSERT OR REPLACE INTO ${name} (${selected.join(", ")}) VALUES (${placeholders})`,
+				);
+				for (const row of read.values()) write.run(...(row as SQLQueryBindings[]));
+			}
+			if (tables.some(table => /\bAUTOINCREMENT\b/i.test(table.sql))) {
+				// Keep AUTOINCREMENT from reissuing ids of rows deleted before the rebuild.
+				try {
+					for (const { name, seq } of source
+						.query<{ name: string; seq: number }, []>("SELECT name, seq FROM sqlite_sequence")
+						.all()) {
+						image.run("UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = ?", [seq, name]);
+					}
+				} catch (error) {
+					if (!isSqliteCorruptionError(error)) throw error;
+				}
+			}
+			for (const row of schema) if (row.type === "index") image.run(row.sql);
+			for (const vtab of virtualTables) {
+				image.run(vtab.sql);
+				const name = quoteSqliteIdentifier(vtab.name);
+				image.run(`INSERT INTO ${name}(${name}) VALUES ('rebuild')`);
+			}
+			for (const row of schema) if (row.type === "trigger" || row.type === "view") image.run(row.sql);
+			image.run(`PRAGMA user_version = ${pragma("user_version")}`);
+			image.run(`PRAGMA application_id = ${pragma("application_id")}`);
+		})();
+		const check = image.query<{ integrity_check: string }, []>("PRAGMA integrity_check(1)").all();
+		if (check.length !== 1 || check[0]?.integrity_check !== "ok") {
+			throw new Error(`rebuilt image failed its integrity check: ${check[0]?.integrity_check}`);
+		}
+		return image.serialize();
+	} finally {
+		image.close();
+	}
+}
+
 /** Adds the failing store's path to an error without losing SQLite result codes or its original stack. */
 export function annotateSqliteError(error: unknown, dbPath: string): Error {
 	const annotated = toError(error);
@@ -452,36 +641,31 @@ export interface SqliteReaderOptions {
 
 /**
  * Open an existing database to read it, including another program's live store. Read-only while its
- * WAL sidecars exist. A WAL-mode file whose last writer closed it has no `-wal`/`-shm`, and Apple's
- * system SQLite (Bun's on macOS) cannot rebuild the WAL index on a read-only handle
- * (`SQLITE_CANTOPEN`), so such a file opens read-write, never created, letting SQLite recreate the
- * sidecars; on macOS they stay after close. Binding is strict (named parameters without their
- * prefix). Run statements via `db.query()`: an unfinalized `db.prepare()` statement keeps the file
- * open (Windows then refuses to delete it).
+ * WAL sidecars exist. A WAL-mode file whose last writer closed it has no `-wal`/`-shm`, and a read-only
+ * handle cannot rebuild the WAL index (`SQLITE_CANTOPEN` with Apple's system SQLite, Bun's on macOS;
+ * `SQLITE_READONLY_*` elsewhere), so such a file opens read-write, never created, letting SQLite
+ * recreate the sidecars; on macOS they stay after close. The file is opened only through SQLite:
+ * closing a raw descriptor of it would cancel the POSIX locks another connection in this process
+ * holds on it. Binding is strict (named parameters without their prefix). Run statements via
+ * `db.query()`: an unfinalized `db.prepare()` statement keeps the file open (Windows then refuses to
+ * delete it).
  */
 export function openSqliteReader(filePath: string, { queryOnly = true }: SqliteReaderOptions = {}): Database {
-	const openReadWrite = () =>
-		configureSqliteReader(new Database(filePath, { readwrite: true, create: false, strict: true }), queryOnly);
-	if (walSidecarsMissing(filePath)) return openReadWrite();
 	try {
 		return configureSqliteReader(new Database(filePath, { readonly: true, strict: true }), queryOnly);
 	} catch (error) {
-		if (!isSqliteCantOpenError(error)) throw error;
+		if (!isSqliteCantOpenError(error)) {
+			if (!hasSqliteCodePrefix(error, "SQLITE_READONLY")) throw error;
+			// Read-only refusals mean missing sidecars only; with both present the refusal stands.
+			if (fs.existsSync(`${filePath}-wal`) && fs.existsSync(`${filePath}-shm`)) throw error;
+		}
 	}
-	return openReadWrite();
+	return configureSqliteReader(new Database(filePath, { readwrite: true, create: false, strict: true }), queryOnly);
 }
 
-/** True for a WAL-mode database (file format bytes 18-19) missing either sidecar. */
-function walSidecarsMissing(filePath: string): boolean {
-	const formatVersions = new Uint8Array(2);
-	const fd = fs.openSync(filePath, "r");
-	try {
-		fs.readSync(fd, formatVersions, 0, 2, 18);
-	} finally {
-		fs.closeSync(fd);
-	}
-	if (formatVersions[0] !== 2 && formatVersions[1] !== 2) return false;
-	return !fs.existsSync(`${filePath}-wal`) || !fs.existsSync(`${filePath}-shm`);
+function hasSqliteCodePrefix(err: unknown, prefix: string): boolean {
+	if (err === null || typeof err !== "object" || !("code" in err)) return false;
+	return typeof err.code === "string" && err.code.startsWith(prefix);
 }
 
 function configureSqliteReader(db: Database, queryOnly: boolean): Database {

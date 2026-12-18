@@ -310,6 +310,9 @@ export function entrySearchText(entry: { readonly type: string }, label: string 
 		case "credential_pin":
 			parts.push("credential pin", String(record.provider));
 			break;
+		case "model_switch":
+			parts.push("model switch", String(record.from), String(record.to), String(record.reason));
+			break;
 		case "ttsr_injection":
 			parts.push("ttsr injection", ...(Array.isArray(record.injectedRules) ? record.injectedRules.map(String) : []));
 			break;

@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
-import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import {
+	type AuthCredentialStore,
+	AuthStorage,
+	type OAuthCredential,
+	SqliteAuthCredentialStore,
+} from "@oh-my-pi/pi-ai/auth-storage";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 
 import { diskAuthFixture, oauthCredential } from "./helpers/uai1";
@@ -92,27 +97,38 @@ describe("AuthStorage session account restrictions", () => {
 		expect(await fixture.auth.keys.get(PROVIDER, "session")).toBe("runtime-key");
 	});
 
-	test("rotates only among allowed accounts", async () => {
-		await fixture.auth.credentials.set(PROVIDER, [account("a"), account("b"), account("c")]);
-		fixture.auth.sessions.restrict(PROVIDER, "session", ["account:acc-a", "account:acc-b"]);
+	test.each(["usage limit", "model capacity"] as const)(
+		"rotates only among allowed accounts after %s",
+		async reason => {
+			await fixture.auth.credentials.set(PROVIDER, [account("a"), account("b"), account("c")]);
+			fixture.auth.sessions.restrict(PROVIDER, "session", ["account:acc-a", "account:acc-b"]);
 
-		const allowedKeys = ["access-a", "access-b"];
-		const first = await fixture.auth.keys.get(PROVIDER, "session");
-		expect(allowedKeys).toContain(first ?? "");
-		expect((await fixture.auth.limits.markReached(PROVIDER, "session", { retryAfterMs: 60_000 })).switched).toBe(
-			true,
-		);
-		const second = await fixture.auth.keys.get(PROVIDER, "session");
-		expect(allowedKeys).toContain(second ?? "");
-		expect(second).not.toBe(first);
+			const allowedKeys = ["access-a", "access-b"];
+			const first = await fixture.auth.keys.get(PROVIDER, "session");
+			expect(allowedKeys).toContain(first ?? "");
+			const capacityOptions = {
+				error: new Error("Connect error resource_exhausted: Error"),
+				modelId: "pooled-model",
+			};
+			const firstRotation =
+				reason === "usage limit"
+					? await fixture.auth.limits.markReached(PROVIDER, "session", { retryAfterMs: 60_000 })
+					: await fixture.auth.limits.rotate(PROVIDER, "session", capacityOptions);
+			expect(firstRotation.switched).toBe(true);
+			const second = await fixture.auth.keys.get(PROVIDER, "session");
+			expect(allowedKeys).toContain(second ?? "");
+			expect(second).not.toBe(first);
 
-		// Account c is free, but outside the pool: no sibling is left to switch to,
-		// and the last-resort pass retries a blocked allowed account instead.
-		expect((await fixture.auth.limits.markReached(PROVIDER, "session", { retryAfterMs: 60_000 })).switched).toBe(
-			false,
-		);
-		expect(allowedKeys).toContain((await fixture.auth.keys.get(PROVIDER, "session")) ?? "");
-	});
+			// Account c is free, but outside the pool: no sibling is left to switch to,
+			// and the last-resort pass retries a blocked allowed account instead.
+			const secondRotation =
+				reason === "usage limit"
+					? await fixture.auth.limits.markReached(PROVIDER, "session", { retryAfterMs: 60_000 })
+					: await fixture.auth.limits.rotate(PROVIDER, "session", capacityOptions);
+			expect(secondRotation.switched).toBe(false);
+			expect(allowedKeys).toContain((await fixture.auth.keys.get(PROVIDER, "session")) ?? "");
+		},
+	);
 
 	test("permits only allowed accounts for a restricted session", async () => {
 		await fixture.auth.credentials.set(PROVIDER, [account("a"), account("b")]);
@@ -141,4 +157,106 @@ describe("AuthStorage session account restrictions", () => {
 		expect(fixture.auth.sessions.pin(PROVIDER, "session", accountA.credentialId)).toBe(false);
 		expect(await fixture.auth.keys.get(PROVIDER, "session")).toBe("access-b");
 	});
+});
+
+describe("OAuth session pool identity after refresh and resynchronization", () => {
+	test.each([
+		{ mode: "refresh", orgId: "org-a", sibling: false },
+		{ mode: "refresh", orgId: "org-b", sibling: false },
+		{ mode: "resync", orgId: "org-a", sibling: false },
+		{ mode: "resync", orgId: "org-b", sibling: false },
+		{ mode: "refresh", orgId: "org-b", sibling: true },
+		{ mode: "resync", orgId: "org-b", sibling: true },
+		{ mode: "request-refresh", orgId: "org-a", sibling: false },
+		{ mode: "request-refresh", orgId: "org-b", sibling: false },
+		{ mode: "request-refresh", orgId: "org-b", sibling: true },
+	] as const)(
+		"keeps $mode to $orgId within the pool (allowed sibling: $sibling)",
+		async ({ mode, orgId, sibling }) => {
+			const provider = "factory-droid";
+			const store: AuthCredentialStore = await SqliteAuthCredentialStore.open(":memory:");
+			const original: OAuthCredential = {
+				type: "oauth",
+				access: "original-token",
+				refresh: "refresh-token",
+				expires: mode === "refresh" ? Date.now() - 1_000 : Date.now() + 3_600_000,
+				email: "user@example.test",
+				orgId: "org-a",
+				activeOrganizationId: "workos-a",
+				region: "global",
+				inferenceRegion: "us",
+			};
+			const refreshed: OAuthCredential = {
+				...original,
+				access: "refreshed-token",
+				expires: Date.now() + 3_600_000,
+				orgId,
+				activeOrganizationId: orgId === "org-a" ? "workos-a" : "workos-b",
+				region: "eu",
+			};
+			const siblingCredential: OAuthCredential = {
+				...original,
+				access: "sibling-token",
+				refresh: "sibling-refresh",
+				expires: Date.now() + 3_600_000,
+				email: "sibling@example.test",
+			};
+			// The storage takes a store's request hook only when the store has one as it is built; the
+			// hook that swaps the credential is put in its place below, once the account id is known.
+			if (mode !== "refresh") store.prepareForRequest = async () => undefined;
+			const auth = new AuthStorage(store, {
+				usageProviderResolver: () => undefined,
+				rankingStrategyResolver: () => undefined,
+				refreshOAuthCredential: async (_provider, _credentialId, credential) =>
+					credential.email === original.email ? refreshed : credential,
+			});
+			try {
+				await auth.credentials.set(provider, sibling ? [original, siblingCredential] : original);
+				const [originalAccount, siblingAccount] = auth.oauth.accounts(provider);
+				if (!originalAccount) throw new Error("expected original account");
+				auth.sessions.restrict(provider, "pooled", [
+					"email:user@example.test|org:org-a",
+					...(sibling ? ["email:sibling@example.test|org:org-a"] : []),
+				]);
+				expect(auth.sessions.pin(provider, "pooled", originalAccount.credentialId)).toBe(true);
+				if (mode !== "refresh") {
+					let prepared = false;
+					store.prepareForRequest = async credentialId => {
+						if (credentialId !== originalAccount.credentialId || prepared) return;
+						prepared = true;
+						store.updateAuthCredential(
+							credentialId,
+							mode === "resync" ? refreshed : { ...original, expires: Date.now() - 1_000 },
+						);
+					};
+				}
+
+				if (orgId === "org-b" && !sibling) {
+					await expect(auth.keys.getWithCredential(provider, "pooled")).rejects.toThrow(
+						"session pooled is restricted to its OAuth account pool",
+					);
+					expect(await auth.oauth.access(provider, "pooled")).toBeUndefined();
+					// The changed account remains valid globally; only this pool denies it.
+					expect(await auth.keys.get(provider, "unrestricted")).toBe("refreshed-token");
+				} else {
+					const expected = orgId === "org-a" ? refreshed : siblingCredential;
+					const account = orgId === "org-a" ? originalAccount : siblingAccount;
+					if (!account) throw new Error("expected eligible account");
+					expect(await auth.keys.getWithCredential(provider, "pooled")).toEqual({
+						apiKey: expected.access,
+						credentialId: account.credentialId,
+						credentialType: "oauth",
+						oauthAccess: expected.access,
+						oauthIdentity: {
+							orgId: expected.orgId,
+							region: expected.region,
+							inferenceRegion: expected.inferenceRegion,
+						},
+					});
+				}
+			} finally {
+				auth.close();
+			}
+		},
+	);
 });

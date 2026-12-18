@@ -63,7 +63,7 @@ function yieldResponse(data: unknown): MockResponse {
 }
 
 function adviseCall(note: string, severity: Severity) {
-	return { type: "toolCall" as const, name: "advise", arguments: { note, severity } };
+	return { type: "toolCall" as const, name: "advise", arguments: { action: "advise" as const, note, severity } };
 }
 
 function advisorCard(content: string) {
@@ -72,7 +72,7 @@ function advisorCard(content: string) {
 		content,
 		display: true,
 		attribution: "agent" as const,
-		details: { notes: [{ note: content, severity: "concern" as const }] },
+		details: { notes: [{ action: "advise", note: content, severity: "concern" as const }] },
 	};
 }
 
@@ -475,7 +475,9 @@ describe("AgentSession advisor auto-resume suppression", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		const cards = session.agent.state.messages.filter(isAdvisorCard);
-		expect(cards.some(card => card.content.includes("deletes the audit table"))).toBe(true);
+		expect(cards).toHaveLength(1);
+		expect(cards[0]).toMatchObject({ display: true, details: { notes: [{ severity: "blocker" }] } });
+		expect(cards[0]!.content).toContain("deletes the audit table");
 		releaseReview.resolve();
 		expect(await session.waitForAdvisorCatchup(1000)).toBe(true);
 		expect(mock.calls).toHaveLength(1);

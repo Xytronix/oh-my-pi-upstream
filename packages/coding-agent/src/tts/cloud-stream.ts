@@ -9,7 +9,8 @@
  * candidate has failed the stream closes, so playback ends instead of stalling.
  *
  * The player runs at one rate per utterance, so every chunk is resampled to the
- * rate of the utterance's first chunk.
+ * rate of the utterance's first chunk. Cloud requests carry the session id so
+ * gateway logs correlate them with the session that spoke.
  */
 import type { Api, ApiKeyResolver, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -22,6 +23,8 @@ export interface CloudSpeechStreamOptions {
 	/** Candidates in attempt order: cloud speech models, optionally followed by local ones. */
 	chain: readonly Model<Api>[];
 	resolveApiKey(model: Model<Api>): ApiKeyResolver;
+	/** Session the speech is attributed to (gateway correlation). */
+	sessionId?: string;
 	/** Voice and speed for a local candidate. */
 	localVoice: string;
 	localSpeed: number;
@@ -56,8 +59,10 @@ export function createCloudSpeechStream(options: CloudSpeechStreamOptions): TtsS
 	let active = 0;
 	let index = 0;
 	let sampleRate: number | undefined;
+	let closed = false;
 	let tail = Promise.resolve();
 	function close(): void {
+		closed = true;
 		channel.close();
 	}
 	if (signal.aborted) close();
@@ -76,7 +81,7 @@ export function createCloudSpeechStream(options: CloudSpeechStreamOptions): TtsS
 		const { audio } = await synthesizeSpeech(
 			model,
 			{ text, format: "wav" },
-			{ apiKey: options.resolveApiKey(model), signal },
+			{ apiKey: options.resolveApiKey(model), signal, sessionId: options.sessionId },
 		);
 		try {
 			return decodeWav(audio);
@@ -109,11 +114,12 @@ export function createCloudSpeechStream(options: CloudSpeechStreamOptions): TtsS
 
 	return {
 		push(text: string): void {
-			if (signal.aborted || active >= chain.length) return;
+			if (closed || active >= chain.length) return;
 			const segmentIndex = index++;
 			tail = tail.then(async () => {
-				if (signal.aborted || active >= chain.length) return;
+				if (closed || active >= chain.length) return;
 				const audio = await synthesizeSegment(text);
+				if (closed) return;
 				if (!audio) {
 					close();
 					return;

@@ -138,6 +138,171 @@ impl StopReason {
 /// Open record: declared fields are decoded leniently (a value that does not fit stays
 /// in `extra`) and every other key is kept in `extra`.
 #[derive(Debug, Clone, PartialEq, Default)]
+pub struct AgentPeerMetadata {
+	pub name: Option<String>,
+	pub title: Option<String>,
+	pub route: Option<AgentPeerMetadataRoute>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for AgentPeerMetadata {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.name {
+			map.serialize_entry("name", value)?;
+		}
+		if let Some(value) = &self.title {
+			map.serialize_entry("title", value)?;
+		}
+		if let Some(value) = &self.route {
+			map.serialize_entry("route", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"name" if self.name.is_some() => continue,
+				"title" if self.title.is_some() => continue,
+				"route" if self.route.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for AgentPeerMetadata {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			name: take(&mut extra, "name"),
+			title: take(&mut extra, "title"),
+			route: take(&mut extra, "route"),
+			extra,
+		})
+	}
+}
+
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AgentCommunication {
+	pub kind: Option<LitIrc>,
+	pub from: Option<String>,
+	pub body: Option<String>,
+	pub from_peer: Option<AgentPeerMetadata>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for AgentCommunication {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.kind {
+			map.serialize_entry("kind", value)?;
+		}
+		if let Some(value) = &self.from {
+			map.serialize_entry("from", value)?;
+		}
+		if let Some(value) = &self.body {
+			map.serialize_entry("body", value)?;
+		}
+		if let Some(value) = &self.from_peer {
+			map.serialize_entry("fromPeer", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"kind" if self.kind.is_some() => continue,
+				"from" if self.from.is_some() => continue,
+				"body" if self.body.is_some() => continue,
+				"fromPeer" if self.from_peer.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for AgentCommunication {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			kind: take(&mut extra, "kind"),
+			from: take(&mut extra, "from"),
+			body: take(&mut extra, "body"),
+			from_peer: take(&mut extra, "fromPeer"),
+			extra,
+		})
+	}
+}
+
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PromptSource {
+	pub kind: Option<LitAgent>,
+	pub from: Option<String>,
+	pub name: Option<String>,
+	pub title: Option<String>,
+	pub route: Option<PromptSourceRoute>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for PromptSource {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.kind {
+			map.serialize_entry("kind", value)?;
+		}
+		if let Some(value) = &self.from {
+			map.serialize_entry("from", value)?;
+		}
+		if let Some(value) = &self.name {
+			map.serialize_entry("name", value)?;
+		}
+		if let Some(value) = &self.title {
+			map.serialize_entry("title", value)?;
+		}
+		if let Some(value) = &self.route {
+			map.serialize_entry("route", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"kind" if self.kind.is_some() => continue,
+				"from" if self.from.is_some() => continue,
+				"name" if self.name.is_some() => continue,
+				"title" if self.title.is_some() => continue,
+				"route" if self.route.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for PromptSource {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			kind: take(&mut extra, "kind"),
+			from: take(&mut extra, "from"),
+			name: take(&mut extra, "name"),
+			title: take(&mut extra, "title"),
+			route: take(&mut extra, "route"),
+			extra,
+		})
+	}
+}
+
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct TextContent {
 	pub text: Option<String>,
 	pub text_signature: Option<String>,
@@ -494,6 +659,62 @@ impl<'de> Deserialize<'de> for ToolCall {
 			raw_block: take(&mut extra, "rawBlock"),
 			custom_wire_name: take(&mut extra, "customWireName"),
 			provider_metadata: take(&mut extra, "providerMetadata"),
+			extra,
+		})
+	}
+}
+
+/// Tool-call identity on a delta toolcall_start or toolcall_delta, so a card can render without the accumulated partial snapshot.
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ToolCallMetadata {
+	pub id: Option<String>,
+	pub name: Option<String>,
+	pub intent: Option<String>,
+	pub custom_wire_name: Option<String>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for ToolCallMetadata {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.id {
+			map.serialize_entry("id", value)?;
+		}
+		if let Some(value) = &self.name {
+			map.serialize_entry("name", value)?;
+		}
+		if let Some(value) = &self.intent {
+			map.serialize_entry("intent", value)?;
+		}
+		if let Some(value) = &self.custom_wire_name {
+			map.serialize_entry("customWireName", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"id" if self.id.is_some() => continue,
+				"name" if self.name.is_some() => continue,
+				"intent" if self.intent.is_some() => continue,
+				"customWireName" if self.custom_wire_name.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for ToolCallMetadata {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			id: take(&mut extra, "id"),
+			name: take(&mut extra, "name"),
+			intent: take(&mut extra, "intent"),
+			custom_wire_name: take(&mut extra, "customWireName"),
 			extra,
 		})
 	}
@@ -931,6 +1152,7 @@ pub struct UserMessage {
 	pub live_steered: Option<bool>,
 	pub history_rewrite_at: Option<f64>,
 	pub attribution: Option<Attribution>,
+	pub agent_communication: Option<AgentCommunication>,
 	pub provider_payload: Option<Map<String, Value>>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
@@ -963,6 +1185,9 @@ impl Serialize for UserMessage {
 		if let Some(value) = &self.attribution {
 			map.serialize_entry("attribution", value)?;
 		}
+		if let Some(value) = &self.agent_communication {
+			map.serialize_entry("agentCommunication", value)?;
+		}
 		if let Some(value) = &self.provider_payload {
 			map.serialize_entry("providerPayload", value)?;
 		}
@@ -976,6 +1201,7 @@ impl Serialize for UserMessage {
 				"liveSteered" if self.live_steered.is_some() => continue,
 				"historyRewriteAt" if self.history_rewrite_at.is_some() => continue,
 				"attribution" if self.attribution.is_some() => continue,
+				"agentCommunication" if self.agent_communication.is_some() => continue,
 				"providerPayload" if self.provider_payload.is_some() => continue,
 				_ => {}
 			}
@@ -997,6 +1223,7 @@ impl<'de> Deserialize<'de> for UserMessage {
 			live_steered: take(&mut extra, "liveSteered"),
 			history_rewrite_at: take(&mut extra, "historyRewriteAt"),
 			attribution: take(&mut extra, "attribution"),
+			agent_communication: take(&mut extra, "agentCommunication"),
 			provider_payload: take(&mut extra, "providerPayload"),
 			extra,
 		})
@@ -2286,6 +2513,7 @@ impl<'de> Deserialize<'de> for AssistantImageEndEvent {
 pub struct AssistantToolCallStartEvent {
 	pub content_index: Option<i64>,
 	pub partial: Option<AssistantMessage>,
+	pub tool_call_metadata: Option<ToolCallMetadata>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
 }
@@ -2299,10 +2527,14 @@ impl Serialize for AssistantToolCallStartEvent {
 		if let Some(value) = &self.partial {
 			map.serialize_entry("partial", value)?;
 		}
+		if let Some(value) = &self.tool_call_metadata {
+			map.serialize_entry("toolCallMetadata", value)?;
+		}
 		for (key, value) in &self.extra {
 			match key.as_str() {
 				"contentIndex" if self.content_index.is_some() => continue,
 				"partial" if self.partial.is_some() => continue,
+				"toolCallMetadata" if self.tool_call_metadata.is_some() => continue,
 				_ => {}
 			}
 			map.serialize_entry(key, value)?;
@@ -2317,6 +2549,7 @@ impl<'de> Deserialize<'de> for AssistantToolCallStartEvent {
 		Ok(Self {
 			content_index: take(&mut extra, "contentIndex"),
 			partial: take(&mut extra, "partial"),
+			tool_call_metadata: take(&mut extra, "toolCallMetadata"),
 			extra,
 		})
 	}
@@ -2330,6 +2563,7 @@ pub struct AssistantToolCallDeltaEvent {
 	pub content_index: Option<i64>,
 	pub delta: Option<String>,
 	pub partial: Option<AssistantMessage>,
+	pub tool_call_metadata: Option<ToolCallMetadata>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
 }
@@ -2346,11 +2580,15 @@ impl Serialize for AssistantToolCallDeltaEvent {
 		if let Some(value) = &self.partial {
 			map.serialize_entry("partial", value)?;
 		}
+		if let Some(value) = &self.tool_call_metadata {
+			map.serialize_entry("toolCallMetadata", value)?;
+		}
 		for (key, value) in &self.extra {
 			match key.as_str() {
 				"contentIndex" if self.content_index.is_some() => continue,
 				"delta" if self.delta.is_some() => continue,
 				"partial" if self.partial.is_some() => continue,
+				"toolCallMetadata" if self.tool_call_metadata.is_some() => continue,
 				_ => {}
 			}
 			map.serialize_entry(key, value)?;
@@ -2366,6 +2604,7 @@ impl<'de> Deserialize<'de> for AssistantToolCallDeltaEvent {
 			content_index: take(&mut extra, "contentIndex"),
 			delta: take(&mut extra, "delta"),
 			partial: take(&mut extra, "partial"),
+			tool_call_metadata: take(&mut extra, "toolCallMetadata"),
 			extra,
 		})
 	}
@@ -2814,6 +3053,27 @@ impl StreamingBehavior {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PromptStreamingBehavior {
+	#[serde(rename = "steer")]
+	Steer,
+	#[serde(rename = "followUp")]
+	FollowUp,
+	#[serde(rename = "aside")]
+	Aside,
+}
+
+impl PromptStreamingBehavior {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Steer => "steer",
+			Self::FollowUp => "followUp",
+			Self::Aside => "aside",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum QueuedMessageQueue {
 	#[serde(rename = "steering")]
 	Steering,
@@ -3084,6 +3344,27 @@ pub struct QueuedMessagesState {
 	pub live_steered: i64,
 }
 
+/// Durable human input awaiting explicit confirmation. In-flight input may already have reached the provider; confirming it can duplicate delivery.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingInputRecovery {
+	/// Unique submission id; identical text submissions have distinct ids.
+	pub id: String,
+	pub order: i64,
+	pub mode: StreamingBehavior,
+	pub state: PendingInputRecoveryState,
+	pub source: PendingInputRecoverySource,
+	/// Only unprepared raw host input requires command dispatch; prepared groups and saved custom snapshots are false.
+	#[serde(rename = "requiresDispatch")]
+	pub requires_dispatch: bool,
+	pub text: String,
+	#[serde(rename = "rawText")]
+	pub raw_text: String,
+	#[serde(rename = "submittedAt")]
+	pub submitted_at: i64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub images: Option<Vec<ImageContent>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDescriptor {
 	pub name: String,
@@ -3210,6 +3491,84 @@ impl<'de> Deserialize<'de> for UsageLimitState {
 	}
 }
 
+/// Cause of a model hop: usage preflight, missing credentials, retry fallback chain, or a gateway reroute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ModelSwitchKind {
+	#[serde(rename = "usage")]
+	Usage,
+	#[serde(rename = "auth")]
+	Auth,
+	#[serde(rename = "retry")]
+	Retry,
+	#[serde(rename = "gateway")]
+	Gateway,
+}
+
+impl ModelSwitchKind {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Usage => "usage",
+			Self::Auth => "auth",
+			Self::Retry => "retry",
+			Self::Gateway => "gateway",
+		}
+	}
+}
+
+/// One hop away from the model that was running.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelSwitch {
+	/// Selector (provider/id) the session left.
+	pub from: String,
+	/// Selector (provider/id) the session moved to.
+	pub to: String,
+	/// Human-readable cause of the hop.
+	pub reason: String,
+	pub kind: ModelSwitchKind,
+	/// Effective effort before the hop.
+	#[serde(rename = "effortFrom", default, skip_serializing_if = "Option::is_none")]
+	pub effort_from: Option<String>,
+	/// Effective effort after the hop.
+	#[serde(rename = "effortTo", default, skip_serializing_if = "Option::is_none")]
+	pub effort_to: Option<String>,
+}
+
+/// Requested versus served model and effort for one session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelReport {
+	/// Every hop, in order.
+	pub switches: Vec<ModelSwitch>,
+	/// Selector as asked, e.g. `@smol:low` or `anthropic/claude-opus-5-5`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub requested: Option<String>,
+	/// Model (provider/id) that served the session last.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub ran: Option<String>,
+	/// Effective effort of `ran`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub effort: Option<String>,
+	/// Effort the caller asked for explicitly.
+	#[serde(rename = "effortRequested", default, skip_serializing_if = "Option::is_none")]
+	pub effort_requested: Option<String>,
+	/// Model-policy findings for the request.
+	#[serde(rename = "policyViolations", default, skip_serializing_if = "Option::is_none")]
+	pub policy_violations: Option<Vec<String>>,
+}
+
+/// The configured model a retry fallback replaced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetryFallbackState {
+	/// Fallback chain role that owns the switch.
+	pub role: String,
+	/// Selector the fallback replaced, with its thinking level.
+	#[serde(rename = "originalSelector")]
+	pub original_selector: String,
+	/// Why startup could not use the configured primary, e.g. `Model "x/y" not found`; absent for runtime fallbacks.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionState {
 	#[serde(rename = "sessionId")]
@@ -3259,12 +3618,21 @@ pub struct SessionState {
 	/// Usage-limit stage of the active model's account; absent outside wrap-up and low priority.
 	#[serde(rename = "usageLimit", default, skip_serializing_if = "Option::is_none")]
 	pub usage_limit: Option<UsageLimitState>,
+	/// Set while a retry fallback (including one chosen at startup) owns the session model.
+	#[serde(rename = "retryFallback", default, skip_serializing_if = "Option::is_none")]
+	pub retry_fallback: Option<RetryFallbackState>,
+	/// Requested versus served model and effort, with every hop; absent from servers that predate it.
+	#[serde(rename = "modelReport", default, skip_serializing_if = "Option::is_none")]
+	pub model_report: Option<ModelReport>,
 	#[serde(rename = "tokensPerSecond", default = "default_session_state_tokens_per_second")]
 	pub tokens_per_second: Option<f64>,
 	#[serde(rename = "messageCount", default = "default_session_state_message_count")]
 	pub message_count: i64,
 	#[serde(rename = "queuedMessageCount", default = "default_session_state_queued_message_count")]
 	pub queued_message_count: i64,
+	/// Durable inputs awaiting explicit confirmation, excluding active runtime queues.
+	#[serde(rename = "pendingInputRecoveryCount", default = "default_session_state_pending_input_recovery_count")]
+	pub pending_input_recovery_count: i64,
 	/// Background jobs, their deliveries, child agents or queued peer messages can still wake the session.
 	#[serde(rename = "hasPendingAsyncWork", default = "default_session_state_has_pending_async_work")]
 	pub has_pending_async_work: bool,
@@ -3673,6 +4041,42 @@ pub struct SessionTree {
 	pub leaf_id: Option<String>,
 }
 
+/// Confirmed execution metadata for an externally owned subagent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalAgentExecution {
+	pub backend: String,
+	#[serde(rename = "jobId")]
+	pub job_id: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub machine: Option<String>,
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
+	#[serde(rename = "sessionTitle", default, skip_serializing_if = "Option::is_none")]
+	pub session_title: Option<String>,
+	#[serde(rename = "startedAt", default, skip_serializing_if = "Option::is_none")]
+	pub started_at: Option<f64>,
+	#[serde(rename = "endedAt", default, skip_serializing_if = "Option::is_none")]
+	pub ended_at: Option<f64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub model: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub thinking: Option<String>,
+	/// Some turn ran on a model other than the one requested.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub fallback: Option<bool>,
+	/// Selector, with its thinking level, that a retry fallback replaced.
+	#[serde(rename = "fallbackFrom", default, skip_serializing_if = "Option::is_none")]
+	pub fallback_from: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub connection: Option<ExternalAgentExecutionConnection>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub status: Option<ExternalAgentExecutionStatus>,
+	#[serde(rename = "durationMs", default, skip_serializing_if = "Option::is_none")]
+	pub duration_ms: Option<f64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub name: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubagentSnapshot {
 	pub id: String,
@@ -3696,13 +4100,13 @@ pub struct SubagentSnapshot {
 	pub progress: Option<Map<String, Value>>,
 	#[serde(rename = "parentToolCallId", default, skip_serializing_if = "Option::is_none")]
 	pub parent_tool_call_id: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub execution: Option<ExternalAgentExecution>,
 }
 
-/// Incremental subagent transcript read.
+/// Incremental subagent transcript read; external transcripts use the owning session's backend capability.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubagentMessages {
-	#[serde(rename = "sessionFile")]
-	pub session_file: String,
 	#[serde(rename = "fromByte")]
 	pub from_byte: i64,
 	/// Pass as the next `fromByte` to read incrementally.
@@ -3712,6 +4116,14 @@ pub struct SubagentMessages {
 	pub reset: bool,
 	pub entries: Vec<Map<String, Value>>,
 	pub messages: Vec<AgentMessage>,
+	/// Local transcript path; absent for externally owned subagents.
+	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
+	pub session_file: Option<String>,
+	/// Address of an externally owned subagent in this session.
+	#[serde(rename = "subagentId", default, skip_serializing_if = "Option::is_none")]
+	pub subagent_id: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub execution: Option<ExternalAgentExecution>,
 }
 
 /// Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran.
@@ -4137,6 +4549,9 @@ pub struct AutoRetryStartEvent {
 	pub error_message: String,
 	#[serde(rename = "errorId", default, skip_serializing_if = "Option::is_none")]
 	pub error_id: Option<i64>,
+	/// Provider quota reset in epoch milliseconds, or zero when not recoverable.
+	#[serde(rename = "quotaResetAtMs", default, skip_serializing_if = "Option::is_none")]
+	pub quota_reset_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4145,6 +4560,9 @@ pub struct AutoRetryEndEvent {
 	pub attempt: i64,
 	#[serde(rename = "finalError", default, skip_serializing_if = "Option::is_none")]
 	pub final_error: Option<String>,
+	/// Provider quota reset in epoch milliseconds, or zero when not recoverable.
+	#[serde(rename = "quotaResetAtMs", default, skip_serializing_if = "Option::is_none")]
+	pub quota_reset_at_ms: Option<i64>,
 	/// Persisted retry errors whose presentation changed when the retry settled.
 	#[serde(rename = "retryErrors", default = "default_auto_retry_end_event_retry_errors")]
 	pub retry_errors: Vec<Map<String, Value>>,
@@ -4190,8 +4608,34 @@ pub struct RetryFallbackSucceededEvent {
 	pub role: String,
 }
 
+/// The active model changed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ModelChangedEvent {}
+pub struct ModelChangedEvent {
+	/// Active model selector (provider/id with routing) after the change.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub model: Option<String>,
+	/// Effective thinking level applied with it.
+	#[serde(rename = "thinkingLevel", default, skip_serializing_if = "Option::is_none")]
+	pub thinking_level: Option<ThinkingLevel>,
+}
+
+/// One hop away from the running model (fallback, auth, usage or gateway); also persisted as a `model_switch` entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelSwitchEvent {
+	/// Selector (provider/id) the session left.
+	pub from: String,
+	/// Selector (provider/id) the session moved to.
+	pub to: String,
+	/// Human-readable cause of the hop.
+	pub reason: String,
+	pub kind: ModelSwitchKind,
+	/// Effective effort before the hop.
+	#[serde(rename = "effortFrom", default, skip_serializing_if = "Option::is_none")]
+	pub effort_from: Option<String>,
+	/// Effective effort after the hop.
+	#[serde(rename = "effortTo", default, skip_serializing_if = "Option::is_none")]
+	pub effort_to: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigWarningsChangedEvent {}
@@ -4213,10 +4657,12 @@ pub struct AdvisorCatchupStartEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdvisorCatchupEndEvent {}
 
-/// Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`.
+/// Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`. With `overridden`, the rules matched while a `/ttsr` command suspended them: nothing was injected.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TtsrTriggeredEvent {
 	pub rules: Vec<Map<String, Value>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub overridden: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4304,7 +4750,10 @@ pub enum RpcAgentEvent {
 	CacheWarmingEnd(CacheWarmingEndEvent),
 	RetryFallbackApplied(RetryFallbackAppliedEvent),
 	RetryFallbackSucceeded(RetryFallbackSucceededEvent),
+	/// The active model changed.
 	ModelChanged(ModelChangedEvent),
+	/// One hop away from the running model (fallback, auth, usage or gateway); also persisted as a `model_switch` entry.
+	ModelSwitch(ModelSwitchEvent),
 	ConfigWarningsChanged(ConfigWarningsChangedEvent),
 	AdvisorCostChanged(AdvisorCostChangedEvent),
 	AdvisorYielded(AdvisorYieldedEvent),
@@ -4312,7 +4761,7 @@ pub enum RpcAgentEvent {
 	AdvisorCatchupStart(AdvisorCatchupStartEvent),
 	/// The wait announced by the matching `advisor_catchup_start` ended.
 	AdvisorCatchupEnd(AdvisorCatchupEndEvent),
-	/// Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`.
+	/// Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`. With `overridden`, the rules matched while a `/ttsr` command suspended them: nothing was injected.
 	TtsrTriggered(TtsrTriggeredEvent),
 	TodoReminder(TodoReminderEvent),
 	TodoAutoClear(TodoAutoClearEvent),
@@ -4352,6 +4801,7 @@ impl RpcAgentEvent {
 			Some("retry_fallback_applied") => |value| serde_json::from_value(value).map(Self::RetryFallbackApplied),
 			Some("retry_fallback_succeeded") => |value| serde_json::from_value(value).map(Self::RetryFallbackSucceeded),
 			Some("model_changed") => |value| serde_json::from_value(value).map(Self::ModelChanged),
+			Some("model_switch") => |value| serde_json::from_value(value).map(Self::ModelSwitch),
 			Some("config_warnings_changed") => |value| serde_json::from_value(value).map(Self::ConfigWarningsChanged),
 			Some("advisor_cost_changed") => |value| serde_json::from_value(value).map(Self::AdvisorCostChanged),
 			Some("advisor_yielded") => |value| serde_json::from_value(value).map(Self::AdvisorYielded),
@@ -4398,6 +4848,7 @@ impl Serialize for RpcAgentEvent {
 			Self::RetryFallbackApplied(member) => serialize_tagged(member, &[("type", "retry_fallback_applied")], serializer),
 			Self::RetryFallbackSucceeded(member) => serialize_tagged(member, &[("type", "retry_fallback_succeeded")], serializer),
 			Self::ModelChanged(member) => serialize_tagged(member, &[("type", "model_changed")], serializer),
+			Self::ModelSwitch(member) => serialize_tagged(member, &[("type", "model_switch")], serializer),
 			Self::ConfigWarningsChanged(member) => serialize_tagged(member, &[("type", "config_warnings_changed")], serializer),
 			Self::AdvisorCostChanged(member) => serialize_tagged(member, &[("type", "advisor_cost_changed")], serializer),
 			Self::AdvisorYielded(member) => serialize_tagged(member, &[("type", "advisor_yielded")], serializer),
@@ -4544,6 +4995,8 @@ pub struct SubagentLifecyclePayload {
 	pub description: Option<String>,
 	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
 	pub session_file: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub execution: Option<ExternalAgentExecution>,
 	#[serde(rename = "parentToolCallId", default, skip_serializing_if = "Option::is_none")]
 	pub parent_tool_call_id: Option<String>,
 	/// The subagent runs as a detached background job.
@@ -4566,6 +5019,8 @@ pub struct SubagentProgressPayload {
 	pub assignment: Option<String>,
 	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
 	pub session_file: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub execution: Option<ExternalAgentExecution>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub detached: Option<bool>,
 }
@@ -5472,7 +5927,7 @@ impl RpcNotification {
 			Some("session_info_update") => |value| serde_json::from_value(value).map(Self::SessionInfoUpdate),
 			Some("config_update") => |value| serde_json::from_value(value).map(Self::ConfigUpdate),
 			Some("rpc_frame_error") => |value| serde_json::from_value(value).map(Self::RpcFrameError),
-			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
+			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "model_switch" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -5535,7 +5990,7 @@ impl RpcServerFrame {
 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
 			Some("response") => |value| serde_json::from_value(value).map(Self::Response),
 			Some("host_tool_call" | "host_tool_cancel" | "host_uri_request" | "host_uri_cancel") => |value| serde_json::from_value(value).map(Self::RpcHostRequest),
-			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
+			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "model_switch" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -5578,7 +6033,9 @@ pub struct PromptParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
 	#[serde(rename = "streamingBehavior", default, skip_serializing_if = "Option::is_none")]
-	pub streaming_behavior: Option<StreamingBehavior>,
+	pub streaming_behavior: Option<PromptStreamingBehavior>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub source: Option<PromptSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5606,6 +6063,31 @@ pub struct RemoveQueuedMessageParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PromoteQueuedMessageParams {
 	pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetPendingInputRecoveryResult {
+	pub inputs: Vec<PendingInputRecovery>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfirmPendingInputsParams {
+	pub ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfirmPendingInputsResult {
+	pub confirmed: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiscardPendingInputsParams {
+	pub ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiscardPendingInputsResult {
+	pub discarded: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6121,6 +6603,90 @@ pub struct GetBtwHistoryResult {
 	pub records: Vec<BtwHistoryRecord>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AgentPeerMetadataRoute {
+	#[serde(rename = "omp")]
+	Omp,
+	#[serde(rename = "supervisor")]
+	Supervisor,
+	#[serde(rename = "grok-webhook")]
+	GrokWebhook,
+}
+
+impl AgentPeerMetadataRoute {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Omp => "omp",
+			Self::Supervisor => "supervisor",
+			Self::GrokWebhook => "grok-webhook",
+		}
+	}
+}
+
+/// The constant `"irc"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitIrc;
+
+impl Serialize for LitIrc {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("irc")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitIrc {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("irc") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"irc\", got {value}")))
+		}
+	}
+}
+
+/// The constant `"agent"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitAgent;
+
+impl Serialize for LitAgent {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("agent")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitAgent {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("agent") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"agent\", got {value}")))
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PromptSourceRoute {
+	#[serde(rename = "omp")]
+	Omp,
+	#[serde(rename = "supervisor")]
+	Supervisor,
+	#[serde(rename = "grok-webhook")]
+	GrokWebhook,
+}
+
+impl PromptSourceRoute {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Omp => "omp",
+			Self::Supervisor => "supervisor",
+			Self::GrokWebhook => "grok-webhook",
+		}
+	}
+}
+
 /// The constant `"image"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct LitImage;
@@ -6329,6 +6895,42 @@ impl AssistantErrorEventReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PendingInputRecoveryState {
+	#[serde(rename = "pending")]
+	Pending,
+	#[serde(rename = "in-flight")]
+	InFlight,
+}
+
+impl PendingInputRecoveryState {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Pending => "pending",
+			Self::InFlight => "in-flight",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PendingInputRecoverySource {
+	#[serde(rename = "queue")]
+	Queue,
+	#[serde(rename = "compaction")]
+	Compaction,
+}
+
+impl PendingInputRecoverySource {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Queue => "queue",
+			Self::Compaction => "compaction",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GoalModeStateMode {
 	#[serde(rename = "active")]
 	Active,
@@ -6363,6 +6965,51 @@ impl<'de> Deserialize<'de> for LitCompleted {
 			Ok(Self)
 		} else {
 			Err(D::Error::custom(format!("expected \"completed\", got {value}")))
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExternalAgentExecutionConnection {
+	#[serde(rename = "connected")]
+	Connected,
+	#[serde(rename = "disconnected")]
+	Disconnected,
+}
+
+impl ExternalAgentExecutionConnection {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Connected => "connected",
+			Self::Disconnected => "disconnected",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExternalAgentExecutionStatus {
+	#[serde(rename = "running")]
+	Running,
+	#[serde(rename = "done")]
+	Done,
+	#[serde(rename = "error")]
+	Error,
+	#[serde(rename = "canceled")]
+	Canceled,
+	#[serde(rename = "timed_out")]
+	TimedOut,
+}
+
+impl ExternalAgentExecutionStatus {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Running => "running",
+			Self::Done => "done",
+			Self::Error => "error",
+			Self::Canceled => "canceled",
+			Self::TimedOut => "timed_out",
 		}
 	}
 }
@@ -6543,6 +7190,10 @@ fn default_session_state_queued_message_count() -> i64 {
 	serde_json::from_str("0").expect("valid wire default")
 }
 
+fn default_session_state_pending_input_recovery_count() -> i64 {
+	serde_json::from_str("0").expect("valid wire default")
+}
+
 fn default_session_state_has_pending_async_work() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
@@ -6615,7 +7266,9 @@ pub struct PromptCommand {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
 	#[serde(rename = "streamingBehavior", default, skip_serializing_if = "Option::is_none")]
-	pub streaming_behavior: Option<StreamingBehavior>,
+	pub streaming_behavior: Option<PromptStreamingBehavior>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub source: Option<PromptSource>,
 }
 
 impl Command for PromptCommand {
@@ -6698,6 +7351,52 @@ impl Command for PromoteQueuedMessageCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<PromoteQueuedMessageResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// List durable human input awaiting explicit confirmation, without replaying it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetPendingInputRecoveryCommand {}
+
+impl Command for GetPendingInputRecoveryCommand {
+	const NAME: &'static str = "get_pending_input_recovery";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = Vec<PendingInputRecovery>;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<GetPendingInputRecoveryResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.inputs)
+	}
+}
+
+/// Explicitly admit selected recovered inputs; in-flight input may already have reached the provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfirmPendingInputsCommand {
+	pub ids: Vec<String>,
+}
+
+impl Command for ConfirmPendingInputsCommand {
+	const NAME: &'static str = "confirm_pending_inputs";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ConfirmPendingInputsResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<ConfirmPendingInputsResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Durably discard selected recovered inputs without delivering them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiscardPendingInputsCommand {
+	pub ids: Vec<String>,
+}
+
+impl Command for DiscardPendingInputsCommand {
+	const NAME: &'static str = "discard_pending_inputs";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = DiscardPendingInputsResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<DiscardPendingInputsResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 

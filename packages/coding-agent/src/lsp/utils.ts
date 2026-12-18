@@ -1,8 +1,10 @@
 export { truncate } from "@oh-my-pi/pi-utils";
 
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { isEnoent, pathExists } from "@oh-my-pi/pi-utils";
 import { formatPathRelativeToCwd, resolveToCwd, specialFileKind } from "../tools/path-utils";
+import { assertSafeLspRoot } from "./config";
 import {
 	type CodeAction,
 	type Command,
@@ -457,13 +459,21 @@ export async function collectGlobMatches(
 	cwd: string,
 	maxMatches: number,
 ): Promise<{ matches: string[]; truncated: boolean }> {
+	// Only scan beneath the literal prefix. In particular, never enumerate a
+	// broad cwd merely to discover which repository an unbounded glob meant.
+	const absolutePattern = path.resolve(cwd, pattern);
+	const globIndex = absolutePattern.search(GLOB_PATTERN_CHARS);
+	const literalDir = path.dirname(globIndex < 0 ? absolutePattern : absolutePattern.slice(0, globIndex + 1));
+	const scanRoot = assertSafeLspRoot(literalDir);
+	const relativePattern = path.relative(literalDir, absolutePattern);
 	const normalizedLimit = Number.isFinite(maxMatches) ? Math.max(1, Math.trunc(maxMatches)) : 1;
 	const matches: string[] = [];
-	for await (const match of new Bun.Glob(pattern).scan({ cwd })) {
+	for await (const match of new Bun.Glob(relativePattern).scan({ cwd: scanRoot })) {
 		if (matches.length >= normalizedLimit) {
 			return { matches, truncated: true };
 		}
-		matches.push(match);
+		const absoluteMatch = path.join(literalDir, match);
+		matches.push(path.isAbsolute(pattern) ? absoluteMatch : path.relative(cwd, absoluteMatch));
 	}
 	return { matches, truncated: false };
 }

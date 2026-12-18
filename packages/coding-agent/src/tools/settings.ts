@@ -541,6 +541,64 @@ export const cfgToolsRestrictedFolders = register({
 	},
 });
 
+// Tool guard: the judge role screens calls that approval allowed. Its thresholds and the user's
+// allowances are read from the operator layers (Settings.grantAuthority()), never from a project.
+export const cfgToolGuardEnabled = register({
+	id: "tools.guard.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Approvals",
+		label: "Tool Guard",
+		description:
+			"After approval allows a call that can do harm (a shell command that is not only reads, a write outside the working directory, eval, browser, MCP tools), ask the judge model what it would do and whether the user asked for it, and refuse a risky call nobody asked for. Any judge failure lets the call through.",
+	},
+});
+
+function validateProbability(id: string): (raw: unknown) => void {
+	return raw => {
+		if (raw === undefined) return;
+		if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > 1) {
+			throw new Error(`${id} must be a number from 0 to 1`);
+		}
+	};
+}
+
+export const cfgToolGuardRiskThreshold = register({
+	id: "tools.guard.riskThreshold",
+	type: "number",
+	default: 0.6,
+	validate: validateProbability("tools.guard.riskThreshold"),
+});
+
+export const cfgToolGuardAskedThreshold = register({
+	id: "tools.guard.askedThreshold",
+	type: "number",
+	default: 0.3,
+	validate: validateProbability("tools.guard.askedThreshold"),
+});
+
+export const cfgToolGuardAllowances = register({
+	id: "tools.guard.allowances",
+	type: "string",
+	default: undefined,
+});
+
+// Fixed guard rules (`tools/guard-rules.ts`): off by default.
+export const cfgToolsGuardRules = register({
+	id: "tools.guardRules",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Approvals",
+		label: "Guard Rules",
+		description:
+			"Ask before top-level bash commands that read credentials, send secrets over the network, discard uncommitted git work, or kill omp, and before read/grep of credential files, the way critical commands ask. A best-effort convenience, not a security boundary: commands nested in bash -c, eval or a compound command are not checked, and checking stops at the first substitution, group or heredoc. No effect under yolo unless a tools.approval policy applies",
+	},
+});
+
 // Tool interceptor
 export const cfgToolInterceptorEnabled = register({
 	id: "toolInterceptor.enabled",
@@ -1135,6 +1193,25 @@ export const cfgImagesQuestionTimeoutMs = register({
 	},
 });
 
+export const cfgReadVideoQuestionTimeoutMs = register({
+	id: "read.videoQuestionTimeoutMs",
+	type: "number",
+	default: 600_000,
+	ui: {
+		tab: "tools",
+		group: "Execution",
+		label: "Video Question Timeout",
+		description:
+			"Per-request timeout for read's ?q= video questions (local clips, YouTube links and social posts), in milliseconds, covering post downloads, upload processing and long agentic runs. Set to 0 to disable the timeout.",
+		options: [
+			{ value: "0", label: "Disabled" },
+			{ value: "300000", label: "5 minutes" },
+			{ value: "600000", label: "10 minutes" },
+			{ value: "1200000", label: "20 minutes" },
+		],
+	},
+});
+
 export const cfgImagesQuestionRouting = register({
 	id: "images.questionRouting",
 	type: "enum",
@@ -1274,6 +1351,18 @@ export const cfgWebSearchEnabled = register({
 	},
 });
 
+export const cfgMonitorEnabled = register({
+	id: "monitor.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Monitor",
+		description: "Enable the monitor tool for recurring web monitors on Parallel, Firecrawl or Exa",
+	},
+});
+
 export const cfgSecurityEnabled = register({
 	id: "security.enabled",
 	type: "boolean",
@@ -1284,6 +1373,18 @@ export const cfgSecurityEnabled = register({
 		label: "Security",
 		description:
 			"Enable OMP-native security scan planning, execution, and the read-only security:// resource namespace",
+	},
+});
+
+export const cfgLookupEnabled = register({
+	id: "lookup.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Lookup",
+		description: "Enable the lookup tool for places, shopping, flights, hotels, images and entities",
 	},
 });
 
@@ -1381,6 +1482,64 @@ export const cfgAsyncWidgets = register({
 		label: "Live Job Widgets",
 		description:
 			"Draw a live widget for each running background job (charts, bars, status grids derived from its output) in the wait card, the jobs pill and the jobs sheet, and caption long shell commands with one line on what they do. The `widget` model role (default: `smol`) writes one spec and at most one caption per job; updates need no further model calls",
+	},
+});
+
+// Process watch: the `judge` role looks at running background jobs on a schedule and tells the
+// agent about ones that look stalled, failing, or ready (a server waited on as if it would exit).
+export const cfgAsyncProcessWatchEnabled = register({
+	id: "async.processWatch.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Execution",
+		label: "Process Watch",
+		description:
+			"While background jobs run, ask the `judge` model role on a schedule whether each one is progressing, waiting as expected, stalled, failing, or a server that is up and waited on as if it would exit, and tell the agent about the stalled, failing and ready ones at its next turn. Never stops a job; a judge that is unavailable or errors changes nothing",
+	},
+});
+
+export const cfgAsyncProcessWatchThreshold = register({
+	id: "async.processWatch.threshold",
+	type: "number",
+	default: 0.6,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0 || raw > 1) {
+			throw new Error("async.processWatch.threshold must be a number in (0, 1]");
+		}
+	},
+});
+
+export const cfgAsyncProcessWatchSchedule = register({
+	id: "async.processWatch.schedule",
+	type: "array",
+	default: [30, 60, 120, 240, 480, 960] as readonly number[],
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (!Array.isArray(raw) || raw.length === 0) {
+			throw new Error("async.processWatch.schedule must be a non-empty list of job ages in seconds");
+		}
+		let previous = 0;
+		for (const age of raw) {
+			if (typeof age !== "number" || !Number.isFinite(age) || age <= previous) {
+				throw new Error("async.processWatch.schedule must list positive job ages in seconds, ascending");
+			}
+			previous = age;
+		}
+	},
+});
+
+export const cfgAsyncProcessWatchEverySeconds = register({
+	id: "async.processWatch.everySeconds",
+	type: "number",
+	default: 1800,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+			throw new Error("async.processWatch.everySeconds must be a positive number of seconds");
+		}
 	},
 });
 
@@ -1571,6 +1730,8 @@ export const cfgBuiltinToolGates = combine({
 	grep: cfgGrepEnabled,
 	launch: cfgLaunchEnabled,
 	lsp: cfgLspEnabled,
+	lookup: cfgLookupEnabled,
+	monitor: cfgMonitorEnabled,
 	security: cfgSecurityEnabled,
 	taskMaxRecursionDepth: cfgTaskMaxRecursionDepth,
 	todo: cfgTodoEnabled,

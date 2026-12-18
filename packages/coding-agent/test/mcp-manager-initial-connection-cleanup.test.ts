@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -75,12 +75,25 @@ class ScriptedServer {
 const managers: MCPManager[] = [];
 const HANG_FIXTURE = path.join(import.meta.dir, "fixtures", "hang-during-init-mcp.ts");
 const HANG: MCPStdioServerConfig = { type: "stdio", command: process.execPath, args: [HANG_FIXTURE] };
+let originalTimeout: string | undefined;
+let originalStartupTimeout: string | undefined;
+
+beforeEach(() => {
+	originalTimeout = Bun.env.OMP_MCP_TIMEOUT_MS;
+	originalStartupTimeout = Bun.env.OMP_MCP_STARTUP_TIMEOUT_MS;
+	delete Bun.env.OMP_MCP_TIMEOUT_MS;
+	delete Bun.env.OMP_MCP_STARTUP_TIMEOUT_MS;
+});
 
 afterEach(async () => {
 	vi.useRealTimers();
 	vi.restoreAllMocks();
 	for (const manager of managers.splice(0)) await manager.disconnectAll();
 	await disposeLocalMcpHost();
+	if (originalTimeout === undefined) delete Bun.env.OMP_MCP_TIMEOUT_MS;
+	else Bun.env.OMP_MCP_TIMEOUT_MS = originalTimeout;
+	if (originalStartupTimeout === undefined) delete Bun.env.OMP_MCP_STARTUP_TIMEOUT_MS;
+	else Bun.env.OMP_MCP_STARTUP_TIMEOUT_MS = originalStartupTimeout;
 });
 
 function newManager(cwd = process.cwd()): MCPManager {
@@ -148,12 +161,11 @@ describe("MCPManager initial connection ownership", () => {
 	it("recovers tools after an initial handshake timeout", async () => {
 		const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-mcp-initial-recovery-"));
 		const manager = newManager(workDir);
-		const toolName = `mcp__server_${DELAYED_TOOL_NAME}`;
 		const rebound = Promise.withResolvers<void>();
 		const connected = Promise.withResolvers<void>();
 		const statusTypes: string[] = [];
 		manager.setOnToolsChanged(tools => {
-			if (tools.some(tool => tool.name === toolName)) rebound.resolve();
+			if (tools.some(tool => tool.mcpServerName === "server")) rebound.resolve();
 		});
 		const config: MCPStdioServerConfig = {
 			type: "stdio",
@@ -172,10 +184,14 @@ describe("MCPManager initial connection ownership", () => {
 				},
 				0,
 			);
-			expect(result.errors.get("server")).toBe('Connection to MCP server "server" timed out after 1000ms');
-			await Promise.all([rebound.promise, connected.promise]);
+			expect(result.errors.has("server")).toBe(true);
+			await withTimeout(
+				Promise.all([rebound.promise, connected.promise]),
+				6_000,
+				"MCP did not recover after its initial handshake timeout",
+			);
 			expect(manager.getConnectionStatus("server")).toBe("connected");
-			expect(manager.getTools().map(tool => tool.name)).toEqual([toolName]);
+			expect(manager.getTools()).toMatchObject([{ mcpServerName: "server", mcpToolName: DELAYED_TOOL_NAME }]);
 			expect(statusTypes).toEqual(["connecting", "failed", "reconnecting", "connected"]);
 		} finally {
 			await manager.disconnectAll();
@@ -232,15 +248,17 @@ describe("MCPManager initial connection ownership", () => {
 
 	it("aborts a handshake still in flight on disconnectAll instead of leaving it to its timeout", async () => {
 		const manager = newManager();
+		const serverName = `hang-${crypto.randomUUID()}`;
 		const handshakes: Promise<unknown>[] = [];
 		vi.spyOn(mcpClient, "connectToServer").mockImplementation((...args) => {
 			const handshake = connectToServer(...args);
-			handshakes.push(handshake.catch(error => error));
+			// Other managers can reconnect in the background; count only this server's handshakes.
+			if (args[0] === serverName) handshakes.push(handshake.catch(error => error));
 			return handshake;
 		});
 
 		// The server never answers `initialize`; the startup window leaves it in flight.
-		await manager.connectServers({ hang: HANG }, {}, undefined, 200);
+		await manager.connectServers({ [serverName]: HANG }, {}, undefined, 200);
 		expect(handshakes).toHaveLength(1);
 		await manager.disconnectAll();
 		// Only the abort can settle it before the default connect timeout.

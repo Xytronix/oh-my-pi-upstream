@@ -14,6 +14,7 @@ import {
 	parseRateLimitReason,
 } from "@oh-my-pi/pi-ai/error/rate-limit";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
+import { streamGoogleGeminiCli } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -71,6 +72,12 @@ const SUBSCRIPTION_CAP =
 const PLAN_PER_MINUTE = "429 Your plan has a rate limit of 60 requests per minute";
 const OPENROUTER_INFLIGHT =
 	"402 This request would exceed your available credits given your current in-flight requests. Retry after in-flight requests settle, or add credits. retry-after-ms=120000";
+const ZAI_NO_RESOURCE_PACKAGE =
+	'429 {"type":"error","error":{"type":"rate_limit_error","code":"1113","message":"[1113][Insufficient balance or no resource package. Please recharge.][202608171624099ebbf118e306439a]"}}';
+const ANTIGRAVITY_CAPACITY =
+	"Cloud Code Assist API error (429): You have exhausted your capacity on this model. Your quota will reset after 3h6m38s.";
+const ANTIGRAVITY_INDIVIDUAL_QUOTA =
+	"Cloud Code Assist API error (429): Individual quota reached. Contact your administrator to enable overages.";
 // Devin's Connect trailers carry no HTTP status.
 const DEVIN_TRAILER =
 	"Devin stream error permission_denied: Reached overall message rate limit. Please try again later. Your limit will reset in 13 minutes.";
@@ -120,7 +127,7 @@ function googleRpc429({
 		details.push({
 			"@type": "type.googleapis.com/google.rpc.ErrorInfo",
 			reason,
-			domain: "generativelanguage.googleapis.com",
+			domain: "cloudcode-pa.googleapis.com",
 			...(quotaResetDelay === undefined ? {} : { metadata: { quotaResetDelay } }),
 		});
 	}
@@ -223,6 +230,13 @@ describe("parseRateLimitReason", () => {
 		[KIMI_TERMINATED_BARE, "QUOTA_EXHAUSTED"],
 		["429 Usage credits are limited per minute for this workspace", "RATE_LIMIT_EXCEEDED"],
 		["Google API error (429): Too many requests", "RATE_LIMIT_EXCEEDED"],
+		// Z.AI 1113 (no resource package) is a permanent refusal, not a 30-minute quota wait.
+		[ZAI_NO_RESOURCE_PACKAGE, "UNKNOWN"],
+		// Antigravity's "quota will reset" suffix is the long-wait, switch-account signal even though
+		// "capacity" appears first.
+		[ANTIGRAVITY_CAPACITY, "QUOTA_EXHAUSTED"],
+		["Cloud Code Assist API error (429): Quota exceeded for aiplatform.googleapis.com", "QUOTA_EXHAUSTED"],
+		["Cloud Code Assist API error (429): Too many requests", "RATE_LIMIT_EXCEEDED"],
 	])("%s → %s", (message, reason) => {
 		expect<string>(parseRateLimitReason(message)).toBe(reason);
 	});
@@ -311,17 +325,37 @@ describe("parseRateLimitReason", () => {
 		}
 	});
 
-	it("preserves in-band SSE error chunk details on streamGoogle", async () => {
-		const result = await runGoogle(
-			() =>
-				new Response(`data: ${JSON.stringify(googleRpc429({ reason: "MODEL_CAPACITY_EXHAUSTED" }))}\n\n`, {
-					status: 200,
-					headers: { "content-type": "text/event-stream" },
-				}),
-		);
-		expect(result.stopReason).toBe("error");
-		expect(parseRateLimitReason(result.errorMessage ?? "")).toBe("MODEL_CAPACITY_EXHAUSTED");
-		expect(isUsageLimitOutcome(result.errorStatus, result.errorMessage)).toBe(false);
+	it("preserves in-band SSE error chunk details on streamGoogle and streamGoogleGeminiCli", async () => {
+		const sse = () =>
+			new Response(`data: ${JSON.stringify(googleRpc429({ reason: "MODEL_CAPACITY_EXHAUSTED" }))}\n\n`, {
+				status: 200,
+				headers: { "content-type": "text/event-stream" },
+			});
+		const cliModel: Model<"google-gemini-cli"> = buildModel({
+			id: "gemini-2.5-flash",
+			name: "Gemini 2.5 Flash",
+			api: "google-gemini-cli",
+			provider: "google-gemini-cli",
+			baseUrl: "https://example.com",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 8192,
+		});
+		const cliResult = await streamGoogleGeminiCli(
+			cliModel,
+			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			{
+				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
+				fetch: Object.assign(async () => sse(), { preconnect: globalThis.fetch.preconnect }),
+			},
+		).result();
+		for (const result of [await runGoogle(sse), cliResult]) {
+			expect(result.stopReason).toBe("error");
+			expect(parseRateLimitReason(result.errorMessage ?? "")).toBe("MODEL_CAPACITY_EXHAUSTED");
+			expect(isUsageLimitOutcome(result.errorStatus, result.errorMessage)).toBe(false);
+		}
 	});
 });
 
@@ -338,6 +372,14 @@ describe("isUsageLimit", () => {
 		["Anthropic monthly spend (#4787)", MONTHLY_SPEND, true],
 		// #13090: Google's "spending cap" wording.
 		["monthly spending cap", "Google API error (429): Your project has exceeded its monthly spending cap.", true],
+		// Antigravity quota phrasings must rotate to a sibling OAuth credential (#2198).
+		["Antigravity capacity exhausted", ANTIGRAVITY_CAPACITY, true],
+		["Antigravity individual quota", ANTIGRAVITY_INDIVIDUAL_QUOTA, true],
+		["Z.AI 1113 no resource package", ZAI_NO_RESOURCE_PACKAGE, false],
+		// Bare Connect resource_exhausted is capacity, not a usage-limit burn; Google's quota phrasing still rotates.
+		["bare Connect resource_exhausted", "Connect error resource_exhausted: Error", false],
+		["bare resource_exhausted", "resource_exhausted", false],
+		["Google check-quota exhaustion", "Resource has been exhausted (e.g. check quota).", true],
 		["quota reached", "quota reached", true],
 		["quota_reached", "quota_reached", true],
 		["subscription quota insufficient", SUBSCRIPTION_QUOTA_CN, true],
@@ -448,9 +490,13 @@ describe("isUsageLimitOutcome", () => {
 			"用量速率已达上限，请稍后重试",
 			"用量并发已达上限",
 		].map(body => [429, body, false] as const),
-		// #7032's capacity reclassification keeps stream/session rotation for resource_exhausted.
-		[undefined, "Connect error resource_exhausted: Error", true],
-		[undefined, "Connect error resource exhausted: Error", true],
+		// Bare Connect resource_exhausted is MODEL_CAPACITY (45–75s), not a usage-limit burn; stream/session
+		// rotation is gated on the reason itself (auth-retry / stream.ts), not isUsageLimitOutcome.
+		[undefined, "Connect error resource_exhausted: Error", false],
+		[undefined, "Connect error resource exhausted: Error", false],
+		[undefined, "resource_exhausted", false],
+		[429, ZAI_NO_RESOURCE_PACKAGE, false],
+		[429, "Cloud Code Assist API error (429): Too many requests", false],
 		...[403, undefined, 429].map(status => [status, XAI_CREDITS, true] as const),
 		[402, OPENROUTER_INFLIGHT, true],
 		[402, "Insufficient credits. Add more using https://openrouter.ai/settings/credits", true],

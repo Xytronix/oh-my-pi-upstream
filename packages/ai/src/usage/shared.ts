@@ -1,4 +1,5 @@
 import { toNumber } from "@oh-my-pi/pi-catalog/utils";
+export { toNumber };
 import { ProviderHttpError } from "../error/classes";
 import type { UsageAmount, UsageStatus } from "../usage";
 

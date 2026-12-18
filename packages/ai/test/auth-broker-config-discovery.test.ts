@@ -13,7 +13,11 @@ const BROKER_ENV_KEYS = [
 	"OMP_AUTH_BROKER_ACCOUNT_POOL_FILE",
 	"OMP_AUTH_ENCRYPT",
 ];
-const EMPTY_POLICY_CONFIG = { accountPolicies: [], defaultReservePct: DEFAULT_USAGE_RESERVE_PCT };
+const EMPTY_POLICY_CONFIG = {
+	accountPolicies: [],
+	defaultReservePct: DEFAULT_USAGE_RESERVE_PCT,
+	paidOverage: "last-resort" as const,
+};
 
 /** YAML is a JSON superset, so policy fixtures are written as JSON. */
 const policiesYaml = (accountPolicies: unknown, extra: object = {}) =>
@@ -88,12 +92,18 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 		});
 	});
 
-	test("loads account policy config with the configured or default global reserve", async () => {
+	test("loads account policy config with the configured or default global reserve and paid-overage policy", async () => {
 		const accountPolicies = [
 			{ provider: "anthropic", account: { email: "policy@example.com" }, reservePct: 25, reclaimAbovePct: 60 },
 		] satisfies AuthAccountPolicies;
-		await writeConfig(policiesYaml(accountPolicies, { retry: { usageReservePct: 17 } }));
-		expect(await loadAuthAccountPolicyConfig({ agentDir })).toEqual({ accountPolicies, defaultReservePct: 17 });
+		await writeConfig(
+			JSON.stringify({ auth: { accountPolicies, paidOverage: "never" }, retry: { usageReservePct: 17 } }),
+		);
+		expect(await loadAuthAccountPolicyConfig({ agentDir })).toEqual({
+			accountPolicies,
+			defaultReservePct: 17,
+			paidOverage: "never",
+		});
 
 		await writeConfig("auth: {}\n");
 		expect(await loadAuthAccountPolicyConfig({ agentDir })).toEqual(EMPTY_POLICY_CONFIG);
@@ -160,6 +170,7 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 		[policyYaml({ reclaimAbovePct: "high" }), `${P0}.reclaimAbovePct must be a finite number`],
 		[policyYaml({ provider: " openai-codex" }), `${P0}.provider must not contain surrounding whitespace`],
 		["retry:\n  usageReservePct: .inf\n", "retry.usageReservePct must be a finite number"],
+		["auth:\n  paidOverage: sometimes\n", 'auth.paidOverage must be "last-resort" or "never"'],
 	])("rejects malformed account policy config %#: %s", async (yaml, error) => {
 		await writeConfig(yaml);
 		await expect(loadAuthAccountPolicyConfig({ agentDir })).rejects.toThrow(error);

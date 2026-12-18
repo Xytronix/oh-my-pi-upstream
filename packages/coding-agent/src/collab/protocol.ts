@@ -104,7 +104,15 @@ export type CollabFrame =
 	 * Targeted reply to fetch-transcript; `error` marks a terminal read failure that guests must surface without hot retrying.
 	 * `file`: the identity of the file read, absent on an error or a start-over.
 	 */
-	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string; file?: TranscriptFileIdentity }
+	| {
+			t: "transcript";
+			reqId: number;
+			text: string;
+			newSize: number;
+			reset?: boolean;
+			error?: string;
+			file?: TranscriptFileIdentity;
+	  }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };

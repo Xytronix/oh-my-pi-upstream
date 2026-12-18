@@ -1,4 +1,5 @@
 class "amazon" {
+	logo "amazon-bedrock"
 	bounded "ergo"
 	bounded "nova"
 	bounded "titan"

@@ -79,6 +79,8 @@ Install and compiled candidates normally must report `package.json#version` from
 
 After `require(...)` and version validation, the loader calls `__ompInstallTokioRuntime()` when present. Rust deliberately avoids creating worker threads during `#[module_init]`, while the dynamic-loader lock is held. The post-load hook installs bounded Windows Tokio/Rayon pools; older addons without the hook use napi-rs defaults. Hook failure is best-effort and appears only in startup markers when enabled.
 
+The loader also calls `__ompSetGrammarDir(<getNativesDir()>/grammars)` when present, enabling on-demand WebAssembly tree-sitter grammars alongside the linked core grammar set. Release-version cleanup leaves this shared grammar directory intact.
+
 Set `PI_DEBUG_STARTUP` to emit synchronous `[startup]` markers to stderr around addon loading, extraction, and runtime installation.
 
 ## Rust module ownership

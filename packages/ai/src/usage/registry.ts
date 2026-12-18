@@ -1,6 +1,7 @@
 import type { Provider } from "../types";
 import type { CredentialRankingStrategy, UsageProvider } from "../usage";
 import { alibabaTokenPlanRankingStrategy, alibabaTokenPlanUsageProvider } from "./alibaba-token-plan";
+import { bifrostRankingStrategy, bifrostUsageProvider } from "./bifrost";
 import { charmHyperUsageProvider } from "./charm-hyper";
 import { claudeRankingStrategy, claudeUsageProvider } from "./claude";
 import { clinePassUsageProvider } from "./cline-pass";
@@ -9,6 +10,7 @@ import { cursorRankingStrategy, cursorUsageProvider } from "./cursor";
 import { devinRankingStrategy, devinUsageProvider } from "./devin";
 import { factoryDroidRankingStrategy, factoryDroidUsageProvider } from "./factory-droid";
 import { githubCopilotUsageProvider } from "./github-copilot";
+import { antigravityRankingStrategy, antigravityUsageProvider } from "./google-antigravity";
 import { googleAiUltraRankingStrategy, googleAiUltraUsageProvider } from "./google-ai-ultra";
 import { kimiGlobalUsageProvider, kimiRankingStrategy, kimiUsageProvider } from "./kimi";
 import { kiroRankingStrategy, kiroUsageProvider } from "./kiro";
@@ -17,10 +19,11 @@ import { minimaxCodeUsageProvider } from "./minimax-code";
 import { ollamaCloudUsageProvider, ollamaUsageProvider } from "./ollama";
 import { codexRankingStrategy, openaiCodexUsageProvider } from "./openai-codex";
 import { opencodeGoRankingStrategy, opencodeGoUsageProvider } from "./opencode-go";
+import { operaNeonUsageProvider } from "./opera-neon";
 import { syntheticUsageProvider } from "./synthetic";
 import { umansUsageProvider } from "./umans";
 import { veniceUsageProvider } from "./venice";
-import { xaiOauthRankingStrategy, xaiOauthUsageProvider } from "./xai-oauth";
+import { xaiGrokBuildUsageProvider, xaiOauthRankingStrategy, xaiOauthUsageProvider } from "./xai-oauth";
 import { zaiRankingStrategy, zaiUsageProvider } from "./zai";
 
 /** Resolves the usage-based ranking strategy for a provider. */
@@ -34,6 +37,7 @@ export const DEFAULT_USAGE_PROVIDERS: readonly UsageProvider[] = [
 	kimiGlobalUsageProvider,
 	minimaxCodeUsageProvider,
 	museCodeUsageProvider,
+	antigravityUsageProvider,
 	ollamaUsageProvider,
 	factoryDroidUsageProvider,
 	ollamaCloudUsageProvider,
@@ -44,14 +48,17 @@ export const DEFAULT_USAGE_PROVIDERS: readonly UsageProvider[] = [
 	opencodeGoUsageProvider,
 	githubCopilotUsageProvider,
 	cursorUsageProvider,
+	operaNeonUsageProvider,
 	googleAiUltraUsageProvider,
 	syntheticUsageProvider,
 	veniceUsageProvider,
 	xaiOauthUsageProvider,
+	xaiGrokBuildUsageProvider,
 	devinUsageProvider,
 	charmHyperUsageProvider,
 	commandCodeUsageProvider,
 	kiroUsageProvider,
+	bifrostUsageProvider,
 ];
 
 const DEFAULT_USAGE_PROVIDER_MAP = new Map<Provider, UsageProvider>(
@@ -68,6 +75,7 @@ const DEFAULT_RANKING_STRATEGIES = new Map<Provider, CredentialRankingStrategy>(
 	["openai-codex", codexRankingStrategy],
 	["anthropic", claudeRankingStrategy],
 	["cursor", cursorRankingStrategy],
+	["google-antigravity", antigravityRankingStrategy],
 	["google-ai-ultra", googleAiUltraRankingStrategy],
 	["factory-droid", factoryDroidRankingStrategy],
 	["kimi-code", kimiRankingStrategy],
@@ -78,6 +86,7 @@ const DEFAULT_RANKING_STRATEGIES = new Map<Provider, CredentialRankingStrategy>(
 	["commandcode", commandCodeRankingStrategy],
 	["kiro", kiroRankingStrategy],
 	["devin", devinRankingStrategy],
+	["bifrost", bifrostRankingStrategy],
 ]);
 
 /** Built-in ranking strategy for `provider`. */

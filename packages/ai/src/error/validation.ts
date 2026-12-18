@@ -15,6 +15,17 @@ export class ValidationError extends Error {
 	}
 }
 
+/**
+ * A judgment request failed shape validation. The request itself is invalid, so every judge
+ * candidate would reject it the same way: callers fail fast instead of walking a fallback chain.
+ */
+export class JudgmentRequestError extends ValidationError {
+	constructor(message: string) {
+		super(message);
+		this.name = "JudgmentRequestError";
+	}
+}
+
 /** A referenced tool was not found in the active tool set. */
 export class ToolNotFoundError extends ValidationError {
 	constructor(toolName: string) {

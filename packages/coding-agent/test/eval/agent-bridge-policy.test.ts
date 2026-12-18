@@ -1,4 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { type Api, Effort, type Model } from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type {
@@ -8,6 +10,12 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../../src/async";
+import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
+import { createTaskModelFixture, type TaskModelFixture } from "../helpers/model-fixtures";
+import { configureTaskRoleFixture } from "../helpers/task-role-fixture";
+import * as sdk from "../../src/sdk";
+import { getBundledAgent } from "../../src/task/agents";
+import { cfgTaskRoutingConservativeProfile, cfgTaskRoutingProfiles } from "../../src/config/fork-settings";
 import { Settings } from "../../src/config/settings";
 import { type EvalAgentBridgeOptions, type EvalAgentResult, runEvalAgent } from "../../src/eval/agent-bridge";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../../src/eval/bridge-timeout";
@@ -27,6 +35,8 @@ import * as taskExecutor from "../../src/task/executor";
 import * as isolationRunner from "../../src/task/isolation-runner";
 import { AgentOutputManager } from "../../src/task/output-manager";
 import type { AgentDefinition } from "../../src/task/types";
+import { cfgTaskAgentModelOverrides } from "../../src/task/settings";
+import { resolveEffectiveSubagentPolicy } from "../../src/task/structured-subagent";
 import type { ToolSession } from "../../src/tools";
 
 const taskAgent = {
@@ -46,8 +56,31 @@ const reviewerAgent = {
 	model: ["@smol"],
 } satisfies AgentDefinition;
 
-const objectSchema = { type: "object", properties: { status: { type: "string" } }, required: ["status"] };
+function selectorModel(id: string): Model<Api> {
+	return buildModel({
+		provider: "p",
+		id,
+		name: id,
+		api: "openai-completions",
+		baseUrl: "https://example.invalid",
+		reasoning: true,
+		thinking: { mode: "budget", efforts: [Effort.Low, Effort.Medium, Effort.High] },
+		input: ["text", "image"],
+		supportsTools: true,
+		contextWindow: 128000,
+		maxTokens: 4096,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	});
+}
+
 const jobManagers = new Set<AsyncJobManager>();
+const modelFixtures: TaskModelFixture[] = [];
+afterEach(async () => {
+	await AgentLifecycleManager.global().dispose();
+	for (const fixture of modelFixtures.splice(0)) fixture.close();
+});
+
+const objectSchema = { type: "object", properties: { status: { type: "string" } }, required: ["status"] };
 const tempDirs: TempDir[] = [];
 
 afterEach(async () => {
@@ -61,6 +94,7 @@ afterEach(async () => {
 });
 
 async function runEvalAgentAndWait(args: unknown, options: EvalAgentBridgeOptions): Promise<EvalAgentResult> {
+	configureTaskRoleFixture(options.session);
 	const handle = await runEvalAgent(args, options);
 	const snapshot = (await runEvalWait({ items: [{ kind: "agent", id: handle.id }] }, options)).items[0];
 	if (!snapshot || snapshot.status === "running") throw new Error(`Agent handle ${handle.id} did not settle`);
@@ -78,7 +112,7 @@ function settings(overrides: Record<string, unknown> = {}): Settings {
 	return Settings.isolated({
 		"task.isolation.enabled": false,
 		"task.enableLsp": true,
-		"task.perCallModel": "on",
+		"modelPolicy.select": "on",
 		...overrides,
 	});
 }
@@ -90,6 +124,9 @@ interface SessionOptions {
 	spawns?: string;
 	depth?: number;
 	activeModel?: string;
+	modelString?: string;
+	models?: Model<Api>[];
+	enableLsp?: boolean;
 	settings?: Settings;
 	outputManager?: AgentOutputManager;
 	planMode?: boolean;
@@ -100,26 +137,30 @@ function makeSession(options: SessionOptions = {}): ToolSession {
 	const asyncJobManager = new AsyncJobManager({});
 	jobManagers.add(asyncJobManager);
 	const cwd = options.cwd ?? process.cwd();
-	return {
-		cwd,
-		hasUI: false,
-		settings: options.settings ?? settings(),
-		asyncJobManager,
-		taskDepth: options.depth ?? 0,
-		enableLsp: true,
-		agentOutputManager: options.outputManager,
-		getSessionFile: () => options.sessionFile ?? null,
-		getSessionSpawns: () => options.spawns ?? "*",
-		getActiveModelString: () => options.activeModel ?? "p/active",
-		getModelString: () => "p/fallback",
-		getArtifactsDir: () => options.artifactsDir ?? null,
-		getSessionId: () => "test-session",
-		getEvalSessionId: () => "test-eval-session",
-		outputSchema: options.outputSchema,
-		getPlanModeState: options.planMode
-			? () => ({ enabled: true, planFilePath: path.join(cwd, "plan.md") }) satisfies PlanModeState
-			: undefined,
-	};
+	return configureTaskRoleFixture(
+		{
+			cwd,
+			hasUI: false,
+			settings: options.settings ?? settings(),
+			asyncJobManager,
+			taskDepth: options.depth ?? 0,
+			enableLsp: options.enableLsp ?? true,
+			agentOutputManager: options.outputManager,
+			getSessionFile: () => options.sessionFile ?? null,
+			getSessionSpawns: () => options.spawns ?? "*",
+			getActiveModelString: () => options.activeModel ?? "p/active",
+			getActiveModelSelector: () => options.activeModel ?? "p/active",
+			getModelString: () => options.modelString ?? "p/fallback",
+			getArtifactsDir: () => options.artifactsDir ?? null,
+			getSessionId: () => "test-session",
+			getEvalSessionId: () => "test-eval-session",
+			outputSchema: options.outputSchema,
+			getPlanModeState: options.planMode
+				? () => ({ enabled: true, planFilePath: path.join(cwd, "plan.md") }) satisfies PlanModeState
+				: undefined,
+		},
+		options.models,
+	);
 }
 
 function mockAgents(agents: readonly AgentDefinition[] = [taskAgent, reviewerAgent]): void {
@@ -298,7 +339,7 @@ describe("runEvalAgent", () => {
 			outputSchemaOverridesAgent: true,
 			assignment: "hello",
 			description: "My Agent",
-			// No per-call override: the agent's own frontmatter model applies.
+			// Omitted model retains the parent's ordinary active-model fallback.
 			modelOverride: ["p/current"],
 			enableLsp: true,
 			enableIrc: true,
@@ -308,32 +349,96 @@ describe("runEvalAgent", () => {
 		expect(second?.outputSchemaOverridesAgent).toBeUndefined();
 	});
 
-	it("routes an agent() model above a pinned agent in eval-only mode", async () => {
+	it.each(["on", "eval"] as const)("routes an agent() model above a pinned agent under %s", async perCallModel => {
 		mockAgents();
 		const runSpy = spyRun();
-		const session = makeSession({ settings: settings({ "task.perCallModel": "eval" }) });
+		const session = makeSession({
+			models: [selectorModel("requested")],
+			settings: settings({ "modelPolicy.select": perCallModel, modelRoles: { requested: "p/requested" } }),
+		});
 		await runEvalAgentAndWait({ prompt: "work", agent: "reviewer", model: "p/requested:high" }, { session });
 		expect(runSpy.mock.calls[0]?.[0]?.modelOverride).toEqual(["p/requested:high"]);
+		expect(runSpy.mock.calls[0]?.[0]?.parentActiveModelPattern).toBeUndefined();
 	});
 
 	it.each([
 		// The gate wins over the selector check, so an invalid selector still reports the disabled gate.
-		{ mode: "off", model: "@smol", error: /task\.perCallModel: off/ },
+		{ mode: "off", model: "@smol", error: /modelPolicy\.select: off/ },
 		{ mode: "on", model: "default", error: /invalid `model`/ },
-		// The argument schema accepts only a string, so a candidate array never reaches preflight.
-		{ mode: "on", model: ["p/preferred:high", "p/alternative"], error: /model must be a string/ },
+		// A candidate list is accepted, but every entry must still be an exact id or a configured role.
+		{ mode: "on", model: ["p/preferred:high", "p/*"], error: /invalid `model`/ },
 	])("rejects agent() model $model under $mode before dispatch", async ({ mode, model, error }) => {
 		mockAgents();
 		const runSpy = spyRun();
-		const session = makeSession({ settings: settings({ "task.perCallModel": mode }) });
+		const session = makeSession({ settings: settings({ "modelPolicy.select": mode }) });
 		await expect(runEvalAgent({ prompt: "work", agent: "reviewer", model }, { session })).rejects.toThrow(error);
 		expect(runSpy).not.toHaveBeenCalled();
+	});
+
+	it("rejects ambiguous or malformed per-call selectors before dispatch", async () => {
+		mockAgents();
+		const runSpy = vi.spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => singleResult(options));
+		for (const model of ["default", "default:high", "inherit:low", ["p/model", ""], ","]) {
+			await expect(runEvalAgent({ prompt: "work", model }, { session: makeSession() })).rejects.toThrow(/model/);
+		}
+		expect(runSpy).not.toHaveBeenCalled();
+	});
+
+	it("fails an unavailable explicit model instead of using an available host role", async () => {
+		mockAgents();
+		const runSpy = vi.spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => singleResult(options));
+		await expect(runEvalAgent({ prompt: "work", model: "p/missing" }, { session: makeSession() })).rejects.toThrow();
+		expect(runSpy).not.toHaveBeenCalled();
+	});
+	it("accepts a configured role outside the automatic routing profiles", async () => {
+		mockAgents();
+		const runSpy = vi.spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => singleResult(options));
+		const session = makeSession();
+		session.settings.overrideModelRoles({ advisor: "test/task-model" });
+		await runEvalAgentAndWait({ prompt: "work", model: "@advisor" }, { session });
+		expect(runSpy.mock.calls[0]?.[0]?.modelRole).toBe("advisor");
+		expect(runSpy.mock.calls[0]?.[0]?.modelOverride).toEqual(["test/task-model"]);
+	});
+	it("passes exact six-tier effort through preflight and dispatch", async () => {
+		mockAgents();
+		const runSpy = vi.spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => singleResult(options));
+		for (const effort of [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]) {
+			await runEvalAgentAndWait({ prompt: "work", effort }, { session: makeSession() });
+			expect(runSpy.mock.calls.at(-1)?.[0]?.effort).toBe(effort);
+		}
+		for (const effort of ["lo", "med", "hi", null]) {
+			await expect(runEvalAgent({ prompt: "work", effort }, { session: makeSession() })).rejects.toThrow(/effort/);
+		}
+	});
+
+	it("accepts eval per-call models under modelPolicy.select: eval while task items behave as off", async () => {
+		mockAgents();
+		const runSpy = vi.spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => singleResult(options));
+		const settings = Settings.isolated({ "modelPolicy.select": "eval" });
+		const session = makeSession({ settings });
+		session.settings.overrideModelRoles({ fixtureTask: "test/task-model" });
+		await runEvalAgentAndWait({ prompt: "work", agent: "reviewer", model: "@fixtureTask" }, { session });
+		expect(runSpy.mock.calls[0]?.[0]?.modelRole).toBe("fixtureTask");
+		expect(runSpy.mock.calls[0]?.[0]?.perCallModelGrants).toBeDefined();
+		await expect(
+			resolveEffectiveSubagentPolicy({
+				session,
+				invocationKind: "task",
+				assignment: "work",
+				agent: "reviewer",
+				perCallModel: "@fixtureTask",
+			}),
+		).rejects.toThrow(/disabled for task calls \(modelPolicy\.select: eval\)/);
+		cfgTaskAgentModelOverrides.override(session.settings, { reviewer: "test/task-model" });
+		await expect(
+			runEvalAgent({ prompt: "work", agent: "reviewer", model: "@fixtureTask" }, { session }),
+		).rejects.toThrow(/conflicts with task\.agentModelOverrides/);
 	});
 
 	it.each(["", "   "])("treats a blank agent() model (%p) as omitted", async model => {
 		mockAgents();
 		const runSpy = spyRun();
-		const session = makeSession({ activeModel: "p/current", settings: settings({ "task.perCallModel": "off" }) });
+		const session = makeSession({ activeModel: "p/current", settings: settings({ "modelPolicy.select": "off" }) });
 
 		await runEvalAgentAndWait({ prompt: "work", model }, { session });
 
@@ -383,7 +488,7 @@ describe("runEvalAgent", () => {
 			return singleResult(options, { output: "recoverable output" });
 		});
 
-		const result = await runEvalAgentAndWait({ prompt: "hello", handle: true }, { session: makeSession() });
+		const result = await runEvalAgentAndWait({ prompt: "hello" }, { session: makeSession() });
 		const resource = await new AgentProtocolHandler().resolve(new URL(`agent://${result.details.id}`) as never);
 
 		expect(resource.content).toBe("recoverable output");
@@ -432,7 +537,8 @@ describe("runEvalAgent", () => {
 	it("maps a successful subagent result", async () => {
 		mockAgents();
 		spyRun(options => singleResult(options, { id: "0-EvalAgent", output: "done", resolvedModel: "p/model" }));
-		expect(await runEvalAgentAndWait({ prompt: "hello" }, { session: makeSession() })).toEqual({
+		// Fork policy details (modelOverride/modelRole) ride along; the mapped core stays exact.
+		expect(await runEvalAgentAndWait({ prompt: "hello" }, { session: makeSession() })).toMatchObject({
 			text: "done",
 			details: { agent: "task", id: "0-EvalAgent", model: "p/model", structured: false },
 		});
@@ -466,6 +572,210 @@ describe("agent() through eval runtimes", () => {
 		await disposeAllVmContexts();
 		await disposeAllKernelSessions();
 	});
+
+	it("surfaces identical per-call model preflight failures through JavaScript and Python", async () => {
+		const { session, sessionFile, sessionId, cwd } = evalEnv();
+		const fixture = createTaskModelFixture(session.settings);
+		modelFixtures.push(fixture);
+		session.modelRegistry = fixture.modelRegistry;
+		session.authStorage = fixture.authStorage;
+		mockAgents([{ ...taskAgent, model: [fixture.selectors.primary] }, reviewerAgent]);
+		const dispatch = vi.spyOn(taskExecutor, "runSubprocess");
+		const selections = [
+			"routing-test/unassigned",
+			"@missing",
+			"routing-test/primary:heigh",
+			["routing-test/primary", "@missing"],
+		];
+		const js = await executeJs(
+			[
+				`const errors = []; for (const model of ${JSON.stringify(selections)}) {`,
+				'  try { await agent("work", { model }); errors.push("admitted"); }',
+				"  catch (error) { errors.push(error.message); }",
+				"} return JSON.stringify(errors);",
+			].join("\n"),
+			{ cwd: cwd, sessionId: sharedJsSessionId, session, sessionFile },
+		);
+		expect(js.exitCode).toBe(0);
+		const jsErrors = JSON.parse(js.output.trim()) as string[];
+		expect(jsErrors[0]).toContain("is not approved for agent");
+		expect(jsErrors[1]).toContain("names no configured model role");
+		expect(jsErrors[2]).toContain("No available model matches");
+		expect(jsErrors[3]).toContain("names no configured model role");
+		const py = await executePython(
+			[
+				"import json",
+				"errors = []",
+				`for model in json.loads(${JSON.stringify(JSON.stringify(selections))}):`,
+				"    try:",
+				'        agent("work", model=model)',
+				'        errors.append("admitted")',
+				"    except Exception as error:",
+				"        errors.append(str(error))",
+				"print(json.dumps(errors))",
+			].join("\n"),
+			{ cwd: cwd, sessionId, sessionFile, kernelMode: "per-call", toolSession: session },
+		);
+		expect(py.exitCode).toBe(0);
+		const pyErrors = JSON.parse(py.output.trim()) as string[];
+		expect(pyErrors[0]).toContain("is not approved for agent");
+		expect(pyErrors[1]).toContain("names no configured model role");
+		expect(pyErrors[2]).toContain("No available model matches");
+		expect(pyErrors[3]).toContain("names no configured model role");
+		expect(pyErrors).toEqual(jsErrors);
+		expect(dispatch).not.toHaveBeenCalled();
+		expect(session.asyncJobManager!.getAllJobs()).toHaveLength(0);
+	});
+
+	for (const runtime of ["js", "py"] as const) {
+		it(`serves ordinary host routing, a fixed custom role and ordered requested recovery through ${runtime}`, async () => {
+			const settings = Settings.isolated({
+				enabledModels: ["routing-test/*"],
+				"modelPolicy.select": "on",
+				"modelPolicy.fallback": "within-policy",
+				"retry.fallbackChains": { "routing-test/primary": ["routing-test/fallback:low"] },
+				modelRoles: {
+					"project-review": "routing-test/primary",
+					ordered: "routing-test/primary:high,routing-test/fallback:low",
+				},
+				"compaction.enabled": false,
+				"todo.enabled": false,
+				"task.enableLsp": false,
+				"retry.baseDelayMs": 1,
+				"retry.maxRetries": 1,
+			});
+			const { session, sessionFile, sessionId, cwd } = evalEnv(settings);
+			const requests: Array<{ model: string; reasoning_effort?: string; purpose: "classification" | "work" }> = [];
+			let primaryWorkRequestCount = 0;
+			const server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch: async request => {
+					const body = (await request.json()) as {
+						model: string;
+						reasoning_effort?: string;
+						tools?: Array<{ function?: { name?: string } }>;
+					};
+					const classification = !body.tools?.some(tool => tool.function?.name === "yield");
+					requests.push({ ...body, purpose: classification ? "classification" : "work" });
+					if (!classification && body.model === "primary" && ++primaryWorkRequestCount === 2) {
+						return Response.json({ error: { message: "Model unavailable at this endpoint" } }, { status: 404 });
+					}
+					const delta = classification
+						? { role: "assistant", content: "medium" }
+						: {
+								role: "assistant",
+								tool_calls: [
+									{
+										index: 0,
+										id: "eval-yield",
+										type: "function",
+										function: { name: "yield", arguments: '{"data":{"completed":true}}' },
+									},
+								],
+							};
+					return new Response(
+						`data: ${JSON.stringify({
+							id: "eval-result",
+							object: "chat.completion.chunk",
+							created: 0,
+							choices: [{ index: 0, delta }],
+						})}\n\n` +
+							`data: ${JSON.stringify({
+								id: "eval-result",
+								object: "chat.completion.chunk",
+								created: 0,
+								choices: [{ index: 0, delta: {}, finish_reason: classification ? "stop" : "tool_calls" }],
+							})}\n\ndata: [DONE]\n\n`,
+						{ headers: { "content-type": "text/event-stream" } },
+					);
+				},
+			});
+			const sessions: AgentSession[] = [];
+			try {
+				const fixture = createTaskModelFixture(settings, { baseUrl: `${server.url.origin}/v1` });
+				modelFixtures.push(fixture);
+				session.modelRegistry = fixture.modelRegistry;
+				session.authStorage = fixture.authStorage;
+				session.getActiveModel = fixture.getActiveModel;
+				session.getActiveModelString = fixture.getActiveModelString;
+				session.getActiveModelSelector = fixture.getActiveModelSelector;
+				const stockTask = getBundledAgent("task");
+				if (!stockTask) throw new Error("Expected the stock task agent");
+				mockAgents([{ ...stockTask, thinkingLevel: Effort.Medium }, reviewerAgent]);
+				settings.setModelRole("eval-implicit", "routing-test/parent");
+				cfgTaskRoutingProfiles.override(settings, { investigation: "@eval-implicit" });
+				cfgTaskRoutingConservativeProfile.override(settings, "investigation");
+				const createAgentSession = sdk.createAgentSession;
+				vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
+					if (!options) throw new Error("Expected child session options");
+					const created = await createAgentSession({
+						...options,
+						agentDir: cwd,
+						disableExtensionDiscovery: true,
+						extensions: [],
+						skills: [],
+						rules: [],
+						contextFiles: [],
+						promptTemplates: [],
+						slashCommands: [],
+						preloadedCustomToolPaths: [],
+						enableMCP: false,
+						enableLsp: false,
+						skipPythonPreflight: true,
+						toolNames: ["yield"],
+						restrictToolNames: true,
+					});
+					sessions.push(created.session);
+					return created;
+				});
+				const schema = {
+					type: "object",
+					properties: { completed: { type: "boolean" } },
+					required: ["completed"],
+					additionalProperties: false,
+				};
+				for (const model of [undefined, "@project-review:high", "@ordered"]) {
+					const invocation = model === undefined ? {} : { model };
+					const result =
+						runtime === "js"
+							? await executeJs(
+									`const h = await agent("work", ${JSON.stringify({ schema, ...invocation })}); return JSON.stringify((await wait([h]))[0]);`,
+									{ cwd: cwd, sessionId: sharedJsSessionId, session, sessionFile },
+								)
+							: await executePython(
+									[
+										"import json",
+										`options = json.loads(${JSON.stringify(JSON.stringify({ schema, ...invocation }))})`,
+										'handle = agent("work", **options)',
+										"print(json.dumps(wait([handle])[0]))",
+									].join("\n"),
+									{
+										cwd: cwd,
+										sessionId,
+										sessionFile,
+										kernelMode: "per-call",
+										toolSession: session,
+									},
+								);
+					expect(result.exitCode, result.output).toBe(0);
+					expect(JSON.parse(result.output.trim())).toEqual({ completed: true });
+				}
+				expect(
+					requests.filter(body => body.purpose === "work").map(body => [body.model, body.reasoning_effort]),
+				).toEqual([
+					["parent", "medium"],
+					["primary", "high"],
+					["primary", "high"],
+					["fallback", "low"],
+				]);
+			} finally {
+				await AgentLifecycleManager.global().dispose();
+				await Promise.all(sessions.map(child => child.dispose()));
+				server.stop(true);
+			}
+		});
+	}
 
 	const runtimes = {
 		js: (env: EvalEnv, code: string) =>
@@ -830,6 +1140,19 @@ describe("runEvalAgent isolation", () => {
 		expect(explicitOn.details.isolated).toBe(true);
 	});
 
+	it("preserves temp artifacts for non-isolated handle outputs", async () => {
+		mockAgents();
+		const rmSpy = vi.spyOn(fs, "rm").mockResolvedValue(undefined);
+		vi.spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => singleResult(options));
+
+		await runEvalAgentAndWait({ prompt: "plain handle" }, { session: makeSession() });
+
+		const removedArtifactsDir = rmSpy.mock.calls.some(
+			([target]) => typeof target === "string" && target.includes("omp-eval-agent-"),
+		);
+		expect(removedArtifactsDir).toBe(false);
+	});
+
 	it("forwards merge=false as patch mode and passes the worktree cwd through baseOptions", async () => {
 		const isolatedSpy = mockIsolatedRun(withPatch("isolated-run"));
 		mockMerge("\n\nApplied patches: yes");
@@ -1068,5 +1391,42 @@ describe("runEvalAgent isolation", () => {
 		expect(
 			rmSpy.mock.calls.some(([target]) => typeof target === "string" && target.includes("omp-eval-agent-")),
 		).toBe(false);
+	});
+});
+
+describe("agent model arrays", () => {
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		AgentRegistry.resetGlobalForTests();
+		resetRegisteredArtifactDirsForTests();
+		await Promise.all([...jobManagers].map(manager => manager.dispose()));
+		jobManagers.clear();
+	});
+	it("routes ordered public candidates and a configured multi-candidate role without the agent definition or parent", async () => {
+		mockAgents();
+		const runSpy = vi.spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => singleResult(options));
+		const session = makeSession({
+			models: [selectorModel("host"), selectorModel("preferred"), selectorModel("alternative")],
+			activeModel: "p/host",
+			settings: Settings.isolated({
+				"modelPolicy.select": "on",
+				modelRoles: { ordered: "p/preferred:high,p/alternative" },
+			}),
+		});
+		for (const model of [["p/preferred:high", "p/alternative"], "@ordered"]) {
+			await runEvalAgentAndWait({ prompt: "work", agent: "reviewer", model }, { session });
+			const dispatched = runSpy.mock.calls.at(-1)?.[0];
+			expect(dispatched?.modelOverride).toEqual(["p/preferred:high", "p/alternative"]);
+			expect(dispatched?.modelRole).toBe(Array.isArray(model) ? undefined : "ordered");
+			expect(dispatched?.parentActiveModelPattern).toBeUndefined();
+		}
+		await runEvalAgentAndWait(
+			{ prompt: "work", agent: "reviewer", model: "@ordered", fallback: "none" },
+			{ session },
+		);
+		expect(runSpy.mock.calls.at(-1)?.[0].modelOverride).toEqual(["p/preferred:high"]);
+		await expect(
+			runEvalAgent({ prompt: "work", model: ["p/preferred", "p/alternative"], fallback: "none" }, { session }),
+		).rejects.toThrow(/fallback/i);
 	});
 });

@@ -143,7 +143,7 @@ describe("incremental stats ingestion", () => {
 		await sync();
 		await Bun.write(fork, entry(oldTime));
 		await sync();
-		await dropMeta("messages_cost_reingest_v1");
+		await dropMeta("messages_cost_reingest_v2");
 		await replace(owner, entry(newTime, kind === "tool-entry" ? "new-entry" : "shared"));
 		await sync();
 		const table = kind === "message" ? "messages" : kind === "user" ? "user_messages" : "tool_calls";
@@ -156,7 +156,7 @@ describe("incremental stats ingestion", () => {
 	it("rebuilds a replaced transcript when a database backfill invalidates its cursor", async () => {
 		const file = await session(assistant("old"));
 		await sync();
-		await dropMeta("messages_cost_reingest_v1");
+		await dropMeta("messages_cost_reingest_v2");
 		await replace(file, assistant("new"));
 		await sync();
 		expect(entryIds()).toEqual(["new"]);

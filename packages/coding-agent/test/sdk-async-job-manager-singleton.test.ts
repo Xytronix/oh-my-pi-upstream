@@ -1,4 +1,4 @@
-import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -10,10 +10,16 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 	// One network-free registry for every session: manager ownership is independent of model resolution.
 	const kit = new LeanSessionKit("pi-sdk-async-singleton-");
 	const spawn = (extensions: ExtensionFactory[] = []) => kit.start({ settings: Settings.isolated(), extensions });
+	// Restore whatever manager the process held before this suite, rather than leaving none.
+	let previousManager: AsyncJobManager | undefined;
+	beforeEach(() => {
+		previousManager = AsyncJobManager.instance();
+		AsyncJobManager.resetForTests();
+	});
 
 	afterEach(async () => {
 		await kit.disposeSessions();
-		AsyncJobManager.resetForTests();
+		AsyncJobManager.setInstance(previousManager);
 	});
 	afterAll(() => kit[Symbol.asyncDispose]());
 

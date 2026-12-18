@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { OAuthError } from "../../../src/error/oauth";
 import { getProviderDefinition } from "../../../src/registry/registry";
 import {
 	buildXAICliBillingUrl,
@@ -11,6 +12,7 @@ import {
 } from "../../../src/registry/oauth/xai-oauth";
 import type { OAuthController, OAuthCredentials } from "../../../src/registry/oauth/types";
 import type { FetchImpl } from "../../../src/types";
+import { __resetProxyCache } from "../../../src/utils/proxy";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -206,6 +208,37 @@ it("refreshes OIDC identity and propagates caller cancellation to the token requ
 	expect(signal?.aborted).toBe(false);
 	controller.abort(new Error("refresh ownership ended"));
 	expect(signal?.aborted).toBe(true);
+});
+
+it("routes every xAI refresh hop through PI_PROXY_XAI", async () => {
+	const originalProxy = Bun.env.PI_PROXY_XAI;
+	const originalGenericProxy = Bun.env.PI_PROXY;
+	try {
+		__resetProxyCache();
+		Bun.env.PI_PROXY_XAI = "http://localhost:8080";
+		const { fetchMock, requests } = createDeviceFlowFetch([{ body: token() }]);
+		await refreshXAI("refresh-token", fetchMock, new AbortController().signal);
+		// Upstream may add hops (discovery, userinfo) to the refresh path; the
+		// invariant is that every hop carries the xai proxy, not the count.
+		expect(requests.length).toBeGreaterThanOrEqual(2);
+		for (const request of requests) {
+			expect((request.init as { proxy?: unknown } | undefined)?.proxy).toBe("http://localhost:8080");
+		}
+	} finally {
+		Bun.env.PI_PROXY_XAI = originalProxy;
+		Bun.env.PI_PROXY = originalGenericProxy;
+		__resetProxyCache();
+	}
+});
+
+it("preserves raw non-2xx response diagnostics for xai-oauth refresh", async () => {
+	const { fetchMock } = createDeviceFlowFetch([
+		{ status: 400, body: { error: "invalid_grant", error_description: "legacy detail" } },
+	]);
+	const error = await refreshXAI("xai-refresh", fetchMock, new AbortController().signal).catch(e => e);
+	expect(error).toBeInstanceOf(OAuthError);
+	expect(error).toMatchObject({ kind: "token-refresh", provider: "xai-oauth", status: 400 });
+	expect((error as Error).message).toContain('"error_description":"legacy detail"');
 });
 
 const pollForm = {

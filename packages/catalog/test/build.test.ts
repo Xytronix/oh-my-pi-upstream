@@ -16,9 +16,9 @@ import {
 	deepinfraModelManagerOptions,
 	openrouterModelManagerOptions,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { Api, Model, ModelSpec, Usage } from "@oh-my-pi/pi-catalog/types";
 
-const { getBundledModel, getBundledModels, getBundledModelSlice } = bundled;
+const { calculateCost, getBundledModel, getBundledModels, getBundledModelSlice } = bundled;
 
 function spec<TApi extends Api>(api: TApi, overrides: Partial<ModelSpec<TApi>> = {}): ModelSpec<TApi> {
 	return {
@@ -171,6 +171,7 @@ describe("buildModel", () => {
 	it.each([
 		["Anthropic: Claude Opus 4.6 (Fast) ($$$$)", "Claude Opus 4.6 (Fast)"],
 		["Claude Opus 4.5 (latest)", "Claude Opus 4.5"],
+		["Gemini 2.5 Flash (Thinking) (Antigravity)", "Gemini 2.5 Flash (Thinking)"],
 		["Stealth: Claude Opus 4.6 (20% off)", "Claude Opus 4.6"],
 		["NousResearch: Hermes 2 Pro (retires Jun 5)", "Hermes 2 Pro"],
 		["Z.ai: GLM 5", "GLM 5"],
@@ -328,7 +329,7 @@ describe("xAI Responses reasoning effort", () => {
 	it("prices paid grok-4.7 at the 2x long-context tier", () => {
 		const cost = { input: 2, output: 6, cacheRead: 0.5, cacheWrite: 0 };
 		const tier = { inputThreshold: 200_000, inputThresholdInclusive: true, input: 4, output: 12, cacheRead: 1 };
-		expect(buildModel({ ...grok("grok-4.7", "xai"), cost }).cost.longContext).toEqual({ ...tier, cacheWrite: 0 });
+		expect(buildModel({ ...grok("grok-4.7", "xai"), cost }).cost.longContext).toEqual([{ ...tier, cacheWrite: 0 }]);
 	});
 });
 
@@ -664,13 +665,21 @@ const RETRY_MS = 5 * 60 * 1_000;
 
 describe("OpenRouter model discovery", () => {
 	cacheTest("keeps refreshed OpenRouter models on the OpenRouter pseudo API", async cacheDbPath => {
-		const routing = { only: ["anthropic"], order: ["anthropic"] };
-		const staticModel = routerSpec({ compat: { openRouterRouting: routing } });
+		const staticModel = routerSpec({ input: ["text"] });
 		const { options, specs } = await discoverOpenRouter([
 			{
 				id: staticModel.id,
+				name: "Anthropic: Claude Sonnet 4",
 				supported_parameters: ["tools", "tool_choice", "reasoning"],
 				architecture: { modality: "text+image" },
+				pricing: {
+					prompt: "0.000003",
+					completion: "0.000015",
+					input_cache_read: "0.0000003",
+					input_cache_write: "0.00000375",
+				},
+				top_provider: { max_completion_tokens: 32_000 },
+				context_length: 180_000,
 			},
 		]);
 		expect(specs[0]?.api).toBe("openrouter");
@@ -678,8 +687,11 @@ describe("OpenRouter model discovery", () => {
 		expect(byId(online.models, staticModel.id)).toMatchObject({
 			api: "openrouter",
 			provider: "openrouter",
+			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text", "image"],
-			compat: { isOpenRouterHost: true, openRouterRouting: routing },
+			contextWindow: 180_000,
+			maxTokens: 32_000,
+			cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
 		});
 	});
 
@@ -723,17 +735,31 @@ describe("OpenRouter model discovery", () => {
 			haiku("anthropic/claude-haiku-5.5", "0.0000001", "0.0000005", "0.00000001", "0.000000125"),
 			haiku("anthropic/claude-haiku-5.5:batch", "0.00000005", "0.00000025", "0.000000005", "0.0000000625"),
 		]);
-		const near = (value: number) => expect.closeTo(value, 10);
-		expect(model("anthropic/claude-haiku-5.5").cost.longContext).toMatchObject({
-			inputThreshold: 100_000,
-			input: near(0.5),
-			output: near(2.5),
-			cacheRead: near(0.05),
-			cacheWrite: near(0.625),
-		});
 		// The batch row bills half price, so its tier must scale from its own card.
-		const batch = model("anthropic/claude-haiku-5.5:batch").cost.longContext;
-		expect(batch).toMatchObject({ input: near(0.25), output: near(1.25) });
+		for (const [id, rateScale] of [
+			["anthropic/claude-haiku-5.5", 1],
+			["anthropic/claude-haiku-5.5:batch", 0.5],
+		] as const) {
+			for (const [input, tierScale] of [
+				[99_200, 1],
+				[99_201, 5],
+			] as const) {
+				const billed: Usage = {
+					input,
+					output: 200,
+					cacheRead: 500,
+					cacheWrite: 300,
+					totalTokens: input + 1_000,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				};
+				calculateCost(model(id), billed);
+				const multiplier = rateScale * tierScale;
+				expect(billed.cost.input, id).toBeCloseTo((0.1 * multiplier * input) / 1e6, 10);
+				expect(billed.cost.output, id).toBeCloseTo((0.5 * multiplier * 200) / 1e6, 10);
+				expect(billed.cost.cacheRead, id).toBeCloseTo((0.01 * multiplier * 500) / 1e6, 10);
+				expect(billed.cost.cacheWrite, id).toBeCloseTo((0.125 * multiplier * 300) / 1e6, 10);
+			}
+		}
 	});
 
 	cacheTest("ignores legacy OpenRouter chat-completions cache rows", async cacheDbPath => {
@@ -853,7 +879,7 @@ describe("model cache materialized round trip", () => {
 	});
 
 	cacheTest("preserves static long-context pricing through dynamic refresh and cache restore", async cacheDbPath => {
-		const longContext = { inputThreshold: 272_000, input: 2, output: 3, cacheRead: 0.2, cacheWrite: 2.5 };
+		const longContext = [{ inputThreshold: 272_000, input: 2, output: 3, cacheRead: 0.2, cacheWrite: 2.5 }];
 		const cost = { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1.25, longContext };
 		const staticModel = chatSpec({ provider: PROVIDER, cost });
 		const dynamicCost = { input: 3, output: 4, cacheRead: 0.3, cacheWrite: 3.75 };
@@ -864,6 +890,78 @@ describe("model cache materialized round trip", () => {
 		const offline = await resolveProviderModels(options, "offline");
 		expect(offline.models[0]?.cost.longContext).toEqual(longContext);
 	});
+
+	cacheTest(
+		"keeps a placeholder or no-price sentinel unknown through dynamic refresh unless a source supplies a card",
+		async cacheDbPath => {
+			const unknown = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true as const };
+			const free = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+			const priced = { input: 2, output: 6, cacheRead: 0.5, cacheWrite: 0 };
+			const inputOnly = { input: 2, output: 0, cacheRead: 0, cacheWrite: 0 };
+			// OpenRouter quotes `-1` per token for dynamic routers: no price, not a free one.
+			const sentinel = { input: -1_000_000, output: -1_000_000, cacheRead: 0, cacheWrite: 0 };
+			const cases = [
+				{ id: "both-unknown", staticCost: unknown, dynamicCost: unknown, expected: unknown },
+				{ id: "static-free", staticCost: free, dynamicCost: unknown, expected: free },
+				{ id: "dynamic-free", staticCost: unknown, dynamicCost: free, expected: free },
+				{ id: "static-priced", staticCost: priced, dynamicCost: unknown, expected: priced },
+				{ id: "dynamic-priced", staticCost: unknown, dynamicCost: priced, expected: priced },
+				{ id: "static-input-only", staticCost: inputOnly, dynamicCost: unknown, expected: inputOnly },
+				{ id: "static-sentinel", staticCost: sentinel, dynamicCost: unknown, expected: unknown },
+				{ id: "dynamic-sentinel", staticCost: unknown, dynamicCost: sentinel, expected: unknown },
+				{ id: "sentinel-over-free", staticCost: free, dynamicCost: sentinel, expected: free },
+				{ id: "free-over-sentinel", staticCost: sentinel, dynamicCost: free, expected: free },
+				{ id: "priced-over-sentinel", staticCost: sentinel, dynamicCost: priced, expected: priced },
+			];
+			const options = {
+				providerId: PROVIDER,
+				staticModels: cases.map(({ id, staticCost }) => chatSpec({ id, provider: PROVIDER, cost: staticCost })),
+				cacheDbPath,
+			};
+			const fetchDynamicModels = async () =>
+				cases.map(({ id, dynamicCost }) => chatSpec({ id, provider: PROVIDER, cost: dynamicCost }));
+			const online = await resolveProviderModels({ ...options, fetchDynamicModels }, "online");
+			const offline = await resolveProviderModels(options, "offline");
+			for (const { id, expected } of cases) {
+				expect(byId(online.models, id)?.cost, id).toEqual(expected);
+				expect(byId(offline.models, id)?.cost, id).toEqual(expected);
+			}
+		},
+	);
+
+	cacheTest(
+		"round-trips explicit empty input and effort support without accepting invalid cached values",
+		async dbPath => {
+			const models = [
+				chatSpec({ provider: PROVIDER, id: "empty", input: [], reasoningEffortSupport: "unsupported" }),
+				chatSpec({ provider: PROVIDER, id: "unknown", reasoningEffortSupport: "unknown" }),
+				chatSpec({ provider: PROVIDER, id: "legacy" }),
+			].map(spec => buildModel(spec));
+			writeModelCache(PROVIDER, Date.now(), models, true, "", dbPath);
+			const restored = readModelCache(PROVIDER, Infinity, Date.now, dbPath)?.models;
+			expect(
+				restored?.map(model => ({ id: model.id, input: model.input, support: model.reasoningEffortSupport })),
+			).toEqual([
+				{ id: "empty", input: [], support: "unsupported" },
+				{ id: "unknown", input: ["text"], support: "unknown" },
+				{ id: "legacy", input: ["text"], support: undefined },
+			]);
+			const stored = withDb(dbPath, db =>
+				db
+					.query<{ models: string }, [string]>("SELECT models FROM model_cache WHERE provider_id = ?")
+					.get(PROVIDER),
+			);
+			if (!stored) throw new Error("Expected the persisted provider snapshot");
+			for (const invalid of [{ input: ["video"] }, { reasoningEffortSupport: "invalid" }]) {
+				const corrupted = JSON.parse(stored.models) as Record<string, unknown>[];
+				Object.assign(corrupted[0]!, invalid);
+				withDb(dbPath, db =>
+					db.run("UPDATE model_cache SET models = ? WHERE provider_id = ?", [JSON.stringify(corrupted), PROVIDER]),
+				);
+				expect(readModelCache(PROVIDER, Infinity, Date.now, dbPath)).toBeNull();
+			}
+		},
+	);
 
 	cacheTest("keeps rows materialized under another build or rules policy beside this build's row", async dbPath => {
 		const model = buildModel(chatSpec({ provider: PROVIDER }));
@@ -1094,5 +1192,30 @@ describe("model cache materialized round trip", () => {
 		expect(source.fetches).toBe(1);
 		expect(byId(refreshed.models, aliasSpec.id)?.headers).toEqual(headers);
 		expect(byId((await resolveProviderModels(options, "offline")).models, aliasSpec.id)).toBeUndefined();
+	});
+});
+
+describe("Gemini 3.1 Flash Image thinking ladder", () => {
+	// https://ai.google.dev/gemini-api/docs/image-generation#thinking-process
+	it("repairs the non-reasoning listing to Google's minimal/high ladder", () => {
+		for (const id of ["gemini-3.1-flash-image", "gemini-3.1-flash-lite-image"]) {
+			const model = buildModel({
+				id,
+				name: id,
+				api: "google-generative-ai",
+				provider: "google",
+				baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+				kind: "image",
+				reasoning: false,
+				input: ["text", "image"],
+				contextWindow: 65_536,
+				maxTokens: 32_768,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			});
+			const ladder = { mode: "google-level", efforts: [Effort.Minimal, Effort.High], defaultLevel: Effort.Minimal };
+			expect(model.reasoning).toBe(true);
+			expect(model.thinking).toMatchObject(ladder);
+			expect(getBundledModel("google", id).thinking).toMatchObject(ladder);
+		}
 	});
 });

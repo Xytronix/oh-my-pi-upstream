@@ -100,6 +100,23 @@ function rejectUnsupportedExplicitPromptCacheFields(body: unknown): void {
 	}
 }
 
+// OpenAI declares every optional request field (and each `reasoning` member)
+// nullable, and proxies such as Bifrost re-serialize absent fields as explicit
+// nulls. Null means "unset", so drop those keys before validation instead of
+// rejecting an otherwise valid request.
+function dropNullOptionalFieldsInPlace(body: unknown): void {
+	if (!isRecord(body)) return;
+	for (const [key, value] of Object.entries(body)) {
+		if (value === null && key !== "model") delete body[key];
+	}
+	const reasoning = body.reasoning;
+	if (isRecord(reasoning)) {
+		for (const [key, value] of Object.entries(reasoning)) {
+			if (value === null) delete reasoning[key];
+		}
+	}
+}
+
 function asString(v: unknown): string | undefined {
 	return typeof v === "string" ? v : undefined;
 }
@@ -356,6 +373,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	// `resolvePromptCacheKey` call further down.
 
 	rejectUnsupportedExplicitPromptCacheFields(body);
+	dropNullOptionalFieldsInPlace(body);
 	coerceNullMessageContentInPlace(isRecord(body) ? body.input : undefined);
 	const data = openaiResponsesRequestSchema(body);
 	if (data instanceof type.errors) {
@@ -853,7 +871,10 @@ function buildUsage(message: AssistantMessage): Record<string, unknown> {
 	const inputTokens = u.input + u.cacheRead + u.cacheWrite;
 	return {
 		input_tokens: inputTokens,
-		input_tokens_details: { cached_tokens: u.cacheRead },
+		input_tokens_details:
+			u.cacheWrite > 0
+				? { cached_tokens: u.cacheRead, cache_write_tokens: u.cacheWrite }
+				: { cached_tokens: u.cacheRead },
 		output_tokens: u.output,
 		output_tokens_details: { reasoning_tokens: u.reasoningTokens ?? 0 },
 		total_tokens: inputTokens + u.output,

@@ -157,6 +157,10 @@ describe("task subagent OAuth pin inheritance", () => {
 			"task.batch": true,
 			"task.isolation.enabled": false,
 			"todo.enabled": false,
+			modelRoles: { taskRole: `${model.provider}/${model.id}` },
+			"task.routingProfiles": { investigation: "@taskRole" },
+			"task.routingConservativeProfile": "investigation",
+			"decision.subagentRouting.mode": "off",
 			...settings,
 		});
 		const open = async (extra: Partial<CreateAgentSessionOptions>): Promise<AgentSession> => {

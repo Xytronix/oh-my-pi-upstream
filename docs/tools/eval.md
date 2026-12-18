@@ -10,7 +10,7 @@
 - Backend enablement: `packages/coding-agent/src/tools/eval-backends.ts`
 - Model-facing prompt: `packages/coding-agent/src/prompts/tools/eval.md`
 - Shared contracts: `packages/coding-agent/src/eval/backend.ts`, `types.ts`, `executor-base.ts`, `kernel-base.ts`
-- Host bridges: `packages/coding-agent/src/eval/agent-bridge.ts`, `completion-bridge.ts`, `handle-bridge.ts`, `workpool-bridge.ts`, `judgment-bridge.ts`, `judgment-batch-bridge.ts`, `budget-bridge.ts`
+- Host bridges: `packages/coding-agent/src/eval/agent-bridge.ts`, `completion-bridge.ts`, `handle-bridge.ts`, `workpool-bridge.ts`, `judgment-bridge.ts`, `judgment-batch-bridge.ts`, `budget-bridge.ts`, and `packages/coding-agent/src/decision/eval-bridge.ts`
 - File/percent-command preparation: `packages/coding-agent/src/eval/input.ts`; extension preludes: `packages/coding-agent/src/eval/preludes.ts`
 - JavaScript: `packages/coding-agent/src/eval/js/`
 - Python: `packages/coding-agent/src/eval/py/`
@@ -172,7 +172,7 @@ All enabled runtimes expose equivalent helpers where the language permits:
 
 JS helpers are asynchronous; Python file helpers are synchronous while `tool.<name>()` is a coroutine. `read()` delegates non-`local://` schemes to the registered read tool, resolves `local://` through injected roots, and reads regular paths relative to cwd. `read("local://N.log")` reads a spill like any other `local://` file, through the injected `local` root, with `offset`/`limit` selecting lines; there is no artifact special case. `write()` accepts regular and `local://` paths but rejects other protocol URLs. Text writes go through the host, which journals them as `eval` writes so `commit.draft()` attributes them to the agent; JS binary data is written in place, unjournaled.
 
-The prelude lists accepted session tool names, including unambiguous wire aliases such as `tool.apply_patch({ input: "..." })` for an enabled `edit` tool in apply-patch mode. Exact registered names shadow aliases; ambiguous aliases are unavailable. Both canonical and wire calls check the resolved tool's enablement and use its ordinary approval/ACP gate.
+The prelude lists accepted session tool names, including unambiguous wire aliases such as `tool.apply_patch({ input: "..." })` for an enabled `edit` tool in apply-patch mode; the list is not an exhaustive allowlist. Cells may also call registered tools that are not active yet (discoverable, hidden, default-inactive and MCP tools) by canonical name without activating or mounting them, so the model-visible tool list and prompt cache prefix do not change. That admission is refused for tools removed from the active set, tools outside a subagent's explicit tool filter, plan mode, and vibe narrowing. Exact registered names shadow aliases even when the exact tool is unavailable; ambiguous aliases are unavailable. Both canonical and wire calls check the resolved tool's enablement and use its ordinary approval/ACP gate, and a disabled tool is refused with a disabled diagnostic.
 
 Bridge restrictions and bookkeeping use the resolved canonical tool, not the requested wire spelling. `checkpoint`, `rewind`, and `yield`, including their aliases, are omitted and rejected because their session changes or task completion require direct tool events. A tool command reached from a cell through `sh()` is refused for `checkpoint`, `rewind`, and `yield` with the same direct-tool diagnostic; commands the model's own `bash` calls run are unaffected, including those of subagents a cell starts through `tool.task`. Aliases of `todo` retain branch persistence, and aliases of `task`/`wait` pause the cell watchdog like their canonical calls.
 
@@ -182,9 +182,19 @@ Enabled extension preludes add globals (such as `browser`) with documentation at
 
 ### `judge()` and judgment batches
 
-`await judge(state, questions)` returns answers keyed by question id. State is a nonempty string, JSON object, or JSON array. Questions have `type: "choice"`, `"bool"`, or `"score"` plus nonempty `instructions`: choice needs at least two label/rubric entries; score needs at least two ordered level descriptions; bool returns a probability in `.bool`, not a boolean. The session's `judge` role resolves the backend.
+`await judge(state, questions, { assets?, headers? })` in JavaScript, or `await judge(state, questions, assets=..., headers=...)` in Python, returns answers keyed by question id. State is a nonempty string, JSON object, or JSON array. The session's `judge` role resolves the backend.
 
-For many states, Python's `await judge_batch(states, questions, concurrency=32, retries=1, min_ok=1, intent=None)` or JS's `await judgeBatch(states, questions, { concurrency?, retries?, minOk?, intent? })` creates a host-owned batch. States are a list/array (index keys) or keyed object. `await b.drain(...)` pulls newly settled `(key, item)` pairs with `item.answers` or `item.error`; Python takes `timeout` directly, JS takes `{ timeout }`. Item failures are retained, while whole-run failure raises after the drain cursor is exhausted. `status()`, `results()`, `failed()`, `cancel()`, and `close()` inspect/control the batch. Batches outlive cells and kernel resets; `judge_batch.attach(id)` / `judgeBatch.attach(id)` reconnects an owning session until close or owner disposal. Completion and judgment requests share a process-wide 32-request semaphore.
+Questions use `type: "choice"`, `"bool"`, `"score"`, or `"box"`. Instructions and each criterion entry accept a string, JSON object, JSON array, or `null`, including nested finite JSON values. Choice needs 2–255 label/rubric entries; Score needs 2–10 ordered levels and preserves a structured `legend` when returned. Public bool maps to native Noul and returns support in `.bool` in `[0, 1]`, never a boolean or an invented confidence value; its true/false criteria are optional.
+
+Box returns `{ type: "box", box: { top, bottom, left, right }, confidence }`. Coordinates are finite in `[0, 1]`, with `top < bottom` and `left < right`; confidence is a native scalar, not a probability distribution. Box takes no criteria and needs an image visible in shared state or its own instructions.
+
+`assets` maps reference strings to `{ type?: "image", format: "png" | "jpg" | "jpeg", data_base64 }`. Every reference must occur in a state, instruction, or criterion string, including inside longer strings; object keys do not count. Eval accepts base64 assets only, not `Blob` objects. Supply `headers: { "TypeSafe-Danger-Zone-Images": "true" }` explicitly for images or Box. Per-call headers override model/default headers case-insensitively, while selected authentication and request framing remain authoritative.
+
+According to [TypeSafe's image documentation](https://docs.typesafe.ai/images.md), images work with JEV 1.13 and 1.14; Box needs JEV 1.14. Compatible third-party native SystemOne models need not use a JEV model name. Images and Box are experimental, not production-ready. All judge-role requests, not only feature-bearing requests, use native judgment-API candidates in configured relative order; neither prompted chat/tiny fallback nor the active-session model is appended. Eligibility depends on API, not provider or locality. The default context limits are 64k total and 32k per question; `headers: { "TypeSafe-Danger-Zone-Long-Context": "true" }` deliberately opts a request into 262k for both. Neither danger-zone header is enabled automatically.
+
+For many states, Python's `judge_batch(states, questions, concurrency=32, retries=1, min_ok=1, intent=None, assets=None, headers=None)` returns a host-owned batch synchronously; JS uses `await judgeBatch(states, questions, { concurrency?, retries?, minOk?, intent?, assets?, headers? })`. States are a list/array (index keys) or keyed object. `await b.drain(...)` pulls newly settled `(key, item)` pairs with `item.answers` or `item.error`; Python takes `timeout` directly, JS takes `{ timeout }`. Item failures are retained, while whole-run failure raises after the drain cursor is exhausted. `status()`, `results()`, `failed()`, `cancel()`, and `close()` inspect/control the batch. Batches outlive cells and kernel resets; `judge_batch.attach(id)` / `judgeBatch.attach(id)` reconnects an owning session until close or owner disposal. Completion and judgment requests share a process-wide 32-request semaphore.
+
+Batch creation accepts the same shared `assets` and `headers`: Python keyword arguments, or fields in the JS options object. Existing concurrency, retries, minimum-success, intent, and drain behavior is unchanged. An asset reference must be valid for each item being judged; per-item failures remain visible rather than silently losing images or options.
 
 The full helper reference is `help://eval/judge`.
 
@@ -227,17 +237,52 @@ A stateless, tool-free one-shot model call that returns a `CompletionHandle` imm
 - Unresolved tier and invalid arguments fail handle allocation; JS's immediate pending-handle wrapper exposes that rejection when awaited/used. Missing credentials, error/abort stops, empty output, and invalid structured output surface from `.wait()`.
 - Handles are process-local, owned by the calling agent, and evicted 30 minutes after settling (or when the owner session ends).
 
+### `decide()` and `rank()`
+
+Manual decision helpers are disabled by default and use the same decision entry, privacy gate, redaction, validation, and recursion guard as automatic decision features. Enable them with `omp config set decision.eval.enabled true` and configure `decision.manual.*`.
+
+- JavaScript: `await decide(question, options, { state, kind, instructions, criteria?, levels?, assets?, headers?, deadlineMs? })`; Python passes the same values as keyword arguments (`deadline_ms`).
+- `kind` is `choice`, `score`, `noul`, or `box`. Instructions, option `text`, Score levels, and Noul criterion entries accept the structured content described above; Noul criteria may be omitted. Results contain the typed answer, `abstained`, a templated `reason`, and provenance when a backend answered. Score preserves a returned structured `legend`.
+- Box is available only through the native `typesafe` decision backend and its configured judge role. Pass `options=[]`, omit `criteria` and `levels`, and supply an image and the explicit image opt-in header. Its advisory result carries `box`, `confidence`, and `confidenceKind: "native"`, not probabilities or completion self-report confidence. Other automatic feature policies remain Choice/Score/Noul only.
+- `rank(items, { query, instructions?, top_k?, deadlineMs? })` scores independent relevance and contradiction Nouls. It returns `items`, `kept`, and separate `contradicting` rows. If no relevance score clears policy, `kept` falls back deterministically to the first five items, never an empty selection for non-empty input; `top_k` only caps threshold-qualified results.
+- Disabled, privacy-blocked, recursive, and backend failures are returned as visible abstentions rather than thrown exceptions.
+- Assets and headers pass through the same enable, privacy, state-size, deadline, recursion, validation, and provenance gates; image evidence is tier 3 and counts against the existing byte limit. Unsupported completion/deterministic routes abstain rather than discarding native-only fields.
+
+The optional agent-facing `decide` tool is independently enabled with `omp config set decision.tool.enabled true`. Its output is advisory, applies nothing, and never confers permission or bypasses ordinary tool approval.
+
 ### `agent()`
 
 Registers one background subagent job and returns an `AgentHandle` immediately:
 
-- JS: `await agent(prompt, { agent?, label?, schema?, schemaMode?, isolated?, apply?, merge?, tools?, model? })`; Python uses keyword arguments (`schema_mode`).
-- Preflight (spawn policy, unknown agent, `task.maxRecursionDepth`, hard turn budget, plan-mode isolation controls, unknown `tools` names) fails handle allocation; Python raises directly, JS's pending handle rejects when awaited/used. Execution failures surface from `.wait()`.
-- `agent` defaults from the current spawn policy; `model` is the [per-call model](../task-agent-discovery.md#per-call-model): one exact operator-approved `provider/model-id[@upstream][:level]`, accepted when `task.perCallModel` is `eval` or `on`, rejected for an agent with a `task.agentModelOverrides` entry or a level-tagged `^provider/model:level` mention agent. `@upstream` pins an aggregator route and is part of the model identity. A workpool applies it to each worker's first turn (including every fresh worker); follow-up turns reuse that session. `schema` overrides agent/session schemas; `schemaMode`/`schema_mode` chooses `permissive` or `strict`.
+- JS: `await agent(prompt, { agent?, label?, schema?, schemaMode?, isolated?, apply?, merge?, tools?, effort?, model? })`; Python uses keyword arguments (`schema_mode`).
+- Preflight (spawn policy, unknown agent, `task.maxRecursionDepth`, hard turn budget, plan-mode controls, unknown `tools`, disabled/invalid/unapproved `model`) fails handle allocation; Python raises directly, JS's pending handle rejects when awaited/used. Execution failures surface from `.wait()`.
+- `agent` defaults from the current spawn policy; `model` is the [per-call model](../task-agent-discovery.md#per-call-model): an exact `provider/model-id[@upstream][:level]` or configured `@role[:level]`, or an ordered list of them, limited to models the operator's [model policy](../settings.md#model-policy) allows, accepted when `modelPolicy.select` is `eval` or `on`, rejected for an agent with a `task.agentModelOverrides` entry. `@upstream` pins an aggregator route and is part of the model identity. A workpool applies it to each worker's first turn (including every fresh worker); follow-up turns reuse that session. `schema` overrides agent/session schemas; `schemaMode`/`schema_mode` chooses `permissive` or `strict`. `effort` is an exact thinking level: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; unsupported levels fail, and under a configured policy it must be in the model's effort list.
 - `isolated` requests isolation. `apply` controls whether captured changes are integrated; `merge=false` selects patch mode while the normal setting controls branch mode.
 - `tools`: names of kernel-defined tools (see below) the child may call; each call executes inside the caller's kernel.
 - Handle surface: `.id`, `.agent`, `.handle` (`agent://<id>`), `.status`, `.done()`, `.wait(timeout?)`, `.send(message)`, `.cancel()`, `.output()`. Python handles are awaitable; JavaScript uses `await handle.wait()`.
 - The job is a regular async job owned by the calling agent: an unwaited result auto-delivers like a backgrounded `task`, and handle `.wait()` consumes the delivery so it is not replayed. Eval subagents are kept alive (message with `write agent://<id>`, read transcripts at `history://<id>`) and get their own eval executors, like every subagent.
+
+#### Per-call model selection
+
+Both helpers accept `model` when `modelPolicy.select` is `eval` or `on` (`off` by default). Pass one exact `provider/model-id[@upstream][:level]`, a configured chat `@role[:level]`, or a non-empty ordered array of them. Candidates are tried in order at spawn, skipping unavailable or uncredentialed candidates; an agent with a `task.agentModelOverrides` entry rejects the call. With selection enabled and the roles configured:
+
+```js
+const review = await agent("Review the change", { model: "@slow" });
+const pool = await workpool("scout", { name: "research", model: "@smol:low" });
+```
+
+```python
+review = agent("Review the change", model="@slow")
+pool = workpool("scout", name="research", model="@smol:low")
+```
+
+With `modelPolicy.models` configured, the policy alone decides: the model must be listed (directly or through a `modelPolicy.routes` prefix) and any explicit effort must be in its list; `report` mode runs an out-of-policy pick and reports it in the `.wait()` text's `<model .../>` line, `enforce` refuses it. Without a policy, only configured chat-role values, the selected enabled bundled/user agent's own frontmatter, and the live parent's exactly representable route grant requestable models. Non-chat roles, project frontmatter, catalog membership, credentials and retry chains grant none. Exact identities are literal, including brackets, route pins and level-shaped suffixes. Unconfigured roles, built-in defaults, `@default`, legacy aliases, comma lists, globs and partial ids are rejected; omit `model` for the agent's configured routing, or name the parent's model exactly.
+
+Each main-loop request and cold revival rechecks current grants. Per-call workers disable context promotion and prewalk, and never implicitly fall back to the parent's model. Factory models with attached server-side fallback chains are always refused. Calls without `model` retain configured override/frontmatter precedence, automatic routing, authentication fallback, retry chains, effort/AUTO and prewalk.
+
+`modelPolicy.fallback` is `off` by default; `within-policy` opts into checked client-side retries on later candidates or concrete `retry.fallbackChains` models inside the policy, and an explicit effort survives each hop at the nearest level the target lists. Chain entries remain dispatch-only. See [Per-call `model`](../task-agent-discovery.md#per-call-model) for route pins, matching rules, effort rules and canonical revival state.
+
+Workpools retain the raw selector for each new worker, not follow-up turns. A per-call worker's dispatch recheck remains active while reused or revived. `eval.workpool.freshAgents=true` creates a new worker per item; different pools keep independent selections.
 
 ### `wait()`
 

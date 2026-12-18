@@ -220,7 +220,7 @@ describe("executeSearch abort propagation", () => {
 		]);
 		const result = await runSearchQuery({ query: "anything" }, context);
 		expect(result.details.response.provider).toBe("exa");
-		expect(context.getProvider.mock.calls).toEqual([["exa"]]);
+		expect(context.getProvider.mock.calls.map(([id]) => id)).toEqual(["exa"]);
 		expect(fallbackSearch).not.toHaveBeenCalled();
 		expect(result.content[0]?.text).not.toContain("Note: answered by");
 		expect(Object.hasOwn(result.details, "failures")).toBe(false);

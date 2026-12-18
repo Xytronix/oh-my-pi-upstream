@@ -15,7 +15,9 @@ export { STATS_ACTIVITY_WORKER_ARG } from "../cli/worker-selectors";
  * `load`: push cached activity, run an incremental session sync, push again, then `done`.
  * `wrapped`: run the incremental sync, then reply `wrapped` with the year's report (null without prompts).
  */
-export type StatsActivityWorkerInbound = { type: "load"; id: string } | { type: "wrapped"; id: string; year: number };
+export type StatsActivityWorkerInbound =
+	| { type: "load"; id: string; journaledGatewayClients?: string }
+	| { type: "wrapped"; id: string; year: number; journaledGatewayClients?: string };
 
 export type StatsActivityWorkerLog = {
 	type: "log";

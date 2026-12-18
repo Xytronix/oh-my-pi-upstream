@@ -84,6 +84,21 @@ export interface UsageLimit {
 	/** Informational breakdown of this limit's consumption, excluded from quota decisions. */
 	modelUsages?: UsageModelShare[];
 	notes?: string[];
+	/**
+	 * Optional CodexBar-style linear pace projection. Not set by providers;
+	 * attached by enrichReportWithPace / CLI display layers. Shape matches
+	 * UsagePace in ./usage/pace.ts (avoid circular type import).
+	 */
+	pace?: {
+		/** Mirrors UsagePaceStage in ./usage/pace.ts. */
+		stage: "on_track" | "slightly_ahead" | "ahead" | "far_ahead" | "slightly_behind" | "behind" | "far_behind";
+		deltaPercent: number;
+		expectedUsedPercent: number;
+		actualUsedPercent: number;
+		etaSeconds?: number;
+		willLastToReset: boolean;
+		summary: string;
+	};
 }
 
 /**
@@ -200,6 +215,28 @@ const RESERVE_BOUNDARY_EPSILON = 1e-9;
 /** Whether remaining quota is at or below the reserve (both 0..1 fractions). */
 export function isWithinUsageReserve(remainingFraction: number, reserveFraction: number): boolean {
 	return remainingFraction <= reserveFraction + RESERVE_BOUNDARY_EPSILON;
+}
+
+/**
+ * Banked credits that can still be spent, grouped by the exact limits each clears, in
+ * listing order. Expired, redeemed and empty credits are left out. More than one group
+ * means the account holds different kinds of reset, so which one to spend is a choice.
+ */
+export function groupResetCreditsByClears<T extends UsageResetCreditDetail>(
+	credits: readonly T[],
+	nowMs = Date.now(),
+): T[][] {
+	const groups = new Map<string, T[]>();
+	for (const credit of credits) {
+		if (credit.status === "expired" || credit.status === "redeemed" || credit.remainingCount === 0) continue;
+		const expiresAtMs = credit.expiresAt === undefined ? undefined : Date.parse(credit.expiresAt);
+		if (expiresAtMs !== undefined && Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs) continue;
+		const key = [...new Set(credit.clears ?? [])].sort().join(",");
+		const group = groups.get(key);
+		if (group) group.push(credit);
+		else groups.set(key, [credit]);
+	}
+	return [...groups.values()];
 }
 
 /**
@@ -413,6 +450,8 @@ export interface UsageCredential {
 	expiresAt?: number;
 	accountId?: string;
 	projectId?: string;
+	/** Provider-reported subscription tier id (see OAuthCredentials.userTier). */
+	userTier?: string;
 	email?: string;
 	/** Organization/workspace the credential is scoped to (see OAuthCredentials.orgId). */
 	orgId?: string;

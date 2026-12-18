@@ -19,6 +19,8 @@ interface AppKeybindings {
 	"app.model.selectTemporary": true;
 	"app.tools.expand": true;
 	"app.tools.toggleVisibility": true;
+	"app.tools.collapseOlder": true;
+	"app.transcript.search": true;
 	"app.ask.hide": true;
 	"app.ask.note": true;
 	"app.approval.approve": true;
@@ -38,7 +40,6 @@ interface AppKeybindings {
 	"app.transcript.halfPageDown": true;
 	"app.transcript.previousPrompt": true;
 	"app.transcript.nextPrompt": true;
-	"app.transcript.search": true;
 	"app.transcript.selectLeft": true;
 	"app.transcript.selectRight": true;
 	"app.transcript.selectUp": true;
@@ -145,6 +146,17 @@ export const KEYBINDINGS = {
 		defaultKeys: "ctrl+shift+o",
 		description: "Cycle tool activity: detailed, concise, hidden",
 	},
+	"app.tools.collapseOlder": {
+		// Not Alt+Shift+O: legacy terminals send it as a bare `ESC O`, the SS3 introducer.
+		defaultKeys: "alt+c",
+		description: "Collapse tool activity above the latest prompt",
+	},
+	"app.transcript.search": {
+		// Ctrl+F is the composer's cursor-right; Ctrl+Shift+F needs the kitty keyboard protocol.
+		// Alt+/ is upstream's fullscreen-transcript find key; one action serves both surfaces.
+		defaultKeys: ["alt+s", "ctrl+shift+f", "alt+/"],
+		description: "Search the transcript",
+	},
 	"app.ask.hide": {
 		defaultKeys: "alt+h",
 		description: "Hide or show a pending ask dialog",
@@ -232,10 +244,6 @@ export const KEYBINDINGS = {
 	"app.transcript.nextPrompt": {
 		defaultKeys: "alt+pageDown",
 		description: "Scroll to the next user prompt",
-	},
-	"app.transcript.search": {
-		defaultKeys: "alt+/",
-		description: "Find text in the fullscreen transcript",
 	},
 	"app.transcript.selectLeft": {
 		defaultKeys: [],

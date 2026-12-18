@@ -52,3 +52,16 @@ it("returns rows and advances the cursor, ignoring headers and carrying split JS
 		fresh: [second],
 	});
 });
+
+it("replaces the projection and discards partial bytes when a wire reset advances the generation cursor", async () => {
+	const client = guestClient();
+	const entry = userEntry("new-generation", "Recovered transcript");
+	const text = `${JSON.stringify(entry)}\n`;
+	const nextByte = 1_000_000 + new TextEncoder().encode(text).length;
+	const pending = client.fetchTranscript("agent-1", 128);
+	client.applyFrameForTest({ t: "transcript", reqId: 1, text, newSize: nextByte, reset: true });
+	const decision = decideTranscriptPoll(await pending, '{"type":"message","old":', 128);
+	expect(decision).toEqual({ action: "advance", newSize: nextByte, carry: "", fresh: [entry], reset: true });
+	const empty = decideTranscriptPoll({ kind: "rows", text: "", newSize: nextByte, reset: true }, "", nextByte);
+	expect(empty).toMatchObject({ action: "advance", reset: true, fresh: [], carry: "" });
+});

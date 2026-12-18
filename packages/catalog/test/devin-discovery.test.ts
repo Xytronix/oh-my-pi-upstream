@@ -26,8 +26,10 @@ import { Effort } from "../src/effort";
 import { readModelCache, writeModelCache } from "../src/model-cache";
 import { resolveProviderModels } from "../src/model-manager";
 import { calculateUncachedInputCost, getEffectiveTokenCost, getTimeBasedPricingPeriod } from "../src/models";
+import { resolveModelCacheProviderId } from "../src/provider-models/cache-provider-id";
 import { devinModelManagerOptions } from "../src/provider-models/special";
 import type { ModelCost, ModelSpec, ThinkingConfig } from "../src/types";
+import { DEVIN_CLI_VERSION, devinCliMetadata } from "../src/wire/devin";
 import { card, modelSpec, withTempDir } from "./helpers/tcatalog2";
 
 /** `DISPLAY_OPTION_INTERNAL_DEFAULT`, absent from the vendored descriptor's enum. */
@@ -316,9 +318,10 @@ describe("devin native discovery request", () => {
 	it("announces the native chisel client and every supported display slot", () => {
 		expect(requestMetadata).toMatchObject({
 			ideName: "chisel",
-			ideVersion: "0.0.0-dev",
+			// Discovery reports the released build chat reports, never a dev build.
+			ideVersion: DEVIN_CLI_VERSION,
 			extensionName: "chisel",
-			extensionVersion: "0.0.0-dev",
+			extensionVersion: DEVIN_CLI_VERSION,
 			locale: "en",
 			os: process.platform === "win32" ? "windows" : process.platform,
 			supportedModelDisplays: [
@@ -330,6 +333,29 @@ describe("devin native discovery request", () => {
 			],
 			apiKey: `devin-session-token$${SESSION_TOKEN}`,
 		});
+	});
+
+	it("reports PI_AI_DEVIN_VERSION on discovery and chat and refetches the roster under it", async () => {
+		const previous = process.env.PI_AI_DEVIN_VERSION;
+		const pinnedNamespace = resolveModelCacheProviderId("devin");
+		process.env.PI_AI_DEVIN_VERSION = "3000.99.1";
+		try {
+			const versions: string[] = [];
+			await fetchDevinModels({
+				apiKey: "sk-ws-01-legacy",
+				fetch: async (_input, init) => {
+					const metadata = requestMetadataOf(init);
+					versions.push(metadata?.ideVersion ?? "", metadata?.extensionVersion ?? "");
+					return new Response(null, { status: 503 });
+				},
+			});
+			const chat = devinCliMetadata("sk-ws-01-legacy");
+			expect([...versions, chat.ideVersion, chat.extensionVersion]).toEqual(Array(4).fill("3000.99.1"));
+			expect(resolveModelCacheProviderId("devin")).not.toBe(pinnedNamespace);
+		} finally {
+			if (previous === undefined) delete process.env.PI_AI_DEVIN_VERSION;
+			else process.env.PI_AI_DEVIN_VERSION = previous;
+		}
 	});
 
 	it("sends legacy Windsurf keys bare and never doubles the session-token prefix", async () => {
@@ -751,7 +777,7 @@ describe("devin catalog pricing", () => {
 		["gemini-3-1-pro", card(2, 12, 0.2), 200_000, card(4, 18, 0.4)],
 		["MODEL_GOOGLE_GEMINI_2_5_PRO", card(1.25, 10, 0.125), 200_000, card(2.5, 15, 0.25)],
 	])("tiers %s at Devin's published long-context rates", (id, cost, inputThreshold, tier) => {
-		expect(build(id, cost).cost.longContext).toEqual({ inputThreshold, ...tier });
+		expect(build(id, cost).cost.longContext).toEqual([{ inputThreshold, ...tier }]);
 	});
 
 	it("prices a folded fast lane under its own listed id's rules", () => {
@@ -762,11 +788,11 @@ describe("devin catalog pricing", () => {
 				cost: card(10, 60, 1),
 			},
 		});
-		expect(sol.cost.longContext).toMatchObject({ input: 8, output: 30 });
+		expect(sol.cost.longContext).toMatchObject([{ input: 8, output: 30 }]);
 		// Fast Sol's published tier, not the standard lane's, and its own cache-write rate.
 		expect(sol.priorityLane?.cost).toMatchObject({
 			cacheWrite: 12.5,
-			longContext: { inputThreshold: 272_000, ...card(16, 60, 1.6, 20) },
+			longContext: [{ inputThreshold: 272_000, ...card(16, 60, 1.6, 20) }],
 		});
 	});
 

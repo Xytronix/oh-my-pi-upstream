@@ -1,15 +1,31 @@
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
+import { transcribeAnthropicVoiceStream } from "./anthropic-voice-stream";
+import { transcribeGeminiCli } from "./google-gemini-cli-transcribe";
+import { transcribeOpenAIChat } from "./openai-chat-transcribe";
 import { transcribeOpenAI, type TranscriptionOptions } from "./openai-transcriptions";
+import { transcribeOpenRouter } from "./openrouter-transcriptions";
 import type { TranscriptionRequest, TranscriptionResult } from "./types";
 import { transcribeXai } from "./xai-stt";
 
+export * from "./anthropic-voice-stream";
+export * from "./chat-transcribe";
+export * from "./google-gemini-cli-transcribe";
+export * from "./openai-chat-transcribe";
 export * from "./openai-transcriptions";
+export * from "./openrouter-transcriptions";
 export * from "./types";
 export * from "./xai-stt";
 
 /** Catalog APIs {@link transcribeAudio} serves; dictation and the gateway gate on these. */
-export const TRANSCRIPTION_APIS = ["openai-transcriptions", "xai-stt"] as const;
+export const TRANSCRIPTION_APIS = [
+	"openai-transcriptions",
+	"xai-stt",
+	"anthropic-voice-stream",
+	"google-gemini-cli-transcribe",
+	"openrouter-transcriptions",
+	"openai-chat-transcribe",
+] as const;
 export type TranscriptionApi = (typeof TRANSCRIPTION_APIS)[number];
 
 /** Whether a catalog API transcribes audio through a cloud transport (local inference streams on-device). */
@@ -28,6 +44,14 @@ export function transcribeAudio(
 			return transcribeOpenAI(model, request, options);
 		case "xai-stt":
 			return transcribeXai(model, request, options);
+		case "anthropic-voice-stream":
+			return transcribeAnthropicVoiceStream(model, request, options);
+		case "google-gemini-cli-transcribe":
+			return transcribeGeminiCli(model, request, options);
+		case "openrouter-transcriptions":
+			return transcribeOpenRouter(model, request, options);
+		case "openai-chat-transcribe":
+			return transcribeOpenAIChat(model, request, options);
 		default:
 			throw new AIError.ConfigurationError(`Unsupported transcription API: ${model.api}`);
 	}

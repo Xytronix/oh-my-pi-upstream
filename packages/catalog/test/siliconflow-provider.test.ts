@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { getBundledModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/bundled";
 import { resolveModelReference } from "@oh-my-pi/pi-catalog/identity/reference";
@@ -7,7 +8,7 @@ import {
 	siliconflowCnModelManagerOptions,
 	siliconflowModelManagerOptions,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import { discoverById, jsonFetch } from "./helpers/ucatalog2";
+import { discoverById, jsonFetch, restoreEnvAfterEach } from "./helpers/ucatalog2";
 
 const glm = (name: string, input: number, output: number) => ({
 	name,
@@ -16,27 +17,35 @@ const glm = (name: string, input: number, output: number) => ({
 	limit: { context: 205000, output: 32768 },
 	cost: { input, output },
 });
-const STENCIL_PAYLOAD = {
+const MODELS_DEV_PAYLOAD = {
 	siliconflow: { models: { "zai-org/GLM-5.1": glm("GLM-5.1", 1.4, 4.4) } },
 	"siliconflow-cn": { models: { "Pro/zai-org/GLM-5.1": glm("GLM-5.1 Pro", 2.8, 8.8) } },
 };
-const STENCIL = "https://catalog.stencil.so/";
+const MODELS_DEV = "https://models.dev/";
 
-/** Serves the stencil.so catalog (or `stencil()`) and lists `ids` from the provider's `/models`. */
-const siliconflowFetch = (ids: string[], stencil: () => unknown = () => STENCIL_PAYLOAD) =>
-	jsonFetch(url => (url.startsWith(STENCIL) ? stencil() : { object: "list", data: ids.map(id => ({ id })) }));
+/** Serves the models.dev catalog (or `modelsDev()`) and lists `ids` from the provider's `/models`. */
+const siliconflowFetch = (ids: string[], modelsDev: () => unknown = () => MODELS_DEV_PAYLOAD) =>
+	jsonFetch(url => (url.startsWith(MODELS_DEV) ? modelsDev() : { object: "list", data: ids.map(id => ({ id })) }));
 
 describe("siliconflow built-in providers", () => {
 	test("ships no bundled catalog: the model list is discovered live", () => {
 		for (const providerId of ["siliconflow", "siliconflow-cn"] as const) {
 			expect(providerEntry(providerId)?.dynamicModelsAuthoritative).toBe(true);
 			expect(providerEntry(providerId)?.discovery).toBeUndefined();
-			// No stencil.so mapping may feed the generator either.
+			// No models.dev mapping may feed the generator either.
 			expect(MODELS_DEV_PROVIDER_DESCRIPTORS.some(d => d.providerId === providerId)).toBe(false);
 		}
 	});
 
-	test("dynamic discovery filters non-chat ids and hydrates metadata from stencil.so and bundled references", async () => {
+	restoreEnvAfterEach("SILICONFLOW_API_KEY", "SILICONFLOW_CN_API_KEY");
+	test("resolves SILICONFLOW_API_KEY / SILICONFLOW_CN_API_KEY via env", () => {
+		Bun.env.SILICONFLOW_API_KEY = "siliconflow-test-key";
+		Bun.env.SILICONFLOW_CN_API_KEY = "siliconflow-cn-test-key";
+		expect(getEnvApiKey("siliconflow")).toBe("siliconflow-test-key");
+		expect(getEnvApiKey("siliconflow-cn")).toBe("siliconflow-cn-test-key");
+	});
+
+	test("dynamic discovery filters non-chat ids and hydrates metadata from models.dev and bundled references", async () => {
 		const ids = [
 			"zai-org/GLM-5.1",
 			"deepseek-ai/DeepSeek-V4-Pro",
@@ -55,8 +64,8 @@ describe("siliconflow built-in providers", () => {
 		expect(calls.find(call => call.url === "https://api.siliconflow.com/v1/models")?.authorization).toBe(
 			"Bearer sk-test",
 		);
-		expect(calls.some(call => call.url.startsWith(STENCIL))).toBe(true);
-		// Tier 1: stencil.so carries the id — pricing, limits, and reasoning hydrate.
+		expect(calls.some(call => call.url.startsWith(MODELS_DEV))).toBe(true);
+		// Tier 1: models.dev carries the id — pricing, limits, and reasoning hydrate.
 		expect(models.get("zai-org/GLM-5.1")).toMatchObject({
 			reasoning: true,
 			contextWindow: 205000,
@@ -66,7 +75,7 @@ describe("siliconflow built-in providers", () => {
 			api: "openai-completions",
 			baseUrl: "https://api.siliconflow.com/v1",
 		});
-		// Tier 2: absent from stencil.so — reasoning and canonical limits recover from the bundled
+		// Tier 2: absent from models.dev — reasoning and canonical limits recover from the bundled
 		// reference, but pricing stays unknown instead of inheriting another host's values.
 		const canonical = resolveModelReference("deepseek-ai/DeepSeek-V4-Pro", getBundledModelReferenceIndex())!;
 		const { maxTokens, contextWindow } = canonical;
@@ -79,7 +88,7 @@ describe("siliconflow built-in providers", () => {
 		});
 	});
 
-	test("cn variant discovers against the China endpoint with cn stencil.so pricing", async () => {
+	test("cn variant discovers against the China endpoint with cn models.dev pricing", async () => {
 		const { fetch, calls } = siliconflowFetch(["Pro/zai-org/GLM-5.1"]);
 		const models = await siliconflowCnModelManagerOptions({ apiKey: "sk-test", fetch }).fetchDynamicModels?.();
 		expect(models).toMatchObject([
@@ -93,9 +102,9 @@ describe("siliconflow built-in providers", () => {
 		expect(calls.map(call => call.url)).toContain("https://api.siliconflow.cn/v1/models");
 	});
 
-	test("stencil.so lookup failure still yields endpoint-discovered models with canonical reasoning", async () => {
+	test("models.dev lookup failure still yields endpoint-discovered models with canonical reasoning", async () => {
 		const { fetch } = siliconflowFetch(["deepseek-ai/DeepSeek-V4-Pro"], () => {
-			throw new Error("stencil.so stalled");
+			throw new Error("models.dev stalled");
 		});
 		const models = await siliconflowCnModelManagerOptions({ apiKey: "sk-test", fetch }).fetchDynamicModels?.();
 		expect(models).toMatchObject([{ id: "deepseek-ai/DeepSeek-V4-Pro", reasoning: true }]);

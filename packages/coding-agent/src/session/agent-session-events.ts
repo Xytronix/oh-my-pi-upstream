@@ -9,6 +9,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { TodoItem } from "../tools/details/todo";
 import type { CustomMessage } from "./messages";
 import type { CacheWarmingRefreshEnd, CacheWarmingRefreshStart } from "./cache-warmer";
+import type { ModelSwitch } from "./model-report";
 
 /**
  * Session-specific events that extend the core AgentEvent.
@@ -81,6 +82,12 @@ export type AgentSessionEvent =
 			delayMs: number;
 			errorMessage: string;
 			errorId?: number;
+			/**
+			 * Epoch ms the provider stated this rate or usage limit lifts (a retry-after hint or a
+			 * complete usage-report window) while the retry waits on the same model and credential;
+			 * absent after a credential or model switch, and never a guessed backoff.
+			 */
+			quotaResetAtMs?: number;
 	  }
 	| {
 			type: "auto_retry_end";
@@ -88,12 +95,26 @@ export type AgentSessionEvent =
 			attempt: number;
 			finalError?: string;
 			retryErrors?: RetryErrorUpdate[];
+			/**
+			 * On a failed end only: epoch ms the provider stated the rate or usage limit lifts, set
+			 * once retries, credentials and fallbacks are spent on a limit that clears on its own.
+			 * Absent on cancellation, billing caps, denials, auth failures and guessed waits.
+			 */
+			quotaResetAtMs?: number;
 	  }
 	| ({ type: "cache_warming_start" } & CacheWarmingRefreshStart)
 	| ({ type: "cache_warming_end" } & CacheWarmingRefreshEnd)
 	| { type: "retry_fallback_applied"; from: string; to: string; role: string; reason?: string }
 	| { type: "retry_fallback_succeeded"; model: string; role: string }
-	| { type: "model_changed" }
+	| {
+			type: "model_changed";
+			/** Active model selector (provider/id with routing) after the change. */
+			model?: string;
+			/** Effective thinking level applied with it. */
+			thinkingLevel?: ThinkingLevel;
+	  }
+	/** One hop away from the running model; the same hop is persisted as a `model_switch` entry. */
+	| ({ type: "model_switch" } & ModelSwitch)
 	| { type: "config_warnings_changed" }
 	| { type: "advisor_cost_changed" }
 	| { type: "advisor_yielded" }
@@ -103,7 +124,8 @@ export type AgentSessionEvent =
 	// advisors are not listed.
 	| { type: "advisor_catchup_start"; advisors: string[] }
 	| { type: "advisor_catchup_end" }
-	| { type: "ttsr_triggered"; rules: Rule[] }
+	/** `overridden`: the rules matched while a `/ttsr` command suspended them, so nothing fired. */
+	| { type: "ttsr_triggered"; rules: Rule[]; overridden?: boolean }
 	| { type: "todo_reminder"; todos: TodoItem[]; attempt: number; maxAttempts: number }
 	| { type: "todo_auto_clear" }
 	| { type: "irc_message"; message: CustomMessage }

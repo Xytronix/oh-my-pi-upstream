@@ -1,4 +1,12 @@
-import type { AgentMetricsSummary, AgentRecordLike } from "../../../registry/agent-hub-types";
+import type { AgentPeerMetadata } from "@oh-my-pi/pi-ai";
+import { sanitizeDisplayLabel, sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
+import {
+	type AgentMetricsSummary,
+	type AgentRecordLike,
+	type AgentStatus,
+	type ExternalAgentExecution,
+	MAIN_AGENT_ID,
+} from "../../../registry/agent-hub-types";
 import type { ObservableSession } from "../../../task/session-observer-registry";
 import { type AiuTotals, addCallAiu, callAiu } from "../../../session/aiu-billing";
 
@@ -14,10 +22,179 @@ export interface AggregateMetrics extends AgentMetrics {
 	reportedAgents: number;
 	/** Rows whose duration is an observer-measured active runtime. */
 	activeDurationAgents: number;
+	/**
+	 * Of those, rows executing now: their summed time keeps advancing with the clock
+	 * from the moment the aggregate was measured, exactly as each live row does.
+	 */
+	liveDurationAgents: number;
 }
 
 function finiteMetric(value: number | undefined): number {
 	return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+/** Longest name/title kept in a presentation snapshot; renderers still fit their own width. */
+const PRESENTATION_LABEL_MAX = 120;
+
+function presentationLabel(value: string | undefined): string | undefined {
+	if (!value) return undefined;
+	const line = sanitizeDisplayLabel(value);
+	if (!line) return undefined;
+	const chars = [...line];
+	return chars.length > PRESENTATION_LABEL_MAX ? `${chars.slice(0, PRESENTATION_LABEL_MAX - 1).join("")}…` : line;
+}
+
+type PresentationRecord = Pick<AgentRecordLike, "id" | "displayName" | "kind" | "sessionTitle" | "peer" | "execution">;
+
+/**
+ * Display identity of a roster record: readable name and observed session title,
+ * each present only when it says something the stable id does not, plus the route.
+ * A native record's known `displayName` (often its specialist, e.g. `scout`) is kept
+ * as its label; it is not instance identity, so native views lead with the id.
+ * Presentation only: the record id stays the address and selection key.
+ */
+export function agentPresentation(ref: PresentationRecord): AgentPeerMetadata {
+	const id = sanitizeDisplaySingleLine(ref.id);
+	const rawName = presentationLabel(ref.execution?.name || ref.peer?.name || ref.displayName);
+	const name = rawName && rawName.toLowerCase() !== id.toLowerCase() ? rawName : undefined;
+	const rawTitle = presentationLabel(ref.sessionTitle || ref.execution?.sessionTitle || ref.peer?.title);
+	const title = rawTitle && rawTitle !== id && rawTitle !== name ? rawTitle : undefined;
+	// An extension's external agent runs on its own backend, not through Supervisor.
+	const route: AgentPeerMetadata["route"] =
+		ref.execution?.backend === "supervisor"
+			? "supervisor"
+			: (ref.peer?.route ?? (ref.kind === "external" ? undefined : "omp"));
+	return { ...(name ? { name } : {}), ...(title ? { title } : {}), ...(route ? { route } : {}) };
+}
+
+/** Whether a record's stable id is the more meaningful handle than its display label. */
+export function leadsWithId(ref: Pick<AgentRecordLike, "kind" | "execution" | "peer">): boolean {
+	return !ref.execution && !ref.peer && ref.kind !== "external";
+}
+
+/**
+ * Whether `createdAt`/`lastActivity` describe the agent itself. A virtual external
+ * endpoint with no execution (configured webhook, lazily addressed peer) only carries
+ * local resolver timestamps, which are not heartbeats, run times or activity.
+ */
+export function hasObservedActivity(ref: Pick<AgentRecordLike, "kind" | "execution">): boolean {
+	return ref.kind !== "external" || ref.execution !== undefined;
+}
+
+/** What a row may truthfully say about its execution, separate from registry retention. */
+export interface AgentDisplayState {
+	/** Short state word(s), e.g. `running`, `done · draining`, `configured`. */
+	label: string;
+	/** Roster status whose glyph and tone represent {@link label}. */
+	status: AgentStatus;
+	/** A turn is executing now; only then may elapsed time advance. */
+	executing: boolean;
+}
+
+const TERMINAL_EXECUTION_STATUS: Readonly<Record<string, AgentStatus>> = {
+	done: "idle",
+	canceled: "parked",
+	error: "aborted",
+	timed_out: "aborted",
+};
+
+/**
+ * Registry status overlaid with the observed backend execution. A Supervisor job the
+ * backend reports finished stays `running` in the registry until its result drains;
+ * that window reads `done · draining`, never as still executing. A virtual endpoint
+ * with no execution observation (configured webhook, lazily addressed peer) claims
+ * no liveness at all.
+ */
+export function agentDisplayState(
+	ref: Pick<AgentRecordLike, "status" | "kind" | "peer" | "execution">,
+): AgentDisplayState {
+	const execution = ref.execution;
+	const terminal = execution?.status ? TERMINAL_EXECUTION_STATUS[execution.status] : undefined;
+	if (execution && terminal && ref.status === "running") {
+		return { label: `${execution.status!.replaceAll("_", " ")} · draining`, status: terminal, executing: false };
+	}
+	if (!execution && ref.kind === "external" && ref.status !== "aborted") {
+		return {
+			label: ref.peer?.route === "grok-webhook" ? "configured" : "unobserved",
+			status: "parked",
+			executing: false,
+		};
+	}
+	return { label: ref.status, status: ref.status, executing: ref.status === "running" };
+}
+
+/** Elapsed run time a row shows: `live` values advance with the clock, settled ones never do. */
+export interface AgentRuntime {
+	ms: number;
+	live: boolean;
+	/** `active` while executing; settled measurements keep their source's kind. */
+	kind: AgentMetrics["durationKind"];
+}
+
+function finiteTime(value: number | undefined): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+/**
+ * Whether a registry-`running` native record has a turn in flight. Like the registry's
+ * `isRunning`, a native claim needs its live session: a released session (`null`) or
+ * one that is not streaming never ages. Records read without their session (observer
+ * projections) defer to the observer.
+ */
+function turnInFlight(ref: Pick<AgentRecordLike, "kind"> & { session?: AgentRecordLike["session"] }): boolean {
+	if (ref.kind === "external" || ref.session === undefined) return true;
+	return ref.session !== null && ref.session.isStreaming !== false;
+}
+
+/**
+ * Actual run timing for one record. Backend execution boundaries win for external
+ * jobs; native rows use the observer's measured duration aged from its frame when
+ * that frame belongs to the current run, then the current-run lifecycle. Registration
+ * age is never a runtime, and a settled or uncorroborated run keeps a frozen span
+ * (or nothing) instead of growing with the clock.
+ */
+export function agentRuntime(
+	ref: Pick<AgentRecordLike, "status" | "kind" | "peer" | "execution" | "lifecycle"> & {
+		session?: AgentRecordLike["session"];
+	},
+	observed: ObservableSession | undefined,
+	metrics: AgentMetrics | undefined,
+	now = Date.now(),
+): AgentRuntime | undefined {
+	const state = agentDisplayState(ref);
+	const live = state.executing && turnInFlight(ref) && (!observed || observed.status === "active");
+	const execution: ExternalAgentExecution | undefined = ref.execution ?? observed?.execution;
+	if (execution && finiteTime(execution.startedAt)) {
+		if (finiteTime(execution.endedAt) && execution.endedAt >= execution.startedAt) {
+			return { ms: execution.endedAt - execution.startedAt, live: false, kind: "span" };
+		}
+		if (live) return { ms: Math.max(0, now - execution.startedAt), live: true, kind: "active" };
+	}
+	const measured = metrics && metrics.durationKind !== "unknown" ? finiteMetric(metrics.durationMs) : 0;
+	// A wake clears the frame time, so a retained frame without one is the previous run's.
+	const progressAt = observed?.progress ? observed.progressAt : undefined;
+	if (progressAt !== undefined && (measured > 0 || live)) {
+		return live
+			? { ms: measured + Math.max(0, now - progressAt), live: true, kind: "active" }
+			: { ms: measured, live: false, kind: metrics?.durationKind };
+	}
+	const lifecycle = ref.lifecycle;
+	const startedAt = lifecycle?.startedAt;
+	if (!execution && finiteTime(startedAt)) {
+		if (live) return { ms: Math.max(0, now - startedAt), live: true, kind: "active" };
+		// Settled at its terminal transition, or still claimed `running` past its accepted response.
+		const endedAt = lifecycle?.terminalAt ?? lifecycle?.responseAt ?? lifecycle?.acceptedAt;
+		if (finiteTime(endedAt) && endedAt >= startedAt) return { ms: endedAt - startedAt, live: false, kind: "span" };
+	}
+	if (measured > 0 && !live) return { ms: measured, live: false, kind: metrics?.durationKind };
+	return undefined;
+}
+
+/** {@link metrics} with its duration replaced by the row's actual {@link agentRuntime}. */
+export function withRuntime(metrics: AgentMetrics, runtime: AgentRuntime | undefined): AgentMetrics {
+	if (!runtime)
+		return metrics.durationKind === "unknown" ? metrics : { ...metrics, durationMs: 0, durationKind: "unknown" };
+	return { ...metrics, durationMs: runtime.ms, durationKind: runtime.kind };
 }
 
 /** Message list a fallback metrics read was taken from; unchanged list ⇒ unchanged metrics. */
@@ -305,6 +482,8 @@ export function aggregateMetrics<TRecord extends AgentRecordLike>(args: {
 	rows: readonly TRecord[];
 	observedById: ReadonlyMap<string, ObservableSession>;
 	metricsFor: (ref: TRecord, observed: ObservableSession | undefined) => AgentMetrics | undefined;
+	/** Whether a counted row's active duration is a live clock rather than a settled span. */
+	isLive?: (ref: TRecord) => boolean;
 	fallbackStatsSession: (
 		ref: TRecord,
 		observed: ObservableSession | undefined,
@@ -321,6 +500,7 @@ export function aggregateMetrics<TRecord extends AgentRecordLike>(args: {
 		durationKind: "active",
 		reportedAgents: 0,
 		activeDurationAgents: 0,
+		liveDurationAgents: 0,
 	};
 	let hasFallbackLiveSessions = false;
 	const countedFallbackSessions = new Set<NonNullable<AgentRecordLike["session"]>>();
@@ -356,6 +536,7 @@ export function aggregateMetrics<TRecord extends AgentRecordLike>(args: {
 		if (metrics.durationKind === "active") {
 			total.durationMs += finiteMetric(metrics.durationMs);
 			total.activeDurationAgents++;
+			if (args.isLive?.(ref)) total.liveDurationAgents++;
 		}
 	}
 	return { metrics: total, hasFallbackLiveSessions };

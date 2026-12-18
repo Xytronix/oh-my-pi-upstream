@@ -39,7 +39,7 @@ import {
 import { cfgImagesUrlsBackends, cfgImagesUrlsEnabled } from "../blob-broker/settings";
 import { createConfiguredUploader } from "../blob-broker/uploaders";
 import { Settings } from "../config/settings";
-import { applyUnpausedProviders, resolveEffectiveSettings } from "../session/auth-broker-config";
+import { applyOperatorAuthSettings, resolveEffectiveSettings } from "../session/auth-broker-config";
 
 export const IMAGES_ACTIONS = ["status", "doctor", "probe", "purge"] as const;
 export type ImagesAction = (typeof IMAGES_ACTIONS)[number];
@@ -220,7 +220,7 @@ const DEFAULT_DEPENDENCIES: ImagesCliDependencies = {
 	readProviderFileSnapshot: defaultReadProviderFileSnapshot,
 	loadProviderFileCache: indexPath => new ProviderFileCache(indexPath),
 	openAuthStorage: async () => {
-		applyUnpausedProviders(await resolveEffectiveSettings());
+		applyOperatorAuthSettings(await resolveEffectiveSettings());
 		const storage = new AuthStorage(await openLocalAuthCredentialStore());
 		await storage.credentials.reload();
 		return storage;

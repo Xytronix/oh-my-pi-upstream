@@ -13,11 +13,15 @@ import {
 	isAccountScopedCapText,
 	isDashScopeTokenLimitText,
 	isOpaqueStatusBody,
+	isUnattributedRejection,
+	isUnattributedRejectionText,
 	isUsageLimitStatus,
 	matchesUsageLimitText,
 	parseJsonBody,
 	parseRateLimitReason,
 } from "./rate-limit";
+
+const ZAI_NO_RESOURCE_PACKAGE_PATTERN = /no resource package|please recharge|\b1113\b/i;
 
 export const Flag = {
 	Class: 0x1000,
@@ -262,9 +266,42 @@ const EMPTY_RESPONSE_PATTERN = /\bthought-only response without final output\b/i
  *  other "malformed response" errors (e.g. an image API's) stay terminal. */
 export const MALFORMED_RESPONSE_FINISH_PATTERN = /\bfinish reason:\s*MALFORMED_RESPONSE\b/i;
 const CONTENT_FILTER_PATTERN = /\b(?:incomplete:\s*)?content_filter\b/i;
-/** OpenAI's verdict on the prompt itself: every credential, transport and replay is refused alike. */
-const PROMPT_POLICY_REFUSAL_PATTERN = /\byour prompt was flagged as potentially violating our usage policy\b/i;
 const ACCOUNT_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber/i;
+/**
+ * An explicit provider refusal of the prompt or its content: OpenAI's usage-policy
+ * flag, Codex's cybersecurity content flag, and the two coded prompt blocks.
+ * A bare `Request blocked.` is also used for transport and chain-reset errors.
+ */
+const PROMPT_POLICY_REFUSAL_PATTERN =
+	/\byour prompt was flagged as potentially violating our usage policy\b|\bthis content was flagged for possible cybersecurity risk\b|\bRequest blocked\.\s*\(code=(?:invalid_request_error|invalid_response)(?:\)|, )/i;
+/**
+ * Kinds an explicit prompt-policy refusal overrides. The provider refuses the same
+ * prompt on every credential, transport and attempt, so neither a transport status
+ * (a gateway's 502 or 403), a nested `response.failed`, nor an account marker riding
+ * along (`cyber_policy`) may make it retryable, rotatable or an auth failure.
+ */
+const PROMPT_POLICY_OVERRIDDEN_KINDS =
+	Flag.Transient | Flag.Timeout | Flag.UsageLimit | Flag.AccountPolicy | Flag.AuthFailed;
+
+/** Whether error text carries an explicit provider refusal of the prompt or its content. */
+export function isPromptPolicyRefusal(text: string | undefined): boolean {
+	return text !== undefined && PROMPT_POLICY_REFUSAL_PATTERN.test(text);
+}
+
+/**
+ * {@link isPromptPolicyRefusal} over an error's message (or a failed assistant
+ * message's error text) and its cause chain.
+ */
+export function isPromptPolicyRefusalError(error: unknown, depth = 0): boolean {
+	if (depth > 6) return false;
+	if (typeof error === "string") return isPromptPolicyRefusal(error);
+	if (!error || typeof error !== "object") return false;
+	for (const field of ["message", "errorMessage", "errorClassificationMessage"] as const) {
+		const text = (error as Record<string, unknown>)[field];
+		if (typeof text === "string" && isPromptPolicyRefusal(text)) return true;
+	}
+	return "cause" in error && isPromptPolicyRefusalError(error.cause, depth + 1);
+}
 /**
  * A refusal of an account without an eligible Google AI plan: Gemini's own
  * "Using your Google AI plan in third-party apps requires an active Google AI
@@ -585,7 +622,7 @@ export function addFlag(id: number | undefined, flag: Flag): number {
 }
 
 function statusFromId(id: number | undefined): number | undefined {
-	return id && !isClassified(id) ? id : undefined;
+	return id !== undefined && id >= 100 && id <= 599 ? id : undefined;
 }
 
 export function status(error: unknown): number | undefined {
@@ -690,13 +727,8 @@ function isProviderFinishErrorText(text: string): boolean {
 	return PROVIDER_FINISH_ERROR_PATTERN.test(text);
 }
 
-/** Whether error text (or a raw response body) carries a provider usage-policy refusal of the prompt. */
-export function isPromptPolicyRefusal(text: string): boolean {
-	return PROMPT_POLICY_REFUSAL_PATTERN.test(text);
-}
-
 function isContentBlockedText(text: string): boolean {
-	return CONTENT_FILTER_PATTERN.test(text) || isPromptPolicyRefusal(text);
+	return CONTENT_FILTER_PATTERN.test(text);
 }
 
 function matchesOverflowText(text: string): boolean {
@@ -745,11 +777,16 @@ function classifyText(
 
 		if (
 			ACCOUNT_POLICY_PATTERN.test(errorMessage) ||
-			isCodexChatGPTAccountPolicyText(errorMessage, provider, modelId) ||
-			(provider === "cursor" && isCursorPlanPolicyText(errorMessage))
+			isCodexChatGPTAccountPolicyText(errorMessage, provider, modelId)
 		) {
 			kinds |= Flag.AccountPolicy | Flag.ContentBlocked;
+		} else if (isCursorPlanPolicyText(errorMessage)) {
+			// The unique Cursor token remains terminal through gateways. Only native
+			// Cursor owns the credential, so never rotate a Bifrost key for this.
+			kinds |= Flag.ContentBlocked;
+			if (provider === "cursor") kinds |= Flag.AccountPolicy;
 		}
+		if (ZAI_NO_RESOURCE_PACKAGE_PATTERN.test(errorMessage)) kinds |= Flag.AccountPolicy;
 		if (
 			isAnthropicAccountPolicyText(errorMessage, provider, statusClean) ||
 			GOOGLE_AI_PLAN_REQUIRED_PATTERN.test(errorMessage)
@@ -771,8 +808,10 @@ function classifyText(
 		// excluded from this gate: a 402 whose body merely mentions concurrency
 		// still classifies as a usage limit, mirroring isUsageLimitOutcome.
 		const concurrencyExcluded = reason === "CONCURRENT_LIMIT" && statusClean !== 402;
+		const isZaiNoResourcePackage = ZAI_NO_RESOURCE_PACKAGE_PATTERN.test(cleanMessage);
 		if (
 			!concurrencyExcluded &&
+			!isZaiNoResourcePackage &&
 			(is402BillingCap ||
 				matchesUsageLimitText(cleanMessage) ||
 				((statusClean === 403 || statusClean === undefined) && isAccountScopedCapText(cleanMessage)) ||
@@ -789,7 +828,7 @@ function classifyText(
 		// "unexpected EOF") is caught here too.
 		if (!isTerminalClientErrorStatus(statusClean)) {
 			if (isTimeoutText(errorMessage)) kinds |= Flag.Transient | Flag.Timeout;
-			else if (isTransientErrorText(errorMessage)) kinds |= Flag.Transient;
+			else if (!isZaiNoResourcePackage && isTransientErrorText(errorMessage)) kinds |= Flag.Transient;
 			// A stream truncation, transport-level stream drop, or forwarded Codex
 			// HTTP body-read failure may not match TRANSIENT_TRANSPORT_PATTERN. Flag
 			// it explicitly so AIError.retriable and the turn-recovery layer treat it
@@ -827,6 +866,9 @@ function classifyText(
 		if (matchesStrictToolsRejection(cleanMessage, statusClean)) kinds |= Flag.Grammar;
 		if (matchesFastModeUnsupported(cleanMessage, statusClean)) kinds |= Flag.FastModeUnsupported;
 		if (matchesCacheControlRejection(cleanMessage, statusClean)) kinds |= Flag.CacheControlUnsupported;
+		if (isPromptPolicyRefusal(errorMessage)) {
+			kinds = (kinds | Flag.ContentBlocked) & ~PROMPT_POLICY_OVERRIDDEN_KINDS;
+		}
 	}
 	// Status-only 413: infer PayloadRejected unless prior classification carries token-context evidence (#9235).
 	const statusEvidence = errorStatus ?? (errorMessage ? status({ message: errorMessage }) : undefined);
@@ -850,6 +892,7 @@ export function classify(error: unknown, api?: Api): number {
 	let kinds = 0;
 	const seen = new Set<object>();
 	const causeTokenEvidence = hasCauseTokenContextOverflowEvidence(error);
+	let promptPolicy = false;
 	let link: unknown = error;
 	// A terminal 4xx on an outer link governs its own cause diagnostics: a
 	// wrapped truncation or transport phrase is describing why the deterministic
@@ -865,8 +908,8 @@ export function classify(error: unknown, api?: Api): number {
 			if (seen.has(link)) break;
 			seen.add(link);
 
-			if ("errorId" in link && typeof (link as { errorId: unknown }).errorId === "number") {
-				kinds |= (link as { errorId: number }).errorId & KIND_MASK;
+			if ("errorId" in link && typeof link.errorId === "number") {
+				kinds |= link.errorId & KIND_MASK;
 			}
 			if ("code" in link && typeof link.code === "string") {
 				if (ACCOUNT_POLICY_PATTERN.test(link.code)) {
@@ -958,12 +1001,20 @@ export function classify(error: unknown, api?: Api): number {
 		const linkStatus = status(link);
 		const textId = classifyText(linkMessage, linkStatus ?? governingTerminalStatus, causeTokenEvidence, api);
 		kinds |= textId & KIND_MASK;
+		if (isPromptPolicyRefusal(linkMessage)) promptPolicy = true;
 		if (isTerminalClientErrorStatus(linkStatus)) governingTerminalStatus = linkStatus;
 		if (governingStatus === undefined) governingStatus = linkStatus;
 
 		link = typeof link === "object" && "cause" in link ? (link as { cause: unknown }).cause : undefined;
 	}
 
+	// An unattributed Antigravity refusal is neither a usage limit (no sibling
+	// may be exposed to it) nor transient (replaying it re-sends the refused
+	// request on the same account): it surfaces as a plain 429 failure.
+	if (isUnattributedRejection(error)) kinds &= ~(Flag.Transient | Flag.UsageLimit);
+	// An explicit prompt-policy refusal on any link outranks the transport status
+	// and account markers the other links carry.
+	if (promptPolicy) kinds = (kinds | Flag.ContentBlocked) & ~PROMPT_POLICY_OVERRIDDEN_KINDS;
 	return kinds !== 0 ? create(kinds) : (status(error) ?? 0);
 }
 
@@ -1096,9 +1147,13 @@ function perUserQuotaDeniedModelId(error: unknown, depth = 0): string | undefine
 	return "cause" in error ? perUserQuotaDeniedModelId(error.cause, depth + 1) : undefined;
 }
 
-/** Whether Cursor returned a non-retryable plan entitlement denial for this account. */
-function isCursorPlanAccountPolicyError(error: unknown, provider: string, depth = 0): boolean {
-	if (provider !== "cursor" || depth > 6) return false;
+/**
+ * Whether an error carries Cursor's plan entitlement refusal, served natively or
+ * relayed verbatim through a gateway. The refusal gates the requested model only;
+ * another Cursor model included in the plan may still serve the request.
+ */
+export function isCursorPlanPolicyRefusal(error: unknown, depth = 0): boolean {
+	if (depth > 6) return false;
 	if (typeof error === "string") return isCursorPlanPolicyText(error);
 	if (!error || typeof error !== "object") return false;
 	if (
@@ -1109,7 +1164,12 @@ function isCursorPlanAccountPolicyError(error: unknown, provider: string, depth 
 		return true;
 	}
 	if ("message" in error && typeof error.message === "string" && isCursorPlanPolicyText(error.message)) return true;
-	return "cause" in error && isCursorPlanAccountPolicyError(error.cause, provider, depth + 1);
+	return "cause" in error && isCursorPlanPolicyRefusal(error.cause, depth + 1);
+}
+
+/** Whether Cursor returned a non-retryable plan entitlement denial for this account. */
+function isCursorPlanAccountPolicyError(error: unknown, provider: string): boolean {
+	return provider === "cursor" && isCursorPlanPolicyRefusal(error);
 }
 
 /**
@@ -1282,6 +1342,10 @@ export function classifyMessage(message: {
 		// because the same prompt reproduces the same malformed output, so the agent-level
 		// auto-retry would loop. Strip Transient so the recovery message surfaces immediately.
 		kinds &= ~Flag.Transient;
+	}
+	if (isUnattributedRejectionText(classificationMessage)) kinds &= ~(Flag.Transient | Flag.UsageLimit);
+	if (isPromptPolicyRefusal(classificationMessage)) {
+		kinds = (kinds | Flag.ContentBlocked) & ~PROMPT_POLICY_OVERRIDDEN_KINDS;
 	}
 	const id = kinds !== 0 ? create(kinds) : (statusFromId(textId) ?? statusFromId(existingId) ?? currentStatus ?? 0);
 

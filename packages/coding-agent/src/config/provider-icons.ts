@@ -5,7 +5,10 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { providerLogo } from "@oh-my-pi/pi-catalog/compat/auth";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { providerLogo, providerModelLogos } from "@oh-my-pi/pi-catalog/compat/auth";
+import { classifyModel, classLogo } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import type { ModelIdentity } from "@oh-my-pi/pi-catalog/compat/types";
 import { signal } from "@oh-my-pi/pi-tui/reactive";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { expandTilde, isEnoent, logger } from "@oh-my-pi/pi-utils";
@@ -160,6 +163,36 @@ export function logoIcon(provider: string): string {
 export function ternLogo(provider: string): string | undefined {
 	const id = logoId(provider);
 	return TERN_LOGOS.includes(id) ? `provider:${id}` : undefined;
+}
+
+/** The fields of a model its row mark reads; without an `identity` its id is classified. */
+export type MarkedModel = Pick<Model, "provider" | "id"> & { identity?: ModelIdentity };
+
+/**
+ * The provider whose mark a `model` row shows (reactive). A gateway declaring
+ * `model-logos` lends each row another provider's: with `maker`, the model's
+ * class logo (`claude-*` → `anthropic`), else the first provider its id routes
+ * through, in path order (`openrouter/…`; `team-gateway/devin/swe-2-1` → `devin`, as
+ * `team-gateway` has no logo); with `model-id`, the provider the id names (`exa`). A
+ * candidate counts when the terminal ships its logo or models.yml sets an icon
+ * for it. Every other row shows its own provider's mark.
+ */
+export function modelMarkProvider(model: MarkedModel): string {
+	const mode = providerModelLogos(model.provider);
+	if (mode === undefined) return model.provider;
+	const candidates =
+		mode === "maker"
+			? [
+					classLogo((model.identity ?? classifyModel(model.provider, model.id, { lenient: true })).class),
+					// Every route segment before the model's own name.
+					...model.id.split("/").slice(0, -1),
+				]
+			: [model.id];
+	for (const raw of candidates) {
+		const candidate = raw?.toLowerCase();
+		if (candidate && (ternLogo(candidate) || configuredProviderIconValue(candidate) !== undefined)) return candidate;
+	}
+	return model.provider;
 }
 
 /** The parts of a picker mark a configured icon supplies. */

@@ -219,6 +219,7 @@ describe("EventController async update finalization", () => {
 			retired: node => term.backend.retired(node),
 			contentInHistory: node => term.backend.contentInHistory(node),
 			replayHistory: () => replays++,
+			handoff: () => {},
 			redescribe: () => {},
 			renew: () => {},
 		});

@@ -1,5 +1,5 @@
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { minimumSupportedEffort, requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
+import { minimumSupportedEffort, requireSelectableEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { $env } from "@oh-my-pi/pi-utils";
 import type { Model, ReasoningSummary } from "../../types";
 import { stripOpenAIResponsesInternalMetadataForReplay } from "../../utils";
@@ -140,10 +140,11 @@ export function lowestCodexWireEffort(model: Model<"openai-codex-responses">): R
 }
 
 /**
- * Remap a supported effort to the wire tier. Persistent is a local selector
- * for `disabled`, distinct from reasoning off (`none`). A mapped value outside the Codex wire
- * vocabulary is a broken compat/model effort map — fail loudly rather than
- * silently sending a different tier.
+ * Remap a caller-selectable effort to the wire tier without declaring unknown
+ * catalog support. Persistent is a local selector for `disabled`, distinct
+ * from reasoning off (`none`). A mapped value outside the Codex wire vocabulary
+ * is a broken compat/model effort map — fail loudly rather than sending a
+ * different tier.
  */
 function codexWireEffort(model: Model<"openai-codex-responses">, effort: Effort): ReasoningConfig["effort"] {
 	if (effort === Effort.Persistent) {
@@ -176,9 +177,8 @@ function getReasoningConfig(
 	options: CodexRequestOptions,
 ): ReasoningConfig {
 	const config: ReasoningConfig = {
-		// Clamp the caller's effort to the model's ladder before remapping it.
 		effort:
-			effort === "none" ? "none" : codexWireEffort(model, requireSupportedEffort(model, EFFORT_BY_NAME[effort])),
+			effort === "none" ? "none" : codexWireEffort(model, requireSelectableEffort(model, EFFORT_BY_NAME[effort])),
 	};
 	// The backend only emits reasoning summaries when `reasoning.summary` is
 	// present: omitting it yields zero `response.reasoning_summary_text.*`

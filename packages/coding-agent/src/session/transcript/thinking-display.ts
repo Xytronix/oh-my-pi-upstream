@@ -1,6 +1,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isDotPlaceholder, isReasoningPlaceholder } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { closesFence, openingFence } from "../../utils/render-utils";
+import { projectAssistantReasoningForDisplay } from "./reasoning-display";
 
 // Small per-mode MRU memo for formatThinkingForDisplay. During a streaming
 // tick the same growing thinking text is formatted up to three times (reveal
@@ -343,7 +344,7 @@ export function hasDisplayableThinking(
 /** Whether an assistant message contains thinking content the TUI can reveal. */
 export function messageHasDisplayableThinking(message: AgentMessage, proseOnly: boolean): boolean {
 	if (message.role !== "assistant") return false;
-	for (const content of message.content) {
+	for (const content of projectAssistantReasoningForDisplay(message).content) {
 		if (content.type !== "thinking") continue;
 		if (hasDisplayableThinking(content.thinking, formatThinkingForDisplay(content.thinking, proseOnly))) {
 			return true;

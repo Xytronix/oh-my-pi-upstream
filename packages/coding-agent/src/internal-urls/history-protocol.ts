@@ -5,6 +5,7 @@
  * included however often the context was compacted. Live refs render from the
  * session's in-memory entries; parked refs (session disposed, sessionFile
  * retained) load read-only from the JSONL session file — no writer, no lock.
+ * External agents' transcripts are paged in through their owner (Supervisor, an extension).
  *
  * Agents that are no longer in the `AgentRegistry` — one-shot helpers
  * unregistered after `finalizeSubagentLifecycle` (`keepAlive: false`, e.g. the
@@ -14,7 +15,7 @@
  * mirroring how `agent://` reads `.md` outputs straight off disk.
  *
  * URL forms:
- * - history:// - Index of all registry + on-disk agents (id, status, kind, last activity)
+ * - history:// - Index of all registry + on-disk agents (id, status, kind, parent, name, runtime, last activity)
  * - history://<agentId> - Transcript of that agent (`session/transcript-view.ts`):
  *   complete by default; `?detail=`, `?budget=`, `?turns=` compact or narrow it
  * - history://current/full - Full, caller-bound current branch history (experimental);
@@ -23,13 +24,21 @@
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import {
+	agentDisplayState,
+	agentPresentation,
+	agentRuntime,
+	hasObservedActivity,
+} from "../modes/view-model/overlays/agent-hub-projection";
+import { formatAgentPeer } from "../irc/irc-types";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "../session/provider-refusal";
 import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompact";
 import type { AgentRef } from "../registry/agent-registry";
 import { type AgentSessionHandle, isAgentViewSession } from "../session/agent-session-handle";
 import { AgentRegistry } from "../registry/agent-registry";
+import { readExternalTranscriptMessages } from "../registry/external-agents";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
 import {
 	renderTranscriptMessages,
@@ -237,7 +246,29 @@ interface IndexEntry {
 	status: string;
 	kind: string;
 	parent: string;
+	/** Readable name, observed session title and route; never an address. */
+	name: string;
+	runtime: string;
 	lastActivity: string;
+}
+
+/** Markdown table cell text: one line, pipes escaped. */
+function tableCell(text: string): string {
+	return text.replaceAll("|", "\\|");
+}
+
+/** Index/title projection of a registered ref: true execution state and actual run time. */
+function describeRef(ref: AgentRef): { status: string; name: string; runtime: string } {
+	const identity = agentPresentation(ref);
+	const runtime = agentRuntime(ref, undefined, ref.history?.metrics);
+	const label = [identity.name, identity.title ? `“${identity.title}”` : undefined, identity.route]
+		.filter(Boolean)
+		.join(" · ");
+	return {
+		status: agentDisplayState(ref).label,
+		name: label || "—",
+		runtime: runtime ? `${runtime.live ? "elapsed" : "ran"} ${formatDuration(runtime.ms)}` : "—",
+	};
 }
 
 function jsonFence(text: string): string {
@@ -663,6 +694,9 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		} else if (ref.sessionFile) {
 			messages = await loadSessionTranscriptReadOnly(ref.sessionFile, storage);
 			notes.push(`Source: session file (read-only, ${ref.status})`);
+		} else if (ref.external) {
+			messages = await readExternalTranscriptMessages(ref.external, context?.signal);
+			notes.push(`Source: external transcript (${ref.status})`);
 		} else {
 			// No live session and no retained sessionFile: the transcript may still
 			// be present in the caller's artifacts tree.
@@ -689,9 +723,13 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			throw new Error(`Agent ${ref.id} has no transcript: session is gone and no session file was retained`);
 		}
 
+		const described = describeRef(ref);
+		notes.push(
+			`Agent: ${formatAgentPeer(ref.id, agentPresentation(ref))} · ${described.status} · ${described.runtime}`,
+		);
 		const content = renderTranscriptMessages(
 			messages,
-			historyViewOptions(url, `# ${ref.id} (${ref.status})`, reader),
+			historyViewOptions(url, `# ${ref.id} (${described.status})`, reader),
 		).text;
 		return {
 			url: url.href,
@@ -756,16 +794,25 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	): Promise<string> {
 		const entries: IndexEntry[] = refs.map(ref => ({
 			id: ref.id,
-			status: ref.status,
 			kind: ref.kind,
 			parent: ref.parentId ?? "—",
-			lastActivity: formatAgo(ref.lastActivity),
+			// A virtual endpoint's timestamps are local resolution times, not activity.
+			lastActivity: hasObservedActivity(ref) ? formatAgo(ref.lastActivity) : "—",
+			...describeRef(ref),
 		}));
 		// Merge retained transcripts for agents absent from the registry.
 		const registered = new Set(refs.map(ref => ref.id));
 		for (const id of (await transcriptFiles(root, storage)).keys()) {
 			if (registered.has(id)) continue;
-			entries.push({ id, status: storage ? "stored" : "on disk", kind: "—", parent: "—", lastActivity: "—" });
+			entries.push({
+				id,
+				status: storage ? "stored" : "on disk",
+				kind: "—",
+				parent: "—",
+				name: "—",
+				runtime: "—",
+				lastActivity: "—",
+			});
 		}
 
 		const lines: string[] = ["# Agents", ""];
@@ -773,9 +820,11 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			lines.push("No agents registered.");
 			return `${lines.join("\n")}\n`;
 		}
-		lines.push("| id | status | kind | parent | last activity |", "|---|---|---|---|---|");
+		lines.push("| id | status | kind | parent | name | runtime | last activity |", "|---|---|---|---|---|---|---|");
 		for (const entry of entries) {
-			lines.push(`| ${entry.id} | ${entry.status} | ${entry.kind} | ${entry.parent} | ${entry.lastActivity} |`);
+			lines.push(
+				`| ${entry.id} | ${entry.status} | ${entry.kind} | ${entry.parent} | ${tableCell(entry.name)} | ${entry.runtime} | ${entry.lastActivity} |`,
+			);
 		}
 		lines.push("", "Read a transcript with `read history://<id>`.");
 		return `${lines.join("\n")}\n`;

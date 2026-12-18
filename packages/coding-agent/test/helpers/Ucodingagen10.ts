@@ -7,6 +7,7 @@ import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -18,7 +19,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { __resetDirsFromEnvForTests, setAgentDir, setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
-import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, Context, Model, ModelSpec } from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
@@ -343,6 +344,8 @@ export async function runTanJob(parent: AgentSession, assignment: string) {
 				signal: new AbortController().signal,
 				reportProgress: async () => {},
 				markRunning: () => {},
+				suspendRunning: () => {},
+				resumeRunning: async () => {},
 			});
 		return "tan-test";
 	});
@@ -361,7 +364,21 @@ function callTool(name: string, arguments_: Record<string, unknown>): MockRespon
 
 export function mockPrewalkModels(registry: ModelRegistry, cwd: string, routeOnly: boolean, mode: "auto" | "explicit") {
 	const requests: Model[] = [];
-	const row = getBundledModel("openrouter", "z-ai/glm-4.7");
+	// The route-only target needs an effort ladder that survives an upstream-pin rebuild; the bundled row's
+	// effort support varies with catalog regeneration, so rebuild it as a row reporting effort support.
+	const bundled = getBundledModel("openrouter", "z-ai/glm-4.7");
+	const {
+		omitReasoningEffort: _omit,
+		supportsReasoningEffort: _supports,
+		trustExplicitThinkingOnly: _trust,
+		...wireCompat
+	} = (bundled.compatConfig ?? {}) as Record<string, unknown>;
+	const row = buildModel({
+		...bundled,
+		compat: wireCompat,
+		reasoningEffortSupport: undefined,
+		thinking: undefined,
+	} as ModelSpec<Api>);
 	const planner = Object.assign(
 		createMockModel({
 			id: prewalkPlanner,

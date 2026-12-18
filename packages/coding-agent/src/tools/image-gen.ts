@@ -9,6 +9,7 @@ import {
 	type ImageGenerationResult,
 	isImageGenerationApi,
 	type Model,
+	parseAntigravityCredentials,
 } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { ToolError } from "./tool-errors";
@@ -23,7 +24,9 @@ import type { CustomTool } from "../extensibility/custom-tools/types";
 import imageGenDescription from "../prompts/tools/image-gen.md" with { type: "text" };
 import { journalCompletion } from "../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../session/role-models";
+import { concreteThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking/levels";
 import { saveImagesToTemp } from "../utils/image-temp";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { resolveReadPath, specialFileKind } from "./path-utils";
 
 const IMAGE_TIMEOUT = 3 * 60 * 1000;
@@ -51,7 +54,8 @@ export const imageGenSchema = type({
 	"aspect_ratio?": aspectRatioSchema,
 	"image_size?": imageSizeSchema,
 	"input?": inputImageSchema.array().describe("input images"),
-	"model?": type("string").describe("image model selector for this request"),
+	"model?": type("string").describe("image model selector"),
+	"provider?": type("string").describe("image provider for this request; overrides the configured image role chain"),
 });
 export type ImageGenParams = typeof imageGenSchema.infer;
 
@@ -62,6 +66,8 @@ interface ImageGenToolDetails {
 	imagePaths: string[];
 	responseText?: string;
 	usage?: ImageGenerationResult["usage"];
+	gatewayRequestId?: string;
+	gatewayRequestIds?: string[];
 }
 
 type ImageInput = NonNullable<ImageGenParams["input"]>[number];
@@ -134,30 +140,40 @@ function resolveHostedImageCarrier(
 	return carrier;
 }
 
+/** An image model to attempt, with the thinking selector its role entry or `:level` suffix configured. */
+interface ImageCandidate {
+	model: Model;
+	thinkingLevel?: ConfiguredThinkingLevel;
+}
+
 /**
  * Default image candidates: explicit role entries first, then the session's
  * own provider (its `imageModel` swap, then the session model itself when it
  * carries the hosted image tool), then the remaining built-in chain.
  */
-function defaultImageCandidates(chain: RoleChainCandidate[], sessionModel: Model | undefined, pool: Model[]): Model[] {
+function defaultImageCandidates(
+	chain: RoleChainCandidate[],
+	sessionModel: Model | undefined,
+	pool: Model[],
+): ImageCandidate[] {
 	const sessionCandidates = sessionModel
 		? [
 				resolveConfiguredModelTarget(sessionModel.imageModel, sessionModel, pool),
 				sessionModel.hostedImage ? sessionModel : undefined,
-			]
+			].map((model): ImageCandidate | undefined => (model ? { model } : undefined))
 		: [];
 	const ordered = [
-		...chain.filter(candidate => candidate.explicit).map(candidate => candidate.model),
+		...chain.filter(candidate => candidate.explicit),
 		...sessionCandidates,
-		...chain.filter(candidate => !candidate.explicit).map(candidate => candidate.model),
+		...chain.filter(candidate => !candidate.explicit),
 	];
 	const seen = new Set<string>();
-	return ordered.filter((model): model is Model => {
-		if (!model) return false;
-		const key = `${model.provider}/${model.id}`;
-		if (seen.has(key)) return false;
+	return ordered.flatMap(candidate => {
+		if (!candidate) return [];
+		const key = `${candidate.model.provider}/${candidate.model.id}`;
+		if (seen.has(key)) return [];
 		seen.add(key);
-		return true;
+		return [{ model: candidate.model, thinkingLevel: candidate.thinkingLevel }];
 	});
 }
 
@@ -218,6 +234,8 @@ async function buildToolResult(
 			imagePaths,
 			responseText: result.text,
 			usage: result.usage,
+			gatewayRequestId: result.gatewayRequestId,
+			gatewayRequestIds: result.gatewayRequestIds,
 		},
 	};
 }
@@ -237,16 +255,23 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 	async execute(_toolCallId, params, _onUpdate, ctx, signal) {
 		return untilAborted(signal, async () => {
 			const sessionId = ctx.sessionManager.getSessionId();
+			const inferenceSession = await (ctx.getInferenceSessionContext?.() ??
+				ctx.sessionManager.getInferenceSessionContext?.());
 			const requestSignal = ptree.combineSignals(signal, IMAGE_TIMEOUT);
 			const effectiveSettings = ctx.settings ?? settings;
 			const registry = ctx.modelRegistry;
 			const pool = roleCandidatePool("image", effectiveSettings, registry);
-			let candidates: Model[];
-			if (params.model) {
-				const selected = resolveModelRoleValue(params.model, pool, { settings: effectiveSettings }).model;
+			let candidates: ImageCandidate[];
+			if (params.provider) {
+				const selected = pool.find(model => model.provider === params.provider || model.id === params.provider);
 				if (!selected)
+					throw new Error(`Image provider selector did not match an available model: ${params.provider}`);
+				candidates = [{ model: selected }];
+			} else if (params.model) {
+				const selected = resolveModelRoleValue(params.model, pool, { settings: effectiveSettings });
+				if (!selected.model)
 					throw new Error(`Image model selector did not match an available image model: ${params.model}`);
-				candidates = [selected];
+				candidates = [{ model: selected.model, thinkingLevel: selected.thinkingLevel }];
 			} else {
 				candidates = defaultImageCandidates(resolveRoleChain("image", effectiveSettings, pool), ctx.model, pool);
 			}
@@ -258,7 +283,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 			const authenticated = async (model: Model) =>
 				isAuthenticated(await registry.getApiKey(model, sessionId, { signal: requestSignal }));
 			let inputImages: ImageGenerationRequest["inputImages"];
-			for (const model of candidates) {
+			for (const { model, thinkingLevel } of candidates) {
 				const label = `${model.provider}/${model.id}`;
 				if (offline && (!activeProvider || model.provider !== activeProvider)) {
 					skipped.push(`${label} (offline provider restriction)`);
@@ -273,8 +298,13 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					skipped.push(`${label} (unsupported ${model.api})`);
 					continue;
 				}
-				if (!(await authenticated(model))) {
+				const initialKey = await registry.getApiKey(model, sessionId, { signal: requestSignal });
+				if (!isAuthenticated(initialKey)) {
 					skipped.push(`${label} (credentials unavailable)`);
+					continue;
+				}
+				if (model.api === "google-gemini-cli" && !parseAntigravityCredentials(initialKey)) {
+					skipped.push(`${label} (invalid credentials)`);
 					continue;
 				}
 
@@ -307,6 +337,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					aspectRatio: params.aspect_ratio,
 					imageSize: params.image_size,
 					count: 1,
+					effort: toReasoningEffort(resolveThinkingLevelForModel(model, concreteThinkingLevel(thinkingLevel))),
 				};
 				// The tool result's `details.usage` is display-only: session totals never sum it, so the request is
 				// journaled here. Usage only: the result already names the images. The context types its manager
@@ -324,6 +355,8 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 						signal: requestSignal,
 						carrier: carrier && withRegistryHeaders(carrier, registry),
 						sessionId,
+						inferenceSession,
+						requestPurpose: inferenceSession?.purpose ?? "main",
 					});
 					journal?.({
 						role: "assistant",
@@ -335,6 +368,8 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 						stopReason: "stop",
 						timestamp: Date.now(),
 						duration: Math.round(performance.now() - started),
+						gatewayRequestId: result.gatewayRequestId,
+						gatewayRequestIds: result.gatewayRequestIds,
 					});
 					return buildToolResult(model, result, params.image_size);
 				} catch (error) {
@@ -343,7 +378,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 				}
 			}
 
-			const attempted = candidates.map(model => `${model.provider}/${model.id}`).join(", ");
+			const attempted = candidates.map(({ model }) => `${model.provider}/${model.id}`).join(", ");
 			// 压平空白并截断每条 provider 错误；去掉句末句号，避免与统一补的标点叠成 `..`。
 			const reasons = failures.map(error =>
 				truncate(error.message.replace(/\s+/g, " ").trim(), MAX_FAILURE_REASON_CHARS).replace(/\.$/, ""),

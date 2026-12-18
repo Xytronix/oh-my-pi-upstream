@@ -6,8 +6,15 @@
  */
 import { describe, expect, it } from "bun:test";
 import type { UiNode } from "@oh-my-pi/pi-tui";
+import { formatNumber } from "@oh-my-pi/pi-utils";
 import type { SpotlightDetails } from "../../../src/tools/details/spotlight";
-import { SpotlightNotice } from "../../../src/ui/transcript/figures/spotlight";
+import { SpotlightPicker } from "../../../src/ui/overlays/pickers/spotlight-picker";
+import {
+	appliedSpotlightSavings,
+	GroupedSpotlightNotice,
+	type SpotlightGroupItem,
+	SpotlightNotice,
+} from "../../../src/ui/transcript/figures/spotlight";
 import { createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 import { single } from "./messages/harness";
 
@@ -46,6 +53,71 @@ describe("Spotlight notice", () => {
 		expect(bare.props().actions).toBeUndefined();
 		const unhosted = single(<SpotlightNotice toolCallId="c1" spotlight={SHAPED} />);
 		expect(unhosted.props().actions).toBeUndefined();
+	});
+});
+
+describe("grouped Spotlight notice", () => {
+	const { original: _, ...bare } = SHAPED;
+	const GROUP: SpotlightGroupItem[] = [
+		{ toolCallId: "c1", label: "a.ts", spotlight: SHAPED, reduced: "a reduced" },
+		// Applied but cost more: counts as an applied file, saves nothing.
+		{ toolCallId: "c2", label: "b.ts", spotlight: { ...SHAPED, savedTokens: -500 }, reduced: "b reduced" },
+		// Held out: what it would save stays apart from the applied total.
+		{ toolCallId: "c3", label: "c.ts", spotlight: { ...SHAPED, savedTokens: 3_000, holdout: true }, reduced: "c" },
+		// Neither cut nor held back: no notice of its own, so none in the group.
+		{ toolCallId: "c4", label: "d.ts", spotlight: { ...bare, savedTokens: 9_000 }, reduced: "d" },
+	];
+
+	it("sums applied savings apart from held-back ones and hands every file with an original to the chooser", () => {
+		expect(GROUP.reduce((total, item) => total + appliedSpotlightSavings(item.spotlight), 0)).toBe(40_000);
+		const chosen: string[][] = [];
+		let opened = 0;
+		const node = single(
+			<GroupedSpotlightNotice
+				items={GROUP}
+				onOpen={() => opened++}
+				onChoose={items => chosen.push(items.map(item => item.toolCallId))}
+			/>,
+		);
+		const { spans } = node.props() as { spans: readonly { t: string }[] };
+		const text = spans.map(span => span.t).join("");
+		expect(text).toContain(`spotlight: saved ${formatNumber(40_000)} toks in 2 files`);
+		expect(text).toContain(`1 file held back · would save ${formatNumber(3_000)} toks`);
+		node.handlers.onAction?.("spotlight", { type: "action", key: "", act: "spotlight", mods: [] });
+		expect(chosen).toEqual([["c1", "c2", "c3"]]);
+		expect(opened).toBe(0);
+	});
+
+	it("opens the only file with an original directly", () => {
+		const opened: string[] = [];
+		const node = single(
+			<GroupedSpotlightNotice
+				items={[GROUP[0], { ...GROUP[2], spotlight: { ...bare, holdout: true } }]}
+				onOpen={(_spotlight, reduced) => opened.push(reduced)}
+				onChoose={() => opened.push("chooser")}
+			/>,
+		);
+		node.handlers.onAction?.("spotlight", { type: "action", key: "", act: "spotlight", mods: [] });
+		expect(opened).toEqual(["a reduced"]);
+	});
+
+	it("opens the second file's own trace and reduced text from the picker, reopening on the last viewed", () => {
+		const files = GROUP.slice(0, 3);
+		const picked: SpotlightGroupItem[] = [];
+		const picker = (selected?: string) =>
+			single(
+				<SpotlightPicker
+					items={files}
+					selected={selected}
+					onPick={item => picked.push(item)}
+					onCancel={() => {}}
+				/>,
+			).children()[0]!;
+		picker().handlers.onActivate?.("c2", { type: "activate", key: "", item: "c2" } as never);
+		expect(picked[0]?.spotlight).toBe(files[1].spotlight);
+		expect(picked[0]?.reduced).toBe("b reduced");
+		picker("c3").handlers.onAction?.("confirm", { type: "action", key: "", act: "confirm", mods: [] });
+		expect(picked[1]?.toolCallId).toBe("c3");
 	});
 });
 

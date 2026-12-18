@@ -9,11 +9,12 @@ import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import * as bundledReferences from "@oh-my-pi/pi-catalog/identity/bundled";
 import { buildModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/reference";
-import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import {
@@ -21,8 +22,14 @@ import {
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
 } from "@oh-my-pi/pi-catalog/provider-models";
+import {
+	loadBifrostVendorCatalog,
+	resetModelsDevCatalogIndexForTest,
+	resetModelsDevEffortLaddersForTest,
+	resetVendorCatalogGatewayForTest,
+} from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { ModelKind, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/types";
-import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
+import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex";
 import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import {
 	DISCOVERY_DEFAULT_CONTEXT_WINDOW,
@@ -35,7 +42,8 @@ import {
 	discoveryProbeTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/config/model-discovery";
 import { kNoAuth, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { resolveCliModel, resolveModelFromString } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { MODEL_ROLES } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { ProviderDiscoverySchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema";
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -139,6 +147,10 @@ function localModel(provider: string, id: string, overrides: Partial<ModelSpec<A
 		maxTokens: 32768,
 		...overrides,
 	});
+}
+
+function getModelsForProvider(registry: ModelRegistry, provider: string) {
+	return registry.getAll().filter(m => m.provider === provider);
 }
 
 /** Assert fields with `toMatchObject`, treating `undefined` values as "must be absent". */
@@ -293,12 +305,13 @@ describe("ModelRegistry runtime discovery", () => {
 	const ANTHROPIC_API = "https://api.anthropic.com/";
 	const anthropicFetch = () =>
 		routes({
-			"https://catalog.stencil.so/models.json.zstd": {},
+			"https://models.dev/api.json": {},
 			[`${ANTHROPIC_API}*`]: { data: [{ id: "claude-regression-4893", display_name: "Claude Regression 4893" }] },
 		});
 
 	const CODEX_MODELS = "https://chatgpt.com/backend-api/codex/models";
-	const CODEX_MODELS_URL = `${CODEX_MODELS}?client_version=${CODEX_CLIENT_VERSION}`;
+	/** Read per call: the client version follows the resolved npm channel, not only the pin. */
+	const codexModelsUrl = () => `${CODEX_MODELS}?client_version=${getCodexClientVersion()}`;
 	const codexRoster = (slug: string) => ({
 		models: [
 			{ slug, display_name: slug, context_window: 272_000, supported_in_api: true, input_modalities: ["text"] },
@@ -359,6 +372,87 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("gw", "dynamic-model")).toBeDefined();
 	});
 
+	test("adopts capability scores the gateway publishes", async () => {
+		writeRawModelsJson({
+			gateway: {
+				baseUrl: "http://127.0.0.1:9992",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+		const fetchMock: FetchImpl = async input =>
+			String(input) === "http://127.0.0.1:9992/v1/models"
+				? Response.json({
+						data: [
+							{
+								id: "scored-model",
+								context_length: 200_000,
+								benchmarks: {
+									intelligence: 54.1,
+									coding: 78,
+									agentic: 56.4,
+									output_tokens_per_second: 57.52,
+									source: "artificialanalysis.ai",
+								},
+							},
+							{ id: "unscored-model", context_length: 200_000 },
+						],
+					})
+				: new Response("", { status: 404 });
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refresh("online");
+
+		// The gateway holds the benchmark key, so a client with none still ranks.
+		const scored = registry.find("gateway", "scored-model");
+		expect(scored?.int).toBe(54.1);
+		expect(scored?.tps).toBe(57.52);
+		// No score published, none invented.
+		expect(registry.find("gateway", "unscored-model")?.int).toBeUndefined();
+	});
+
+	test("adopts the judge limits Bifrost publishes, also on a configured judge row", async () => {
+		writeRawModelsJson({
+			gateway: {
+				baseUrl: "http://127.0.0.1:9993/v1",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "openai-models-list", bifrost: true },
+				models: [
+					{
+						id: "Drex/drex-max-v1.1",
+						api: "typesafe",
+						baseUrl: "http://127.0.0.1:9993/typesafe",
+						supportsTools: false,
+					},
+				],
+			},
+		});
+		const fetchMock: FetchImpl = async input =>
+			String(input).startsWith("http://127.0.0.1:9993/v1/models")
+				? Response.json({
+						data: [
+							{ id: "Drex/drex-max-v1.1", judgment_limits: { max_questions: 512 } },
+							{
+								id: "Classifier/jev-latest",
+								judgment_limits: { max_questions: 32, max_state_tokens: 65536, sharp_batch: 32 },
+							},
+							{ id: "anthropic/claude-opus-5" },
+						],
+					})
+				: new Response("", { status: 404 });
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refresh("online");
+
+		expect(registry.find("gateway", "Classifier/jev-latest")?.judgmentLimits).toEqual({
+			questionsMax: 32,
+			stateTokens: 65536,
+			batchSharp: 32,
+		});
+		expect(registry.find("gateway", "Drex/drex-max-v1.1")?.judgmentLimits?.questionsMax).toBe(512);
+		expect(registry.find("gateway", "anthropic/claude-opus-5")?.judgmentLimits).toBeUndefined();
+	});
+
 	test("openai-models-list prices chat and embedding rows in their advertised units", async () => {
 		const registry = await discoverGateway("openai-models-list", [
 			{ id: "priced", pricing: { prompt: "0.000003", completion: "0.000015", input_cache_read: "0.0000003" } },
@@ -375,12 +469,20 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(priced?.output).toBeCloseTo(15);
 		expect(priced?.cacheRead).toBeCloseTo(0.3);
 		expect(priced?.cacheWrite).toBe(0);
-		expect(registry.find("gw", "per-million")?.cost).toEqual({ input: 2, output: 10, cacheRead: 0.5, cacheWrite: 0 });
+		// An unquoted leg stays unknown so reference sources can fill it.
+		expect(registry.find("gw", "per-million")?.cost).toEqual({
+			input: 2,
+			output: 10,
+			cacheRead: 0.5,
+			cacheWrite: 0,
+			unknownLegs: ["cacheWrite"],
+		});
 		expect(registry.find("gw", "embedding")).toMatchObject({
 			api: "openai-embeddings",
 			cost: { ...ZERO_COST, input: 0.25 },
 		});
-		expect(registry.find("gw", "unpriced")?.cost).toEqual(ZERO_COST);
+		// A row that publishes no price at all is the unknown placeholder, not a free rate.
+		expect(registry.find("gw", "unpriced")?.cost).toEqual({ ...ZERO_COST, unknown: true });
 	});
 
 	test("does not coalesce or apply discovery across provider config changes", async () => {
@@ -558,7 +660,7 @@ describe("ModelRegistry runtime discovery", () => {
 		await registry.refreshProvider("openai-codex", "online");
 
 		expect(requests(fetch)).toEqual([
-			[`${relay}codex/models?client_version=${CODEX_CLIENT_VERSION}`, "Bearer sk-gateway"],
+			[`${relay}codex/models?client_version=${getCodexClientVersion()}`, "Bearer sk-gateway"],
 		]);
 		expect(registry.find("openai-codex", "gpt-6.1-sol")?.baseUrl).toBe(relay);
 	});
@@ -571,7 +673,7 @@ describe("ModelRegistry runtime discovery", () => {
 
 		await registry.refreshProvider("openai-codex", "online");
 
-		expect(requests(fetch)).toEqual([[CODEX_MODELS_URL, "Bearer chatgpt-oauth-token"]]);
+		expect(requests(fetch)).toEqual([[codexModelsUrl(), "Bearer chatgpt-oauth-token"]]);
 		expect(registry.find("openai-codex", "official-live-model")).toBeDefined();
 	});
 
@@ -593,7 +695,7 @@ describe("ModelRegistry runtime discovery", () => {
 				sourceId,
 			);
 			await registry.refreshProvider("openai-codex", "online");
-			expect(requests(fetch)).toEqual([[CODEX_MODELS_URL, "Bearer chatgpt-oauth-token"]]);
+			expect(requests(fetch)).toEqual([[codexModelsUrl(), "Bearer chatgpt-oauth-token"]]);
 		} finally {
 			registry.clearSourceRegistrations(sourceId);
 		}
@@ -619,6 +721,255 @@ describe("ModelRegistry runtime discovery", () => {
 
 		expect(fetch.to(CODEX_MODELS)).toEqual([]);
 		expect(providerIds(registry, "openai-codex").length).toBeGreaterThan(0);
+	});
+
+	test("Antigravity discovery unions every account's roster and routes each model to an account serving it", async () => {
+		// Antigravity is paused in its auth rules; its discovery stays for when it is turned back on.
+		vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
+		// Account A's plan omits Claude 5.5; account B's serves it. Discovery is
+		// authoritative, so reading only one account's roster would prune Claude
+		// 5.5 for both whenever A is the account discovery happens to pick.
+		await authStorage.credentials.set("google-antigravity", [
+			{
+				type: "oauth",
+				access: "token-a",
+				refresh: "refresh-a",
+				expires: Date.now() + 3_600_000,
+				email: "a@example.com",
+				projectId: "project-a",
+			},
+			{
+				type: "oauth",
+				access: "token-b",
+				refresh: "refresh-b",
+				expires: Date.now() + 3_600_000,
+				email: "b@example.com",
+				projectId: "project-b",
+			},
+		]);
+		const gemini = { "gemini-3.1-pro-low": { displayName: "Gemini 3.1 Pro (Low)", supportsThinking: true } };
+		const claude = Object.fromEntries(
+			["low", "medium", "high"].map(tier => [`claude-opus-5-5-${tier}`, { supportsThinking: true }]),
+		);
+		const rosters: Record<string, object> = {
+			"Bearer token-a": { models: gemini },
+			"Bearer token-b": { models: { ...gemini, ...claude } },
+		};
+		const fetchMock: FetchImpl = async (input, init) => {
+			const url = String(input);
+			if (url.includes(":fetchAvailableModels")) {
+				const roster = rosters[new Headers(init?.headers).get("authorization") ?? ""];
+				return roster ? Response.json(roster) : new Response("Unauthorized", { status: 401 });
+			}
+			return new Response("version: 2.19.1\n");
+		};
+		// Antigravity discovery leaves through the helper, which the test preload hands to the global fetch.
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as typeof fetch);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+
+		await registry.refreshProvider("google-antigravity", "online");
+
+		const opus = registry.find("google-antigravity", "claude-opus-5-5");
+		expect(opus?.accountAccess).toEqual({ "b@example.com": {} });
+		expect(registry.find("google-antigravity", "gemini-3.1-pro")?.accountAccess).toEqual({
+			"a@example.com": {},
+			"b@example.com": {},
+		});
+		// Bundled rows that no account serves stay pruned.
+		expect(registry.find("google-antigravity", "claude-sonnet-5-5")).toBeUndefined();
+
+		// A session pinned to account A moves to B for a model only B serves.
+		const sessionId = "antigravity-claude-session";
+		const accountA = authStorage.oauth.accounts("google-antigravity")[0];
+		if (!accountA || !opus) throw new Error("expected account A and Claude Opus 5.5");
+		expect(authStorage.sessions.pin("google-antigravity", sessionId, accountA.credentialId)).toBe(true);
+		expect(await registry.getApiKey(opus, sessionId)).toContain('"token":"token-b"');
+	});
+
+	test("Antigravity routing still works for an account whose login stored no email", async () => {
+		vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
+		// Google's userinfo lookup is optional at login; such a credential keeps
+		// only its project id, which must still tag and select the account.
+		await authStorage.credentials.set("google-antigravity", [
+			{
+				type: "oauth",
+				access: "token-a",
+				refresh: "refresh-a",
+				expires: Date.now() + 3_600_000,
+				email: "a@example.com",
+				projectId: "project-a",
+			},
+			{
+				type: "oauth",
+				access: "token-b",
+				refresh: "refresh-b",
+				expires: Date.now() + 3_600_000,
+				projectId: "project-b",
+			},
+		]);
+		const gemini = { "gemini-3.1-pro-low": { displayName: "Gemini 3.1 Pro (Low)", supportsThinking: true } };
+		const claude = Object.fromEntries(
+			["low", "medium", "high"].map(tier => [`claude-opus-5-5-${tier}`, { supportsThinking: true }]),
+		);
+		const rosters: Record<string, object> = {
+			"Bearer token-a": { models: gemini },
+			"Bearer token-b": { models: { ...gemini, ...claude } },
+		};
+		const fetchMock: FetchImpl = async (input, init) => {
+			if (String(input).includes(":fetchAvailableModels")) {
+				const roster = rosters[new Headers(init?.headers).get("authorization") ?? ""];
+				return roster ? Response.json(roster) : new Response("Unauthorized", { status: 401 });
+			}
+			return new Response("version: 2.19.1\n");
+		};
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as typeof fetch);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+
+		await registry.refreshProvider("google-antigravity", "online");
+
+		const opus = registry.find("google-antigravity", "claude-opus-5-5");
+		expect(opus?.accountAccess).toEqual({ "project-b": {} });
+		const sessionId = "antigravity-emailless-session";
+		const accountA = authStorage.oauth.accounts("google-antigravity")[0];
+		if (!accountA || !opus) throw new Error("expected account A and Claude Opus 5.5");
+		expect(authStorage.sessions.pin("google-antigravity", sessionId, accountA.credentialId)).toBe(true);
+		expect(await registry.getApiKey(opus, sessionId)).toContain('"token":"token-b"');
+	});
+
+	test("Antigravity discovery refreshes no expired account and caches the valid accounts' union as non-authoritative", async () => {
+		vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
+		const { refreshCalls } = await useAuthStorageWithRefreshTracker();
+		// `refresh { on-use-only #true }`: refreshing every pooled account from one host
+		// with no request behind it links the accounts, so discovery must not do it.
+		await authStorage.credentials.set(
+			"google-antigravity",
+			["a", "b", "c"].map((name, index) => ({
+				type: "oauth" as const,
+				access: `token-${name}`,
+				refresh: `refresh-${name}`,
+				expires: index === 0 ? Date.now() + 3_600_000 : Date.now() - 60_000,
+				email: `${name}@example.com`,
+				projectId: `project-${name}`,
+			})),
+		);
+		const rosterCalls: string[] = [];
+		const fetchMock: FetchImpl = async (input, init) => {
+			if (String(input).includes(":fetchAvailableModels")) {
+				const authorization = new Headers(init?.headers).get("authorization") ?? "";
+				rosterCalls.push(authorization);
+				return Response.json({
+					models: { "gemini-3.1-pro-low": { displayName: "Gemini 3.1 Pro (Low)", supportsThinking: true } },
+				});
+			}
+			return new Response("version: 2.19.1\n");
+		};
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as typeof fetch);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+
+		await registry.refreshProvider("google-antigravity", "online");
+
+		expect(refreshCalls).toEqual([]);
+		expect(rosterCalls).toEqual(["Bearer token-a"]);
+		expect(registry.find("google-antigravity", "gemini-3.1-pro")?.accountAccess).toEqual({ "a@example.com": {} });
+		// The expired accounts' rosters were not read, so the union must not stand for the whole catalog.
+		const cache = readModelCache<Api>("google-antigravity", 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+		expect(cache?.models.some(model => model.id === "gemini-3.1-pro")).toBe(true);
+		expect(cache?.authoritative).toBe(false);
+		// …nor prune bundled rows that an unread account may serve.
+		expect(registry.find("google-antigravity", "claude-sonnet-5-5")).toBeDefined();
+	});
+
+	test("Antigravity discovery mints no token when every account's token has expired", async () => {
+		vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
+		const { refreshCalls } = await useAuthStorageWithRefreshTracker();
+		// The model-catalog rebuild runs with no request behind it, so its preflight must not mint either.
+		await authStorage.credentials.set(
+			"google-antigravity",
+			["a", "b"].map(name => ({
+				type: "oauth" as const,
+				access: `token-${name}`,
+				refresh: `refresh-${name}`,
+				expires: Date.now() - 60_000,
+				email: `${name}@example.com`,
+				projectId: `project-${name}`,
+			})),
+		);
+		const rosterCalls: string[] = [];
+		const fetchMock: FetchImpl = async (input, init) => {
+			if (String(input).includes(":fetchAvailableModels")) {
+				rosterCalls.push(new Headers(init?.headers).get("authorization") ?? "");
+				return Response.json({ models: {} });
+			}
+			return new Response("version: 2.19.1\n");
+		};
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as typeof fetch);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		const preflight = vi.spyOn(registry, "getApiKeyForProvider");
+
+		await registry.refreshProvider("google-antigravity", "online");
+
+		expect(preflight).not.toHaveBeenCalled();
+		expect(refreshCalls).toEqual([]);
+		expect(rosterCalls).toEqual([]);
+		// Without a usable token discovery keeps the bundled catalog.
+		expect(registry.find("google-antigravity", "claude-sonnet-5-5")).toBeDefined();
+	});
+
+	test("Antigravity discovery refreshes an expired token once PI_AI_ANTIGRAVITY_REFRESH=always", async () => {
+		vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
+		const { refreshCalls } = await useAuthStorageWithRefreshTracker();
+		await authStorage.credentials.set("google-antigravity", [
+			{
+				type: "oauth" as const,
+				access: "token-a",
+				refresh: "refresh-a",
+				expires: Date.now() - 60_000,
+				email: "a@example.com",
+				projectId: "project-a",
+			},
+		]);
+		const rosterCalls: string[] = [];
+		// Discovery goes out through the google-antigravity helper, which the test preload hands to the global fetch.
+		vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
+			if (String(input).includes(":fetchAvailableModels")) {
+				rosterCalls.push(new Headers(init?.headers).get("authorization")?.split(" ")[1] ?? "");
+				return Response.json({ models: {} });
+			}
+			return new Response("unexpected", { status: 500 });
+		}) as typeof fetch);
+		const saved = process.env.PI_AI_ANTIGRAVITY_REFRESH;
+		process.env.PI_AI_ANTIGRAVITY_REFRESH = "always";
+		try {
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			await registry.refreshProvider("google-antigravity", "online");
+		} finally {
+			if (saved === undefined) delete process.env.PI_AI_ANTIGRAVITY_REFRESH;
+			else process.env.PI_AI_ANTIGRAVITY_REFRESH = saved;
+		}
+
+		expect(refreshCalls).toEqual(["google-antigravity"]);
+		expect(rosterCalls).toEqual(["fresh-google-antigravity"]);
+	});
+
+	test("Codex discovery still refreshes every expired account (no on-use-only rule)", async () => {
+		const { refreshCalls } = await useAuthStorageWithRefreshTracker();
+		await authStorage.credentials.set("openai-codex", [
+			{ type: "oauth", access: "fresh-codex", refresh: "refresh-fresh", expires: Date.now() + 3_600_000 },
+			{ type: "oauth", access: "expired-codex-1", refresh: "refresh-1", expires: Date.now() - 60_000 },
+			{ type: "oauth", access: "expired-codex-2", refresh: "refresh-2", expires: Date.now() - 60_000 },
+		]);
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url.startsWith("https://chatgpt.com/backend-api") && url.includes("/models")) {
+				return Response.json({ models: [] });
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+
+		await registry.refreshProvider("openai-codex", "online");
+
+		expect(refreshCalls).toEqual(["openai-codex", "openai-codex"]);
 	});
 
 	test("Codex discovery tags an account a credential source lends after discovery landed", async () => {
@@ -681,16 +1032,1168 @@ describe("ModelRegistry runtime discovery", () => {
 		await setOAuth("openai-codex", "fresh-openai-codex");
 		writeRawModelsJson({ "openai-codex": provider("http://127.0.0.1:4893", "openai-models-list") });
 		const listUrl = "http://127.0.0.1:4893/v1/models";
-		const fetch = routes({ [listUrl]: { data: [{ id: "configured-codex-model", context_length: 65_536 }] } });
+		// The endpoint advertises no effort tiers, so discovery consults the vendor catalog (models.dev)
+		// for them. That is metadata, not provider discovery; no Codex OAuth endpoint may be touched.
+		const catalogUrl = "https://models.dev/api.json";
+		const fetch = routes({
+			[listUrl]: { data: [{ id: "configured-codex-model", context_length: 65_536 }] },
+			[catalogUrl]: {},
+		});
 		const registry = newRegistry(fetch);
 
 		await registry.refreshProvider("openai-codex", "online");
 
-		expect(fetch.calls.map(call => call.url)).toEqual([listUrl]);
+		expect(fetch.calls.map(call => call.url).filter(url => url !== catalogUrl)).toEqual([listUrl]);
 		expect(registry.find("openai-codex", "configured-codex-model")).toMatchObject({
 			baseUrl: "http://127.0.0.1:4893",
 			contextWindow: 65_536,
 		});
+	});
+
+	test("configured discovery suppresses built-in Antigravity OAuth discovery", async () => {
+		await authStorage.credentials.set("google-antigravity", {
+			type: "oauth",
+			access: "fresh-google-antigravity",
+			refresh: "refresh-google-antigravity",
+			expires: Date.now() + 3_600_000,
+		});
+		writeRawModelsJson({
+			"google-antigravity": {
+				baseUrl: "http://127.0.0.1:4893",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+		const unexpectedUrls: string[] = [];
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:4893/v1/models") {
+				return Response.json({
+					data: [{ id: "configured-antigravity-model", context_length: 65_536 }],
+				});
+			}
+			// The endpoint advertises no effort tiers, so discovery consults the
+			// vendor catalog for them. That is metadata, not provider discovery —
+			// what this test guards is that no google OAuth endpoint is touched.
+			if (url === "https://models.dev/api.json") {
+				return Response.json({});
+			}
+			unexpectedUrls.push(url);
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+
+		await registry.refreshProvider("google-antigravity", "online");
+
+		expect(unexpectedUrls).toEqual([]);
+		const configuredModel = registry.find("google-antigravity", "configured-antigravity-model");
+		expect(configuredModel?.baseUrl).toBe("http://127.0.0.1:4893");
+		expect(configuredModel?.contextWindow).toBe(65_536);
+	});
+
+	test("takes effort tiers from the vendor catalog when the gateway advertises none", async () => {
+		resetModelsDevEffortLaddersForTest();
+		writeRawModelsJson({
+			gw: {
+				baseUrl: "http://127.0.0.1:4894",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:4894/v1/models") {
+				// A gateway that forwards a bare upstream id and no capabilities.
+				return Response.json({
+					data: [{ id: "anthropic/claude-opus-5", owned_by: "anthropic" }, { id: "local-only-model" }],
+				});
+			}
+			if (url === "https://models.dev/api.json") {
+				return Response.json({
+					anthropic: {
+						models: {
+							"claude-opus-5": {
+								id: "claude-opus-5",
+								reasoning: true,
+								reasoning_options: [{ type: "effort", values: ["low", "medium", "high", "xhigh", "max"] }],
+							},
+						},
+					},
+				});
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+
+		await registry.refreshProvider("gw", "online");
+
+		const opus = registry.find("gw", "anthropic/claude-opus-5");
+		expect(opus?.reasoning).toBe(true);
+		expect(opus?.thinking?.efforts).toEqual([Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]);
+		// A model the vendor catalog does not know stays non-reasoning rather
+		// than inheriting a neighbour's ladder.
+		expect(registry.find("gw", "local-only-model")?.thinking).toBeUndefined();
+		resetModelsDevEffortLaddersForTest();
+	});
+
+	async function discoverGatewayMetadataRows(
+		rows: readonly Record<string, unknown>[],
+		catalog: unknown = {},
+		advertisedReasoning = true,
+	) {
+		resetModelsDevCatalogIndexForTest();
+		resetModelsDevEffortLaddersForTest();
+		return discoverOpenAIModelsList(
+			{
+				provider: "metadata-gateway",
+				api: "openai-completions",
+				baseUrl: "https://metadata-gateway.test/v1",
+				discovery: { type: "openai-models-list", bifrost: true, advertisedReasoning },
+			},
+			{
+				getBearerApiKeyResolver: async () => undefined,
+				fetch: async input => {
+					const url = String(input);
+					if (url === "https://metadata-gateway.test/v1/models?page_size=1000")
+						return Response.json({ data: rows, next_page_token: null });
+					if (url === "https://models.dev/api.json") return Response.json(catalog);
+					throw new Error(`Unexpected URL: ${url}`);
+				},
+			},
+		);
+	}
+
+	const liveGatewayCatalog = {
+		openrouter: {
+			models: {
+				"acme/live-v1": {
+					id: "acme/live-v1",
+					name: "Live Model v1",
+					description: "Published live metadata",
+					reasoning: true,
+					tool_call: true,
+					modalities: { input: ["text", "image"], output: ["text"] },
+					limit: { context: 262_144, output: 65_536 },
+					cost: { input: 99, output: 199 },
+					reasoning_options: [{ type: "effort", values: [null, "none", "low", "high", "xhigh"] }],
+				},
+			},
+		},
+	};
+
+	test("gateway realtime voice rows become realtime models for the live role, not chat rows", async () => {
+		const models = await discoverGatewayMetadataRows([
+			{ id: "Opera/opera-live", architecture: { input_modalities: ["audio"], output_modalities: ["audio"] } },
+			{
+				id: "gemini/gemini-3.1-flash-live-preview",
+				architecture: { input_modalities: ["audio", "image", "text"], output_modalities: ["audio", "text"] },
+			},
+			{ id: "openai/gpt-realtime-2" },
+			{
+				id: "team-gateway/xai-grok-build/grok-voice-latest",
+				kind: "realtime",
+				architecture: { input_modalities: ["text"] },
+			},
+			// Realtime transcription answers in text: a dictation runner, no voice session.
+			{
+				id: "gemini/gemini-transcribe-live-1",
+				architecture: { input_modalities: ["audio"], output_modalities: ["text"] },
+			},
+			{
+				id: "openai/gpt-audio",
+				architecture: { input_modalities: ["text", "audio"], output_modalities: ["text", "audio"] },
+			},
+		]);
+		expect(Object.fromEntries(models.map(model => [model.id, [model.kind ?? "chat", model.api]]))).toEqual({
+			"Opera/opera-live": ["realtime", "openai-realtime"],
+			"gemini/gemini-3.1-flash-live-preview": ["realtime", "openai-realtime"],
+			"openai/gpt-realtime-2": ["realtime", "openai-realtime"],
+			"team-gateway/xai-grok-build/grok-voice-latest": ["realtime", "openai-realtime"],
+			"gemini/gemini-transcribe-live-1": ["stt", "openai-transcriptions"],
+			"openai/gpt-audio": ["chat", "openai-completions"],
+		});
+	});
+
+	test("gateway discovery fills live metadata only for exact catalog identities", async () => {
+		const models = await discoverGatewayMetadataRows(
+			[
+				{ id: "openrouter/acme/live-v1" },
+				{ id: "openrouter/acme/live-v1-tuned" },
+				{ id: "openrouter/Acme/live-v1" },
+				{ id: "unknown/acme/live-v1" },
+			],
+			liveGatewayCatalog,
+		);
+		expect(models.map(model => model.id)).toEqual([
+			"openrouter/acme/live-v1",
+			"openrouter/acme/live-v1-tuned",
+			"openrouter/Acme/live-v1",
+			"unknown/acme/live-v1",
+		]);
+		const live = models[0];
+		expect(live?.name).toBe("Live Model v1");
+		expect(live?.description).toBe("Published live metadata");
+		expect(live?.contextWindow).toBe(262_144);
+		expect(live?.maxTokens).toBe(65_536);
+		expect(live?.input).toEqual(["text", "image"]);
+		expect(live?.reasoning).toBe(true);
+		expect(live?.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.XHigh]);
+		expect(live?.reasoningEffortSupport).toBe("supported");
+		expect(live?.supportsTools).not.toBe(false);
+		expect(live?.cost.unknown).toBe(true);
+		expect(live?.provider).toBe("metadata-gateway");
+		expect(live?.baseUrl).toBe("https://metadata-gateway.test/v1");
+		expect(live?.api).toBe("openai-completions");
+		expect(live?.estimatedLimits).toEqual(["contextWindow", "maxTokens"]);
+		for (const model of models.slice(1)) {
+			expect(model.name).toBe(model.id);
+			expect(model.reasoning).toBe(false);
+			expect(model.thinking).toBeUndefined();
+			expect(model.reasoningEffortSupport).toBe("unknown");
+			const authoredCompat = model.compatConfig as OpenAICompat | undefined;
+			expect(authoredCompat?.supportsReasoningEffort).toBeUndefined();
+			expect(authoredCompat?.omitReasoningEffort).toBeUndefined();
+			expect(model.contextWindow).toBe(128_000);
+		}
+	});
+
+	test("gateway native limit aliases remain published before input caps or catalog fallbacks", async () => {
+		const models = await discoverGatewayMetadataRows(
+			[
+				{
+					id: "openrouter/acme/live-v1",
+					context_window: 65_536,
+					max_input_tokens: 55_000,
+					max_completion_tokens: 8192,
+					reasoning: { supported_efforts: [] },
+				},
+				{ id: "acme/native-output-cap", context_window: 16_384, max_tokens: 4096, reasoning: false },
+			],
+			liveGatewayCatalog,
+		);
+		expect(models[0]?.contextWindow).toBe(65_536);
+		expect(models[0]?.maxInputTokens).toBe(55_000);
+		expect(models[0]?.maxTokens).toBe(8192);
+		expect(models[0]?.estimatedLimits).toBeUndefined();
+		expect(models[0]?.thinking).toBeUndefined();
+		expect(models[1]?.contextWindow).toBe(16_384);
+		expect(models[1]?.maxTokens).toBe(4096);
+		expect(models[1]?.estimatedLimits).toBeUndefined();
+	});
+
+	test("gateway endpoint false zero and empty capabilities veto catalog enrichment", async () => {
+		const [model] = await discoverGatewayMetadataRows(
+			[
+				{
+					id: "openrouter/acme/live-v1",
+					name: "Endpoint name",
+					context_length: 16_384,
+					max_output_tokens: 4096,
+					reasoning: false,
+					supports_tools: false,
+					supported_parameters: [],
+					architecture: { input_modalities: [], output_modalities: [] },
+					pricing: { prompt: "0" },
+				},
+			],
+			liveGatewayCatalog,
+		);
+		expect(model?.name).toBe("Endpoint name");
+		expect(model?.contextWindow).toBe(16_384);
+		expect(model?.maxTokens).toBe(4096);
+		expect(model?.reasoning).toBe(false);
+		expect(model?.thinking).toBeUndefined();
+		expect(model?.reasoningEffortSupport).toBe("unsupported");
+		expect(model?.supportsTools).toBe(false);
+		expect(model?.input).toEqual([]);
+		expect(model?.cost.input).toBe(0);
+		expect(model?.cost.unknownLegs).toContain("output");
+		expect(model?.publishedMetadata?.supportedParameters).toEqual([]);
+		expect(model?.publishedMetadata?.outputModalities).toEqual([]);
+	});
+
+	test("gateway reasoning support alone does not synthesize a verified effort ladder", async () => {
+		const models = await discoverGatewayMetadataRows([
+			{
+				id: "acme/no-dial",
+				reasoning: { supported_efforts: [], mandatory: false },
+				supported_parameters: ["reasoning", "tools"],
+			},
+			{ id: "acme/unknown-dial", reasoning: true, supported_parameters: ["reasoning", "reasoning_effort", "tools"] },
+			{ id: "acme/no-ladder", reasoning: true },
+		]);
+		for (const model of models) {
+			expect(model.reasoning).toBe(true);
+			expect(model.thinking).toBeUndefined();
+		}
+		expect(models[0]?.publishedMetadata?.reasoning?.supportedEfforts).toEqual([]);
+		expect(models[0]?.publishedMetadata?.reasoning?.mandatory).toBe(false);
+		expect(models[0]?.reasoningEffortSupport).toBe("unsupported");
+		expect(models[1]?.reasoningEffortSupport).toBe("unknown");
+		expect(models[2]?.reasoningEffortSupport).toBe("unknown");
+		const authoredCompat = models[1]?.compatConfig as OpenAICompat | undefined;
+		expect(authoredCompat?.supportsReasoningEffort).toBeUndefined();
+		expect(authoredCompat?.omitReasoningEffort).toBeUndefined();
+	});
+
+	test("gateway structured efforts outrank parameter tiers and host-specific catalog tiers", async () => {
+		const [model] = await discoverGatewayMetadataRows(
+			[
+				{
+					id: "openrouter/acme/live-v1",
+					supported_parameters: ["tools", "reasoning", "reasoning_effort:low", "reasoning_effort:max"],
+					reasoning: {
+						supported_efforts: ["medium", "high"],
+						default_effort: "high",
+						mandatory: false,
+						default_enabled: false,
+					},
+				},
+			],
+			liveGatewayCatalog,
+		);
+		expect(model?.thinking?.efforts).toEqual([Effort.Medium, Effort.High]);
+		expect(model?.thinking?.defaultLevel).toBe(Effort.High);
+		expect(model?.reasoningEffortSupport).toBe("supported");
+		expect(model?.thinking?.requiresEffort).toBe(false);
+		expect(model?.publishedMetadata?.reasoning?.defaultEnabled).toBe(false);
+	});
+
+	test("gateway advertised ladders keep the endpoint off-switch, default, and published metadata", async () => {
+		const [model] = await discoverGatewayMetadataRows([
+			{
+				id: "acme/advertised-thinker",
+				name: "Advertised thinker",
+				context_length: 32_768,
+				max_output_tokens: 8192,
+				pricing: { prompt: "0.000002", completion: "0.000004" },
+				metadata: {
+					supported_reasoning_levels: [{ effort: "none" }, { effort: "high" }, { effort: "max" }],
+					default_reasoning_level: "max",
+				},
+			},
+		]);
+		expect(model?.name).toBe("Advertised thinker");
+		expect(model?.contextWindow).toBe(32_768);
+		expect(model?.maxTokens).toBe(8192);
+		expect(model?.cost.input).toBe(2);
+		expect(model?.cost.output).toBe(4);
+		expect(model?.reasoningEffortSupport).toBe("supported");
+		expect(model?.thinking).toMatchObject({ efforts: [Effort.High, Effort.Max], defaultLevel: Effort.Max });
+		expect(model?.compat).toMatchObject({ supportsReasoningEffort: true, reasoningDisableMode: "none-effort" });
+	});
+
+	test("gateway nested reasoning denials outrank an advertised ladder", async () => {
+		const [model] = await discoverGatewayMetadataRows([
+			{
+				id: "acme/non-reasoner",
+				reasoning: true,
+				metadata: { reasoning: false, supported_reasoning_levels: [{ effort: "high" }] },
+			},
+		]);
+		expect(model?.reasoning).toBe(false);
+		expect(model?.reasoningEffortSupport).toBe("unsupported");
+		expect(model?.thinking).toBeUndefined();
+		expect(model?.compat).toMatchObject({ supportsReasoningEffort: false });
+	});
+
+	test("gateway advertisedReasoning opt-out ignores native and nested ladders without dropping other metadata", async () => {
+		const [model] = await discoverGatewayMetadataRows(
+			[
+				{
+					id: "acme/opted-out",
+					name: "Keep this name",
+					context_length: 32_768,
+					max_output_tokens: 8192,
+					reasoning: true,
+					reasoning_efforts: ["low", "high"],
+					metadata: { supported_reasoning_levels: [{ effort: "max" }] },
+				},
+			],
+			{},
+			false,
+		);
+		expect(model?.name).toBe("Keep this name");
+		expect(model?.contextWindow).toBe(32_768);
+		expect(model?.maxTokens).toBe(8192);
+		expect(model?.reasoning).toBe(false);
+		expect(model?.thinking).toBeUndefined();
+	});
+
+	test("gateway catalog effort ladders never cross serving hosts", async () => {
+		const models = await discoverGatewayMetadataRows(
+			[
+				{ id: "openrouter/acme/shared" },
+				{ id: "pioneer/acme/shared" },
+				{ id: "unknown/acme/shared", reasoning: true },
+			],
+			{
+				openrouter: {
+					models: {
+						"acme/shared": { reasoning: true, reasoning_options: [{ type: "effort", values: ["low", "high"] }] },
+					},
+				},
+				pioneer: {
+					models: {
+						"acme/shared": { reasoning: true, reasoning_options: [{ type: "effort", values: ["high", "max"] }] },
+					},
+				},
+			},
+		);
+		expect(models[0]?.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
+		expect(models[1]?.thinking?.efforts).toEqual([Effort.High, Effort.Max]);
+		expect(models[2]?.reasoning).toBe(true);
+		expect(models[2]?.thinking).toBeUndefined();
+	});
+
+	test("gateway malformed model-list envelopes remain failures instead of successful empty lists", async () => {
+		for (const payload of [{}, { data: null }, { data: {} }, { data: "models" }]) {
+			await expect(
+				discoverOpenAIModelsList(
+					{
+						provider: "malformed-gateway",
+						api: "openai-completions",
+						baseUrl: "https://malformed.test/v1",
+						discovery: { type: "openai-models-list" },
+					},
+					{ getBearerApiKeyResolver: async () => undefined, fetch: async () => Response.json(payload) },
+				),
+			).rejects.toThrow(/model/i);
+		}
+	});
+
+	test("gateway canonical and alias lookup never rewrites selectors or inner namespaces", async () => {
+		const models = await discoverGatewayMetadataRows(
+			[
+				{ id: "team-gateway/openrouter/deployment", canonical_slug: "acme/live-v1" },
+				{ id: "openrouter/another-deployment", alias: "openrouter/acme/live-v1" },
+				{ id: "openrouter/openrouter/acme/live-v1" },
+			],
+			liveGatewayCatalog,
+		);
+		expect(models.map(model => model.id)).toEqual([
+			"team-gateway/openrouter/deployment",
+			"openrouter/another-deployment",
+			"openrouter/openrouter/acme/live-v1",
+		]);
+		for (const model of models.slice(0, 2)) {
+			expect(model.name).toBe("Live Model v1");
+			expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.XHigh]);
+			expect(model.requestModelId).toBeUndefined();
+		}
+		expect(models[2]?.name).toBe(models[2]?.id);
+		expect(models[2]?.thinking).toBeUndefined();
+	});
+
+	test("gateway catalog outage preserves successful endpoint metadata without inventing efforts", async () => {
+		resetModelsDevCatalogIndexForTest();
+		const [model] = await discoverOpenAIModelsList(
+			{
+				provider: "outage-gateway",
+				api: "openai-completions",
+				baseUrl: "https://outage.test/v1",
+				discovery: { type: "openai-models-list", bifrost: true },
+			},
+			{
+				getBearerApiKeyResolver: async () => undefined,
+				fetch: async input => {
+					if (String(input) === "https://outage.test/v1/models?page_size=1000")
+						return Response.json({
+							data: [
+								{
+									id: "openrouter/acme/outage",
+									name: "Endpoint survives",
+									reasoning: true,
+									context_length: 32_768,
+									max_output_tokens: 8192,
+									input_modalities: ["text"],
+								},
+							],
+						});
+					throw new Error("catalog unavailable");
+				},
+			},
+		);
+		expect(model?.id).toBe("openrouter/acme/outage");
+		expect(model?.name).toBe("Endpoint survives");
+		expect(model?.contextWindow).toBe(32_768);
+		expect(model?.maxTokens).toBe(8192);
+		expect(model?.reasoning).toBe(true);
+		expect(model?.thinking).toBeUndefined();
+	});
+
+	test("configured discovery separates advertised reasoning modes from prior paged gateway caches", async () => {
+		const provider = "reasoning-cache";
+		const baseUrl = "https://reasoning-cache.test/api";
+		const cachePrefix = `${provider}:openai-models-list-bare-responses-bifrost-pages-v1`;
+		const legacyCacheId = `${cachePrefix}-context-v6`;
+		writeModelCache(
+			legacyCacheId,
+			Date.now(),
+			[
+				buildModel({
+					id: "stale-cached-model",
+					name: "Stale cached model",
+					provider,
+					baseUrl,
+					api: "openai-completions",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true },
+					contextWindow: 32_768,
+					maxTokens: 8192,
+				}),
+			],
+			true,
+			"",
+			cacheDbPath,
+		);
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === `${baseUrl}/models?page_size=1000`) {
+				return Response.json({
+					data: [{ id: "acme/cached-thinker", metadata: { supported_reasoning_levels: [{ effort: "high" }] } }],
+				});
+			}
+			if (url === "https://models.dev/api.json") return Response.json({});
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		for (const advertisedReasoning of [true, false]) {
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl,
+					api: "openai-completions",
+					auth: "none",
+					discovery: {
+						type: "openai-models-list",
+						injectV1: false,
+						openaiResponses: true,
+						bifrost: true,
+						advertisedReasoning,
+					},
+				},
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+			await registry.refreshDiscoverableProviders([provider], "offline");
+			expect(getModelsForProvider(registry, provider)).toEqual([]);
+			await registry.refreshDiscoverableProviders([provider], "online");
+			const cacheId = `${cachePrefix}-${advertisedReasoning ? "context-v10" : "advertised-off-context-v10"}`;
+			const cached = readModelCache<Api>(cacheId, 2 * 60 * 60 * 1000, Date.now, cacheDbPath);
+			expect(cached?.models.map(model => model.id)).toEqual(["acme/cached-thinker"]);
+			expect(cached?.models[0]?.reasoning).toBe(advertisedReasoning);
+		}
+	});
+
+	test("Bifrost pagination replaces a fresh unpaged cache and restores every page offline", async () => {
+		resetModelsDevCatalogIndexForTest();
+		resetModelsDevEffortLaddersForTest();
+		const provider = "loopback-metadata";
+		const legacyCacheId = `${provider}:openai-models-list-bifrost-context-v5`;
+		const pagedCacheId = `${provider}:openai-models-list-bifrost-pages-v1-context-v10`;
+		const firstToken = " opaque+/=?&%# 雪 ";
+		const secondToken = "empty:page/2+";
+		const expectedIds = [
+			"openrouter/acme/live-v1",
+			"openrouter/acme/no-dial",
+			"openrouter/acme/plain",
+			"openrouter/acme/unknown-dial",
+			"openrouter/acme/opaque",
+			"openrouter/acme/capped",
+		];
+		const requests: Array<{
+			query: Record<string, string>;
+			authorization: string | null;
+			tenant: string | null;
+		}> = [];
+		let modelCalls = 0;
+		let failModels = false;
+		let emptyModels = false;
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request) {
+				const url = new URL(request.url);
+				if (url.pathname === "/catalog") return Response.json(liveGatewayCatalog);
+				if (url.pathname !== "/v1/models") return new Response("Unexpected path", { status: 404 });
+				modelCalls++;
+				requests.push({
+					query: Object.fromEntries(url.searchParams),
+					authorization: request.headers.get("authorization"),
+					tenant: request.headers.get("x-tenant"),
+				});
+				const token = url.searchParams.get("page_token");
+				if (failModels && token !== null) return new Response("Model listing unavailable", { status: 503 });
+				if (emptyModels) return Response.json({ data: [], next_page_token: "" });
+				if (token === null) {
+					return Response.json({ data: [{ id: expectedIds[0] }], next_page_token: firstToken });
+				}
+				if (token === firstToken) return Response.json({ data: [], next_page_token: secondToken });
+				if (token !== secondToken) return new Response("Unexpected cursor", { status: 400 });
+				return Response.json({
+					data: [
+						{
+							id: "openrouter/acme/no-dial",
+							reasoning: { supported_efforts: [], mandatory: false },
+							supported_parameters: ["reasoning", "tools"],
+						},
+						{
+							id: "openrouter/acme/plain",
+							reasoning: false,
+							supports_tools: false,
+							input_modalities: [],
+							supported_parameters: [],
+						},
+						{
+							id: "openrouter/acme/unknown-dial",
+							reasoning: true,
+							supported_parameters: ["reasoning", "reasoning_effort", "tools"],
+						},
+						{ id: "openrouter/acme/opaque" },
+						{
+							id: "openrouter/acme/capped",
+							context_length: 200_000,
+							top_provider: { max_completion_tokens: 12_000 },
+						},
+					],
+				});
+			},
+		});
+		try {
+			const baseUrl = new URL("/v1", server.url).toString();
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl,
+					api: "openai-completions",
+					apiKey: "metadata-key",
+					authHeader: true,
+					headers: { "X-Tenant": "metadata" },
+					discovery: { type: "openai-models-list", bifrost: true },
+				},
+			});
+			writeModelCache(
+				legacyCacheId,
+				Date.now(),
+				[
+					buildModel({
+						id: "stale-model",
+						name: "Old metadata",
+						provider,
+						baseUrl,
+						api: "openai-completions",
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true },
+						contextWindow: 128_000,
+						maxTokens: 32_768,
+					}),
+				],
+				true,
+				"",
+				cacheDbPath,
+			);
+			expect(readModelCache<Api>(legacyCacheId, 2 * 60 * 60 * 1000, Date.now, cacheDbPath)).toMatchObject({
+				fresh: true,
+				authoritative: true,
+			});
+			const fetchLoopback: FetchImpl = async (input, init) => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (url === "https://models.dev/api.json") return fetch(new URL("/catalog", server.url), init);
+				if (url.startsWith(`${baseUrl}/models?`)) return fetch(input, init);
+				throw new Error(`Unexpected metadata URL: ${url}`);
+			};
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchLoopback });
+			await registry.refreshDiscoverableProviders([provider], "online-if-uncached");
+			expect(modelCalls).toBe(3);
+			const expectedQueries: Record<string, string>[] = [
+				{ page_size: "1000" },
+				{ page_size: "1000", page_token: firstToken },
+				{ page_size: "1000", page_token: secondToken },
+			];
+			expect(requests).toEqual(
+				expectedQueries.map(query => ({ query, authorization: "Bearer metadata-key", tenant: "metadata" })),
+			);
+			expect(getModelsForProvider(registry, provider).map(model => model.id)).toEqual(expectedIds);
+			for (const model of getModelsForProvider(registry, provider)) {
+				expect(model.requestModelId ?? model.id).toBe(model.id);
+				expect(model.baseUrl).toBe(baseUrl);
+				const setup = resolveOpenAIRequestSetup(model as Model<"openai-completions">, {
+					apiKey: "metadata-key",
+					messages: [],
+				});
+				expect(setup.baseUrl).toBe(baseUrl);
+				expect(setup.query).toBeUndefined();
+			}
+			expect(registry.find(provider, "stale-model")).toBeUndefined();
+			expect(registry.find(provider, "openrouter/acme/live-v1")?.name).toBe("Live Model v1");
+			expect(registry.find(provider, "openrouter/acme/live-v1")?.thinking?.efforts).toEqual([
+				Effort.Low,
+				Effort.High,
+				Effort.XHigh,
+			]);
+			expect(registry.find(provider, "openrouter/acme/live-v1")?.cost.unknown).toBe(true);
+			expect(registry.find(provider, "openrouter/acme/capped")?.maxTokens).toBe(12_000);
+			const onlinePlain = registry.find(provider, "openrouter/acme/plain");
+			const boundaryDb = new Database(cacheDbPath, { readonly: true });
+			try {
+				const row = boundaryDb.query("SELECT models FROM model_cache WHERE provider_id = ?").get(pagedCacheId) as {
+					models: string;
+				} | null;
+				expect(row).not.toBeNull();
+				const written = JSON.parse(row!.models) as Model<Api>[];
+				expect(written.map(model => model.id)).toEqual(expectedIds);
+				const writtenPlain = written.find(model => model.id === "openrouter/acme/plain");
+				expect(onlinePlain?.reasoning).toBe(false);
+				expect(writtenPlain?.input).toEqual([]);
+				expect(writtenPlain?.reasoningEffortSupport).toBe("unsupported");
+			} finally {
+				boundaryDb.close();
+			}
+			let offlineFetchCalls = 0;
+			const offline = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async () => {
+					offlineFetchCalls++;
+					throw new Error("offline must not fetch");
+				},
+			});
+			await offline.refreshDiscoverableProviders([provider], "offline");
+			expect(offlineFetchCalls).toBe(0);
+			expect(getModelsForProvider(offline, provider).map(model => model.id)).toEqual(expectedIds);
+			const noDial = offline.find(provider, "openrouter/acme/no-dial");
+			expect(noDial?.reasoning).toBe(true);
+			expect(noDial?.thinking).toBeUndefined();
+			expect(noDial?.reasoningEffortSupport).toBe("unsupported");
+			expect(noDial?.publishedMetadata?.reasoning?.supportedEfforts).toEqual([]);
+			const plain = offline.find(provider, "openrouter/acme/plain");
+			expect(plain?.reasoning).toBe(false);
+			expect(plain?.supportsTools).toBe(false);
+			expect(plain?.input).toEqual([]);
+			expect(plain?.reasoningEffortSupport).toBe("unsupported");
+			expect(offline.find(provider, "openrouter/acme/live-v1")?.reasoningEffortSupport).toBe("supported");
+			expect(offline.find(provider, "openrouter/acme/capped")?.maxTokens).toBe(12_000);
+			for (const [id, reasoning] of [
+				["openrouter/acme/unknown-dial", true],
+				["openrouter/acme/opaque", false],
+			] as const) {
+				const model = offline.find(provider, id);
+				expect(model?.reasoning).toBe(reasoning);
+				expect(model?.reasoningEffortSupport).toBe("unknown");
+				expect(model?.thinking).toBeUndefined();
+				const authoredCompat = model?.compatConfig as OpenAICompat | undefined;
+				expect(authoredCompat?.supportsReasoningEffort).toBeUndefined();
+				expect(authoredCompat?.omitReasoningEffort).toBeUndefined();
+			}
+			expect(modelCalls).toBe(3);
+			failModels = true;
+			await registry.refreshDiscoverableProviders([provider], "online");
+			expect(modelCalls).toBe(5);
+			expect(getModelsForProvider(registry, provider).map(model => model.id)).toEqual(expectedIds);
+			expect(registry.getProviderDiscoveryState(provider)?.error).toContain("HTTP 503");
+			expect(registry.find(provider, "openrouter/acme/live-v1")?.name).toBe("Live Model v1");
+			expect(registry.getProviderDiscoveryState(provider)?.status).toBe("cached");
+			expect(
+				readModelCache<Api>(pagedCacheId, 2 * 60 * 60 * 1000, Date.now, cacheDbPath)?.models.map(model => model.id),
+			).toEqual(expectedIds);
+			failModels = false;
+			emptyModels = true;
+			await registry.refreshDiscoverableProviders([provider], "online");
+			expect(registry.getAll().filter(model => model.provider === provider)).toEqual([]);
+			const db = new Database(cacheDbPath, { readonly: true });
+			try {
+				const row = db.query("SELECT authoritative FROM model_cache WHERE provider_id = ?").get(pagedCacheId) as {
+					authoritative: number;
+				} | null;
+				expect(row?.authoritative).toBe(0);
+			} finally {
+				db.close();
+			}
+		} finally {
+			await server.stop(true);
+		}
+	});
+
+	for (const { name, response, error, status, seedCache } of [
+		{
+			name: "HTTP failure",
+			response: () => new Response("unavailable", { status: 503 }),
+			error: /HTTP 503/,
+			status: "unavailable",
+			seedCache: false,
+		},
+		{
+			name: "authentication rejection",
+			response: () => new Response("unauthorized", { status: 401 }),
+			error: /HTTP 401/,
+			status: "unauthenticated",
+			seedCache: false,
+		},
+		{
+			name: "malformed data envelope",
+			response: () => Response.json({ data: null }),
+			error: /expected a data array/,
+			status: "cached",
+			seedCache: true,
+		},
+		{
+			name: "nonstring continuation token",
+			response: () => Response.json({ data: [{ id: "must-not-publish-later" }], next_page_token: 7 }),
+			error: /expected a string next_page_token/,
+			status: "unavailable",
+			seedCache: false,
+		},
+		{
+			name: "repeated continuation token",
+			response: () => Response.json({ data: [{ id: "must-not-publish-later" }], next_page_token: "next" }),
+			error: /repeated next_page_token/,
+			status: "unavailable",
+			seedCache: false,
+		},
+	]) {
+		test(`Bifrost later-page ${name} never publishes or caches partial models`, async () => {
+			const provider = "atomic-pages";
+			const baseUrl = "https://atomic-pages.test/v1";
+			const cacheId = `${provider}:openai-models-list-bifrost-pages-v1-context-v10`;
+			const expectedIds = seedCache ? ["previous-complete-model"] : [];
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl,
+					api: "openai-completions",
+					apiKey: "pages-key",
+					discovery: { type: "openai-models-list", bifrost: true },
+				},
+			});
+			if (seedCache) {
+				writeModelCache(
+					cacheId,
+					Date.now(),
+					[
+						buildModel({
+							id: "previous-complete-model",
+							name: "Previous complete model",
+							provider,
+							baseUrl,
+							api: "openai-completions",
+							reasoning: false,
+							input: ["text"],
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							contextWindow: 8192,
+							maxTokens: 1024,
+						}),
+					],
+					true,
+					"",
+					cacheDbPath,
+				);
+			}
+			const pageTokens: Array<string | null> = [];
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async input => {
+					const url = new URL(input instanceof Request ? input.url : String(input));
+					if (url.origin !== new URL(baseUrl).origin || url.pathname !== "/v1/models") {
+						throw new Error(`Unexpected URL: ${url}`);
+					}
+					const token = url.searchParams.get("page_token");
+					pageTokens.push(token);
+					if (pageTokens.length > 2) throw new Error("Pagination did not reject the repeated token");
+					return token === null
+						? Response.json({ data: [{ id: "must-not-publish-first" }], next_page_token: "next" })
+						: response();
+				},
+			});
+
+			await registry.refreshProvider(provider, "online");
+
+			expect(pageTokens).toEqual([null, "next"]);
+			expect(getModelsForProvider(registry, provider).map(model => model.id)).toEqual(expectedIds);
+			expect(registry.getProviderDiscoveryState(provider)).toMatchObject({ status, models: expectedIds });
+			expect(registry.getProviderDiscoveryState(provider)?.error).toMatch(error);
+			const cache = readModelCache<Api>(cacheId, 2 * 60 * 60 * 1000, Date.now, cacheDbPath);
+			if (seedCache) {
+				expect(cache?.models.map(model => model.id)).toEqual(expectedIds);
+			} else {
+				expect(cache).toBeNull();
+			}
+		});
+	}
+
+	describe("Bifrost listing that loses a gateway sub-provider", () => {
+		const provider = "bifrost-subproviders";
+		const baseUrl = "https://bifrost-subproviders.test/v1";
+		const cacheId = `${provider}:openai-models-list-bifrost-pages-v1-context-v10`;
+		const cachedRow = (id: string) =>
+			buildModel({
+				id,
+				name: id,
+				provider,
+				baseUrl,
+				api: "openai-completions",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 8192,
+				maxTokens: 1024,
+			});
+		// Earlier versions write the same compact compat-reference encoding.
+		const EARLIER_POLICY = "app-0.0.0:builder-0:rules-0-earlier:compat-ref-1";
+		const payloadAuthoritative = () => {
+			const db = new Database(cacheDbPath, { readonly: true });
+			try {
+				const row = db
+					.query("SELECT authoritative FROM model_cache WHERE provider_id = ? AND materialization_policy <> ?")
+					.get(cacheId, EARLIER_POLICY) as {
+					authoritative: number;
+				} | null;
+				return row?.authoritative;
+			} finally {
+				db.close();
+			}
+		};
+		/** A snapshot an earlier app version wrote: same provider key, another materialization policy. */
+		const writeEarlierVersionSnapshot = (ids: string[], authoritative: boolean) => {
+			writeModelCache(cacheId, Date.now() - 60_000, ids.map(cachedRow), authoritative, "", cacheDbPath);
+			const db = new Database(cacheDbPath);
+			try {
+				db.run("UPDATE model_cache SET materialization_policy = ? WHERE provider_id = ?", [
+					EARLIER_POLICY,
+					cacheId,
+				]);
+			} finally {
+				db.close();
+			}
+		};
+		async function refreshWith(page: Record<string, unknown>): Promise<ModelRegistry> {
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl,
+					api: "openai-completions",
+					apiKey: "subprovider-key",
+					discovery: { type: "openai-models-list", bifrost: true },
+				},
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async input => {
+					const url = new URL(input instanceof Request ? input.url : String(input));
+					if (url.origin !== new URL(baseUrl).origin || url.pathname !== "/v1/models") {
+						throw new Error(`Unexpected URL: ${url}`);
+					}
+					return Response.json(page);
+				},
+			});
+			await registry.refreshProvider(provider, "online");
+			return registry;
+		}
+
+		test("keeps a dropped sub-provider's rows and caches the listing non-authoritative", async () => {
+			writeModelCache(
+				cacheId,
+				Date.now(),
+				[cachedRow("team-gateway/anthropic/claude-opus-5-5"), cachedRow("openrouter/acme/old")],
+				true,
+				"",
+				cacheDbPath,
+			);
+			const registry = await refreshWith({ data: [{ id: "openrouter/acme/new" }] });
+			const ids = getModelsForProvider(registry, provider).map(model => model.id);
+			expect(ids).toContain("team-gateway/anthropic/claude-opus-5-5");
+			expect(ids).toContain("openrouter/acme/new");
+			const cache = readModelCache<Api>(cacheId, 2 * 60 * 60 * 1000, Date.now, cacheDbPath);
+			expect(cache?.models.map(model => model.id)).toContain("team-gateway/anthropic/claude-opus-5-5");
+			expect(cache?.authoritative).toBe(false);
+			expect(payloadAuthoritative()).toBe(0);
+		});
+
+		test("treats a sub-provider reported list_models_failed as degraded", async () => {
+			writeModelCache(
+				cacheId,
+				Date.now(),
+				[cachedRow("team-gateway/anthropic/claude-opus-5-5")],
+				false,
+				"",
+				cacheDbPath,
+			);
+			const registry = await refreshWith({
+				data: [{ id: "openrouter/acme/new" }],
+				key_statuses: [
+					{ key_id: "", status: "success", provider: "openrouter" },
+					{ key_id: "", status: "list_models_failed", provider: "team-gateway" },
+				],
+			});
+			const ids = getModelsForProvider(registry, provider).map(model => model.id);
+			expect(ids).toContain("team-gateway/anthropic/claude-opus-5-5");
+			expect(ids).toContain("openrouter/acme/new");
+			expect(payloadAuthoritative()).toBe(0);
+		});
+
+		test("still replaces rows of sub-providers that only changed", async () => {
+			writeModelCache(
+				cacheId,
+				Date.now(),
+				[cachedRow("team-gateway/anthropic/claude-old"), cachedRow("openrouter/acme/old")],
+				true,
+				"",
+				cacheDbPath,
+			);
+			const registry = await refreshWith({
+				data: [{ id: "team-gateway/anthropic/claude-new" }, { id: "openrouter/acme/new" }],
+				key_statuses: [{ key_id: "", status: "success", provider: "team-gateway" }],
+			});
+			expect(
+				getModelsForProvider(registry, provider)
+					.map(model => model.id)
+					.sort(),
+			).toEqual(["team-gateway/anthropic/claude-new", "openrouter/acme/new"]);
+			expect(payloadAuthoritative()).toBe(1);
+		});
+
+		test("restores a sub-provider an upgrade's first listing dropped from the newest earlier-version snapshot", async () => {
+			writeEarlierVersionSnapshot(
+				["team-gateway/anthropic/claude-opus-5-5", "vendor/sample-reasoner", "openrouter/acme/old"],
+				true,
+			);
+			const registry = await refreshWith({
+				data: [{ id: "team-gateway/anthropic/claude-opus-5-5" }, { id: "openrouter/acme/new" }],
+			});
+			const ids = getModelsForProvider(registry, provider).map(model => model.id);
+			expect(ids).toContain("vendor/sample-reasoner");
+			expect(ids).toContain("openrouter/acme/new");
+			expect(ids).not.toContain("openrouter/acme/old");
+			const cache = readModelCache<Api>(cacheId, 2 * 60 * 60 * 1000, Date.now, cacheDbPath);
+			expect(cache?.models.map(model => model.id)).toContain("vendor/sample-reasoner");
+			expect(payloadAuthoritative()).toBe(0);
+		});
+
+		test("restores a failed sub-provider from a non-authoritative earlier-version snapshot", async () => {
+			writeEarlierVersionSnapshot(["vendor/sample-reasoner", "openrouter/acme/old"], false);
+			const registry = await refreshWith({
+				data: [{ id: "openrouter/acme/new" }],
+				key_statuses: [
+					{ key_id: "", status: "success", provider: "openrouter" },
+					{ key_id: "", status: "list_models_failed", provider: "ExperientalLabs" },
+				],
+			});
+			const ids = getModelsForProvider(registry, provider).map(model => model.id);
+			expect(ids).toContain("vendor/sample-reasoner");
+			expect(ids).not.toContain("openrouter/acme/old");
+			expect(payloadAuthoritative()).toBe(0);
+		});
+
+		test("a failed sub-provider no snapshot ever listed keeps the listing authoritative", async () => {
+			writeModelCache(
+				cacheId,
+				Date.now(),
+				[cachedRow("team-gateway/anthropic/claude-opus-5-5"), cachedRow("openrouter/acme/old")],
+				true,
+				"",
+				cacheDbPath,
+			);
+			const registry = await refreshWith({
+				data: [{ id: "team-gateway/anthropic/claude-opus-5-5" }, { id: "openrouter/acme/new" }],
+				key_statuses: [
+					{ key_id: "", status: "success", provider: "team-gateway" },
+					{ key_id: "", status: "success", provider: "openrouter" },
+					{ key_id: "", status: "list_models_failed", provider: "Zyloo" },
+				],
+			});
+			expect(
+				getModelsForProvider(registry, provider)
+					.map(model => model.id)
+					.sort(),
+			).toEqual(["team-gateway/anthropic/claude-opus-5-5", "openrouter/acme/new"]);
+			expect(payloadAuthoritative()).toBe(1);
+		});
+
+		test("a failed sub-provider with rows in any snapshot still degrades the listing", async () => {
+			writeEarlierVersionSnapshot(["Zyloo/zyloo-1"], true);
+			writeModelCache(
+				cacheId,
+				Date.now(),
+				[cachedRow("team-gateway/anthropic/claude-opus-5-5")],
+				true,
+				"",
+				cacheDbPath,
+			);
+			await refreshWith({
+				data: [{ id: "team-gateway/anthropic/claude-opus-5-5" }],
+				key_statuses: [
+					{ key_id: "", status: "success", provider: "team-gateway" },
+					{ key_id: "", status: "list_models_failed", provider: "Zyloo" },
+				],
+			});
+			expect(payloadAuthoritative()).toBe(0);
+		});
+
+		for (const { ageMinutes, refetches } of [
+			{ ageMinutes: 6, refetches: true },
+			{ ageMinutes: 2, refetches: false },
+		]) {
+			test(`session start ${refetches ? "refetches" : "keeps"} a ${ageMinutes}-minute-old non-authoritative listing`, async () => {
+				writeModelCache(
+					cacheId,
+					Date.now() - ageMinutes * 60_000,
+					[cachedRow("openrouter/acme/old")],
+					false,
+					"",
+					cacheDbPath,
+				);
+				writeRawModelsJson({
+					[provider]: {
+						baseUrl,
+						api: "openai-completions",
+						apiKey: "subprovider-key",
+						discovery: { type: "openai-models-list", bifrost: true },
+					},
+				});
+				// A models config newer than the row forces a refetch on its own.
+				const configTime = new Date(Date.now() - 60 * 60_000);
+				fs.utimesSync(modelsJsonPath, configTime, configTime);
+				let listings = 0;
+				const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+					fetch: async input => {
+						const url = new URL(input instanceof Request ? input.url : String(input));
+						if (url.origin !== new URL(baseUrl).origin || url.pathname !== "/v1/models") {
+							return new Response("", { status: 404 });
+						}
+						listings++;
+						return Response.json({ data: [{ id: "openrouter/acme/new" }] });
+					},
+				});
+				await registry.refresh();
+				const ids = getModelsForProvider(registry, provider).map(model => model.id);
+				expect(listings).toBe(refetches ? 1 : 0);
+				expect(ids).toContain(refetches ? "openrouter/acme/new" : "openrouter/acme/old");
+				expect(payloadAuthoritative()).toBe(refetches ? 1 : 0);
+			});
+		}
+	});
+
+	test("Bifrost metadata catalog resolves a `!cat` apiKey instead of sending it verbatim", async () => {
+		const keyFile = path.join(tempDir, "bifrost-key");
+		fs.writeFileSync(keyFile, "sk-resolved-catalog\n");
+		const baseUrl = "https://bifrost-catalog-key.test/v1";
+		writeRawModelsJson({
+			bifrost: {
+				baseUrl,
+				api: "openai-completions",
+				apiKey: `!cat ${keyFile}`,
+				authHeader: true,
+				discovery: { type: "openai-models-list", bifrost: true },
+			},
+		});
+		const authorizations: Array<string | null> = [];
+		const fetchMock: FetchImpl = async (input, init) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (!url.startsWith(`${baseUrl}/models`)) throw new Error(`Unexpected URL: ${url}`);
+			authorizations.push(new Headers(init?.headers).get("authorization"));
+			return Response.json({ data: [] });
+		};
+		try {
+			new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+			await loadBifrostVendorCatalog(fetchMock);
+			expect(authorizations).toEqual(["Bearer sk-resolved-catalog"]);
+		} finally {
+			resetVendorCatalogGatewayForTest();
+		}
 	});
 
 	test("auto-discovers ollama models without provider config", async () => {
@@ -1243,7 +2746,8 @@ describe("ModelRegistry runtime discovery", () => {
 				],
 			},
 			[`${root}/props`]: { default_generation_settings: { n_ctx: 8192 } },
-			[`${root}/v1/systemone`]: { answers: { urgent: { type: "noul", noul: 0.9 } } },
+			// The response names its model: TypeSafe-wire judges reject a response that does not.
+			[`${root}/v1/systemone`]: { model: judgeId, answers: { urgent: { type: "noul", noul: 0.9 } } },
 		});
 		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch, cacheDbPath });
 		await registry.refreshProvider("llama.cpp", "online");
@@ -1487,6 +2991,168 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(discoveryProbeTimeoutMs("http://127.0.0.1:8080", 250, 0)).toBe(250);
 	});
 
+	test("openai-models-list openaiResponses routes direct OpenAI ids and projects pro aliases", async () => {
+		writeRawModelsJson({
+			bifrost: {
+				baseUrl: "https://gateway.example/v1",
+				api: "openai-completions",
+				apiKey: "gw-key",
+				authHeader: true,
+				discovery: { type: "openai-models-list", openaiResponses: true },
+			},
+		});
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "https://gateway.example/v1/models") {
+				return Response.json({
+					data: [
+						{
+							id: "openai/gpt-6-luna",
+							supported_parameters: ["reasoning", "reasoning_effort:high", "reasoning_effort:max"],
+						},
+						{
+							id: "gpt-6-sol",
+							supported_parameters: ["reasoning", "reasoning_effort:max"],
+						},
+						{ id: "anthropic/claude-x", supported_parameters: ["reasoning_effort:low"] },
+						{ id: "openrouter/openai/gpt-6-luna", supported_parameters: ["reasoning_effort:max"] },
+						{ id: "Opera/gpt-6-luna", supported_parameters: ["reasoning_effort:max"] },
+						{ id: "openai/gpt-6-astra", supported_parameters: ["reasoning_effort:high"] },
+						{
+							id: "openai/gpt-6-astra-pro",
+							supported_parameters: ["reasoning_effort:high"],
+						},
+					],
+				});
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refresh();
+
+		const luna = registry.find("bifrost", "openai/gpt-6-luna");
+		expect(luna?.api).toBe("openai-responses");
+		expect(luna?.baseUrl).toBe("https://gateway.example/v1");
+		expect(luna?.thinking?.mode).toBe("effort");
+		expect(luna?.thinking?.efforts).toEqual([Effort.High, Effort.Max]);
+		expect((luna?.compat as OpenAICompat | undefined)?.supportsReasoningEffort).toBe(true);
+		expect(await registry.resolveModelHeaders(luna!)).toMatchObject({ Authorization: "Bearer gw-key" });
+
+		const lunaPro = registry.find("bifrost", "openai/gpt-6-luna-pro");
+		expect(lunaPro?.api).toBe("openai-responses");
+		expect(lunaPro?.name).toBe(`${luna?.name} Pro`);
+		expect(lunaPro?.reasoningMode).toBe("pro");
+		expect(lunaPro?.requestModelId).toBe("openai/gpt-6-luna");
+		expect(lunaPro?.baseUrl).toBe("https://gateway.example/v1");
+		expect(lunaPro?.thinking?.efforts).toEqual([Effort.High, Effort.Max]);
+		expect(await registry.resolveModelHeaders(lunaPro!)).toMatchObject({ Authorization: "Bearer gw-key" });
+
+		const sol = registry.find("bifrost", "gpt-6-sol");
+		expect(sol?.api).toBe("openai-responses");
+		const solPro = registry.find("bifrost", "gpt-6-sol-pro");
+		expect(solPro?.reasoningMode).toBe("pro");
+		expect(solPro?.requestModelId).toBe("gpt-6-sol");
+
+		for (const id of ["anthropic/claude-x", "openrouter/openai/gpt-6-luna", "Opera/gpt-6-luna"]) {
+			const model = registry.find("bifrost", id);
+			expect(model?.api).toBe("openai-completions");
+			expect(registry.find("bifrost", `${id}-pro`)).toBeUndefined();
+		}
+
+		// A real upstream row occupying the alias id wins.
+		const astraPro = registry.find("bifrost", "openai/gpt-6-astra-pro");
+		expect(astraPro?.api).toBe("openai-responses");
+		expect(astraPro?.reasoningMode).toBeUndefined();
+		expect(astraPro?.requestModelId).toBeUndefined();
+	});
+
+	test("openai-models-list openaiResponses keeps re-exported auth-gateway Responses upstreams on /responses", async () => {
+		writeRawModelsJson({
+			bifrost: {
+				baseUrl: "https://gateway.example/v1",
+				api: "openai-completions",
+				apiKey: "gw-key",
+				authHeader: true,
+				discovery: { type: "openai-models-list", openaiResponses: true },
+			},
+			plain: {
+				baseUrl: "https://plain.example/v1",
+				api: "openai-completions",
+				apiKey: "plain-key",
+				authHeader: true,
+				discovery: { type: "openai-models-list" },
+			},
+		});
+		const rows = [
+			{ id: "team-gateway/openai-codex/gpt-6-luna", api: "openai-codex-responses" },
+			{ id: "team-gateway/bifrost/openai/gpt-5", api: "openai-responses" },
+			{ id: "team-gateway/anthropic/claude-x", api: "anthropic-messages" },
+			{ id: "team-gateway/zai/glm-x", api: "openai-completions" },
+			{ id: "Opera/gpt-6-luna" },
+		];
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "https://gateway.example/v1/models" || url === "https://plain.example/v1/models") {
+				return Response.json({ data: rows });
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refresh();
+
+		expect(registry.find("bifrost", "team-gateway/openai-codex/gpt-6-luna")?.api).toBe("openai-responses");
+		expect(registry.find("bifrost", "team-gateway/bifrost/openai/gpt-5")?.api).toBe("openai-responses");
+		for (const id of ["team-gateway/anthropic/claude-x", "team-gateway/zai/glm-x", "Opera/gpt-6-luna"]) {
+			expect(registry.find("bifrost", id)?.api).toBe("openai-completions");
+		}
+		// Without the opt-in the exported upstream API never changes the wire API.
+		for (const { id } of rows) {
+			expect(registry.find("plain", id)?.api).toBe("openai-completions");
+		}
+	});
+
+	test("openai-models-list leaves direct OpenAI ids on chat completions when openaiResponses is off", async () => {
+		writeRawModelsJson({
+			bifrost: {
+				baseUrl: "https://gateway.example/v1",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "https://gateway.example/v1/models") {
+				return Response.json({
+					data: [
+						{
+							id: "openai/gpt-6-luna",
+							supported_parameters: ["reasoning", "reasoning_effort:high", "reasoning_effort:max"],
+						},
+						{ id: "gpt-6-sol", supported_parameters: ["reasoning_effort:max"] },
+						{ id: "anthropic/claude-x", supported_parameters: ["reasoning_effort:low"] },
+						{ id: "openrouter/openai/gpt-6-luna", supported_parameters: ["reasoning_effort:max"] },
+						{ id: "Opera/gpt-6-luna", supported_parameters: ["reasoning_effort:max"] },
+					],
+				});
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refresh();
+		for (const id of [
+			"openai/gpt-6-luna",
+			"gpt-6-sol",
+			"anthropic/claude-x",
+			"openrouter/openai/gpt-6-luna",
+			"Opera/gpt-6-luna",
+		]) {
+			expect(registry.find("bifrost", id)?.api).toBe("openai-completions");
+			expect(registry.find("bifrost", `${id}-pro`)).toBeUndefined();
+		}
+		expect(registry.find("bifrost", "openai/gpt-6-luna")?.thinking?.efforts).toEqual([Effort.High, Effort.Max]);
+	});
+
 	test.each([
 		[{ type: "llama.cpp", timeoutMs: 30_000 }, true],
 		[{ type: "ollama", timeoutMs: 5_000 }, true],
@@ -1498,6 +3164,16 @@ describe("ModelRegistry runtime discovery", () => {
 		[{ type: "openai-models-list", injectV1: true }, true],
 		[{ type: "lm-studio", injectV1: false }, false],
 		[{ type: "proxy", injectV1: false }, false],
+		[{ type: "openai-models-list", openaiResponses: true }, true],
+		[{ type: "openai-models-list", openaiResponses: false }, true],
+		[{ type: "lm-studio", openaiResponses: true }, false],
+		[{ type: "proxy", openaiResponses: true }, false],
+		[{ type: "litellm", openaiResponses: true }, false],
+		[{ type: "openai-models-list", bifrost: true }, true],
+		[{ type: "openai-models-list", bifrost: false }, true],
+		[{ type: "lm-studio", bifrost: true }, false],
+		[{ type: "proxy", bifrost: true }, false],
+		[{ type: "litellm", bifrost: true }, false],
 		[{ type: "openai-models-list", advertisedReasoning: false }, true],
 		[{ type: "lm-studio", advertisedReasoning: false }, true],
 		[{ type: "proxy", advertisedReasoning: false }, true],
@@ -1725,7 +3401,8 @@ describe("ModelRegistry runtime discovery", () => {
 		const registry = newRegistry(fetch);
 		await registry.refreshProvider("vllm");
 
-		expect(auth(fetch.calls)).toEqual(["Bearer sk-1234"]);
+		// The models.dev effort-ladder gap-fill is catalog metadata, not a discovery request.
+		expect(auth(fetch.calls.filter(call => call.url !== "https://models.dev/api.json"))).toEqual(["Bearer sk-1234"]);
 		expect(providerIds(registry, "vllm")).toEqual(["qwen3.6", "vllm-lab-fork-b2"]);
 		expect(registry.getProviderDiscoveryState("vllm")?.status).toBe("ok");
 		const shared = { api: "openai-completions", provider: "vllm" };
@@ -1767,7 +3444,7 @@ describe("ModelRegistry runtime discovery", () => {
 		const baseUrl = "https://proxy.example/v1";
 		writeRawModelsJson({ "cached-proxy": provider(baseUrl, { type: "proxy", advertisedReasoning }) });
 		const bundled = getBundledModels("openai")[0];
-		cacheModels(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v8`, [
+		cacheModels(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v10`, [
 			{ ...bundled, provider: "cached-proxy", baseUrl, id: "offline-only" },
 		]);
 		expect(newRegistry().find("cached-proxy", "offline-only")?.baseUrl).toBe(baseUrl);
@@ -1798,45 +3475,13 @@ describe("ModelRegistry runtime discovery", () => {
 		const registry = newRegistry(fetch);
 		await registry.refreshProvider("vllm-fast", "online-if-uncached");
 
-		expect(fetch.calls.map(call => call.url)).toEqual([`${VLLM}/models`]);
+		// The models.dev effort-ladder gap-fill is catalog metadata, not a discovery request.
+		expect(fetch.calls.map(call => call.url).filter(url => url !== "https://models.dev/api.json")).toEqual([
+			`${VLLM}/models`,
+		]);
 		expect(registry.find("vllm-fast", "Fresh")?.contextWindow).toBe(262_144);
 		expect(registry.find("vllm-fast", "Stale")).toBeUndefined();
 	});
-
-	test.each([
-		["openai-models-list", "gw:openai-models-list-context-v8"],
-		["proxy", "gw:proxy-v2-context-v6"],
-		["lm-studio", "gw"],
-		["litellm", "gw:litellm-rich-v7"],
-	] as const)(
-		"%s discovery refetches rows cached before the reasoning object ladder was read",
-		async (type, retiredCacheProviderId) => {
-			writeRawModelsJson({ gw: provider("https://gw.example/v1", type) });
-			// A pre-fix build ignored the object and cached the row without its ladder.
-			cacheModels(retiredCacheProviderId, [
-				localModel("gw", "acme-object", { api: "openai-completions", baseUrl: "https://gw.example/v1" }),
-			]);
-			const fetch = routes({
-				"https://gw.example/v1/models": {
-					data: [
-						{
-							id: "acme-object",
-							reasoning: { supported_efforts: ["none", "low", "high"], default_effort: "high" },
-						},
-					],
-				},
-			});
-			const registry = newRegistry(fetch);
-			await registry.refreshDiscoverableProviders(["gw"], "online-if-uncached");
-
-			expect(fetch.to("https://gw.example/v1/models")).toHaveLength(1);
-			expect(registry.find("gw", "acme-object")?.thinking).toMatchObject({
-				mode: "effort",
-				efforts: [Effort.Low, Effort.High],
-				defaultLevel: Effort.High,
-			});
-		},
-	);
 
 	test("uses default vllm baseUrl override for built-in discovery", async () => {
 		writeRawModelsJson({ vllm: { baseUrl: VLLM, auth: "none" } });
@@ -1946,7 +3591,8 @@ describe("ModelRegistry runtime discovery", () => {
 			// A `/v1/models` row is a catalog entry, so a flat `max_tokens` is a cap (unlike llama.cpp's per-request default).
 			[{ id: "flat-max-tokens", max_tokens: 65_536 }, 65_536],
 			[{ id: "flat-max-tokens-and-context", context_length: 1_048_576, max_tokens: 65_536 }, 65_536, 1_048_576],
-			[{ id: "flat-over-context", context_length: 8_192, max_tokens: 65_536 }, 8_192],
+			// A direct/native published flat cap stays exact; the registry clamps it to the effective window.
+			[{ id: "flat-over-context", context_length: 8_192, max_tokens: 65_536 }, 65_536],
 			// Gateways such as OpenGateway publish a flat `context_window` that the row otherwise omits.
 			[{ id: "flat-window", context_window: 1_000_000, max_output_tokens: 65_536 }, 65_536, 1_000_000],
 			[
@@ -2029,6 +3675,15 @@ describe("ModelRegistry runtime discovery", () => {
 			const expected = contextWindow === undefined ? { maxTokens } : { maxTokens, contextWindow };
 			expect(registry.find("gw", String(row.id))).toMatchObject({ id: row.id, ...expected });
 		}
+	});
+
+	test("direct openai-models-list discovery keeps a published output cap independent of the context window", async () => {
+		// The registry clamps an output cap to the effective window; the discovered row keeps both as published.
+		const models = await discoverRows([{ id: "output-over-context", context_length: 8_192, max_tokens: 65_536 }]);
+		expect(models.find(model => model.id === "output-over-context")).toMatchObject({
+			contextWindow: 8_192,
+			maxTokens: 65_536,
+		});
 	});
 
 	test("proxy discovery derives the context window from nested token limits before clamping the output cap", async () => {
@@ -2121,31 +3776,193 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(litellm.map(model => model.id)).toEqual(["gpt-big"]);
 	});
 
-	test("openai-models-list discovery enriches thin /v1/models payloads from the bundled reference catalog", async () => {
+	test("openai-models-list output caps validate each field on its own and keep the published input cap", async () => {
+		const registry = await discoverGateway("openai-models-list", [
+			{
+				id: "auto/deepseek-v4-flash",
+				context_length: 1_000_000,
+				max_input_tokens: 1_048_576,
+				max_output_tokens: 384_000,
+			},
+			{
+				id: "malformed-nested",
+				context_length: 200_000,
+				limits: { max_output_tokens: "invalid" },
+				max_output_tokens: 64_000,
+			},
+			{
+				id: "malformed-flat-with-provider",
+				context_length: 200_000,
+				max_output_tokens: 1.5,
+				max_completion_tokens: "invalid",
+				top_provider: { max_completion_tokens: 13_000 },
+			},
+		]);
+		// The serving cap wins without treating a larger input-only cap as the deployment's context window.
+		expect(registry.find("gw", "auto/deepseek-v4-flash")).toMatchObject({
+			contextWindow: 1_000_000,
+			maxTokens: 384_000,
+			maxInputTokens: 1_048_576,
+		});
+		expect(registry.find("gw", "malformed-nested")?.maxTokens).toBe(64_000);
+		expect(registry.find("gw", "malformed-flat-with-provider")?.maxTokens).toBe(13_000);
+	});
+
+	test("openai-models-list fills exact bundled intrinsic metadata without importing wire ladders or prices", async () => {
 		// Thin gateway rows carry no window; a bundled id still gets its intrinsic metadata.
 		const registry = await discoverGateway("openai-models-list", [
 			{ id: "gpt-5", object: "model", owned_by: "gateway" },
 			{ id: "unknown-proxy-model", object: "model", owned_by: "gateway" },
 		]);
-		expect(registry.find("gw", "gpt-5")).toMatchObject({
+		const proxied = registry.find("gw", "gpt-5");
+		expect(proxied).toMatchObject({
 			name: "GPT-5",
 			contextWindow: 400_000,
 			maxTokens: 128_000,
 			reasoning: true,
-			thinking: { mode: "effort" },
 			input: ["text", "image"],
-			compat: { supportsReasoningEffort: true, omitReasoningEffort: false },
-			// Proxy pricing is untrusted even when the identity resolves.
-			cost: ZERO_COST,
+			reasoningEffortSupport: "unknown",
+			// The same upstream id is not this gateway deployment's rate card.
+			cost: { ...ZERO_COST, unknown: true },
 		});
-		// Unknown model ids stay on the default fallback path.
+		expect(proxied?.thinking).toBeUndefined();
+		const proxiedCompat = proxied?.compatConfig as OpenAICompat | undefined;
+		expect(proxiedCompat?.supportsReasoningEffort).toBeUndefined();
+		expect(proxiedCompat?.omitReasoningEffort).toBeUndefined();
+		// Unknown model ids stay on the default fallback path; a silent row gets no provisional ladder.
 		const unknown = registry.find("gw", "unknown-proxy-model");
-		expect(unknown).toMatchObject({
-			contextWindow: 128000,
-			reasoning: true,
-			thinking: { unverified: true, efforts: STANDARD_EFFORTS },
-		});
+		expect(unknown).toMatchObject({ contextWindow: 128000, reasoning: false, reasoningEffortSupport: "unknown" });
+		expect(unknown?.thinking).toBeUndefined();
 		expect(unknown?.compatConfig).not.toMatchObject({ supportsReasoningEffort: false });
+	});
+
+	test("openai-models-list discovery derives reasoning + effort tiers from supported_parameters", async () => {
+		writeRawModelsJson({
+			"reason-test": {
+				baseUrl: "http://127.0.0.1:9989",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:9989/v1/models") {
+				return new Response(
+					JSON.stringify({
+						data: [
+							// Unknown ids (no bundled reference) so thinking comes from the
+							// discovery payload, not inheritReferenceThinking.
+							{
+								id: "tiered-reasoner",
+								object: "model",
+								supported_parameters: ["reasoning", "reasoning_effort:high", "reasoning_effort:low"],
+							},
+							{
+								id: "generic-reasoner",
+								object: "model",
+								supported_parameters: ["reasoning", "reasoning_effort"],
+							},
+							{ id: "plain-model", object: "model", supported_parameters: ["tools"] },
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refresh();
+		// Explicit reasoning_effort:<tier> tokens → exact tiers in canonical order.
+		const tiered = registry.find("reason-test", "tiered-reasoner");
+		expect(tiered?.reasoning).toBe(true);
+		expect(tiered?.thinking?.mode).toBe("effort");
+		expect(tiered?.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
+		// Naming a dial without its supported values does not publish a whitelist.
+		const generic = registry.find("reason-test", "generic-reasoner");
+		expect(generic?.reasoning).toBe(true);
+		expect(generic?.thinking).toBeUndefined();
+		expect(generic?.reasoningEffortSupport).toBe("unknown");
+		expect((generic?.compatConfig as OpenAICompat | undefined)?.supportsReasoningEffort).toBeUndefined();
+		// No reasoning capability advertised → no thinking config.
+		const plain = registry.find("reason-test", "plain-model");
+		expect(plain?.reasoning).toBe(false);
+		expect(plain?.thinking).toBeUndefined();
+	});
+
+	test("openai-models-list does not import Gemini wire defaults through an undeclared gateway envelope", async () => {
+		resetModelsDevEffortLaddersForTest();
+		writeRawModelsJson({
+			bifrost: {
+				baseUrl: "http://127.0.0.1:4895",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:4895/v1/models") {
+				// An unconfigured envelope is opaque; a native google-level ladder
+				// cannot certify an OpenAI gateway's reasoning_effort whitelist.
+				return Response.json({
+					data: [{ id: "team-gateway/google-antigravity/gemini-3.8-flash", owned_by: "google-antigravity" }],
+				});
+			}
+			if (url === "https://models.dev/api.json") {
+				return Response.json({});
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refreshProvider("bifrost", "online");
+		const model = registry.find("bifrost", "team-gateway/google-antigravity/gemini-3.8-flash");
+		expect(model?.id).toBe("team-gateway/google-antigravity/gemini-3.8-flash");
+		expect(model?.reasoning).toBe(false);
+		expect(model?.thinking).toBeUndefined();
+		expect(model?.reasoningEffortSupport).toBe("unknown");
+		expect((model?.compatConfig as OpenAICompat | undefined)?.supportsReasoningEffort).toBeUndefined();
+		resetModelsDevEffortLaddersForTest();
+	});
+
+	test("openai-models-list discovery adopts gateway-reported pricing over the bundled catalog", async () => {
+		writeRawModelsJson({
+			"gw-test": {
+				baseUrl: "http://127.0.0.1:9996",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:9996/v1/models") {
+				return new Response(
+					JSON.stringify({
+						data: [
+							{
+								id: "Opera/claude-fable-5-low",
+								pricing: {
+									prompt: "0.0000030000",
+									completion: "0.0000150000",
+									input_cache_read: "0.0000003000",
+									input_cache_write: "0.0000037500",
+								},
+							},
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refresh();
+		const m = registry.find("gw-test", "Opera/claude-fable-5-low");
+		expect(m?.cost.input).toBeCloseTo(3, 5);
+		expect(m?.cost.output).toBeCloseTo(15, 5);
+		expect(m?.cost.cacheRead).toBeCloseTo(0.3, 5);
+		expect(m?.cost.cacheWrite).toBeCloseTo(3.75, 5);
 	});
 
 	/** Discover `vendor/host-pinned-model` as provider "custom" against one bundled reference row. */
@@ -2171,6 +3988,9 @@ describe("ModelRegistry runtime discovery", () => {
 			buildModelReferenceIndex([reference]),
 		);
 		// A LiteLLM row whose rich metadata answers without `supported_openai_params`.
+		// The fork resolves an openai-models-list row's bundled reference by exact id only and lends
+		// the reference's wire contract only with advertised reasoning off (an advertising row's own
+		// ladder speaks for it), so that row is the reference's own id, discovered with it off.
 		const [model] =
 			type === "litellm"
 				? await discoverLiteLLMModels(
@@ -2179,7 +3999,17 @@ describe("ModelRegistry runtime discovery", () => {
 							routes({ [`${GW}/model_group/info`]: { data: [{ model_group: "vendor/host-pinned-model" }] } }),
 						),
 					)
-				: await discoverRows([{ id: "vendor/host-pinned-model" }], type);
+				: type === "openai-models-list"
+					? await discoverOpenAIModelsList(
+							{
+								provider: "custom",
+								api: "openai-completions",
+								baseUrl: CUSTOM,
+								discovery: { type, advertisedReasoning: false },
+							},
+							noKeyCtx(routes({ [`${CUSTOM}/models`]: { data: [{ id: "host-pinned-model" }] } })),
+						)
+					: await discoverRows([{ id: "vendor/host-pinned-model" }], type);
 		expect(model?.reasoning).toBe(true);
 		return model!;
 	}
@@ -2228,10 +4058,20 @@ describe("ModelRegistry runtime discovery", () => {
 				type,
 			);
 			const find = (id: string) => models.find(model => model.id === id);
-			expect(find("unlisted-silent")).toMatchObject({
-				reasoning: true,
-				thinking: { unverified: true, efforts: STANDARD_EFFORTS },
-			});
+			if (type === "proxy") {
+				expect(find("unlisted-silent")).toMatchObject({
+					reasoning: true,
+					thinking: { unverified: true, efforts: STANDARD_EFFORTS },
+				});
+			} else {
+				// Advertised-reasoning discovery never synthesizes controls for a silent row:
+				// its effort support stays unknown until the row publishes tiers.
+				expectFields(find("unlisted-silent"), {
+					reasoning: false,
+					thinking: undefined,
+					reasoningEffortSupport: "unknown",
+				});
+			}
 			expect(find("unlisted-native")?.reasoning).toBe(true);
 			expect(find("unlisted-native")?.thinking?.unverified).not.toBe(true);
 			expectFields(find("unlisted-plain"), { reasoning: false, thinking: undefined });
@@ -2281,6 +4121,7 @@ describe("ModelRegistry runtime discovery", () => {
 			},
 			compat: { supportsReasoningEffort: true },
 		});
+		expect((advertised?.compatConfig as OpenAICompat | undefined)?.supportsReasoningEffort).toBe(true);
 		expect(await sentReasoningEffort(advertised!, { reasoning: Effort.High })).toBe("high");
 	});
 
@@ -2335,39 +4176,6 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await sentReasoningEffort(object!, { disableReasoning: true })).toBe("none");
 	});
 
-	test("openai-models-list discovery locks reasoning on for a mandatory reasoning object without a ladder", async () => {
-		// Like the OpenRouter catalog mapper, `reasoning: { mandatory: true }` keeps the ladder the row would otherwise get.
-		const [silent] = await discoverRows([{ id: "gpt-5" }]);
-		const [lockedSilent] = await discoverRows([{ id: "gemini-3-pro" }]);
-		const models = await discoverRows([
-			{ id: "gpt-5", reasoning: { mandatory: true } },
-			{ id: "acme-native", reasoning: true },
-			{ id: "acme-mandatory", reasoning: { mandatory: true } },
-			{ id: "acme-mandatory-vetoed", reasoning_required: false, reasoning: { mandatory: true } },
-			{ id: "gemini-3-pro", reasoning_required: false, reasoning: { mandatory: true } },
-		]);
-		const find = (id: string) => models.find(model => model.id === id);
-
-		// A referenced id keeps the bundled reference's ladder and gains the lock.
-		expect(silent?.thinking?.efforts?.length).toBeGreaterThan(0);
-		expect(silent?.thinking?.requiresEffort).not.toBe(true);
-		expect(find("gpt-5")?.thinking).toMatchObject({ efforts: silent?.thinking?.efforts, requiresEffort: true });
-		// Without a reference the row gets the ladder `reasoning: true` would, locked on.
-		const native = find("acme-native");
-		expect(native?.thinking?.efforts?.length).toBeGreaterThan(0);
-		expect(native?.thinking?.requiresEffort).not.toBe(true);
-		const mandatory = find("acme-mandatory");
-		expect(mandatory).toMatchObject({
-			reasoning: true,
-			thinking: { efforts: native?.thinking?.efforts, requiresEffort: true },
-		});
-		expect(mandatory?.thinking?.unverified).not.toBe(true);
-		// A flat `reasoning_required: false` outranks `mandatory` and the catalog lock `gemini-3-pro` keeps when silent.
-		expect(lockedSilent?.thinking?.requiresEffort).toBe(true);
-		expect(find("gemini-3-pro")?.thinking?.requiresEffort).toBe(false);
-		expect(find("acme-mandatory-vetoed")?.thinking?.requiresEffort).toBe(false);
-	});
-
 	test("openai-models-list discovery carries advertised effort aliases and mandatory reasoning", async () => {
 		// `example-route` names where unserved requests land (unknown names are dropped) and that reasoning
 		// cannot be turned off; `acme-*-thinking` ids are locked by identity unless `reasoning_required: false`.
@@ -2419,6 +4227,215 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await sentReasoningEffort(optional!, {}, true)).toBeUndefined();
 	});
 
+	async function discoverAdvertisedRows(
+		type: "openai-models-list" | "proxy",
+		rows: readonly Record<string, unknown>[],
+	): Promise<Model<Api>[]> {
+		const config: DiscoveryProviderConfig = {
+			provider: "custom-discovery",
+			api: "openai-completions",
+			baseUrl: "https://custom.example/v1",
+			discovery: { type },
+		};
+		const ctx = {
+			fetch: (async input =>
+				String(input).endsWith("/v1/models")
+					? Response.json({ data: rows })
+					: new Response(null, { status: 404 })) satisfies FetchImpl,
+			getBearerApiKeyResolver: async () => undefined,
+		};
+		return type === "proxy" ? discoverProxyModels(config, ctx) : discoverOpenAIModelsList(config, ctx);
+	}
+
+	test.each(["openai-models-list", "proxy"] as const)(
+		"%s discovery reads advertised reasoning ladders from the reasoning object shape",
+		async type => {
+			// The shared bifrost/omp wire shape carries the ladder as `reasoning: {
+			// supported_efforts, default_effort, mandatory }` rather than the flat
+			// `supported_reasoning_levels` dialect.
+			const models = await discoverAdvertisedRows(type, [
+				{
+					id: "acme-object",
+					reasoning: { supported_efforts: ["max", "none", "low", "high"], default_effort: "high" },
+				},
+				{
+					id: "acme-object-nested",
+					metadata: {
+						reasoning: {
+							supported_efforts: [{ effort: "low" }, { effort: "medium" }],
+							default_effort: "medium",
+						},
+					},
+				},
+				{
+					id: "acme-flat-and-object",
+					supported_reasoning_levels: ["low", "high"],
+					reasoning: { supported_efforts: ["medium", "high"], default_effort: "high" },
+				},
+				{
+					id: "acme-object-mandatory",
+					reasoning: { supported_efforts: ["low", "high"], mandatory: true },
+				},
+				{
+					id: "acme-object-mandatory-vetoed",
+					reasoning_required: false,
+					reasoning: { supported_efforts: ["low", "high"], mandatory: true },
+				},
+				{
+					id: "acme-object-thinking",
+					reasoning: { supported_efforts: ["low", "high"], mandatory: false },
+				},
+			]);
+			const find = (id: string) => models.find(model => model.id === id);
+			const object = find("acme-object");
+			expect(object?.reasoning).toBe(true);
+			// `none` is the wire off-switch, not an effort tier.
+			expect(object?.thinking).toMatchObject({
+				mode: "effort",
+				efforts: [Effort.Low, Effort.High, Effort.Max],
+				defaultLevel: Effort.High,
+			});
+			expect(object?.compat).toMatchObject({ supportsReasoningEffort: true, reasoningDisableMode: "none-effort" });
+			expect(find("acme-object-nested")?.thinking).toMatchObject({
+				mode: "effort",
+				efforts: [Effort.Low, Effort.Medium],
+				defaultLevel: Effort.Medium,
+			});
+			// A row sending both shapes keeps the flat ladder and never borrows the
+			// object's `default_effort`, so the lowest tier stays the fallback default.
+			const mixed = find("acme-flat-and-object");
+			expect(mixed?.thinking).toMatchObject({ efforts: [Effort.Low, Effort.High], defaultLevel: Effort.Low });
+			if (type === "openai-models-list") {
+				// The republished metadata describes the same flat ladder the row runs on.
+				expect(mixed?.publishedMetadata?.reasoning?.supportedEfforts).toEqual([Effort.Low, Effort.High]);
+			}
+			// `mandatory: true` locks reasoning on unless a flat `reasoning_required` says otherwise,
+			// and `mandatory: false` leaves the identity lock of a `-thinking` id alone.
+			expect(find("acme-object-mandatory")?.thinking?.requiresEffort).toBe(true);
+			expect(find("acme-object-mandatory-vetoed")?.thinking?.requiresEffort).toBe(false);
+			expect(find("acme-object-thinking")?.thinking?.requiresEffort).toBe(true);
+			if (!object || object.api !== "openai-completions") {
+				throw new Error("expected the discovered model to use OpenAI Completions");
+			}
+			let requestPayload: Record<string, unknown> | undefined;
+			const chatFetch: FetchImpl = async (_input, init) => {
+				requestPayload = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<string, unknown>;
+				const events = [
+					{ id: "chatcmpl-object-fixture", choices: [{ index: 0, delta: { role: "assistant", content: "OK" } }] },
+					{ id: "chatcmpl-object-fixture", choices: [{ index: 0, finish_reason: "stop", delta: {} }] },
+				];
+				const body = `${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\ndata: [DONE]\n\n`;
+				return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+			};
+			// A thinking-off request sends the `none` the object listed instead of the lowest tier.
+			await streamOpenAICompletions(
+				object as Model<"openai-completions">,
+				{ messages: [{ role: "user", content: "Reply with exactly OK.", timestamp: Date.now() }] },
+				{ apiKey: "TEST_KEY", fetch: chatFetch, disableReasoning: true },
+			).result();
+			expect(requestPayload?.reasoning_effort).toBe("none");
+		},
+	);
+
+	test.each(["openai-models-list", "proxy"] as const)(
+		"%s discovery locks reasoning on for a mandatory reasoning object without a ladder",
+		async type => {
+			// Like the OpenRouter catalog mapper, `reasoning: { mandatory: true }` without
+			// `supported_efforts` keeps the ladder the row would otherwise get, locked on.
+			const [silent] = await discoverAdvertisedRows(type, [{ id: "gpt-5" }]);
+			const models = await discoverAdvertisedRows(type, [
+				{ id: "gpt-5", reasoning: { mandatory: true } },
+				{ id: "acme-native", reasoning: true },
+				{ id: "acme-mandatory", reasoning: { mandatory: true } },
+				{ id: "acme-mandatory-vetoed", reasoning_required: false, reasoning: { mandatory: true } },
+			]);
+			const find = (id: string) => models.find(model => model.id === id);
+			const native = find("acme-native");
+			const mandatory = find("acme-mandatory");
+			expect(mandatory?.reasoning).toBe(true);
+			if (type === "proxy") {
+				// A referenced id keeps the bundled reference's ladder and gains the lock.
+				expect(silent?.thinking?.efforts?.length).toBeGreaterThan(0);
+				expect(silent?.thinking?.requiresEffort).not.toBe(true);
+				expect(find("gpt-5")?.thinking).toMatchObject({ efforts: silent?.thinking?.efforts, requiresEffort: true });
+				// Without a reference the row gets the ladder `reasoning: true` would, locked on.
+				expect(native?.thinking?.efforts?.length).toBeGreaterThan(0);
+				expect(native?.thinking?.requiresEffort).not.toBe(true);
+				expect(mandatory?.thinking).toMatchObject({ efforts: native?.thinking?.efforts, requiresEffort: true });
+				expect(mandatory?.thinking?.unverified).not.toBe(true);
+			} else {
+				// Advertised-reasoning discovery never synthesizes controls for a row that
+				// publishes no tiers, so a mandatory row stays exactly as a native one.
+				expect(find("gpt-5")?.thinking).toEqual(silent?.thinking);
+				expect(native?.thinking).toBeUndefined();
+				expect(mandatory?.thinking).toBeUndefined();
+				expect(mandatory?.reasoningEffortSupport).toBe(native?.reasoningEffortSupport);
+			}
+			// A flat `reasoning_required: false` still outranks `mandatory`.
+			expect(find("acme-mandatory-vetoed")?.thinking?.requiresEffort).not.toBe(true);
+		},
+	);
+
+	test.each([
+		["openai-models-list", "gw:openai-models-list-context-v7"],
+		["openai-models-list", "gw:openai-models-list-context-v8"],
+		["proxy", "gw:proxy-v2-context-v7"],
+		["proxy", "gw:proxy-v2-context-v6"],
+		["lm-studio", "gw"],
+		["litellm", "gw:litellm-rich-v7"],
+	] as const)(
+		"%s discovery refetches rows cached before the reasoning object ladder was read",
+		async (type, retiredCacheProviderId) => {
+			writeRawModelsJson({
+				gw: { baseUrl: "https://gw.example/v1", auth: "none", api: "openai-completions", discovery: { type } },
+			});
+			// An earlier build ignored the object and cached the row without its ladder.
+			writeModelCache(
+				retiredCacheProviderId,
+				Date.now(),
+				[
+					buildModel({
+						id: "acme-object",
+						name: "acme-object",
+						provider: "gw",
+						api: "openai-completions",
+						baseUrl: "https://gw.example/v1",
+						contextWindow: 128_000,
+						maxTokens: 32_768,
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					}),
+				],
+				true,
+				"",
+				cacheDbPath,
+			);
+			let modelListCalls = 0;
+			const fetchMock: FetchImpl = async input => {
+				if (String(input) !== "https://gw.example/v1/models") return new Response(null, { status: 404 });
+				modelListCalls++;
+				return Response.json({
+					data: [
+						{
+							id: "acme-object",
+							reasoning: { supported_efforts: ["none", "low", "high"], default_effort: "high" },
+						},
+					],
+				});
+			};
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+			await registry.refreshDiscoverableProviders(["gw"], "online-if-uncached");
+
+			expect(modelListCalls).toBe(1);
+			expect(registry.find("gw", "acme-object")?.thinking).toMatchObject({
+				mode: "effort",
+				efforts: [Effort.Low, Effort.High],
+				defaultLevel: Effort.High,
+			});
+		},
+	);
+
 	test("openai-models-list discovery reads relay rows' advertised service tiers", async () => {
 		// Relays republish Codex tiers as bare ids, or (codex-lb) as `{ id }` objects nested under `metadata`.
 		const registry = await discoverGateway("openai-models-list", [
@@ -2454,6 +4471,510 @@ describe("ModelRegistry runtime discovery", () => {
 		});
 	});
 
+	test("openai-models-list discovery separates image output from chat vision input", async () => {
+		writeRawModelsJson({
+			"openai-test": {
+				baseUrl: "http://127.0.0.1:9996",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:9996/v1/models") {
+				return new Response(
+					JSON.stringify({
+						data: [
+							{ id: "render-tier", architecture: { output_modalities: ["image"] } },
+							{
+								id: "chat-tier",
+								architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+							},
+							{ id: "mixed-tier", architecture: { output_modalities: ["text", "image"] } },
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refresh();
+		const imageModels = registry.getAvailable("image").filter(model => model.provider === "openai-test");
+		expect(imageModels.map(model => model.id)).toEqual(["render-tier"]);
+		expect(imageModels[0]?.api).toBe("openai-images");
+		expect(imageModels[0]?.input).toEqual(["text"]);
+		const chatModels = registry.getAvailable().filter(model => model.provider === "openai-test");
+		expect(chatModels.map(model => model.id)).toEqual(["chat-tier", "mixed-tier"]);
+		expect(chatModels[0]?.api).toBe("openai-completions");
+		expect(chatModels[0]?.input).toEqual(["text", "image"]);
+		expect(chatModels.find(model => model.id === "mixed-tier")?.api).toBe("openai-completions");
+	});
+
+	test("openai-models-list image rows keep their advertised ladder, including minimal", async () => {
+		writeRawModelsJson({
+			"openai-test": {
+				baseUrl: "http://127.0.0.1:9996",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:9996/v1/models") {
+				return Response.json({
+					data: [
+						{
+							id: "banana-render",
+							architecture: { output_modalities: ["image"] },
+							supported_reasoning_levels: ["minimal", "medium", "high"],
+							default_reasoning_level: "minimal",
+						},
+						{
+							// The shared bifrost/omp wire shape: opera-shim rows carry the ladder as an object.
+							id: "object-render",
+							architecture: { output_modalities: ["image"] },
+							reasoning: { supported_efforts: ["high", "medium", "minimal"], default_effort: "minimal" },
+						},
+						{
+							// Both shapes: the flat ladder wins and never borrows the object's default.
+							id: "mixed-render",
+							architecture: { output_modalities: ["image"] },
+							supported_reasoning_levels: ["minimal", "high"],
+							reasoning: { supported_efforts: ["medium", "high"], default_effort: "high" },
+						},
+						{ id: "plain-render", architecture: { output_modalities: ["image"] } },
+						{ id: "chat-think", supported_reasoning_levels: ["minimal", "low", "high"] },
+					],
+				});
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refresh();
+		const banana = registry.find("openai-test", "banana-render");
+		expect(banana?.api).toBe("openai-images");
+		expect(banana?.reasoning).toBe(true);
+		expect(banana?.thinking).toMatchObject({
+			mode: "effort",
+			efforts: [Effort.Minimal, Effort.Medium, Effort.High],
+			defaultLevel: Effort.Minimal,
+		});
+		const plain = registry.find("openai-test", "plain-render");
+		expect(plain?.reasoning).toBe(false);
+		expect(plain?.thinking).toBeUndefined();
+		// Chat rows still drop `minimal`, which the GPT-6 generation rejects.
+		expect(registry.find("openai-test", "chat-think")?.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
+		const objectRow = registry.find("openai-test", "object-render");
+		expect(objectRow?.reasoning).toBe(true);
+		expect(objectRow?.thinking).toMatchObject({
+			mode: "effort",
+			efforts: [Effort.Minimal, Effort.Medium, Effort.High],
+			defaultLevel: Effort.Minimal,
+		});
+		expect(registry.find("openai-test", "mixed-render")?.thinking).toMatchObject({
+			efforts: [Effort.Minimal, Effort.High],
+			defaultLevel: Effort.Minimal,
+		});
+	});
+
+	test("Bifrost discovery exposes advertised TypeSafe models only as native judge selectors", async () => {
+		writeRawModelsJson({
+			gateway: {
+				baseUrl: "https://gateway.example/proxy/v1",
+				api: "openai-completions",
+				apiKey: "gateway-key",
+				discovery: { type: "openai-models-list", bifrost: true },
+			},
+		});
+		const fetchMock: FetchImpl = async input => {
+			if (String(input) !== "https://gateway.example/proxy/v1/models?page_size=1000")
+				throw new Error(`Unexpected URL: ${input}`);
+			return Response.json({
+				data: [
+					{
+						// Bifrost's live 2026-09-26 catalog reports text, not decisions.
+						id: "typesafe/jev-preview",
+						owned_by: "typesafe",
+						expected_response_model: "unrelated",
+						context_length: 65536,
+						max_input_tokens: 65536,
+						architecture: { output_modalities: ["text"] },
+						pricing: { prompt: "0.0000000420", completion: "0.0000000000" },
+					},
+					{ id: "typesafe/jev-1.13.0", owned_by: "typesafe" },
+					{ id: "openai/chat-model", expected_response_model: "jev-preview" },
+					{ id: "openrouter/typesafe/jev-1.13" },
+					{
+						id: "team-gateway/bifrost/vendor/alias",
+						kind: "judge",
+						api: "typesafe",
+						expected_response_model: "jev-preview",
+					},
+					{
+						id: "Opera/gpt-image-2.5-sunburst",
+						architecture: { input_modalities: ["text"], output_modalities: ["image"] },
+						expected_response_model: "jev-preview",
+					},
+				],
+			});
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refreshProvider("gateway", "online");
+		const judges = registry.getAvailable("judge").filter(model => model.provider === "gateway");
+		expect(judges.map(model => model.id)).toEqual([
+			"typesafe/jev-preview",
+			"typesafe/jev-1.13.0",
+			"team-gateway/bifrost/vendor/alias",
+		]);
+		const preview = resolveModelFromString("gateway/typesafe/jev-preview", judges);
+		expect(preview).toMatchObject({
+			id: "typesafe/jev-preview",
+			requestModelId: "typesafe/jev-preview",
+			expectedResponseModelId: "jev-preview",
+			provider: "gateway",
+			kind: "judge",
+			api: "typesafe",
+			baseUrl: "https://gateway.example/proxy/typesafe",
+			input: ["text", "image"],
+			supportsTools: false,
+			contextWindow: 65536,
+			cost: { output: 0, cacheRead: 0, cacheWrite: 0 },
+			maxTokens: null,
+		});
+		expect(preview?.expectedResponseModelId).toBe("jev-preview");
+		const proxy = registry.find("gateway", "team-gateway/bifrost/vendor/alias");
+		expect(proxy).toMatchObject({
+			kind: "judge",
+			api: "typesafe",
+			requestModelId: "team-gateway/bifrost/vendor/alias",
+			expectedResponseModelId: "jev-preview",
+			baseUrl: "https://gateway.example/proxy/typesafe",
+		});
+		expect(registry.find("gateway", "openai/chat-model")?.expectedResponseModelId).toBeUndefined();
+		const image = registry.find("gateway", "Opera/gpt-image-2.5-sunburst");
+		expect(image).toMatchObject({ kind: "image", api: "openai-images" });
+		expect(image?.expectedResponseModelId).toBeUndefined();
+		expect(preview?.cost.input).toBeCloseTo(0.042, 8);
+		expect(MODEL_ROLES.judge.accepts(preview!)).toBe(true);
+		expect(MODEL_ROLES.default.accepts(preview!)).toBe(false);
+		expect(registry.find("gateway", "typesafe/jev-latest")).toBeUndefined();
+		expect(
+			registry
+				.getAvailable("chat")
+				.filter(model => model.provider === "gateway")
+				.map(model => model.id),
+		).toEqual(["openai/chat-model", "openrouter/typesafe/jev-1.13"]);
+	});
+
+	test("Bifrost judge rows take judgment images only for documented TypeSafe JEV models", async () => {
+		writeRawModelsJson({
+			gateway: {
+				baseUrl: "https://gateway.example/proxy/v1",
+				api: "openai-completions",
+				apiKey: "gateway-key",
+				discovery: { type: "openai-models-list", bifrost: true },
+			},
+		});
+		const fetchMock: FetchImpl = async input => {
+			if (String(input) !== "https://gateway.example/proxy/v1/models?page_size=1000")
+				throw new Error(`Unexpected URL: ${input}`);
+			return Response.json({
+				data: [
+					{
+						// Chat-surface modalities: clef refuses image assets in judgments.
+						id: "team-gateway/bifrost/ExperientalLabs/clef",
+						kind: "judge",
+						api: "typesafe",
+						expected_response_model: "clef",
+						architecture: { input_modalities: ["text", "image"] },
+					},
+					{
+						id: "team-gateway/bifrost/typesafe/jev-preview",
+						kind: "judge",
+						api: "typesafe",
+						expected_response_model: "jev-preview",
+						architecture: { input_modalities: ["text"] },
+					},
+					{ id: "typesafe/jev-preview", owned_by: "typesafe" },
+					{ id: "typesafe/jev-9.9.9", owned_by: "typesafe" },
+				],
+			});
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refreshProvider("gateway", "online");
+		expect(registry.find("gateway", "team-gateway/bifrost/ExperientalLabs/clef")).toMatchObject({
+			kind: "judge",
+			api: "typesafe",
+			input: ["text"],
+		});
+		expect(registry.find("gateway", "team-gateway/bifrost/typesafe/jev-preview")?.input).toEqual(["text", "image"]);
+		expect(registry.find("gateway", "typesafe/jev-preview")?.input).toEqual(["text", "image"]);
+		expect(registry.find("gateway", "typesafe/jev-9.9.9")?.input).toEqual(["text"]);
+	});
+
+	test("explicit custom URLs retain provider API scope through Bifrost refresh and cache", async () => {
+		const provider = "gateway-scope";
+		const baseUrl = "https://gateway.example/proxy/v1";
+		const nativeBaseUrl = "https://gateway.example/proxy/typesafe";
+		const selectedNativeUrl = "https://gateway.example/selected/typesafe";
+		const selectedChatUrl = "https://gateway.example/selected/v1";
+		writeRawModelsJson({
+			[provider]: {
+				baseUrl,
+				api: "openai-completions",
+				apiKey: "gateway-key",
+				authHeader: true,
+				headers: { "X-Tenant": "provider" },
+				discovery: { type: "openai-models-list", bifrost: true },
+				models: [
+					{
+						id: "custom/native-v1",
+						api: "typesafe",
+						baseUrl: selectedNativeUrl,
+						expectedResponseModelId: "selected-producer",
+						headers: { "X-Selected": "native" },
+						supportsTools: false,
+					},
+					{
+						id: "custom/chat-v1",
+						api: "openai-completions",
+						baseUrl: selectedChatUrl,
+						headers: { "X-Selected": "chat" },
+					},
+				],
+			},
+		});
+		let discoveryCalls = 0;
+		const fetchMock: FetchImpl = async (input, init) => {
+			expect(String(input)).toBe(`${baseUrl}/models?page_size=1000`);
+			const headers = new Headers(init?.headers);
+			expect(headers.get("authorization")).toBe("Bearer gateway-key");
+			expect(headers.get("x-tenant")).toBe("provider");
+			discoveryCalls++;
+			return Response.json({
+				data: [
+					{ id: "openai/chat-model" },
+					{
+						id: "external/native-v1",
+						kind: "judge",
+						expected_response_model: "native-producer",
+						pricing: { prompt: "0.0000002", completion: "0.0000001" },
+					},
+					{ id: "typesafe/jev-preview" },
+					{ id: "custom/native-v1", kind: "judge" },
+					{ id: "custom/chat-v1" },
+				],
+			});
+		};
+		const assertRoutes = async (registry: ModelRegistry) => {
+			const chat = registry.find(provider, "openai/chat-model");
+			const native = registry.find(provider, "external/native-v1");
+			const alias = registry.find(provider, "typesafe/jev-preview");
+			const selectedNative = registry.find(provider, "custom/native-v1");
+			const selectedChat = registry.find(provider, "custom/chat-v1");
+			expect(chat).toMatchObject({ provider, api: "openai-completions", baseUrl });
+			expect(native).toMatchObject({
+				provider,
+				kind: "judge",
+				api: "typesafe",
+				baseUrl: nativeBaseUrl,
+				requestModelId: "external/native-v1",
+				expectedResponseModelId: "native-producer",
+				supportsTools: false,
+			});
+			expect(native?.cost.input).toBeCloseTo(0.2, 8);
+			expect(native?.cost.output).toBeCloseTo(0.1, 8);
+			expect(alias).toMatchObject({
+				provider,
+				kind: "judge",
+				api: "typesafe",
+				baseUrl: nativeBaseUrl,
+				requestModelId: "typesafe/jev-preview",
+				expectedResponseModelId: "jev-preview",
+			});
+			expect(selectedNative).toMatchObject({
+				provider,
+				kind: "judge",
+				api: "typesafe",
+				baseUrl: selectedNativeUrl,
+				requestModelId: "custom/native-v1",
+				expectedResponseModelId: "selected-producer",
+			});
+			expect(selectedChat).toMatchObject({ provider, api: "openai-completions", baseUrl: selectedChatUrl });
+			expect(MODEL_ROLES.default.accepts(native!)).toBe(false);
+			expect(MODEL_ROLES.default.accepts(alias!)).toBe(false);
+			for (const [model, selectedHeader] of [
+				[chat, null],
+				[native, null],
+				[alias, null],
+				[selectedNative, "native"],
+				[selectedChat, "chat"],
+			] as const) {
+				expect(await registry.getApiKey(model!)).toBe("gateway-key");
+				const headers = new Headers(await registry.resolveModelHeaders(model!));
+				expect(headers.get("authorization")).toBe("Bearer gateway-key");
+				expect(headers.get("x-tenant")).toBe("provider");
+				expect(headers.get("x-selected")).toBe(selectedHeader);
+			}
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock, cacheDbPath });
+		await registry.refreshProvider(provider, "online");
+		await assertRoutes(registry);
+		await registry.refreshProvider(provider, "online");
+		await assertRoutes(registry);
+		let cachedFetchCalls = 0;
+		const cachedRegistry = new ModelRegistry(authStorage, modelsJsonPath, {
+			cacheDbPath,
+			fetch: async () => {
+				cachedFetchCalls++;
+				throw new Error("Cached startup must not fetch");
+			},
+		});
+		await assertRoutes(cachedRegistry);
+		const cachedState = cachedRegistry.getProviderDiscoveryState(provider);
+		// The raw cache row is projected through the provider override again at startup.
+		// Retaining its native URL here independently covers the cached composition path.
+		expect(cachedState?.status).toBe("cached");
+		expect(discoveryCalls).toBe(2);
+		expect(cachedFetchCalls).toBe(0);
+	});
+
+	for (const { provider, bifrost } of [
+		{ provider: "bifrost", bifrost: undefined },
+		{ provider: "gateway", bifrost: false },
+	]) {
+		test(`non-Bifrost discovery for ${provider} ignores tokens and keeps one unqueried request`, async () => {
+			const cacheId = `${provider}:openai-models-list-context-v10${provider === "bifrost" ? "-client-v1" : ""}`;
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: "https://gateway.example/v1",
+					api: "openai-completions",
+					auth: "none",
+					discovery: { type: "openai-models-list", ...(bifrost === undefined ? {} : { bifrost }) },
+				},
+			});
+			let modelCalls = 0;
+			const fetchMock: FetchImpl = async input => {
+				if (String(input) !== "https://gateway.example/v1/models") throw new Error(`Unexpected URL: ${input}`);
+				modelCalls++;
+				return Response.json({ data: [{ id: "typesafe/jev-preview" }], next_page_token: "must-not-follow" });
+			};
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+			await registry.refreshProvider(provider, "online");
+			expect(modelCalls).toBe(1);
+			expect(registry.find(provider, "typesafe/jev-preview")).toMatchObject({
+				api: "openai-completions",
+				baseUrl: "https://gateway.example/v1",
+			});
+			expect(registry.getAvailable("judge").filter(model => model.provider === provider)).toEqual([]);
+			expect(
+				readModelCache<Api>(cacheId, 2 * 60 * 60 * 1000, Date.now, cacheDbPath)?.models.map(model => model.id),
+			).toEqual(["typesafe/jev-preview"]);
+		});
+	}
+
+	test("openai-models-list routes explicit non-chat models to their runners", async () => {
+		writeRawModelsJson({
+			"media-test": {
+				baseUrl: "http://127.0.0.1:9995",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:9995/v1/models") {
+				return new Response(
+					JSON.stringify({
+						data: [
+							{
+								id: "embedding-tier",
+								architecture: { input_modalities: ["text", "image"], output_modalities: ["embeddings"] },
+								supported_parameters: ["reasoning_effort:low"],
+							},
+							{
+								id: "rerank-tier",
+								architecture: { input_modalities: ["text"], output_modalities: ["rerank"] },
+								supported_parameters: ["reasoning_effort:low"],
+							},
+							{
+								id: "stt-tier",
+								architecture: { input_modalities: ["audio"], output_modalities: ["text"] },
+								supported_parameters: ["reasoning_effort:low"],
+							},
+							{
+								id: "tts-tier",
+								mode: "audio_speech",
+								architecture: { input_modalities: ["text"], output_modalities: ["audio"] },
+								supported_parameters: ["reasoning_effort:low"],
+							},
+							{
+								id: "video-tier",
+								mode: "video_generation",
+								architecture: { input_modalities: ["text", "image"], output_modalities: ["video"] },
+								supported_parameters: ["reasoning_effort:low"],
+							},
+							{
+								id: "untyped-audio-tier",
+								architecture: { input_modalities: ["text"], output_modalities: ["audio"] },
+								supported_parameters: ["reasoning_effort:low"],
+							},
+							{
+								id: "untyped-video-tier",
+								architecture: { input_modalities: ["text"], output_modalities: ["video"] },
+								supported_parameters: ["reasoning_effort:low"],
+							},
+							{
+								id: "chat-audio-tier",
+								architecture: {
+									input_modalities: ["text", "audio"],
+									output_modalities: ["text", "audio"],
+								},
+								supported_parameters: ["reasoning_effort:low"],
+							},
+							{
+								id: "mixed-image-audio-tier",
+								architecture: { output_modalities: ["image", "audio"] },
+								supported_parameters: ["reasoning_effort:low"],
+							},
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refresh();
+		const modelsFor = (kind: "embedding" | "rerank" | "stt" | "tts" | "video") =>
+			registry.getAvailable(kind).filter(model => model.provider === "media-test");
+
+		expect(modelsFor("embedding").map(model => [model.id, model.api, model.input])).toEqual([
+			["embedding-tier", "openai-embeddings", ["text"]],
+		]);
+		expect(modelsFor("rerank").map(model => [model.id, model.api])).toEqual([["rerank-tier", "openrouter-rerank"]]);
+		expect(modelsFor("stt").map(model => [model.id, model.api, model.input])).toEqual([
+			["stt-tier", "openai-transcriptions", ["text"]],
+		]);
+		expect(modelsFor("tts").map(model => [model.id, model.api])).toEqual([
+			["tts-tier", "openai-speech"],
+			["untyped-audio-tier", "openai-speech"],
+		]);
+		expect(modelsFor("video").map(model => [model.id, model.api, model.input])).toEqual([
+			["video-tier", "openrouter-video", ["text", "image"]],
+		]);
+
+		const chatIds = registry
+			.getAvailable()
+			.filter(model => model.provider === "media-test")
+			.map(model => model.id);
+		expect(chatIds).toEqual(["untyped-video-tier", "chat-audio-tier", "mixed-image-audio-tier"]);
+	});
+
 	function rosterFor(registry: ModelRegistry, kind: ModelKind) {
 		return registry
 			.getAll(kind)
@@ -2487,13 +5008,99 @@ describe("ModelRegistry runtime discovery", () => {
 		});
 		expect(registry.find("gw", "bare-embedder")?.kind).toBe("embedding");
 		expect(registry.find("gw", "image-generator")).toMatchObject({ kind: "image", api: "openai-images" });
-		// Text output (multimodal included) stays on chat; an audio-only row carries too little to pick a runner.
-		for (const id of ["vision-chat", "multimodal-chat", "speech-or-music"]) {
+		// Text output, including multimodal rows, stays on the provider's chat API.
+		for (const id of ["vision-chat", "multimodal-chat"]) {
 			expectFields(registry.find("gw", id), { kind: undefined, api: "openai-completions" });
 		}
-		expect(rosterFor(registry, "chat")).toEqual(["multimodal-chat", "speech-or-music", "vision-chat"]);
+		// Fork policy: audio as the only output answers on the speech endpoint.
+		expect(registry.find("gw", "speech-or-music")).toMatchObject({ kind: "tts", api: "openai-speech" });
+		// The chat roster no longer offers models the chat endpoint cannot serve.
+		expect(rosterFor(registry, "chat")).toEqual(["multimodal-chat", "vision-chat"]);
 		expect(rosterFor(registry, "embedding")).toEqual(["bare-embedder", "openrouter/openai/text-embedding-3-small"]);
 		expect(rosterFor(registry, "image")).toEqual(["image-generator"]);
+	});
+
+	test("openai-models-list routes gateway speech and decision rows by their declared output modalities", async () => {
+		writeRawModelsJson({
+			"gateway-test": {
+				baseUrl: "http://127.0.0.1:9993",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:9993/v1/models") {
+				return new Response(
+					JSON.stringify({
+						data: [
+							{
+								id: "vendor/some-tts",
+								architecture: { input_modalities: ["text"], output_modalities: ["audio"] },
+							},
+							{
+								id: "openrouter/vendor/decider",
+								architecture: {
+									modality: "text+image->decisions",
+									input_modalities: ["text", "image"],
+									output_modalities: ["decisions"],
+								},
+								context_length: 32768,
+							},
+							// OpenRouter's summary string alone is enough.
+							{ id: "openrouter/vendor/decider-lite", architecture: { modality: "text->decisions" } },
+							// OpenRouter's own speech and transcription vocabulary.
+							{
+								id: "openrouter/vendor/voice",
+								architecture: {
+									modality: "text->speech",
+									input_modalities: ["text"],
+									output_modalities: ["speech"],
+								},
+							},
+							{ id: "openrouter/vendor/transcribe", architecture: { modality: "audio->transcription" } },
+							// Nothing declared: stays chat, whatever the id suggests.
+							{ id: "vendor/flash-tts", supported_methods: ["generateContent"] },
+							{
+								id: "vendor/chat",
+								architecture: { modality: "text+image->text", output_modalities: ["text"] },
+							},
+							{ id: "vendor/plain-chat" },
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refresh();
+		expect(registry.find("gateway-test", "vendor/some-tts")).toMatchObject({
+			kind: "tts",
+			api: "openai-speech",
+			baseUrl: "http://127.0.0.1:9993/v1",
+			supportsTools: false,
+		});
+		for (const id of ["openrouter/vendor/decider", "openrouter/vendor/decider-lite"]) {
+			expect(registry.find("gateway-test", id)).toMatchObject({
+				kind: "judge",
+				api: "openai-decisions",
+				baseUrl: "http://127.0.0.1:9993/v1",
+				supportsTools: false,
+			});
+		}
+		expect(registry.find("gateway-test", "openrouter/vendor/decider")?.contextWindow).toBe(32768);
+		const rosterFor = (kind: ModelKind) =>
+			registry
+				.getAll(kind)
+				.filter(model => model.provider === "gateway-test")
+				.map(model => model.id)
+				.sort();
+		expect(rosterFor("chat")).toEqual(["vendor/chat", "vendor/flash-tts", "vendor/plain-chat"]);
+		expect(rosterFor("tts")).toEqual(["openrouter/vendor/voice", "vendor/some-tts"]);
+		expect(rosterFor("stt")).toEqual(["openrouter/vendor/transcribe"]);
+		expect(rosterFor("judge")).toEqual(["openrouter/vendor/decider", "openrouter/vendor/decider-lite"]);
 	});
 
 	test("openai-models-list routes gateway speech and transcription rows by their declared modalities", async () => {
@@ -2524,12 +5131,15 @@ describe("ModelRegistry runtime discovery", () => {
 				id: "vendor/voice-chat",
 				architecture: { input_modalities: ["text", "audio"], output_modalities: ["text", "audio"] },
 			},
+			{ id: "vendor/plain-chat" },
 		]);
 
-		// Audio output, or text from audio input, names no endpoint: chat API.
-		for (const id of ["orpheus-tts", "lyria", "vendor/audio-reader"]) {
-			expectFields(registry.find("gw", id), { kind: undefined, api: "openai-completions" });
+		// Fork policy: audio as the only output of a text-input row is speech, and
+		// text from audio-only input is transcription.
+		for (const id of ["orpheus-tts", "lyria"]) {
+			expect(registry.find("gw", id)).toMatchObject({ kind: "tts", api: "openai-speech" });
 		}
+		expect(registry.find("gw", "vendor/audio-reader")).toMatchObject({ kind: "stt", api: "openai-transcriptions" });
 		const runner = { baseUrl: `${GW}/v1`, supportsTools: false };
 		expect(registry.find("gw", "speechify/simba-3.5")).toMatchObject({
 			kind: "tts",
@@ -2542,15 +5152,18 @@ describe("ModelRegistry runtime discovery", () => {
 			...runner,
 		});
 		expect(rosterFor(registry, "chat")).toEqual([
-			"lyria",
-			"orpheus-tts",
-			"vendor/audio-reader",
 			"vendor/chat",
 			"vendor/flash-tts",
+			"vendor/plain-chat",
 			"vendor/voice-chat",
 		]);
-		expect(rosterFor(registry, "tts")).toEqual(["openrouter/vendor/tts-lite", "speechify/simba-3.5"]);
-		expect(rosterFor(registry, "stt")).toEqual(["x-ai/grok-stt-2.0"]);
+		expect(rosterFor(registry, "tts")).toEqual([
+			"lyria",
+			"openrouter/vendor/tts-lite",
+			"orpheus-tts",
+			"speechify/simba-3.5",
+		]);
+		expect(rosterFor(registry, "stt")).toEqual(["vendor/audio-reader", "x-ai/grok-stt-2.0"]);
 	});
 
 	test("openai-models-list with injectV1: false lists {baseUrl}/models verbatim and drops the query from the chat base", async () => {

@@ -80,15 +80,16 @@ export function parseStatsDashboardArgs(args: string): StatsDashboardArgs | { er
 export async function launchStatsDashboard(
 	args: StatsDashboardArgs,
 	judge?: stats.StatsJudgeProvider,
+	journaledGatewayClients?: string,
 ): Promise<StatsDashboardLaunchResult> {
 	let requestedAddressIgnored = false;
 
 	if (!activeStatsServer) {
-		activeStatsServer = await stats.startServer(args.port, args.host, { judge });
+		activeStatsServer = await stats.startServer(args.port, args.host, { judge, journaledGatewayClients });
 	} else {
 		requestedAddressIgnored = args.port !== activeStatsServer.port || args.host !== activeStatsServer.hostname;
-		// Resolves to the live in-process server; only re-registers the judge.
-		if (judge) await stats.startServer(activeStatsServer.port, activeStatsServer.hostname, { judge });
+		// Resolves to the live in-process server; refreshes the judge and ingest policy.
+		await stats.startServer(activeStatsServer.port, activeStatsServer.hostname, { judge, journaledGatewayClients });
 	}
 
 	const url = stats.formatStatsDashboardUrl(activeStatsServer.hostname, activeStatsServer.port);

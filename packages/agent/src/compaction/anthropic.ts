@@ -11,6 +11,7 @@ import type {
 	AnthropicCompactionFiles,
 	AnthropicCompactionPayload,
 	ApiKey,
+	AssistantMessage,
 	Context,
 	Effort,
 	Model,
@@ -27,6 +28,7 @@ import {
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { type InstrumentedChatSpanOptions, instrumentedCompleteSimple } from "../telemetry";
 import type { AgentMessage } from "../types";
+import type { CompactionModelUsage } from "./compaction";
 import anthropicCompactionInstructionsPrompt from "./prompts/anthropic-compaction-instructions.md" with { type: "text" };
 
 export const ANTHROPIC_COMPACTION_PRESERVE_KEY = "anthropicCompaction";
@@ -41,7 +43,7 @@ export interface AnthropicCompactionPreserveData {
 	signature?: string;
 	/** Legacy threshold block state; replay-only. */
 	encryptedContent?: string;
-	/** Harness file metadata (`<files>` section) replayed after the retained tail. */
+	/** Harness text appended to the summary (`<files>` and any coverage note ahead of it), replayed after the retained tail. */
 	filesText?: string;
 	/** Earlier summaries' file metadata replayed inside the retained tail. */
 	retainedFiles?: AnthropicCompactionFiles[];
@@ -228,11 +230,14 @@ export interface AnthropicNativeCompactionRequest {
 	reasoning?: Effort;
 }
 
-export interface AnthropicNativeCompactionResponse {
+export interface AnthropicNativeCompactionResponse extends Pick<
+	AssistantMessage,
+	"gatewayRequestId" | "gatewayRequestIds"
+> {
 	content: string;
 	signature: string;
 	toolChanges?: Record<string, unknown>[];
-	usage: Usage;
+	usage: Usage & Pick<AssistantMessage, "gatewayRequestId" | "gatewayRequestIds">;
 	model: string;
 }
 
@@ -244,13 +249,17 @@ export interface AnthropicNativeCompactionOptions
 			| "metadata"
 			| "fetch"
 			| "sessionId"
+			| "inferenceSession"
+			| "requestPurpose"
 			| "promptCacheKey"
 			| "providerSessionState"
 			| "maxInFlightRequests"
 			| "forceReasoningOff"
 			| "omitDemotedReasoning"
 		>,
-		Pick<InstrumentedChatSpanOptions, "completeImpl" | "telemetry" | "retry"> {}
+		Pick<InstrumentedChatSpanOptions, "completeImpl" | "telemetry" | "retry"> {
+	onUsage?: (response: CompactionModelUsage) => void;
+}
 
 /**
  * Run one compaction request and return the summary and signature the API wrote. `completeSimple`
@@ -288,6 +297,8 @@ export async function requestAnthropicNativeCompaction(
 			metadata: options.metadata,
 			fetch: options.fetch,
 			sessionId: options.sessionId,
+			inferenceSession: options.inferenceSession,
+			requestPurpose: options.requestPurpose ?? "compaction",
 			promptCacheKey: options.promptCacheKey,
 			providerSessionState: options.providerSessionState,
 			maxInFlightRequests: options.maxInFlightRequests,
@@ -302,14 +313,17 @@ export async function requestAnthropicNativeCompaction(
 			retry: options.retry,
 		},
 	);
+	options.onUsage?.(response);
 	if (response.stopReason === "aborted") {
 		throw new AIError.AbortError("Anthropic compaction aborted", { cause: signal?.reason });
 	}
 	if (response.stopReason === "error") {
 		const message = `Anthropic compaction failed: ${response.errorMessage ?? "unknown error"}`;
-		throw response.errorStatus === undefined
-			? new Error(message)
-			: new AIError.ProviderHttpError(message, response.errorStatus);
+		const error =
+			response.errorStatus === undefined
+				? new Error(message)
+				: new AIError.ProviderHttpError(message, response.errorStatus);
+		throw response.errorId === undefined ? error : AIError.attach(error, response.errorId);
 	}
 	const payload = response.providerPayload;
 	if (
@@ -328,7 +342,16 @@ export async function requestAnthropicNativeCompaction(
 		content: payload.content,
 		signature: payload.signature,
 		...(payload.toolChanges ? { toolChanges: payload.toolChanges } : {}),
-		usage: response.usage,
+		usage:
+			response.gatewayRequestId || response.gatewayRequestIds?.length
+				? {
+						...response.usage,
+						gatewayRequestId: response.gatewayRequestId,
+						gatewayRequestIds: response.gatewayRequestIds,
+					}
+				: response.usage,
 		model: response.model,
+		...(response.gatewayRequestId ? { gatewayRequestId: response.gatewayRequestId } : {}),
+		...(response.gatewayRequestIds?.length ? { gatewayRequestIds: response.gatewayRequestIds } : {}),
 	};
 }

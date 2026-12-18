@@ -11,6 +11,7 @@
 import { collapseVocabulary, discoveryVocabulary, frontierMarkerPlain } from "../compat/taxonomy";
 import type { Api, Model, ThinkingConfig } from "../types";
 import { getBracketStrippedModelIdCandidates, getModelLikeIdSegments, getScopedIdSuffixAlias } from "./id";
+
 export interface ModelReferenceIndex {
 	exact: Map<string, Model<Api>>;
 	suffixAlias: Map<string, Model<Api>>;
@@ -28,16 +29,11 @@ const REFERENCE_MARKER_SUFFIXES = (() => {
 	return suffixes;
 })();
 
-// xai-oauth subscription entries carry zero public pricing and inflated maxTokens;
-// keep them provider-local so they cannot outrank paid/public Grok references.
-export function isZeroCostXaiOAuthReference(candidate: Model<Api>): boolean {
-	return (
-		candidate.provider === "xai-oauth" &&
-		candidate.cost.input === 0 &&
-		candidate.cost.output === 0 &&
-		candidate.cost.cacheRead === 0 &&
-		candidate.cost.cacheWrite === 0
-	);
+// xAI subscription entries (xai-oauth / xai-grok-build) carry seat placeholders or
+// borrowed first-party rates and provider-specific limits; keep them provider-local
+// so they cannot outrank paid/public Grok references.
+export function isXaiOAuthSubscriptionReference(candidate: Model<Api>): boolean {
+	return candidate.provider === "xai-oauth" || candidate.provider === "xai-grok-build";
 }
 
 /**
@@ -77,7 +73,7 @@ function normalizeReferenceKey(value: string): string {
 export function buildModelReferenceIndex(models: Iterable<Model<Api>>): ModelReferenceIndex {
 	const exact = new Map<string, Model<Api>>();
 	for (const candidate of models) {
-		if (isZeroCostXaiOAuthReference(candidate)) {
+		if (isXaiOAuthSubscriptionReference(candidate)) {
 			continue;
 		}
 		const key = normalizeReferenceKey(candidate.id);

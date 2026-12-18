@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
+import { resolveLspRoot } from "./config";
 
 /** Project type detection result */
 export interface ProjectType {
@@ -239,6 +240,7 @@ export async function runWorkspaceDiagnostics(
 	signal?: AbortSignal,
 ): Promise<{ output: string; projectType: ProjectType; projectTypes: ProjectType[] }> {
 	throwIfAborted(signal);
+	cwd = resolveLspRoot(cwd);
 	const projectTypes = await detectProjectTypes(cwd, signal);
 	const primary = projectTypes[0] ?? { type: "unknown" as const, description: "Unknown project type" };
 	// Keep the single-language shape byte-identical; only name every checker

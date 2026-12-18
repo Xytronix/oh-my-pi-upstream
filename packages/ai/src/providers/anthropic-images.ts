@@ -1,7 +1,8 @@
 /**
- * Claude's image contract, enforced before an `anthropic-messages` request
- * leaves the client. Resolved policy may declare the host's limits
- * (`max-image-dimension` / `max-image-payload-bytes`).
+ * Claude's image contract, enforced before a request leaves the client. Every
+ * wire that delivers images to a Claude reader shares it: `anthropic-messages`
+ * always, and Google's Cloud Code Assist wire when resolved policy declares
+ * the host's limits (`max-image-dimension` / `max-image-payload-bytes`).
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import {
@@ -235,7 +236,7 @@ export interface PreparedAnthropicImageContext {
  */
 export async function prepareAnthropicImageContext(
 	context: Context,
-	model: Model<"anthropic-messages">,
+	model: Model<"anthropic-messages"> | Model<"google-gemini-cli">,
 	stickyManyImageCap = false,
 ): Promise<PreparedAnthropicImageContext> {
 	const unchanged = { context, manyImageCap: stickyManyImageCap, tightCapResized: false };

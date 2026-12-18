@@ -17,6 +17,25 @@ const LATER_TS = "2026-06-24T10:05:00.000Z";
 const COST = { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 };
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 
+/** A stored assistant turn of `sessionFile` at `timestamp`, costing {@link COST}. */
+function makeStat(sessionFile: string, entryId: string, timestamp: number): MessageStats {
+	return {
+		sessionFile,
+		entryId,
+		folder: "/tmp/fork-dedup",
+		model: "gpt-5.4",
+		provider: "openai",
+		api: "openai-responses",
+		timestamp,
+		duration: 10,
+		ttft: 5,
+		stopReason: "stop",
+		errorMessage: null,
+		usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 150, premiumRequests: 0, cost: COST },
+		agentType: "main",
+	};
+}
+
 const user = (id: string, timestamp: string, content: string) => ({
 	type: "message",
 	id,
@@ -263,6 +282,53 @@ describe("stats sync deduplicates forked-session entries", () => {
 		expect(getOverallStats().totalRequests).toBe(1);
 	});
 
+	it("excludes ledger observations from bulk identity claims while preserving canonical fields", async () => {
+		const database = await initDb();
+		const timestamp = Date.now();
+		insertMessageStats([makeStat("ledger:observed", "asst-ledger", timestamp)]);
+		const canonical = {
+			...makeStat("/tmp/canonical.jsonl", "asst-ledger", timestamp),
+			modelSelector: "@judge",
+			gatewayRequestId: "gateway-primary",
+			gatewayRequestIds: ["gateway-primary", "gateway-retry"],
+			estimated: true,
+			isModelUsage: true,
+			serviceTier: "default" as const,
+		};
+		expect(
+			insertMessageStats([
+				canonical,
+				{ ...canonical, sessionFile: "/tmp/copied.jsonl" },
+				...Array.from({ length: 64 }, (_, i) => makeStat("/tmp/canonical.jsonl", `bulk-${i}`, timestamp + i + 1)),
+			]),
+		).toBe(65);
+		const row = database
+			.query("SELECT * FROM messages WHERE session_file = ? AND entry_id = ?")
+			.get(canonical.sessionFile, canonical.entryId) as Record<string, unknown>;
+		expect(row).toMatchObject({
+			source: "omp",
+			model: canonical.model,
+			provider: canonical.provider,
+			model_selector: "@judge",
+			gateway_request_id: "gateway-primary",
+			gateway_request_ids: JSON.stringify(canonical.gatewayRequestIds),
+			estimated: 1,
+			tokens_known: 1,
+			is_model_usage: 1,
+			service_tier: "default",
+			cost_provenance: "source",
+		});
+		expect(row.source_cost).not.toBeNull();
+		expect(insertMessageStats([canonical])).toBe(0);
+		database
+			.query("UPDATE messages SET tokens_from_gateway = 1, gateway_status = 'observed' WHERE id = ?")
+			.run(row.id as number);
+		expect(insertMessageStats([canonical])).toBe(1);
+		expect(
+			database.query("SELECT tokens_from_gateway, gateway_status FROM messages WHERE id = ?").get(row.id as number),
+		).toEqual({ tokens_from_gateway: 0, gateway_status: null });
+	});
+
 	it("still upserts premium_requests for re-syncs of the same session file", async () => {
 		await initDb();
 		const stat: MessageStats = {
@@ -371,7 +437,8 @@ describe("stats sync deduplicates forked-session entries", () => {
 		const parentFile = await writeParent();
 		// An ordinary fork names its parent but copies at full cost: nothing of it needs repair.
 		const forkFile = await writeFork({ parentSession: "parent00" }, [USER, ASSISTANT]);
-		await syncAllSessions({ workers: 1, files: [parentFile, forkFile] });
+		// A full sync settles a fresh database's pending reconciliation replay; a targeted one leaves it.
+		await syncAllSessions({ workers: 1 });
 		const db = await initDb();
 		db.query("DELETE FROM meta WHERE key = ?").run("inherited_prefix_replay_v1");
 

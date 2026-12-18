@@ -1,3 +1,4 @@
+import type { ModelSelectionTier } from "../config/model-resolver";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type {
 	BranchSummaryEntry as CoreBranchSummaryEntry,
@@ -5,6 +6,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
 import type {
+	Effort,
 	ImageContent,
 	MessageAttribution,
 	ServiceTierByFamily,
@@ -20,6 +22,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { CompactionMethod } from "./compaction";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
+import type { ModelSwitch } from "./model-report";
 import type { RuntimeIdentity } from "./runtime-identity";
 
 export const CURRENT_SESSION_VERSION = 3;
@@ -89,6 +92,13 @@ export interface SessionHeader {
 	timestamp: string;
 	cwd: string;
 	/**
+	 * Branch of `cwd`'s checkout when the session file was created, re-resolved
+	 * when the session moves to another directory. Absent outside a checkout, on
+	 * a detached HEAD, in a pure-jj workspace, and on sessions written before
+	 * this field existed. Mid-session checkouts are not tracked.
+	 */
+	gitBranch?: string;
+	/**
 	 * Set when another client started the session ({@link SessionOrigin}); only that client lists it, so the
 	 * terminal's resume picker, `--continue`, recent sessions and ACP listings skip it. An explicit
 	 * `--resume <id|path>` still opens it.
@@ -101,6 +111,12 @@ export interface SessionHeader {
 	 */
 	additionalDirectories?: string[];
 	parentSession?: string;
+	/** Actual source session of a full or entry-point fork, distinct from a spawned parent. */
+	forkSessionId?: string;
+	/** Resolved originating parent ID; independent of legacy parent-session file paths. */
+	inferenceParentId?: string;
+	/** Authoritative provider project identity retained across same-cwd resume. */
+	inferenceProject?: { cwd: string; id: string };
 	/** What created this session from `parentSession`. Absent on sessions written before it was recorded. */
 	forkTrigger?: SessionForkTrigger;
 	/** A rewind, edit or retry: the last entry it kept from `parentSession` (null: none, it went back to the start). */
@@ -183,6 +199,8 @@ export function parseSessionForkTrigger(value: unknown): SessionForkTrigger | un
 
 export interface NewSessionOptions {
 	parentSession?: string;
+	forkSessionId?: string;
+	inferenceProject?: SessionHeader["inferenceProject"];
 	/** What created the session from `parentSession`; defaults to `linked`. Ignored without `parentSession`. */
 	forkTrigger?: SessionForkTrigger;
 	/** Provider prompt-cache identity to seed on the new session header. */
@@ -224,7 +242,16 @@ export interface SessionEntryBase {
 	activeLeafId?: string | null;
 }
 
-export interface SessionMessageEntry extends SessionEntryBase {
+/** Exact pending human input stored as extension state, never model context. */
+export const QUEUED_INPUT_CUSTOM_TYPE = "queued-input";
+
+/** Journal-only correlation, deliberately outside the provider-facing message. */
+export interface QueuedInputReceipt {
+	queuedInputId?: string;
+	queuedInputPart?: number;
+}
+
+export interface SessionMessageEntry extends SessionEntryBase, QueuedInputReceipt {
 	type: "message";
 	message: AgentMessage;
 }
@@ -280,9 +307,15 @@ export interface ModelUsageEntry extends SessionEntryBase {
 	api: string;
 	provider: string;
 	model: string;
+	/** Model id the response named, when the call journals it apart from the requested `model` (judge attempts). */
+	responseModel?: string;
 	usage: Usage;
 	stopReason: StopReason;
 	errorMessage?: string;
+	/** Correlation id for the actual gateway attempt, distinct from a provider response id. */
+	gatewayRequestId?: string;
+	/** Gateway attempt ids when a request retries or rotates credentials. */
+	gatewayRequestIds?: string[];
 	/**
 	 * A cache-warm refresh that answered for the conversation as it stood: when it was sent (a hit restarts
 	 * the cache lifetime then) and whether it read the cache. Absent on a failed, replaced or outdated refresh.
@@ -337,6 +370,30 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	resolvedModelIsFallback?: boolean;
 	/** Why the retry fallback that wrote this entry switched models. */
 	fallback?: ModelFallbackCause;
+	/**
+	 * Fork: the retry-fallback state this switch created, so resume can keep the
+	 * serving model and still revert to the primary after its cooldown.
+	 */
+	retryFallback?: ModelChangeRetryFallback;
+}
+
+/** Retry-fallback ownership persisted on a fallback `model_change` (fork). */
+export interface ModelChangeRetryFallback {
+	/** Chain/role whose primary failed. */
+	role: string;
+	/** Configured primary selector the session reverts to (`provider/id[:level]`). */
+	originalSelector: string;
+	/** Thinking selector configured for the primary. */
+	originalThinkingLevel?: string;
+	/** Refusal, Fast-degrade, and usage-reserve pins never revert automatically. */
+	pinned: boolean;
+	/** Epoch ms until which the primary is on cooldown, when known. */
+	primarySuppressedUntil?: number;
+}
+
+/** One hop of the session model away from what was running (fallback, auth, usage, gateway). */
+export interface ModelSwitchEntry extends SessionEntryBase, ModelSwitch {
+	type: "model_switch";
 }
 
 /** Agent sampling knobs that users can override for one session. */
@@ -428,6 +485,7 @@ declare module "@oh-my-pi/pi-agent-core/compaction/entries" {
 	interface CustomCompactionSessionEntries {
 		titleChange: TitleChangeEntry;
 		credentialPin: CredentialPinEntry;
+		modelSwitch: ModelSwitchEntry;
 		modelUsage: ModelUsageEntry;
 		samplingChange: SamplingChangeEntry;
 		modelPreset: ModelPresetEntry;
@@ -483,19 +541,19 @@ export interface PersistedSessionInit {
 	modelRole?: string;
 	/** Initially resolved provider/model selector for historical display. */
 	resolvedModel?: string;
+	selectionTier?: ModelSelectionTier;
+	/** Non-binding worker profile proposed at spawn time. */
+	suggestedProfile?: string;
 	/** The model came from a per-call `model`; cold revival re-checks it against the current operator grants. */
 	perCallModel?: boolean;
 	/** Exact canonical provider/id[@upstream] identity, without a thinking suffix; required for per-call revival. */
 	perCallModelIdentity?: string;
 	/** Configured thinking selector, or null when unset; required for per-call revival. */
 	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
-	/**
-	 * True when an `effort` hint held the spawn to `task.maxEffort` / `task.maxEffortByModel`; cold revival holds
-	 * the session to the live ceiling again. Absent on per-call workers (their revival applies it) and on older files.
-	 */
-	taskEffortCeiling?: boolean;
 	/** Subagent's `subagent:<id>` retry fallback role as installed at spawn; cold revival reinstalls it. Absent when none was installed or on older files. */
 	retryFallback?: RetryFallbackRole;
+	/** Explicit per-run restriction, independent of any later change to the operator's chains. */
+	fallback?: "none";
 	/** Whether the agent definition is read-only, allowing an exact zero-LoC attribution. */
 	readOnly?: boolean;
 	/** Output schema if structured output was requested. */
@@ -521,11 +579,13 @@ export interface PersistedSessionInit {
 	hiddenSkills?: string[];
 	/** Effective advisor for this subagent: `"on"` = advisor-role model, else an explicit model pattern; absent = unadvised. */
 	advisor?: string;
+	/** Exact spawn effort to restore; absent on files predating exact-effort persistence. */
+	requiredThinkingLevel?: Effort;
 	/** Effective thresholds for a child with an explicit compaction override. */
 	compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
 	/** Effective `providers.cacheRetention` for a child with an explicit `task.agentCacheRetentionOverrides` entry. */
 	cacheRetention?: CacheRetentionSettingValue;
-	/** True when the subagent ran inside an isolation worktree: never revivable, transcript-only after park. Absent on older files. */
+	/** True when the subagent ran inside an isolation worktree: never revivable, transcript-only after park. Absent on files predating isolation persistence. */
 	isolated?: boolean;
 	/** Work-pool yield items of the last model call; revival restores them so the yield tool matches. Absent when none. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
@@ -564,7 +624,7 @@ export interface ModeChangeEntry extends SessionEntryBase {
  * - false: hidden entirely
  * - true: rendered with distinct styling (different from user messages)
  */
-export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
+export interface CustomMessageEntry<T = unknown> extends SessionEntryBase, QueuedInputReceipt {
 	type: "custom_message";
 	customType: string;
 	content: string | (TextContent | ImageContent)[];
@@ -597,6 +657,7 @@ export type SessionEntry =
 	| SessionInitEntry
 	| ModeChangeEntry
 	| CredentialPinEntry
+	| ModelSwitchEntry
 	| ResetBoundaryEntry;
 
 /** Leaf selected when replaying one entry; an off-branch entry restores the active leaf captured at append time. */

@@ -189,15 +189,15 @@ describe("AuthStorage account rotation", () => {
 		await setCodex("healthy", "drained");
 		// Park the drained account briefly so the request starts on the healthy one.
 		await authStorage.limits.markReached("openai-codex", undefined, { apiKey: "drained", retryAfterMs: 50 });
-		const googleRpc429 = (message: string, retryDelay: string) =>
+		const googleRpc429 = (message: string, reason: string, retryDelay: string) =>
 			status(
-				`Google API error (429): ${JSON.stringify({
+				`Cloud Code Assist API error (429): ${JSON.stringify({
 					error: {
 						code: 429,
 						message,
 						status: "RESOURCE_EXHAUSTED",
 						details: [
-							{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "QUOTA_EXHAUSTED" },
+							{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason },
 							{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay },
 						],
 					},
@@ -208,11 +208,19 @@ describe("AuthStorage account rotation", () => {
 		const startedAt = Date.now();
 		const result = await withAuth(registryResolver(), async key => {
 			attemptedKeys.push(key);
-			if (key === "drained") throw googleRpc429("Quota exceeded for this account.", "411184.67s");
-			if (attemptedKeys.length === 1) throw googleRpc429("Quota exceeded for this model.", "0.3s");
+			if (key === "drained") {
+				throw googleRpc429("Individual quota reached. Resets in 114h13m4s.", "QUOTA_EXHAUSTED", "411184.67s");
+			}
+			if (attemptedKeys.length === 1) {
+				throw googleRpc429(
+					"You have exhausted your capacity on this model. Resets in 0s.",
+					"RATE_LIMIT_EXCEEDED",
+					"0.3s",
+				);
+			}
 			return "ok";
 		});
-		// healthy → quota 429 (blocked 0.3 s); drained frees first and fails for days; the request then waits for, and resends, the healthy bearer.
+		// healthy → capacity 429 (blocked 0.3 s); drained frees first and fails for days; the request then waits for, and resends, the healthy bearer.
 		expect(result).toBe("ok");
 		expect(attemptedKeys).toEqual(["healthy", "drained", "healthy"]);
 		expect(Date.now() - startedAt).toBeGreaterThanOrEqual(250);

@@ -6,7 +6,7 @@ import {
 	type AgentToolUpdateCallback,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
-import { formatDuration, logger, prompt } from "@oh-my-pi/pi-utils";
+import { formatDuration, logger, prompt, sleepLong } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../irc/bus";
 import { agentMesh } from "../irc/mesh";
 import { parsePeerAddress } from "../irc/mesh-protocol";
@@ -21,6 +21,7 @@ import {
 	buildJobResult,
 	describeEvictedJob,
 	leftWave,
+	runningSupervisorAgents,
 	settledJobIds,
 	snapshotJobs,
 	undeliveredJobs,
@@ -72,6 +73,7 @@ const WAIT_TOP_MAX_MS = 30 * 60_000;
 const WAIT_LADDER_RESET_MS = 60_000;
 /** After one watched job settles, keep collecting briefly so near-simultaneous completions share one wait result. */
 const WAIT_SETTLE_WINDOW_MS = 1500;
+const SUPERVISOR_POLL_MS = 1000;
 /** Coalesce job and widget change notifications at the wait card's update cadence. */
 const PROGRESS_COALESCE_MS = 500;
 /** How long after its row is evicted a job is still named by a wait that finds nothing to wait for. */
@@ -576,7 +578,9 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				details: { op: "wait", jobs: snapshotJobs(this.session, jobs) },
 			};
 		}
-		if (waited.length === 0 && !serviceRunning) {
+		// Only the caller's own remote children: another agent's never hold this wait open.
+		const supervisorRunning = (this.session.getSupervisorJobs?.()?.running(senderId).length ?? 0) > 0;
+		if (waited.length === 0 && !serviceRunning && !supervisorRunning) {
 			const replies: PendingReplies = messaging
 				? pendingReplies(messaging)
 				: { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
@@ -605,7 +609,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 							text: `Nothing to wait for: ${noReplyText(replies)}${gone ? `\nFinished earlier:${gone}` : ""}`,
 						},
 					],
-					details: { op: "wait", jobs: [] },
+					details: { op: "wait", jobs: [], outcome: "nothing" },
 					...(news ? {} : { useless: true }),
 				};
 			}
@@ -616,6 +620,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			manager,
 			messaging,
 			serviceRunning,
+			supervisorRunning,
 			idle,
 			signal,
 			onUpdate,
@@ -627,15 +632,17 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 
 	/**
 	 * Block until an owned job settles, an owned service finishes, a direct message arrives, the idle window (see {@link #idleSpan}) elapses, or the call aborts.
-	 * With neither jobs nor a service, the block is a reply wait: it also ends once no agent asked can still reply.
+	 * With no jobs, service, or Supervisor child, the block is a reply wait: it ends once no agent asked can still reply.
 	 */
 	async #blockUntilWake(args: {
+		/** Jobs the wait still waits on at entry; see {@link stillRunning}. */
 		jobs: AsyncJob[];
 		/** See {@link waitedJobs}; `jobs` are its running ones. */
 		waited: AsyncJob[];
 		manager: AsyncJobManagerApi | undefined;
 		messaging: WaitMessaging | undefined;
 		serviceRunning: boolean;
+		supervisorRunning: boolean;
 		idle: IdleStreak | undefined;
 		signal: AbortSignal | undefined;
 		onUpdate: AgentToolUpdateCallback<CoordinationDetails> | undefined;
@@ -652,6 +659,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			manager,
 			messaging,
 			serviceRunning,
+			supervisorRunning,
 			idle,
 			signal,
 			onUpdate,
@@ -660,17 +668,25 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			heldAtEntry,
 		} = args;
 		const streak = idle && Date.now() - idle.endedAt < WAIT_LADDER_RESET_MS ? idle : undefined;
+		// A wait only Supervisor children can end starts long: their settle wakes it
+		// within SUPERVISOR_POLL_MS anyway, so a short window would only hand back an idle turn.
+		const supervisorOnly = supervisorRunning && waited.length === 0 && !serviceRunning;
+		const ownerId = this.session.getAgentId?.() ?? undefined;
+		// Adopted children (dispatched by another process with this root's linkage) hold the wait open
+		// while they run, but their results go to that process, never to this transcript.
+		const supervisorJobs = this.session.getSupervisorJobs?.();
+		const supervisorRefs = supervisorRunning ? (supervisorJobs?.running(ownerId) ?? []) : [];
+		const adoptedOnly = supervisorRefs.length > 0 && supervisorRefs.every(ref => supervisorJobs?.isAdopted(ref.id));
 		// Watching a whole wave keeps its release from pushing a member while this wait reports it.
 		const watchedIds = waited.map(job => job.id);
-		const reader = this.session.getAgentId?.() ?? undefined;
 		const watchedJobs = () =>
 			waited.flatMap(watched => {
 				const current = manager?.getJob(watched.id);
-				return current && current.generation === watched.generation && current.ownerId === reader ? [current] : [];
+				return current && current.generation === watched.generation && current.ownerId === ownerId ? [current] : [];
 			});
 		manager?.watchJobs(watchedIds);
-		const replyWait = messaging !== undefined && waited.length === 0 && !serviceRunning;
-		const span = this.#idleSpan(replyWait, streak, waited);
+		const replyWait = messaging !== undefined && waited.length === 0 && !serviceRunning && !supervisorRunning;
+		const span = this.#idleSpan(replyWait, streak, waited, (this.#endTurn && waited.length > 0) || supervisorOnly);
 		const serviceAbort = new AbortController();
 		const serviceLeg = serviceRunning ? waitForOwnedServiceCompletion(this.session, serviceAbort.signal) : undefined;
 		const initialReplies = replyWait ? pendingReplies(messaging) : undefined;
@@ -725,10 +741,14 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// A wait that only these subagents' results can end blocks the caller on
 		// them, and a reply or parent wait on the agents that can still answer (a
 		// message from one ends it, a promise keeps it going): their own waits
-		// and turn ends read these holds. A bash job or service is another way
-		// out, so such a wait blocks on no one.
+		// and turn ends read these holds. A bash job, service, or Supervisor child
+		// is another way out, so such a wait blocks on no one.
 		const watchedAgents = jobs.flatMap(job => (job.agentId ? [job.agentId] : []));
-		const awaited = replyWait ? asked : !serviceRunning && watchedAgents.length === jobs.length ? watchedAgents : [];
+		const awaited = replyWait
+			? asked
+			: !serviceRunning && !supervisorRunning && watchedAgents.length === jobs.length
+				? watchedAgents
+				: [];
 		const releaseHold = messaging?.registry.awaits.hold(messaging.senderId, awaited, {
 			interruptible: true,
 			message: replyWait,
@@ -751,16 +771,28 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		}
 		let progressTimer: NodeJS.Timeout | undefined;
 		let watching = true;
+		// A Supervisor child settles in another process with no local promise to
+		// await, so poll its owner instead of sleeping until the wait deadline.
+		const supervisorAbort = new AbortController();
+		const supervisorLeg = supervisorRunning
+			? (async () => {
+					while (!supervisorAbort.signal.aborted) {
+						await sleepLong(SUPERVISOR_POLL_MS, supervisorAbort.signal).catch(() => {});
+						if (supervisorAbort.signal.aborted) return;
+						if ((this.session.getSupervisorJobs?.()?.running(ownerId).length ?? 0) === 0) return;
+					}
+				})()
+			: undefined;
 		let elapsedTails: ElapsedTails | undefined;
-		let wake: "job" | "message" | "service" | "unanswerable" | "timeout" | "abort";
+		let wake: "job" | "message" | "service" | "supervisor" | "unanswerable" | "timeout" | "abort";
 		try {
-			if (onUpdate && manager && jobs.length > 0) {
+			if (onUpdate && manager && waited.length > 0) {
 				const emitProgress = () => {
 					progressTimer = undefined;
 					try {
 						onUpdate({
 							content: [{ type: "text", text: "" }],
-							details: { op: "wait", jobs: snapshotJobs(this.session, jobs, true) },
+							details: { op: "wait", jobs: snapshotJobs(this.session, waited, true) },
 						});
 					} catch (error) {
 						// The card keeps its last job lines until the next change.
@@ -778,6 +810,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			const otherLegs = [
 				...(busLeg ? [busLeg.then(() => "message" as const)] : []),
 				...(serviceLeg ? [serviceLeg.then(() => "service" as const)] : []),
+				...(supervisorLeg ? [supervisorLeg.then(() => "supervisor" as const)] : []),
 				...(replyWait ? [replyGone.promise.then(() => "unanswerable" as const)] : []),
 				...(span ? [timeout.then(() => "timeout" as const)] : []),
 				abort.promise.then(() => "abort" as const),
@@ -806,7 +839,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			);
 			if (manager && candidates.length && candidates.every(job => job.status === "running")) {
 				const tailAbort = new AbortController();
-				const reading = collectElapsedTails(tailCursors(manager), reader ?? "", candidates, Date.now(), {
+				const reading = collectElapsedTails(tailCursors(manager), ownerId ?? "", candidates, Date.now(), {
 					signal: tailAbort.signal,
 				});
 				try {
@@ -814,6 +847,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 						...jobLegs,
 						...(busLeg ? [busLeg.then(() => "message" as const)] : []),
 						...(serviceLeg ? [serviceLeg.then(() => "service" as const)] : []),
+						...(supervisorLeg ? [supervisorLeg.then(() => "supervisor" as const)] : []),
 						abort.promise.then(() => "abort" as const),
 						reading,
 					]);
@@ -840,6 +874,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			clearTimeout(progressTimer);
 			busAbort.abort();
 			serviceAbort.abort();
+			supervisorAbort.abort();
 			reportAbort.abort();
 			for (const unsubscribe of unsubscribers) unsubscribe();
 			releaseHold?.();
@@ -902,11 +937,13 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					if (picks) elapsedTails?.session.commit(picks);
 					return returned;
 				}
-				// A finished service is news even while every watched job still runs.
-				if (wake !== "service") return result;
+				// A finished service or Supervisor child is news even while every watched job still runs.
+				if (wake !== "service" && wake !== "supervisor") return result;
 				const { useless: _idle, ...woke } = result;
 				return woke;
 			}
+			// The caller's own Supervisor children still running, so the card says what the wait was for.
+			const supervisorAgents = supervisorRunning ? runningSupervisorAgents(this.session) : [];
 			if (wake === "timeout" && span) {
 				const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning);
 				const text = replyWait
@@ -916,11 +953,20 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 							this.#endTurn,
 							blocking,
 						)
-					: `${elapsedReport("No service finished", span, this.#endTurn, blocking, this.session.backgroundLifecycle !== "interactive")} Read ${idList(liveOwnedServiceNames(this.session).map(name => `proc://${name}`)) || "proc://"} for status and logs.`;
+					: serviceRunning
+						? `${elapsedReport("No service finished", span, this.#endTurn, blocking, this.session.backgroundLifecycle !== "interactive")} Read ${idList(liveOwnedServiceNames(this.session).map(name => `proc://${name}`)) || "proc://"} for status and logs.`
+						: elapsedReport("No Supervisor child settled", span, this.#endTurn, blocking);
 				// A wait that ran out with nothing to report is an idle poll.
 				const result: AgentToolResult<CoordinationDetails> = {
 					content: [{ type: "text", text }],
-					details: { op: "wait", jobs: [], expired: true },
+					details: {
+						op: "wait",
+						jobs: [],
+						outcome: "elapsed",
+						windowMs: span.ms,
+						expired: true,
+						...(supervisorAgents.length > 0 ? { agents: supervisorAgents } : {}),
+					},
 					useless: true,
 				};
 				return this.#elapsed(result, span, elapsedMs, streak);
@@ -932,10 +978,19 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 						text:
 							wake === "unanswerable" && noReply
 								? noReplyText(noReply)
-								: "A service finished. Read proc:// for its status and output.",
+								: wake === "supervisor"
+									? adoptedOnly
+										? "A linked Supervisor child settled. Another process dispatched it and consumes its result, so no result message follows; inspect it in the roster."
+										: "A Supervisor child settled; its result arrives as the next message."
+									: "A service finished. Read proc:// for its status and output.",
 					},
 				],
-				details: { op: "wait", jobs: [] },
+				details: {
+					op: "wait",
+					jobs: [],
+					outcome: "settled",
+					...(supervisorAgents.length > 0 ? { agents: supervisorAgents } : {}),
+				},
 			};
 		} finally {
 			elapsedTails?.session.release();
@@ -950,7 +1005,12 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	 * parent wait always takes the ladder, since it also ends once no agent asked
 	 * can still answer.
 	 */
-	#idleSpan(replyWait: boolean, streak: IdleStreak | undefined, jobs: readonly AsyncJob[]): IdleSpan | undefined {
+	#idleSpan(
+		replyWait: boolean,
+		streak: IdleStreak | undefined,
+		jobs: readonly AsyncJob[],
+		startLong: boolean,
+	): IdleSpan | undefined {
 		const idleTimeout = replyWait ? "ladder" : waitIdleTimeout.get(this.session.settings);
 		if (idleTimeout === "none") return undefined;
 		if (idleTimeout !== "ladder") return { ms: idleTimeout, topMs: idleTimeout, kind: "fixed" };
@@ -962,7 +1022,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			job.foregroundWindowSpent = false;
 			tookCredit = true;
 		}
-		const long = Boolean(streak) || (this.#endTurn && jobs.length > 0) || tookCredit;
+		const long = Boolean(streak) || startLong || tookCredit;
 		const topMs = waitTopMs(this.session.getPromptCacheEntry?.());
 		return { ms: long ? topMs : WAIT_SHORT_MS, topMs, kind: long ? "long" : "short" };
 	}
@@ -988,7 +1048,11 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 
 	/**
 	 * End a wait whose window elapsed with nothing new: extend the idle streak
-	 * and append the independent-work reminder on consecutive long waits.
+	 * and, on consecutive long waits that brought nothing, append the reminder to
+	 * get on with work that does not need the result instead of waiting again.
+	 * One idle wait is patience, a second back-to-back is a loop; the window
+	 * alone cannot tell, since a Supervisor-only wait or an interactive job wait
+	 * starts long.
 	 */
 	#elapsed(
 		result: AgentToolResult<CoordinationDetails>,

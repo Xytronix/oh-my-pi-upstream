@@ -55,6 +55,7 @@ it("reports a first-write persistence failure and exits nonzero without a raw fa
 		waitForIdle: async () => {},
 		setTextOutputCommitted: () => {},
 		waitForAdvisorCatchup: async () => true,
+		getModelReport: () => ({ switches: [] }),
 		prompt: async () => {
 			manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
 		},

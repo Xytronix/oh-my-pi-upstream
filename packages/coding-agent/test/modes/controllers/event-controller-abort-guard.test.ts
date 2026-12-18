@@ -153,6 +153,29 @@ describe("EventController error toast while auto-retry is pending", () => {
 	});
 });
 
+/** A yielded pause nothing the session scheduled resumes: only outside work can. */
+const awaitingPause = () => ({ type: "agent_pause", messages: [message("stop")], yielded: true, awaiting: true });
+
+/** Stub main session whose run is paused on one background job until `end()` closes the run. */
+function makeAwaitingContext() {
+	let runActive = true;
+	const ctx = createInteractiveModeContext({
+		sessionManager: { getSessionName: () => "test-session" },
+		session: {
+			get isRunActive() {
+				return runActive;
+			},
+			get wakeSources() {
+				return runActive ? { jobs: ["job-1"], agents: [], queued: false } : undefined;
+			},
+		},
+	});
+	const end = () => {
+		runActive = false;
+	};
+	return { ctx, end };
+}
+
 describe("EventController terminal title across agent_pause", () => {
 	const pause = (yielded: boolean) => ({ type: "agent_pause", messages: [message("stop")], yielded, awaiting: false });
 
@@ -191,6 +214,63 @@ describe("EventController terminal title across agent_pause", () => {
 		await send(pause(true));
 		expect(title).not.toHaveBeenCalledWith("idle");
 		expect(activityEnd).not.toHaveBeenCalled();
+	});
+
+	it("clears the Working loader at an awaiting pause and completes only at the run's agent_end", async () => {
+		// The model has handed control back while its background job still runs.
+		// A cancelled or acknowledged job never delivers a wake; the session then
+		// ends the run with `agent_end`, which performs the deferred finish.
+		cfgCompletionNotify.override(settings, "on");
+		const { ctx, end } = makeAwaitingContext();
+		ctx.ensureWorkingRow();
+		const controller = new EventController(ctx);
+		await feed(controller, awaitingPause());
+		// The model's Working row is dropped; main remounts it as the named wait on the job.
+		expect(ctx.clearWorking).toHaveBeenCalledWith("turn");
+		expect(ctx.working).toBe("turn");
+		expect(ctx.setWorkingMessage).toHaveBeenCalledWith(expect.any(Function));
+		// The job can still wake the run, so it has not completed yet.
+		expect(notify).not.toHaveBeenCalled();
+
+		end();
+		await feed(controller, agentEnd("stop"));
+		expect(notify).toHaveBeenCalledWith(expect.objectContaining({ type: "completion" }));
+		expect(ctx.working).toBeUndefined();
+	});
+
+	it("clears the Working loader at an awaiting pause in a focused view too", async () => {
+		const { ctx } = makeAwaitingContext();
+		Object.assign(ctx, { focusedAgentId: "Worker" });
+		ctx.ensureWorkingRow();
+		const controller = new EventController(ctx);
+		await feed(controller, awaitingPause());
+		expect(ctx.working).toBeUndefined();
+	});
+
+	it("keeps the woken run's Working loader when background work resumes the agent", async () => {
+		const { ctx } = makeAwaitingContext();
+		ctx.ensureWorkingRow();
+		const controller = new EventController(ctx);
+		await feed(controller, awaitingPause());
+		// The model's Working row stops; the named, interruptible wait owns its replacement.
+		expect(ctx.clearWorking).toHaveBeenCalledTimes(1);
+		expect(ctx.clearWorking).toHaveBeenCalledWith("turn");
+		expect(ctx.working).toBe("turn");
+		expect(ctx.setWorkingMessage).toHaveBeenLastCalledWith(expect.any(Function));
+		expect(controller.isAwaitingAsyncWork()).toBe(true);
+		// The job result woke the loop: the pause must not have stopped the woken run's loader.
+		Object.assign(ctx.session, { isStreaming: true });
+		await feed(controller, { type: "agent_start" });
+		expect(ctx.working).toBe("turn");
+		// The row stops naming the wait and follows the woken loop again.
+		expect(ctx.setWorkingMessage).toHaveBeenLastCalledWith();
+		expect(controller.isAwaitingAsyncWork()).toBe(false);
+		// The woken run's own agent_end finalizes it.
+		expect(
+			(ctx.clearWorking as unknown as Mock<(kind?: string) => boolean>).mock.calls.filter(
+				([kind]) => kind === "turn",
+			),
+		).toHaveLength(1);
 	});
 
 	it("transitions to idle and tears down on the terminal agent_end", async () => {

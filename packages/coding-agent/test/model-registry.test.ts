@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Effort, type FetchImpl, type Model, type OpenAICompat, type ThinkingConfig } from "@oh-my-pi/pi-ai";
+import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -240,6 +241,30 @@ describe("ModelRegistry", () => {
 			);
 		});
 
+		test("lists seeded realtime rows for the live role only", async () => {
+			await authStorage.credentials.set("xai-grok-build", [
+				{
+					type: "oauth",
+					access: "grok-build-access-token",
+					refresh: "grok-build-refresh-token",
+					expires: Date.now() + 60 * 60_000,
+				},
+			]);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			const voice = expect.objectContaining({
+				provider: "xai-grok-build",
+				id: "grok-voice-latest",
+				api: "xai-realtime",
+				baseUrl: "https://api.x.ai/v1",
+				kind: "realtime",
+			});
+
+			expect(registry.getAvailable("all")).toContainEqual(voice);
+			expect(registry.getAvailable()).not.toContainEqual(voice);
+			expect(roleCandidatePool("live", Settings.isolated(), registry)).toContainEqual(voice);
+			expect(roleCandidatePool("default", Settings.isolated(), registry)).not.toContainEqual(voice);
+		});
+
 		test("keeps image and speech fallback runners across authoritative chat cache and refresh", async () => {
 			authStorage.keys.setRuntime("deepinfra", "deepinfra-test-key");
 			const image = "deepinfra/black-forest-labs/FLUX-2-pro";
@@ -273,6 +298,134 @@ describe("ModelRegistry", () => {
 
 			expect(runnerRoutes()).toEqual([image, speech]);
 			expect(deepinfraIds()).toEqual([]);
+		});
+
+		test("native custom APIs leave coding pools through refresh and cache", async () => {
+			const provider = "gateway-native";
+			const baseUrl = "https://gateway.example/v1";
+			const nativeUrl = "https://gateway.example/typesafe";
+			const testSettings = Settings.isolated({ modelRoles: { judge: provider + "/vendor/native-v1" } });
+			writeConfig({
+				[provider]: {
+					baseUrl,
+					api: "openai-completions",
+					apiKey: "native-test-key",
+					authHeader: true,
+					headers: { "X-Tenant": "native-test" },
+					discovery: { type: "openai-models-list", bifrost: true },
+					models: [
+						{
+							id: "vendor/native-v1",
+							api: "typesafe",
+							baseUrl: nativeUrl,
+							headers: { "X-Selected": "same" },
+							supportsTools: true,
+						},
+						{
+							id: "vendor/new-v2",
+							api: "openrouter-decisions",
+							baseUrl,
+							headers: { "X-Selected": "new" },
+							supportsTools: true,
+							cost: { input: 3, output: 4, cacheRead: 0, cacheWrite: 0 },
+						},
+						{ id: "jev-preview", api: "openai-completions", baseUrl, supportsTools: true },
+					],
+				},
+			});
+			let discoveryCalls = 0;
+			const fetchMock: FetchImpl = async (input, init) => {
+				expect(String(input)).toBe(baseUrl + "/models?page_size=1000");
+				expect(new Headers(init?.headers).get("authorization")).toBe("Bearer native-test-key");
+				discoveryCalls++;
+				return Response.json({
+					data: [
+						{
+							id: "vendor/native-v1",
+							kind: "chat",
+							supports_tools: true,
+							context_length: 8192,
+							max_output_tokens: 512,
+							pricing: { prompt: "0.000001", completion: "0.000002" },
+						},
+						{ id: "unrelated-chat", kind: "chat", supports_tools: true },
+					],
+				});
+			};
+			const assertNativePools = async (registry: ModelRegistry) => {
+				const same = registry.find(provider, "vendor/native-v1");
+				const fresh = registry.find(provider, "vendor/new-v2");
+				const chat = registry.find(provider, "jev-preview");
+				expect(same).toMatchObject({
+					id: "vendor/native-v1",
+					provider,
+					api: "typesafe",
+					baseUrl: nativeUrl,
+					kind: "judge",
+					supportsTools: false,
+					contextWindow: 8192,
+					maxTokens: 512,
+				});
+				expect(same?.requestModelId ?? same?.id).toBe("vendor/native-v1");
+				expect(same?.cost.input).toBeCloseTo(1, 8);
+				expect(same?.cost.output).toBeCloseTo(2, 8);
+				expect(fresh).toMatchObject({
+					id: "vendor/new-v2",
+					provider,
+					api: "openrouter-decisions",
+					baseUrl,
+					kind: "judge",
+					supportsTools: false,
+					cost: { input: 3, output: 4 },
+				});
+				expect(fresh?.requestModelId ?? fresh?.id).toBe("vendor/new-v2");
+				expect(chat).toMatchObject({ provider, api: "openai-completions", baseUrl, supportsTools: true });
+				expect(modelKind(chat!)).toBe("chat");
+				const ids = (models: Model[]) =>
+					models
+						.filter(model => model.provider === provider)
+						.map(model => model.id)
+						.sort();
+				expect(ids(registry.getAvailable("judge"))).toEqual(["vendor/native-v1", "vendor/new-v2"]);
+				expect(ids(registry.getAvailable())).toEqual(["jev-preview", "unrelated-chat"]);
+				expect(ids(registry.getAll())).toEqual(["jev-preview", "unrelated-chat"]);
+				expect(ids(roleCandidatePool("default", testSettings, registry))).toEqual([
+					"jev-preview",
+					"unrelated-chat",
+				]);
+				expect(ids(roleCandidatePool("task", testSettings, registry))).toEqual(["jev-preview", "unrelated-chat"]);
+				const chain = resolveRoleChain("judge", testSettings, roleCandidatePool("judge", testSettings, registry));
+				expect(chain[0]?.model.id).toBe("vendor/native-v1");
+				expect(chain[0]?.model.api).toBe("typesafe");
+				for (const [model, selected] of [
+					[same, "same"],
+					[fresh, "new"],
+					[chat, null],
+				] as const) {
+					expect(await registry.getApiKey(model!)).toBe("native-test-key");
+					const headers = new Headers(await registry.resolveModelHeaders(model!));
+					expect(headers.get("authorization")).toBe("Bearer native-test-key");
+					expect(headers.get("x-tenant")).toBe("native-test");
+					expect(headers.get("x-selected")).toBe(selected);
+				}
+			};
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock, settings: testSettings });
+			await registry.refreshProvider(provider, "online");
+			await assertNativePools(registry);
+			await registry.refreshProvider(provider, "online");
+			await assertNativePools(registry);
+			let cachedFetchCalls = 0;
+			const cached = new ModelRegistry(authStorage, modelsJsonPath, {
+				settings: testSettings,
+				fetch: async () => {
+					cachedFetchCalls++;
+					throw new Error("Cached native startup must not discover");
+				},
+			});
+			await assertNativePools(cached);
+			expect(cached.getProviderDiscoveryState(provider)?.status).toBe("cached");
+			expect(discoveryCalls).toBe(2);
+			expect(cachedFetchCalls).toBe(0);
 		});
 
 		test("disabled runner providers remain excluded from available kind and all pools", () => {
@@ -581,7 +734,7 @@ describe("ModelRegistry", () => {
 			// bundled catalog — otherwise a regen that scores it silently wins here.
 			const sol = { id: "gpt-5.7-sol", name: "GPT-5.7 Sol", tool_call: true, int: 60.9, tps: 70.4 };
 			const { fetch } = routes({
-				"https://catalog.stencil.so/models.json.zstd": {
+				"https://models.dev/api.json": {
 					openai: { id: "openai", name: "OpenAI", models: { [sol.id]: sol } },
 				},
 				"https://proxy.example/v1/models": listing(sol.id),
@@ -1132,6 +1285,8 @@ describe("ModelRegistry", () => {
 				openrouter: {
 					modelOverrides: {
 						[SONNET]: { thinking: budget },
+						// Sonnet 4.5 publishes reasoning support, but no effort parameter on OpenRouter.
+						"anthropic/claude-sonnet-4.5": { thinking: budget },
 						"deepseek/deepseek-v4-flash-0731": { thinking: deepseek },
 					},
 				},
@@ -1143,6 +1298,17 @@ describe("ModelRegistry", () => {
 			expect(thinkingOf("anthropic", "claude-custom")).toEqual(customThinking);
 			expect(thinkingOf("openrouter", SONNET)).toEqual(budget);
 			expect(thinkingOf("openrouter", "deepseek/deepseek-v4-flash-0731")).toEqual(deepseek);
+			// Overrides do not advertise an effort parameter OpenRouter does not accept.
+			const sonnet45 = providerModels(registry, "openrouter").find(
+				model => model.id === "anthropic/claude-sonnet-4.5",
+			);
+			expect(sonnet45).toMatchObject({ reasoning: true, reasoningEffortSupport: "unsupported" });
+			expect(sonnet45?.thinking).toBeUndefined();
+			expect(sonnet45?.compat).toMatchObject({ supportsReasoningEffort: false, omitReasoningEffort: true });
+			expect(
+				providerModels(registry, "openrouter").find(model => model.id === "deepseek/deepseek-v4-flash-0731")
+					?.reasoningEffortSupport,
+			).toBe("supported");
 			// Without prefixBinding, pruning/compaction stop preserving the bound prefix
 			// and prefix-mismatch 400s are not retried (#17276).
 			expect(thinkingOf("anthropic", "claude-opus-5-5")).toEqual({ ...opus, prefixBinding: true });
@@ -1246,7 +1412,7 @@ describe("ModelRegistry", () => {
 			const gpt56 = providerModels(registry, "openai").find(model => model.id === "gpt-5.6");
 			expect(gpt56?.cost.input).toBe(99);
 			expect(gpt56?.cost.output).toBeGreaterThan(0);
-			expect(gpt56?.cost.longContext).toMatchObject({ inputThreshold: 272_000, input: 8, output: 30 });
+			expect(gpt56?.cost.longContext?.[0]).toMatchObject({ inputThreshold: 272_000, input: 8, output: 30 });
 		});
 
 		test("non-price overrides keep scheduled rates while user prices stay fixed across tariff changes", () => {
@@ -1547,7 +1713,9 @@ describe("ModelRegistry", () => {
 			try {
 				// The refresh has started, but its async discovery cannot have published a new catalog yet.
 				await Promise.resolve();
-				expect(resolveSessionModelSelector(registry, `${provider}/${variantId}`)?.model).toMatchObject({
+				expect(
+					resolveSessionModelSelector(registry, `${provider}/${variantId}`, Settings.isolated())?.model,
+				).toMatchObject({
 					id: variantId,
 					requestModelId: baseId,
 					contextWindow: 1_000_000,
@@ -1597,6 +1765,112 @@ describe("ModelRegistry", () => {
 					resolveFactoryDroidPolicy({ id })?.limits.contextWindow,
 				);
 			}
+		});
+	});
+
+	describe("built-in discovery proxy routing", () => {
+		const GROK_BUILD_MODELS_URL = "https://cli-chat-proxy.grok.com/v1/models";
+		let originalGrokBuildProxy: string | undefined;
+		let originalGenericProxy: string | undefined;
+
+		beforeEach(() => {
+			originalGrokBuildProxy = Bun.env.PI_PROXY_XAI_GROK_BUILD;
+			originalGenericProxy = Bun.env.PI_PROXY;
+			delete Bun.env.PI_PROXY;
+			__resetProxyCache();
+		});
+
+		afterEach(() => {
+			if (originalGrokBuildProxy === undefined) delete Bun.env.PI_PROXY_XAI_GROK_BUILD;
+			else Bun.env.PI_PROXY_XAI_GROK_BUILD = originalGrokBuildProxy;
+			if (originalGenericProxy === undefined) delete Bun.env.PI_PROXY;
+			else Bun.env.PI_PROXY = originalGenericProxy;
+			__resetProxyCache();
+		});
+
+		async function discoverGrokBuild(): Promise<{
+			calls: Array<{ url: string; proxy: unknown }>;
+			registry: ModelRegistry;
+		}> {
+			// A future-dated OAuth credential is peeked (never refreshed) during the
+			// discovery preflight, so no network call escapes the recording fetch.
+			await authStorage.credentials.set("xai-grok-build", [
+				{
+					type: "oauth",
+					access: "grok-build-access-token",
+					refresh: "grok-build-refresh-token",
+					expires: Date.now() + 60 * 60_000,
+				},
+			]);
+			const calls: Array<{ url: string; proxy: unknown }> = [];
+			const fetchMock: FetchImpl = async (input, init) => {
+				const url = input instanceof Request ? input.url : String(input);
+				calls.push({ url, proxy: (init as { proxy?: unknown } | undefined)?.proxy });
+				if (url === GROK_BUILD_MODELS_URL) {
+					return new Response(JSON.stringify({ data: [{ id: "grok-4.5" }, { id: "grok-composer-2.5-fast" }] }), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					});
+				}
+				throw new Error(`Unexpected URL: ${url}`);
+			};
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+			await registry.refreshProvider("xai-grok-build", "online");
+			return { calls, registry };
+		}
+
+		// xai-grok-build discovery hits the region-split cli-chat-proxy.grok.com,
+		// where grok-4.5 is US-only. Discovery must honor the same per-provider
+		// proxy env that inference uses (stream.ts) so it egresses via the US
+		// tunnel; otherwise it discovers the non-US grok-build instead.
+		test("routes xai-grok-build discovery through PI_PROXY_XAI_GROK_BUILD", async () => {
+			Bun.env.PI_PROXY_XAI_GROK_BUILD = "http://localhost:9931";
+			__resetProxyCache();
+
+			const { calls, registry } = await discoverGrokBuild();
+
+			const modelsCall = calls.find(c => c.url === GROK_BUILD_MODELS_URL);
+			expect(modelsCall?.proxy).toBe("http://localhost:9931");
+			expect(providerModels(registry, "xai-grok-build").map(m => m.id)).toContain("grok-4.5");
+		});
+
+		test("leaves discovery unproxied when no PI_PROXY is set for the provider", async () => {
+			delete Bun.env.PI_PROXY_XAI_GROK_BUILD;
+			__resetProxyCache();
+
+			const { calls } = await discoverGrokBuild();
+
+			const modelsCall = calls.find(c => c.url === GROK_BUILD_MODELS_URL);
+			expect(modelsCall).toBeDefined();
+			expect(modelsCall?.proxy).toBeUndefined();
+		});
+
+		test("discovers Grok Build on the chat proxy when cached api.x.ai voice rows lead the snapshot", async () => {
+			// The cached Grok Build roster mixes chat rows on the chat proxy with
+			// voice runner rows that keep their api.x.ai origin. A provider base URL
+			// read off the first row with any baseUrl handed api.x.ai to the
+			// discovery manager, which rejects every non-canonical URL, so model
+			// refresh, credential sync and client-version refresh all failed.
+			const bundled = getBundledModels("xai-grok-build") as Model[];
+			const voice = bundled.filter(model => model.baseUrl === "https://api.x.ai/v1");
+			const chat = bundled.filter(model => model.baseUrl === "https://cli-chat-proxy.grok.com/v1");
+			expect(voice.map(model => model.id)).toEqual(
+				expect.arrayContaining(["grok-tts", "grok-voice-transcribe-2.0"]),
+			);
+			expect(chat.length).toBeGreaterThan(0);
+			writeModelCache(
+				"xai-grok-build",
+				Date.now(),
+				[...voice, ...chat],
+				true,
+				fingerprintStaticModels(bundled, { authoritative: true }),
+				path.join(tempDir, "models.db"),
+			);
+
+			const { calls, registry } = await discoverGrokBuild();
+
+			expect(registry.getProviderBaseUrl("xai-grok-build")).toBe("https://cli-chat-proxy.grok.com/v1");
+			expect(calls.some(c => c.url === GROK_BUILD_MODELS_URL)).toBe(true);
 		});
 	});
 
@@ -1861,8 +2135,10 @@ describe("ModelRegistry", () => {
 			await Settings.init({ inMemory: true });
 			cfgExtendedContext.set(settings, true);
 			const registry = create();
+			const originalCodexWindow = registry.find("openai-codex", "gpt-5.6-terra")?.contextWindow;
+			if (originalCodexWindow === undefined) throw new Error("Missing Codex model fixture");
 			await expectWindows(registry, settings, "openai", "gpt-5.6-terra", [1_050_000, 272_000, 1_050_000]);
-			expect(registry.find("openai-codex", "gpt-5.6-terra")?.contextWindow).toBe(1_000_000);
+			expect(registry.find("openai-codex", "gpt-5.6-terra")?.contextWindow).toBe(originalCodexWindow);
 		});
 
 		test("a compaction point past the standard window opts only that model into its extended window", async () => {
@@ -2104,6 +2380,24 @@ describe("ModelRegistry", () => {
 			},
 		);
 
+		test("does not offer bundled Antigravity chat ids absent from a fresh account roster after restart", () => {
+			const served = getBundledModels("google-antigravity").find(model => model.id === "claude-sonnet-4-6");
+			if (!served) throw new Error("Missing bundled Antigravity control model");
+			writeModelCache(
+				"google-antigravity",
+				Date.now(),
+				[served],
+				true,
+				fingerprintStaticModels(getBundledModels("google-antigravity"), { authoritative: true }),
+				cacheDb,
+			);
+			const restarted = create();
+
+			expect(restarted.find("google-antigravity", "claude-sonnet-4-6")).toBeDefined();
+			expect(restarted.find("google-antigravity", "claude-sonnet-5-5")).toBeUndefined();
+			expect(restarted.find("google-antigravity", "gemini-3-pro-image")).toBeDefined();
+		});
+
 		test.each([
 			["synthetic", "https://api.synthetic.new/openai/v1/models", "hf:zai-org/GLM-5.1", "hf:moonshotai/Kimi-K2.5"],
 			["zhipu-coding-plan", "https://open.bigmodel.cn/api/coding/paas/v4/models", "glm-5.1", "glm-5.2"],
@@ -2180,6 +2474,53 @@ describe("ModelRegistry", () => {
 				expect(discovery).toMatchObject({ status: "unavailable", optional: false, stale: true, source: "bundled" });
 				expect(discovery?.fetchedAt).toBeUndefined();
 			}
+		});
+	});
+
+	describe("effort-tier variant collapsing", () => {
+		test("modelOverrides keyed by retired variant ids re-key onto the collapsed model", () => {
+			const registry = create({
+				"google-antigravity": { modelOverrides: { "gemini-3-pro-high": { contextWindow: 222_222 } } },
+			});
+			expect(registry.find("google-antigravity", "gemini-3-pro")?.contextWindow).toBe(222_222);
+			// The retired selector resolves to the same collapsed model.
+			expect(registry.find("google-antigravity", "gemini-3-pro-high")?.id).toBe("gemini-3-pro");
+		});
+
+		test("retired variant maximum override wins over a larger custom maximum", async () => {
+			const testSettings = Settings.isolated();
+			cfgExtendedContext.set(testSettings, true);
+			const registry = create(
+				{
+					"google-antigravity": {
+						baseUrl: "https://example.com/v1",
+						api: "google-gemini-cli",
+						auth: "none",
+						models: [{ id: "gemini-3-pro", contextWindow: 128_000, maxContextWindow: 800_000 }],
+						modelOverrides: { "gemini-3-pro-high": { maxContextWindow: 512_000 } },
+					},
+				},
+				{ settings: testSettings },
+			);
+			expect(registry.getError()).toBeUndefined();
+			expect(registry.find("google-antigravity", "gemini-3-pro-high")).toMatchObject({
+				id: "gemini-3-pro",
+				contextWindow: 512_000,
+			});
+			await expectWindows(registry, testSettings, "google-antigravity", "gemini-3-pro", [512_000, 128_000, 512_000]);
+
+			await registry.refresh("offline");
+			expect(registry.getError()).toBeUndefined();
+			expect(registry.find("google-antigravity", "gemini-3-pro")?.contextWindow).toBe(512_000);
+			expect(registry.find("google-antigravity", "gemini-3-pro-high")?.contextWindow).toBe(512_000);
+		});
+
+		test("suppressed selectors keyed by retired variant ids bind to the collapsed id", () => {
+			const registry = create({});
+			registry.suppressSelector("google-antigravity/gemini-3-pro-high", Date.now() + 60_000);
+			expect(registry.isSelectorSuppressed("google-antigravity/gemini-3-pro")).toBe(true);
+			expect(registry.isSelectorSuppressed("google-antigravity/gemini-3-pro-low")).toBe(true);
+			expect(registry.isSelectorSuppressed("google-antigravity/gemini-2.5-pro")).toBe(false);
 		});
 	});
 

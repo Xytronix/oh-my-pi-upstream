@@ -1,4 +1,4 @@
-import type { Api } from "../types";
+import type { Api, StopDetails } from "../types";
 import { callerAbortReason } from "./abort";
 import type { AbortSourceTracker } from "../utils/abort";
 import {
@@ -7,7 +7,16 @@ import {
 	stripRawHttpRequestDiagnostics,
 } from "../utils/http-inspector";
 import { getHeadersFromError, getShouldRetryFromHeaders, stripRetryAfterHint } from "../utils/retry-after";
-import { addFlag, classify, classifyMessage, Flag, is, status } from "./flags";
+import {
+	addFlag,
+	classify,
+	classifyMessage,
+	Flag,
+	is,
+	isPromptPolicyRefusal,
+	isPromptPolicyRefusalError,
+	status,
+} from "./flags";
 import { formatMessage } from "./format";
 import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
 
@@ -44,6 +53,12 @@ export interface FinalizeResult {
 	message: string;
 	/** The error is a usage limit for the requested model alone ({@link isModelScopedLimit}). */
 	modelScoped: boolean;
+	/**
+	 * `{ type: "refusal", category: "provider_policy" }` when the provider refused the
+	 * prompt itself ({@link isPromptPolicyRefusal}): a terminal denial that no retry,
+	 * credential rotation or transport fallback may resend.
+	 */
+	stopDetails?: StopDetails;
 }
 
 /**
@@ -57,7 +72,6 @@ export interface FinalizeResult {
  * formatting is wrapped so a formatter throw can never skip the caller's `stream.end()`.
  */
 export async function finalize(error: unknown, opts: FinalizeOptions = {}): Promise<FinalizeResult> {
-	const aborted = opts.abortTracker ? opts.abortTracker.wasCallerAbort() : opts.signal?.aborted === true;
 	const errorStatus = status(error);
 	const currentStatus = errorStatus ?? opts.capturedErrorResponse?.status;
 
@@ -82,6 +96,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		const description = describeBlankError(error, opts.provider, currentStatus, blankUsageLimit);
 		message = `${description}${message.slice(cause.length)}`;
 	}
+	const aborted = opts.abortTracker ? opts.abortTracker.wasCallerAbort() : opts.signal?.aborted === true;
 
 	// A captured status is transport context for the original error. Put it at
 	// the root of the classification cause chain so terminal 4xx policy governs
@@ -116,6 +131,9 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		stopReason: aborted ? "aborted" : "error",
 		message,
 		modelScoped: isModelScopedLimit(error),
+		...(!aborted && (isPromptPolicyRefusal(message) || isPromptPolicyRefusalError(error))
+			? { stopDetails: { type: "refusal", category: "provider_policy" } }
+			: {}),
 	};
 }
 

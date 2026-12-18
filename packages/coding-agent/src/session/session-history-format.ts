@@ -26,6 +26,7 @@ import { compactionLabel, compactionSummaryLabel, IDLE_COMPACTION_MARKER_MESSAGE
 import { compactionMarkerLabel } from "./compaction/transcript-label";
 import { portableCompactionSymbols } from "./compaction/portable-symbols";
 import { truncateMiddle } from "../tools/streaming-output";
+import { formatAgentPeer, parseAgentPeerMetadata } from "../irc/irc-types";
 
 export interface HistoryFormatOptions {
 	/** Human histories show portable action labels and display-only maintenance events; advisor input defaults to model text. */
@@ -469,20 +470,41 @@ function customOneLiner(msg: CustomMessage | HookMessage, transform?: ToolIOTran
 	const str = (key: string): string => (typeof details[key] === "string" ? (details[key] as string) : "");
 	switch (msg.customType) {
 		case "irc:incoming":
-			return `[irc] ${str("from") || "?"} → me: ${previewLine(str("message"), transform)}`;
+			return `[irc] ${formatAgentPeer(str("from"), parseAgentPeerMetadata(details.fromPeer))} → me: ${previewLine(str("message"), transform)}`;
+		case "irc:autoreply":
+			return `[irc] me → ${formatAgentPeer(str("to"), parseAgentPeerMetadata(details.toPeer))}: ${previewLine(str("body"), transform)}`;
 		case "irc:relay":
-			return `[irc] ${str("from") || "?"} → ${str("to") || "?"}: ${previewLine(str("body"), transform)}`;
+			return `[irc] ${formatAgentPeer(str("from"), parseAgentPeerMetadata(details.fromPeer))} → ${formatAgentPeer(str("to"), parseAgentPeerMetadata(details.toPeer))}: ${previewLine(str("body"), transform)}`;
 		case "irc:workpool":
-			return `[pool] ${str("pool")} → ${str("to") || "?"}: ${previewLine(str("body"), transform)}`;
+			return `[pool] ${str("pool")} → ${formatAgentPeer(str("to"), parseAgentPeerMetadata(details.toPeer))}: ${previewLine(str("body"), transform)}`;
 		case "async-result": {
 			const jobs = Array.isArray(details.jobs) && details.jobs.length > 0 ? details.jobs : [details];
 			const labels = jobs
 				.map(job => {
-					const j = (job ?? {}) as Record<string, unknown>;
-					return typeof j.label === "string" && j.label ? j.label : typeof j.jobId === "string" ? j.jobId : "job";
+					if (!job || typeof job !== "object") return "job";
+					const jobIdValue = Reflect.get(job, "jobId");
+					const jobId = typeof jobIdValue === "string" ? jobIdValue : "job";
+					const agentIdValue = Reflect.get(job, "agentId");
+					const agentId = typeof agentIdValue === "string" ? agentIdValue : undefined;
+					const execution = Reflect.get(job, "execution");
+					const peer =
+						parseAgentPeerMetadata(Reflect.get(job, "peer")) ??
+						(execution && typeof execution === "object"
+							? parseAgentPeerMetadata({
+									name: Reflect.get(execution, "name"),
+									title: Reflect.get(execution, "sessionTitle"),
+									route: "supervisor",
+								})
+							: undefined);
+					const label = Reflect.get(job, "label");
+					if (agentId || peer) {
+						const identity = formatAgentPeer(agentId ?? jobId, peer);
+						return `${identity}${agentId && jobId !== agentId ? ` · job ${jobId}` : ""}`;
+					}
+					return typeof label === "string" && label ? label : jobId;
 				})
 				.join(", ");
-			return `[async-result] ${previewLine(labels, transform)}`;
+			return `[async-result] ${previewLine(labels, transform, 400)}`;
 		}
 		case "image-attachment": {
 			// The notice body is model-facing boilerplate; its path would be cut by `oneLine`.
@@ -625,8 +647,14 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 			case "developer": {
 				const text = contentToText(msg.content);
 				if (!text.trim()) break;
+				const communication =
+					msg.role === "user" && msg.attribution === "agent" ? msg.agentCommunication : undefined;
+				const roleLabel =
+					communication?.kind === "irc"
+						? `agent (IRC ← ${formatAgentPeer(communication.from, communication.fromPeer)})`
+						: msg.role;
 				if (opts?.watchedRoles) {
-					const label = `**${msg.role}**:`;
+					const label = `**${roleLabel}**:`;
 					if (lastWatchedLabel === label) {
 						lines.push(text, "");
 					} else {
@@ -634,7 +662,7 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 						lastWatchedLabel = label;
 					}
 				} else {
-					lines.push(`## ${msg.role}`, "", text, "");
+					lines.push(`## ${roleLabel}`, "", text, "");
 				}
 				break;
 			}

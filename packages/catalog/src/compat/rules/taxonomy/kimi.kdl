@@ -1,4 +1,5 @@
 class "kimi" {
+    logo "moonshot"
     namespace "moonshotai"
     bounded "kimi"
     // Kimi Code exposes bare K3 SKUs; selectors may include a provider namespace.

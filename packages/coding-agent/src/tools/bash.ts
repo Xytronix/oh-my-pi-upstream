@@ -60,6 +60,7 @@ import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
+import { SUPERVISOR_PARENT_TOOL_CALL_ENV, SUPERVISOR_ROOT_SESSION_ENV } from "../workload/supervisor";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
 import { backgroundJobToolContext, createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
 import { InternalUrlRouter } from "../internal-urls";
@@ -84,7 +85,7 @@ import { appendImageLinks } from "../utils/image-temp";
 import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
-import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
+import { canToolAllowAvoidPrompt, resolveApprovalFromContext, truncateForPrompt } from "./approval";
 import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
@@ -115,13 +116,23 @@ import {
 	tokenizeShellSegments,
 	withoutLeadingEnvironmentAssignments,
 } from "./shell-tokenize";
+import {
+	bindGuardProbeScope,
+	callProbeBudget,
+	findPipelineGuardHits,
+	findShellGuardHit,
+	type GuardHit,
+	type GuardScope,
+	inGuardProbeScope,
+	type ShellGuardOptions,
+} from "./guard-rules";
 import { ToolAbortError } from "./tool-errors";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import type { ToolCommandDispatch } from "./tool-commands";
 
-import { cfgToolsMaxTimeout } from "./settings";
+import { cfgLaunchEnabled, cfgToolsGuardRules, cfgToolsMaxTimeout } from "./settings";
 import {
 	type BashApprovalPatternRule,
 	type BashPatternApproval,
@@ -134,6 +145,7 @@ import {
 } from "../exec/settings";
 import { cfgDisplayShellVisualization } from "../modes/settings";
 import { cfgWorktreeClone, ovnfsCommand } from "../task/settings";
+import { loadModelPolicy, modelPolicyActive } from "../config/model-policy";
 import { sessionShellSpeech } from "../tts/shell-speech";
 import { nativeShapingOff, shapeToolText, shapingExperiment } from "../spotlight";
 import { SPOTLIGHT_FULL_OUTPUT_MAX_BYTES } from "../spotlight/types";
@@ -561,6 +573,7 @@ const bashSchemaBase = type({
 	"timeout?": type("number").describe(BASH_TIMEOUT_DESCRIPTION),
 	"pty?": "boolean",
 	"notify?": "string",
+	"deliver?": '"now" | "idle"',
 });
 
 const bashSchemaWithService = bashSchemaBase.merge({
@@ -579,6 +592,11 @@ export interface BashToolInput {
 	timeout?: number;
 	name?: string;
 	ready?: ServiceReady;
+	/**
+	 * Result of a call that moves to the background: `"now"` (default) wakes the session when it settles, `"idle"`
+	 * waits for its next turn or `wait`.
+	 */
+	deliver?: "now" | "idle";
 	/** Report matching output lines after promotion, or while a named service runs. */
 	notify?: string;
 	pty?: boolean;
@@ -928,7 +946,35 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return isToolCommandLine(command, new Set(toolCommandNames(this.session)));
 	}
 
-	readonly approval = (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): ToolApprovalDecision => {
+	readonly approval = (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): ToolApprovalDecision =>
+		this.#decide(args, ctx, query, this.#probeCanChangeDecision(ctx));
+
+	/** The extension wrapper's binding before its final gate: the gate and the prompt rows share a probe budget. */
+	readonly bindApprovalTargets = (): void => bindGuardProbeScope();
+
+	/**
+	 * Whether a `discard_changes`/`kills_harness` probe can change how this call resolves. A lookup
+	 * with no call context outside the call's own approval (the agent loop's scheduling lookup) only
+	 * reads the tier, which no probe changes. Under `yolo` a bare safety override is ignored, so a
+	 * hit only matters when the user set a `tools.approval.bash` policy (a hit then replaces a
+	 * `bash.patterns` allow). The mode is the one `resolveApproval` resolves this call under, which a
+	 * caller can choose apart from the settings (the ACP permission gate asks under `always-ask` when
+	 * `yolo` is only the schema default); a direct call resolves it the way the extension wrapper
+	 * does: from the call context, else the session settings.
+	 */
+	#probeCanChangeDecision(ctx: AgentToolContext | undefined): boolean {
+		if (!ctx && !inGuardProbeScope()) return false;
+		const { approvalMode, userPolicies } =
+			ctx?.approvalResolution ?? resolveApprovalFromContext(ctx ?? { settings: this.session.settings });
+		return approvalMode !== "yolo" || Object.hasOwn(userPolicies, this.name);
+	}
+
+	#decide(
+		args: unknown,
+		ctx: AgentToolContext | undefined,
+		query: ToolApprovalQuery | undefined,
+		probe: boolean,
+	): ToolApprovalDecision {
 		const input = (args ?? {}) as Partial<BashToolInput>;
 		const rawCommand = input.command;
 		const command = typeof rawCommand === "string" ? rawCommand : "";
@@ -1027,9 +1073,42 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				}
 			}
 		}
+		const guardHit = this.#guardHit(command, {
+			probe,
+			budget: probe ? callProbeBudget(command, ctx?.toolCall) : undefined,
+		});
+		if (guardHit) return { tier: "exec", override: true, reason: guardHit.reason };
 		if (decision.kind === "allow") return { tier: "write", policy: "allow" };
 		return "exec";
-	};
+	}
+	/**
+	 * The fixed guard rule (`tools.guardRules`) `command` breaks over its top-level commands, or
+	 * `undefined`, as always with the setting off. The critical patterns are not among the rules:
+	 * they match the raw command line either way. The rules see the call start in the session cwd
+	 * and follow a leading `cd` that execution hoists as part of the command.
+	 */
+	#guardHit(command: string, options: ShellGuardOptions): GuardHit | undefined {
+		return cfgToolsGuardRules.get(this.session.settings)
+			? findShellGuardHit(command, this.#guardScope(command), options)
+			: undefined;
+	}
+	/**
+	 * Where the fixed guard rules see `command` start: the session cwd. A leading `cd ... &&` that
+	 * execution hoists onto a target with no host directory the guard can place (an internal URL such
+	 * as `local://notes`, or one execution cannot resolve, such as `@local://notes`) leaves the
+	 * probing rules an unknown starting directory ({@link GuardScope.cwdStandIn}).
+	 */
+	#guardScope(command: string): GuardScope {
+		const scope: GuardScope = { cwd: this.session.cwd ?? process.cwd(), home: os.homedir() };
+		const cd = extractLeadingCdTarget(command);
+		if (cd?.separator !== "&&") return scope;
+		try {
+			resolveShellDirectory(cd.path, scope.cwd);
+			return scope;
+		} catch {
+			return { ...scope, cwdStandIn: true };
+		}
+	}
 	/**
 	 * `bash.patterns` rules and env allowlist for the session (`session`) and for the operator layers
 	 * alone (`authority`, from `Settings.grantAuthority()`); `authority` is `session` when they agree.
@@ -1096,12 +1175,28 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(command)) &&
 			!segmentCritical.some(Boolean);
 		if (wholeChainOnlyCritical) return null;
+		// Each clause is one pipeline of the guard's parse of the whole chain, checked from the directory
+		// the clauses before it leave, after the commands known to have succeeded before it. A hit no
+		// clause can carry (`size_limit`), or a parse with more pipelines than clauses, leaves the chain
+		// to the plain command row. The rows are checks for this call: their probes share the budget of
+		// the call's approval paths, so they ask nothing the gate already asked.
+		const budget = callProbeBudget(command);
+		const segmentGuards = cfgToolsGuardRules.get(this.session.settings)
+			? findPipelineGuardHits(command, this.#guardScope(command), { budget })
+			: [];
+		if (
+			segmentGuards.length > clauses.length ||
+			(!segmentGuards.some(Boolean) && this.#guardHit(command, { budget }))
+		) {
+			return null;
+		}
 
 		let chainUntainted = true;
 		const rows: string[] = [];
 		for (let i = 0; i < clauses.length; i++) {
 			const clause = clauses[i]!;
 			const isCritical = segmentCritical[i]!;
+			const guardRule = segmentGuards[i]?.rule;
 			const literalEligible = clauseEligibility[i]!;
 			const mutatesShellState = clauseMutatesShellState(clause, literalEligible);
 			const segmentRule = resolveClauseRule(clause, literalEligible, clauseRestrictions[i]!, policy);
@@ -1119,6 +1214,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				chainUntainted &&
 				literalEligible &&
 				!isCritical &&
+				!guardRule &&
 				!promptRule &&
 				authorityRule?.approval !== "deny" &&
 				segmentRule?.approval === "allow";
@@ -1130,7 +1226,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					? `prompt: ${promptRule.match}`
 					: isCritical
 						? "critical pattern"
-						: "requires approval";
+						: (guardRule ?? "requires approval");
 				rows.push(`  ? ${truncateForPrompt(clause.text)} (${reason})`);
 			}
 		}
@@ -1149,11 +1245,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	readonly label = "Bash";
 	readonly loadMode = "essential";
 	get description(): string {
+		// The bash tool sets PI_TOOL_CALL_ID, so `cli: agent-children` (or `all`) covers its `omp -p` children.
+		const modelPolicy = loadModelPolicy(this.session.settings);
+		const ompPolicyApplies = modelPolicyActive(modelPolicy) && modelPolicy.cli !== "off";
 		const shellConfig = this.session.settings.getShellConfig();
 		const approvalPatternsActive =
 			canToolAllowAvoidPrompt("bash", "exec", { settings: this.session.settings }) &&
 			this.#patternPolicies().session.rules.some(rule => rule.approval === "allow");
 		return prompt.render(bashDescription, {
+			ompPolicyEnforced: ompPolicyApplies && modelPolicy.mode === "enforce",
+			ompPolicyReported: ompPolicyApplies && modelPolicy.mode === "report",
+			// A subagent has no user to come back: its run ends once nothing can wake it, so "idle" delivers now there.
+			idleDelivery: this.session.asyncJobManager !== undefined && (this.session.taskDepth ?? 0) === 0,
 			// The deadline an omitted `timeout` resolves to, after the `tools.maxTimeout` cap.
 			defaultTimeoutSec: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.session.settings)),
 			strictJobScope: !!this.session.strictJobScope,
@@ -1305,6 +1408,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// (session-processes.ts).
 			[BASH_SESSION_ENV]: bashSessionTag(sessionId),
 			PI_TOOL_CALL_ID: toolCallId,
+			...this.#supervisorLinkEnv(toolCallId),
+		};
+	}
+
+	/**
+	 * Root linkage for Supervisor jobs a command launches (`omp workload` with
+	 * `OMP_WORKLOAD_SPAWN=supervisor`), so this conversation's job observer adopts them
+	 * as external children the way it adopts `remote` spawns. Only the root: the
+	 * workload consumes its steps' results and stays their parent, so they are shown
+	 * here without being delivered into this transcript. Empty values replace stale
+	 * ones inherited from a parent omp process.
+	 */
+	#supervisorLinkEnv(toolCallId: string): Record<string, string> {
+		const rootSessionId = this.session.getSupervisorJobs?.()?.rootSessionId ?? "";
+		return {
+			[SUPERVISOR_ROOT_SESSION_ENV]: rootSessionId,
+			[SUPERVISOR_PARENT_TOOL_CALL_ENV]: rootSessionId ? toolCallId : "",
 		};
 	}
 
@@ -1713,6 +1833,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		sessionEnv: Record<string, string>;
 		/** The model's `i` intent on the call, for the job's widget author. */
 		intent?: string;
+		/** See {@link AsyncJob.deliver}. */
+		deliver?: "now" | "idle";
 		/** The call that started the job. */
 		toolCallId: string;
 		/** Output lines to report while the job runs; see {@link BashToolInput.notify}. */
@@ -1983,6 +2105,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					trace: () => liveTrace ?? latestProgressDetails?.trace,
 				},
 				intent: options.intent,
+				deliver: options.deliver,
 				widgetInputs: {
 					sources: () => (pipeSources ? [outputTap, ...pipeSources.list()] : [outputTap]),
 					brief: () => ({
@@ -2041,6 +2164,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			timeout: rawTimeout,
 			name: rawName,
 			ready: rawReady,
+			deliver,
 			notify: rawNotify,
 			pty,
 		}: BashToolInput,
@@ -2055,6 +2179,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// shell, nor hand it the new session's identity.
 		const sessionId = this.session.getSessionId?.() ?? undefined;
 		const sessionEnv = this.#sessionEnv(toolCallId);
+		// The command inherits this session's id and can launch a workload that links Supervisor jobs to it.
+		this.session.getSupervisorJobs?.()?.armAdoption();
 		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
 		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
 		// so it follows every earlier call, an earlier `ask` or pty included.
@@ -2106,6 +2232,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				pendingNotices.push("[ready ignored: needs log or port]");
 		} else if (ready !== undefined) {
 			pendingNotices.push("[ready ignored: needs name]");
+		}
+		if (deliver === "idle" && name !== undefined) {
+			throw new ToolError('`deliver: "idle"` holds a background job\'s result; a named service has none.');
 		}
 		if (
 			notifySource !== undefined &&
@@ -2163,8 +2292,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			command = repaired;
 		}
 
-		if (cfgWorktreeClone.get(this.session.settings)) {
-			const rewritten = rewriteGitWorktreeAdd(command, resolveCliEntryCmd());
+		// The rewrite checks its target on disk, so a URL cwd keeps the command as written.
+		if (cfgWorktreeClone.get(this.session.settings) && !(cwd && InternalUrlRouter.instance().canHandle(cwd))) {
+			const shellCwd = cwd ? resolveShellDirectory(cwd, this.session.cwd) : this.session.cwd;
+			const rewritten = rewriteGitWorktreeAdd(command, resolveCliEntryCmd(), shellCwd);
 			if (rewritten !== command) {
 				pendingNotices.push("[ran as `omp worktree add`: CoW clone without .git or untracked .env]");
 				command = rewritten;
@@ -2181,7 +2312,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// tier this command was approved at. A URL cwd stays a URL: only that
 		// filesystem can enter it, so a service's or pty command's shell process
 		// starts on the host and enters it, and the client terminal never runs there.
-		const approval = this.approval({ command: rawCommand }, undefined, { prompts: false });
+		// The call is already approved, so no guard probe runs here: a probe hit
+		// could only raise the tier this lookup grants.
+		const approval = this.#decide({ command: rawCommand }, undefined, { prompts: false }, false);
 		const approvalTier = typeof approval === "string" ? approval : approval.tier;
 		const router = InternalUrlRouter.instance();
 		const virtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;
@@ -2327,6 +2460,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				sessionEnv,
 				intent: this.session.getToolCallIntent?.(toolCallId),
 				toolCallId,
+				// A subagent has no user to come back: its run ends once nothing can wake it, so "idle" delivers now there.
+				deliver: deliver === "idle" && (this.session.taskDepth ?? 0) === 0 ? "idle" : undefined,
 				toolCommands: toolCommandNameList,
 				context: ctx,
 				onApprovalPrompt: () => approvalPrompt.resolve({ kind: "approval" }),

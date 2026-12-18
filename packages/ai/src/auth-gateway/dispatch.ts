@@ -16,9 +16,9 @@ import {
 	refreshReasonFor,
 	resolveAfterRotation,
 } from "../auth-retry";
-import type { AuthApiKeyOptions, AuthStorage } from "../auth-storage";
+import { type AuthApiKeyOptions, type AuthStorage, brandOAuthCredentialResolver } from "../auth-storage";
 import { classifyGatewayError, type GatewayErrorClassification } from "../error/gateway";
-import { getProviderDefinition } from "../registry";
+import { getProviderDefinition, isOAuthOnlyProvider } from "../registry";
 import {
 	type Api,
 	type FetchImpl,
@@ -66,6 +66,23 @@ export interface AuthGatewayRouteOptions {
 	excludeProviders?: ReadonlySet<string>;
 	/** Upstream transport for every provider call; defaults to global `fetch`. Test seam. */
 	fetch?: FetchImpl;
+	/** Optional independently authenticated, bounded discovery-only service. Never inherits --no-auth. */
+	handleToolDiscoveryRank?: (request: Request) => Promise<Response>;
+	/** Ranking limits for {@link handleToolDiscoveryRank} consumers, under the same independent credential. */
+	handleJudgmentLimits?: (request: Request) => Promise<Response>;
+	/** Generic per-item judge ranking for server-defined purposes, under the same independent credential. */
+	handleJudgmentRank?: (request: Request) => Promise<Response>;
+	/**
+	 * Per-provider realtime upstream base overrides for the `/v1/realtime`
+	 * WebSocket pipe (test seam). Defaults: the xAI providers on api.x.ai,
+	 * `openai` on api.openai.com — see `routes/realtime.ts`.
+	 */
+	realtimeUpstreamBaseUrls?: Readonly<Record<string, string>>;
+	/**
+	 * Codex live signaling and sideband URL overrides for `POST /v1/realtime/calls`
+	 * (test seam). Defaults: chatgpt.com signaling, the api.openai.com sideband.
+	 */
+	codexLiveUpstream?: { signalingUrl: string; sidebandUrl(callId: string): string };
 	/**
 	 * The scoped client that sent this request, set per request by the HTTP
 	 * server: it narrows `resolveModel` / `listModels`, and every credential
@@ -95,16 +112,18 @@ export function normalizeClientSessionKey(clientKey: string | undefined): string
  *
  * `markUsageLimitReached` and the auth-retry resolver switch a session to a
  * sibling credential, so the provider state retained for that session can
- * outlive the account that taught it. A stored credential keeps its durable
+ * outlive the account that taught it. A stored OAuth credential keeps its durable
  * row id across token refreshes — fingerprinting the bearer instead would look
  * like a rotation every time a token refreshes and discard the retained
  * lessons for nothing. The id comes from the selection itself, not the
  * session's current pin, which a concurrent request on the same session may
- * have moved. Unstored keys fall back to a hash of the key, never the key
- * itself: this value is held for the lifetime of the entry.
+ * have moved. API-key references can resolve to a new account without changing
+ * rows, so they and unstored keys use a hash of the bearer, never the key itself.
  */
 export function resolveGatewayAccount(resolved: ResolvedApiKey): string {
-	if (resolved.credentialId !== undefined) return `credential:${resolved.credentialId}`;
+	if (resolved.credentialType === "oauth" && resolved.credentialId !== undefined) {
+		return `credential:${resolved.credentialId}`;
+	}
 	return `key:${Bun.hash(resolved.apiKey).toString(36)}`;
 }
 
@@ -265,7 +284,7 @@ export function buildGatewayApiKeyResolver(
 	// token a 401 rejected is looked up from the bearer that request sent.
 	const provenance = createOAuthProvenance();
 	provenance.record(initialKey);
-	return async ({ lastChance, error, signal, previousKey, serviceTier }) => {
+	const resolver: ApiKeyResolver = async ({ lastChance, error, signal, previousKey, serviceTier }) => {
 		if (initialKey.apiKey === NO_AUTH_SENTINEL && initialKey.credentialId === undefined) {
 			return error === undefined ? initialKey : undefined;
 		}
@@ -310,6 +329,9 @@ export function buildGatewayApiKeyResolver(
 		if (next) onResolvedKey?.(next);
 		return next;
 	};
+	// The snapshot and retry path both resolve through OAuth-only storage.
+	// Keep its provenance without selecting the initial account a second time.
+	return isOAuthOnlyProvider(model.provider) ? brandOAuthCredentialResolver(resolver, model.provider) : resolver;
 }
 
 /**

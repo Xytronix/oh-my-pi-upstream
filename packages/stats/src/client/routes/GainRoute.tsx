@@ -5,6 +5,8 @@ import { formatBytes, formatCompact, formatInteger, formatPercent } from "../dat
 import { useQuery } from "../data/query";
 import { bucketAxis, rangeMeta } from "../data/range";
 import { densify } from "../data/series";
+import type { RouteSelection } from "../data/routes";
+import { includesSource, type SourceSelection } from "../data/sources";
 import type { GainSource, GainSourceTotals, TimeRange } from "../types";
 import {
 	Card,
@@ -12,6 +14,8 @@ import {
 	type Column,
 	EmptyState,
 	MeterCell,
+	OmpOnlyState,
+	RouteUnattributedState,
 	PageHeader,
 	QueryView,
 	Stat,
@@ -22,6 +26,8 @@ import {
 export interface GainRouteProps {
 	active: boolean;
 	range: TimeRange;
+	sources: SourceSelection;
+	route: RouteSelection;
 }
 
 const DAY_MS = 86_400_000;
@@ -40,11 +46,15 @@ interface SourceRow extends GainSourceTotals {
 	share: number;
 }
 
-export function GainRoute({ active, range }: GainRouteProps) {
+export function GainRoute({ active, range, sources, route }: GainRouteProps) {
 	const [project, setProject] = useState<string | null>(null);
-	const gain = useQuery(["gain", range, project], ({ signal }) => getGainDashboardStats(range, project, signal), {
-		enabled: active,
-	});
+	const ompIncluded = includesSource(sources, "omp");
+	const routeScoped = route !== null;
+	const gain = useQuery(
+		["gain", range, sources, project],
+		({ signal }) => getGainDashboardStats(range, sources, project, signal),
+		{ enabled: active && ompIncluded && !routeScoped },
+	);
 	const meta = rangeMeta(range);
 	const data = gain.data;
 
@@ -88,6 +98,19 @@ export function GainRoute({ active, range }: GainRouteProps) {
 			axis: "right",
 		},
 	];
+
+	if (!ompIncluded || routeScoped) {
+		return (
+			<div className="page">
+				<PageHeader title="Gain" description={`Tokens snapcompact kept out of context in ${meta.windowLabel}.`} />
+				{ompIncluded ? (
+					<RouteUnattributedState subject="Snapcompact savings" />
+				) : (
+					<OmpOnlyState subject="Snapcompact savings" />
+				)}
+			</div>
+		);
+	}
 
 	return (
 		<div className="page">

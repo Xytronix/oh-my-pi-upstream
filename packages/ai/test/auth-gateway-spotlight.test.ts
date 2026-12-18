@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { type AuthGatewayClient, hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
 import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
 import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
@@ -23,13 +23,20 @@ const client = (models?: string[]): AuthGatewayClient => ({
 
 describe("auth-gateway POST /v1/spotlight", () => {
 	let gw: Gateway | undefined;
+	let previousCloudKey: string | undefined;
+	beforeEach(() => {
+		previousCloudKey = Bun.env.STENCIL_CLOUD_API_KEY;
+		Bun.env.STENCIL_CLOUD_API_KEY = "cloud-key";
+	});
 	afterEach(async () => {
 		await gw?.close();
 		gw = undefined;
+		if (previousCloudKey === undefined) delete Bun.env.STENCIL_CLOUD_API_KEY;
+		else Bun.env.STENCIL_CLOUD_API_KEY = previousCloudKey;
 	});
 	const boot = async (options: Parameters<typeof startGateway>[0] = {}) => {
 		gw = await startGateway({
-			keys: { stencil: "stencil-secret" },
+			keys: { stencil: "private-gateway-key" },
 			upstream: () =>
 				Response.json(REPLY, { headers: { "stencil-cost-usd": "0.0007", "x-request-id": "cloud-req-1" } }),
 			...options,
@@ -43,7 +50,7 @@ describe("auth-gateway POST /v1/spotlight", () => {
 			body: JSON.stringify(REQUEST),
 		});
 
-	it("forwards the body to Stencil Cloud under the stencil credential, never the gateway token", async () => {
+	it("forwards to Stencil Cloud with its dedicated key, not a generic or inbound gateway key", async () => {
 		const harness = await boot();
 		const response = await harness.post("/v1/spotlight", REQUEST);
 
@@ -53,7 +60,7 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		expect(response.headers.get("x-request-id")).toBe("cloud-req-1");
 		expect(harness.calls).toHaveLength(1);
 		expect(harness.calls[0]).toMatchObject({ url: DEFAULT_SPOTLIGHT_URL, method: "POST", json: REQUEST });
-		expect(harness.calls[0]?.auth).toBe("Bearer stencil-secret");
+		expect(harness.calls[0]?.auth).toBe("Bearer cloud-key");
 	});
 
 	it("names the client and session behind the gateway to Cloud, else the gateway itself", async () => {
@@ -86,14 +93,15 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		expect(await response.json()).toEqual({ error: "waitlisted", message: "Stencil Cloud is invite only" });
 	});
 
-	it("answers 401 in Cloud's envelope, without calling Cloud, when the gateway holds no stencil credential", async () => {
-		const harness = await boot({ keys: {} });
+	it("answers 401 without calling Cloud when only a generic Stencil override is configured", async () => {
+		delete Bun.env.STENCIL_CLOUD_API_KEY;
+		const harness = await boot();
 		const response = await harness.post("/v1/spotlight", REQUEST);
 
 		expect(response.status).toBe(401);
 		expect(await response.json()).toEqual({
 			error: "authentication_error",
-			message: "No credential available for provider stencil",
+			message: "No Spotlight Cloud credential available",
 		});
 		expect(harness.calls).toHaveLength(0);
 	});
@@ -153,7 +161,7 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		const granted = await boot({ clients: [client(["stencil/*"])] });
 		const ok = await asClient(granted, CLIENT_TOKEN);
 		expect(ok.status).toBe(200);
-		expect(granted.calls[0]?.auth).toBe("Bearer stencil-secret");
+		expect(granted.calls[0]?.auth).toBe("Bearer cloud-key");
 		await granted.close();
 
 		const limited = await boot({ clients: [client(["mock/granted"])] });
@@ -161,5 +169,54 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		expect(refused.status).toBe(403);
 		expect(await refused.json()).toEqual({ error: "forbidden", message: "Client ci may not use Spotlight" });
 		expect(limited.calls).toHaveLength(0);
+	});
+
+	it("does not let an account-bound client fall back to the gateway's shared Cloud key", async () => {
+		const harness = await boot({
+			clients: [{ ...client(["stencil/*"]), accounts: { stencil: ["email:allowed@example.test"] } }],
+		});
+		const response = await asClient(harness, CLIENT_TOKEN);
+		expect(response.status).toBe(401);
+		expect(harness.calls).toHaveLength(0);
+	});
+
+	const jwt = (claims: Record<string, unknown>) =>
+		`e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`;
+	const login = (iss: string, expires = Date.now() + 3_600_000) => ({
+		type: "oauth" as const,
+		access: jwt({ iss, sub: "account-1", exp: Math.floor(expires / 1000) }),
+		refresh: `refresh-${iss}`,
+		expires,
+	});
+
+	it("forwards only a public-issuer login, never a private-issuer login or the gateway's generic key", async () => {
+		delete Bun.env.STENCIL_CLOUD_API_KEY;
+		// An expired private login must not even be refreshed: that would post its refresh token to the public issuer.
+		const realFetch = globalThis.fetch;
+		const tokenRequests: string[] = [];
+		const refreshes = vi.spyOn(globalThis, "fetch").mockImplementation((async (
+			input: string | URL | Request,
+			init,
+		) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (!url.includes("/oauth/token")) return realFetch(input, init);
+			tokenRequests.push(url);
+			return Response.json({ error: "unexpected" }, { status: 500 });
+		}) as typeof fetch);
+		const privateHarness = await boot();
+		await privateHarness.storage.credentials.set("stencil", login("https://auth.private.test", Date.now() - 60_000));
+		const refused = await privateHarness.post("/v1/spotlight", REQUEST);
+		expect(refused.status).toBe(401);
+		expect(privateHarness.calls).toHaveLength(0);
+		expect(tokenRequests).toEqual([]);
+		refreshes.mockRestore();
+		await privateHarness.close();
+
+		const publicLogin = login("https://auth.stencil.so");
+		const publicHarness = await boot();
+		await publicHarness.storage.credentials.set("stencil", publicLogin);
+		const ok = await publicHarness.post("/v1/spotlight", REQUEST);
+		expect(ok.status).toBe(200);
+		expect(publicHarness.calls.map(call => call.auth)).toEqual([`Bearer ${publicLogin.access}`]);
 	});
 });

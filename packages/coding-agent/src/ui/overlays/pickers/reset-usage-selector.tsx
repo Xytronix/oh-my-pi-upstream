@@ -36,14 +36,19 @@ const hintText = (): string =>
 
 const oneLine = (value: string): string => sanitizeText(value.replace(/[\r\n\t]+/g, " "));
 
-/** The account's picker id: provider, credential and credit. */
+/** The account's picker id: provider, credential and credit (a reset row's own credit, even when not pinned). */
 export function resetAccountKey(account: ResetUsageAccount): string {
-	return `${account.provider}:${account.target.credentialId}:${account.target.creditId ?? ""}`;
+	return `${account.provider}:${account.target.credentialId}:${account.credit?.id ?? account.target.creditId ?? ""}`;
 }
 
-/** Reset count, usability, expiry and unavailability of an account row, or its error. */
+/** Reset count, usability, expiry and unavailability of an account row, or its error; a reset row's own line. */
 function countLabel(account: ResetUsageAccount, now: number): string {
 	if (account.error) return oneLine(account.error);
+	if (account.creditLine) {
+		const reason =
+			account.redeemableCount <= 0 && account.unavailableReason ? ` · ${oneLine(account.unavailableReason)}` : "";
+		return `${oneLine(account.creditLine)}${reason}`;
+	}
 	let label = `${account.availableCount} saved reset${account.availableCount === 1 ? "" : "s"}`;
 	if (account.redeemableCount !== account.availableCount) label += ` · ${account.redeemableCount} usable now`;
 	const expiry = account.expiresAt ? Date.parse(account.expiresAt) : Number.NaN;
@@ -60,6 +65,7 @@ function pickerItem(account: ResetUsageAccount, now: number): TspPickerItem {
 	if (reason) detail.push({ t: ` · ${oneLine(reason)}`, s: account.error ? "error" : "warning" });
 	let resets: TspSpan;
 	if (account.error) resets = { t: "unavailable", s: "error" };
+	else if (account.creditLine) resets = { t: oneLine(account.creditLine), s: redeemable ? "success" : "dim" };
 	else if (!redeemable) resets = { t: `${account.availableCount} saved`, s: "dim" };
 	else if (account.redeemableCount === account.availableCount)
 		resets = { t: `${account.redeemableCount} usable`, s: "success" };
@@ -71,7 +77,7 @@ function pickerItem(account: ResetUsageAccount, now: number): TspPickerItem {
 			expiry > now ? { t: `expires in ${formatDuration(expiry - now)}`, s: "dim" } : { t: "expired", s: "warning" },
 		];
 	}
-	return {
+	const item: TspPickerItem = {
 		id: resetAccountKey(account),
 		label: oneLine(account.label),
 		detail,
@@ -79,6 +85,9 @@ function pickerItem(account: ResetUsageAccount, now: number): TspPickerItem {
 		facts,
 		...(reason ? { disabled: oneLine(reason) } : {}),
 	};
+	// Each credit's id, title and coverage on hover.
+	if (account.creditLines?.length) item.title = account.creditLines.map(oneLine).join("\n");
+	return item;
 }
 
 /** The terminal row of an account: `[Provider · #id] label (active)  counts`. */
@@ -97,7 +106,10 @@ function terminalRow(account: ResetUsageAccount, now: number): TspSpan[] {
 
 /** What a reset of `account` spends and covers, without key instructions. */
 function confirmationNotes(account: ResetUsageAccount): { subject: string; notes: string[] } {
-	const subject = account.credit?.title ? `“${account.credit.title}”` : "1 saved reset";
+	const credit = account.credit;
+	const id = credit?.id ? oneLine(credit.id) : undefined;
+	const title = credit?.title ? `“${credit.title}”` : undefined;
+	const subject = title && id ? `${title} (${id})` : (title ?? (id ? `saved reset ${id}` : "1 saved reset"));
 	const notes: string[] = [];
 	if (account.credit?.program === "juniper_tide") {
 		notes.push("This resets Claude's 5h session limit only; weekly limits stay unchanged.");
@@ -140,9 +152,11 @@ export function ResetUsageSelector(props: ResetUsageSelectorProps): JSXNode {
 		}
 		if (account.redeemableCount <= 0) {
 			status.set(
-				account.unavailableReason
-					? `That account's saved resets are unavailable: ${account.unavailableReason}`
-					: "That account has no saved resets usable right now.",
+				account.creditLine
+					? `That reset can't be spent now${account.unavailableReason ? `: ${account.unavailableReason}` : "."}`
+					: account.unavailableReason
+						? `That account's saved resets are unavailable: ${account.unavailableReason}`
+						: "That account has no saved resets usable right now.",
 			);
 			return;
 		}
@@ -223,13 +237,21 @@ export function ResetUsageSelector(props: ResetUsageSelectorProps): JSXNode {
 			hint = [{ t: oneLine(message), s: "warning" }];
 		}
 		const message = status();
+		// The selected account's credits, one per line: id, title, what each clears.
+		const creditLines = (byKey.get(selected() ?? "")?.creditLines ?? []).map((line): TspSpan[] => [
+			{ t: `    ${oneLine(line)}`, s: "dim" },
+		]);
+		const notes: (string | TspSpan[])[] = [
+			...creditLines,
+			...(message ? ["", [{ t: oneLine(message), s: "warning" }]] : []),
+		];
 		return {
 			title: "Spend a saved rate-limit reset",
 			rows,
 			empty: [{ t: "No provider accounts with saved resets", s: "muted" }],
 			hint,
 			hintWrap: true,
-			notes: message ? ["", [{ t: oneLine(message), s: "warning" }]] : undefined,
+			notes: notes.length > 0 ? notes : undefined,
 		};
 	};
 

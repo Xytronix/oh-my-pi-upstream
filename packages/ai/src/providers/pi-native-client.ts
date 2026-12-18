@@ -181,12 +181,13 @@ export function streamPiNative<TApi extends Api>(
 				model as Model<Api>,
 				typeof options?.apiKey === "string" ? options.apiKey : undefined,
 			);
-			const body = JSON.stringify({
+			const envelope = {
 				modelId: `${model.provider}/${model.id}`,
 				context,
 				options: buildWireOptions(options),
 				stream: true,
-			});
+			};
+			const body = JSON.stringify(envelope);
 
 			const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getStreamIdleTimeoutMs();
 			const firstEventTimeoutMs = options?.streamFirstEventTimeoutMs ?? getStreamFirstEventTimeoutMs(idleTimeoutMs);
@@ -277,6 +278,7 @@ export function streamPiNative<TApi extends Api>(
 			stream.end();
 		} catch (err) {
 			stream.fail(err);
+			abortTracker.abortLocally(err instanceof Error ? err : new Error(String(err)));
 		} finally {
 			if (callerSignal) callerSignal.removeEventListener("abort", onAbort);
 		}

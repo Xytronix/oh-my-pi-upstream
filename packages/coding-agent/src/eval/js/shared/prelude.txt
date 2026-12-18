@@ -465,6 +465,18 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 		})();
 		return new PendingHandle(promise);
 	};
+	const decide = async (question, options, config, ...rest) => {
+		if (rest.length > 0 || !Array.isArray(options) || !isPlainObject(config)) {
+			throw new TypeError("decide() expects (question, options, { state, kind, instructions, criteria?, levels?, assets?, headers?, deadlineMs? })");
+		}
+		return globalThis.__omp_call_tool__("__decision__", { question, options, config });
+	};
+	const rank = async (items, config, ...rest) => {
+		if (rest.length > 0 || !Array.isArray(items) || !isPlainObject(config)) {
+			throw new TypeError("rank() expects (items, { query, instructions?, top_k?, deadlineMs? })");
+		}
+		return globalThis.__omp_call_tool__("__decision_rank__", { items, config });
+	};
 
 	const checkQuestions = questions => {
 		if (questions === null || typeof questions !== "object" || Array.isArray(questions)) {
@@ -473,12 +485,10 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 	};
 
 	// Optional `images` is a list of local paths or embedded `{ type: "image", data, mimeType }` attachments.
-	const judge = async (state, questions, opts) => {
+	const judge = async (state, questions, opts, ...rest) => {
 		checkQuestions(questions);
-		const { images } = optionsArg("judge", opts, [], ["images"], "{ images }");
-		const args = { state, questions };
-		if (images !== undefined) args.images = images;
-		const result = await globalThis.__omp_call_tool__("__judge__", args);
+		const options = optionsArg("judge", opts, rest, ["images", "assets", "headers"], "{ images, assets, headers }");
+		const result = await globalThis.__omp_call_tool__("__judge__", { state, questions, ...options });
 		if (!result || !isPlainObject(result.answers)) throw new Error("judge() did not return answers");
 		return result.answers;
 	};
@@ -580,8 +590,8 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 			"judgeBatch",
 			opts,
 			rest,
-			["concurrency", "retries", "minOk", "intent", "images"],
-			"{ intent, concurrency, retries, minOk, images }",
+			["concurrency", "retries", "minOk", "intent", "images", "assets", "headers"],
+			"{ intent, concurrency, retries, minOk, images, assets, headers }",
 		);
 		if (
 			options.intent !== undefined &&
@@ -624,8 +634,8 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 				"agent",
 				opts,
 				rest,
-				["agent", "label", "schema", "isolated", "apply", "merge", "schemaMode", "tools", "model"],
-				"{ agent, label, schema, schemaMode, isolated, apply, merge, tools, model }",
+				["agent", "label", "schema", "isolated", "apply", "merge", "schemaMode", "tools", "model", "effort", "fallback"],
+				"{ agent, label, schema, schemaMode, isolated, apply, merge, tools, model, effort, fallback }",
 			);
 			const result = await globalThis.__omp_call_tool__("__agent__", { prompt, ...options });
 			if (!result || typeof result.id !== "string") throw new Error("agent() did not return a handle");
@@ -688,8 +698,8 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 			"workpool",
 			opts,
 			rest,
-			["name", "context", "tools", "model", "freshAgents"],
-			"{ name, context, tools, model, freshAgents }",
+			["name", "context", "tools", "model", "freshAgents", "fallback"],
+			"{ name, context, tools, model, freshAgents, fallback }",
 		);
 		// `op` goes last so a caller-supplied `op` cannot turn create into close/push on an existing pool.
 		const result = await globalThis.__omp_call_tool__("__workpool__", {
@@ -798,6 +808,8 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 	globalThis.functions = tool;
 	globalThis.completion = completion;
 	globalThis.output = output;
+	globalThis.decide = decide;
+	globalThis.rank = rank;
 	globalThis.agent = agent;
 	globalThis.wait = wait;
 	globalThis.AgentHandle = AgentHandle;

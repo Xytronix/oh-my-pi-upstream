@@ -64,16 +64,18 @@ export function withAdvertisedEfforts(
 		preferredDefault !== undefined && advertised.efforts.includes(preferredDefault)
 			? preferredDefault
 			: advertised.efforts[0];
-	// The alias map and the thinking-off lock are wire facts of this row too.
+	// The alias map and the thinking-off lock are wire facts of this row too; a row
+	// silent on the lock keeps the one its spec already carries.
+	const requiresEffort = advertised.requiresEffort ?? spec.thinking?.requiresEffort;
 	const thinking: ThinkingConfig = {
 		mode: "effort",
 		efforts: advertised.efforts,
 		defaultLevel,
 		...(advertised.effortMap !== undefined ? { effortMap: advertised.effortMap } : {}),
-		...(advertised.requiresEffort !== undefined ? { requiresEffort: advertised.requiresEffort } : {}),
+		...(requiresEffort !== undefined ? { requiresEffort } : {}),
 	};
 	if (isAnthropic) {
-		const mode = resolveModelPolicy({ ...spec, reasoning: true }).thinking?.mode ?? "budget";
+		const mode = resolveModelPolicy({ ...spec, reasoning: true, thinking: undefined }).thinking?.mode ?? "budget";
 		return { ...spec, reasoning: true, thinking: { ...thinking, mode } };
 	}
 	return {

@@ -6104,6 +6104,7 @@ dependencies = [
  "block2",
  "clipboard-win",
  "fancy-regex 0.19.2",
+ "flate2",
  "flume",
  "fontdue",
  "futures",

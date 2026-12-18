@@ -180,4 +180,149 @@ describe("experimental context notes", () => {
 			}
 		},
 	);
+
+	it.each(["empty", "populated", "reset"] as const)(
+		"accepts descendant appends while initially persisting a %s branch",
+		async initialBranch => {
+			using tempDir = TempDir.createSync("@omp-context-notes-concurrent-");
+			const sessionDir = path.join(tempDir.path(), "sessions");
+			const { manager: sessionManager, tool } = fixture(SessionManager.create(tempDir.path(), sessionDir));
+			if (initialBranch !== "empty") sessionManager.appendCustomEntry("test_existing_root");
+			if (initialBranch === "reset") sessionManager.resetLeaf();
+			const preparingDisk = Promise.withResolvers<void>();
+			const pendingEnsure = Promise.withResolvers<void>();
+			const ensureOnDisk = sessionManager.ensureOnDisk.bind(sessionManager);
+			const ensureSpy = vi.spyOn(sessionManager, "ensureOnDisk").mockImplementationOnce(async () => {
+				preparingDisk.resolve();
+				await pendingEnsure.promise;
+				await ensureOnDisk();
+			});
+			try {
+				const pendingWrite = tool.execute("concurrent-save", { text: "keep concurrent context" });
+				await preparingDisk.promise;
+				const siblingEntryIds = [
+					sessionManager.appendCustomEntry("tool_execution_start", { toolCallId: "sibling-a", toolName: "read" }),
+					sessionManager.appendCustomEntry("tool_execution_start", { toolCallId: "sibling-b", toolName: "grep" }),
+				];
+				pendingEnsure.resolve();
+				const result = await pendingWrite;
+				const notes = getContextNotes(sessionManager.getBranch());
+				expect(result.content).toEqual([{ type: "text", text: "Context notes saved." }]);
+				expect(result.details).toEqual({
+					entryId: notes?.entryId,
+					text: "keep concurrent context",
+					bytes: Buffer.byteLength("keep concurrent context", "utf8"),
+				});
+				expect(
+					sessionManager
+						.getBranch()
+						.filter(entry => entry.type === "custom" && entry.customType === "tool_execution_start")
+						.map(entry => entry.id),
+				).toEqual(siblingEntryIds);
+				expect(sessionManager.getEntries().find(entry => entry.id === notes?.entryId)?.parentId).toBe(
+					siblingEntryIds.at(-1),
+				);
+				const sessionFile = sessionManager.getSessionFile();
+				if (!sessionFile) throw new Error("expected persisted session file");
+				const resumed = await SessionManager.open(sessionFile, sessionDir);
+				try {
+					expect(getContextNotes(resumed.getBranch())).toEqual(notes);
+				} finally {
+					await resumed.close();
+				}
+			} finally {
+				pendingEnsure.resolve();
+				ensureSpy.mockRestore();
+				await sessionManager.close();
+			}
+		},
+	);
+
+	it("rejects switching from a null leaf to a pre-existing branch while preparing disk", async () => {
+		const { manager: sessionManager, tool } = fixture();
+		const previousBranchId = sessionManager.appendCustomEntry("test_previous_branch");
+		sessionManager.resetLeaf();
+		const pendingEnsure = Promise.withResolvers<void>();
+		const ensureSpy = vi.spyOn(sessionManager, "ensureOnDisk").mockImplementation(() => pendingEnsure.promise);
+		try {
+			const pendingWrite = tool.execute("stale-null-branch", { text: "must not persist" });
+			await Promise.resolve();
+			sessionManager.branch(previousBranchId);
+			pendingEnsure.resolve();
+			await expect(pendingWrite).rejects.toThrow("session branch changed");
+			expect(getContextNotes(sessionManager.getBranch())).toBeUndefined();
+		} finally {
+			ensureSpy.mockRestore();
+		}
+	});
+
+	it("returns the saved notebook's exact id when append listeners extend the branch synchronously", async () => {
+		const { manager: sessionManager, tool } = fixture();
+		sessionManager.onEntryAppended = entry => {
+			if (entry.type === "custom" && entry.customType === CONTEXT_NOTES_ENTRY_TYPE) {
+				sessionManager.appendCustomEntry("test_note_observer");
+			}
+		};
+		try {
+			const result = await tool.execute("observed-save", { text: "the notebook revision" });
+			expect(result.details?.entryId).toBe(getContextNotes(sessionManager.getBranch())?.entryId);
+			expect(result.details?.entryId).not.toBe(sessionManager.getLeafId());
+		} finally {
+			sessionManager.onEntryAppended = undefined;
+		}
+	});
+
+	it.each(["synchronous", "asynchronous"] as const)(
+		"rolls back a failed %s durable write without phantom notes or duplicate retries",
+		async failureBoundary => {
+			using tempDir = TempDir.createSync("@omp-context-notes-rollback-");
+			const sessionDir = path.join(tempDir.path(), "sessions");
+			const { manager: sessionManager, tool } = fixture(SessionManager.create(tempDir.path(), sessionDir));
+			try {
+				await tool.execute("original", { text: "retain the prior notebook" });
+				const previousNotes = getContextNotes(sessionManager.getBranch());
+				const previousEntries = sessionManager.getEntries();
+				const previousLeafId = sessionManager.getLeafId();
+				const failure = new Error("injected context notes persistence failure");
+				const flushSpy =
+					failureBoundary === "synchronous"
+						? vi.spyOn(sessionManager, "flushSync").mockImplementationOnce(() => {
+								throw failure;
+							})
+						: vi.spyOn(sessionManager, "flush").mockRejectedValueOnce(failure);
+				try {
+					await expect(tool.execute("failed-replacement", { text: "replacement notebook" })).rejects.toThrow(
+						failure.message,
+					);
+					expect(getContextNotes(sessionManager.getBranch())).toEqual(previousNotes);
+					expect(sessionManager.getLeafId()).toBe(previousLeafId);
+					expect(sessionManager.getEntries()).toEqual(previousEntries);
+				} finally {
+					flushSpy.mockRestore();
+				}
+				await sessionManager.recoverPersistenceFromCurrentState();
+				await tool.execute("retried-replacement", { text: "replacement notebook" });
+				expect(
+					sessionManager
+						.getEntries()
+						.filter(entry => entry.type === "custom" && entry.customType === CONTEXT_NOTES_ENTRY_TYPE),
+				).toHaveLength(2);
+				const sessionFile = sessionManager.getSessionFile();
+				if (!sessionFile) throw new Error("expected persisted session file");
+				const resumed = await SessionManager.open(sessionFile, sessionDir);
+				try {
+					expect(getContextNotes(resumed.getBranch())?.text).toBe("replacement notebook");
+					expect(
+						resumed
+							.getEntries()
+							.filter(entry => entry.type === "custom" && entry.customType === CONTEXT_NOTES_ENTRY_TYPE),
+					).toHaveLength(2);
+				} finally {
+					await resumed.close();
+				}
+			} finally {
+				await sessionManager.close();
+			}
+		},
+	);
 });

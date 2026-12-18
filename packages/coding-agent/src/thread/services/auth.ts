@@ -35,6 +35,7 @@ import {
 	OAuthError,
 	OAuthRefreshUnavailableError,
 	OnPromptRequiredError,
+	PaidOverageDisabledError,
 } from "@oh-my-pi/pi-ai/error";
 import { logger } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../config/model-registry";
@@ -304,6 +305,8 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 			storage.usage.replaceConfiguredProviders(new Map(providers)),
 
 		"health.model": (storage, provider, options) => storage.health.model(provider, options),
+		"health.depleted": (storage, provider, options) => storage.health.depleted(provider, options),
+		"health.depletedUntil": (storage, provider, options) => storage.health.depletedUntil(provider, options),
 		"health.check": (storage, options) => {
 			if (!options) return storage.health.check();
 			const { baseUrls, ...rest } = options;
@@ -399,6 +402,7 @@ function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, Model
 		reapplyModelPolicies: registry => registry.reapplyModelPolicies(),
 		refreshInBackground: (registry, strategy) => registry.refreshInBackground(strategy),
 		isBackgroundRefreshPending: registry => registry.isBackgroundRefreshPending(),
+		isDiscoveryPending: registry => registry.isDiscoveryPending(),
 		awaitBackgroundRefresh: registry => registry.awaitBackgroundRefresh(),
 		refreshIfStale: registry => registry.refreshIfStale(),
 		awaitInitialBackgroundRefresh: (registry, signal) => registry.awaitInitialBackgroundRefresh(signal),
@@ -415,6 +419,7 @@ function mirrorModelRegistry(remote: RemoteObject<ModelRegistryProtocol>): Model
 	});
 	const registry = new ModelRegistry(wire.authStorage, wire.modelsPath, {
 		ignoreLocalModelConfig: wire.ignoreLocalModelConfig,
+		allowedLocalConfigProviders: wire.allowedLocalConfigProviders,
 		cacheDbPath: wire.cacheDbPath,
 		settings: wire.settings,
 		owner: new RemoteModelRegistryOwner(remote),
@@ -446,6 +451,11 @@ function registerAuthErrors(): void {
 	registerRpcError("MissingApiKeyError", message => new MissingApiKeyError(undefined, message));
 	registerRpcError("OAuthRefreshUnavailableError", message => {
 		const error = new OAuthRefreshUnavailableError("", undefined);
+		error.message = message;
+		return error;
+	});
+	registerRpcError("PaidOverageDisabledError", message => {
+		const error = new PaidOverageDisabledError("");
 		error.message = message;
 		return error;
 	});

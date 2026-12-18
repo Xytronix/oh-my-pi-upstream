@@ -12,6 +12,13 @@ import {
 	createSettingsAwareStreamFn,
 	resolveWebsocketPreference,
 } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
+import {
+	anthropicChunks,
+	type CapturedRequest,
+	captureFetch,
+	factoryModel,
+	WORKOS_TOKEN,
+} from "../../ai/test/helpers/factory-droid";
 
 /** Settings whose global (persisted) layer holds `storeResponses`; a runtime override would outrank the env var. */
 function persistedStore(value: boolean | undefined): Settings {
@@ -122,6 +129,7 @@ describe("createSettingsAwareStreamFn", () => {
 	it("adds session transport defaults and merges caller overrides", () => {
 		const send = captureOptions({
 			"providers.openrouterVariant": "floor",
+			"providers.antigravityEndpoint": "sandbox",
 			"providers.maxInFlightRequests": { openrouter: 4 },
 			"model.loopGuard.enabled": true,
 			"model.loopGuard.checkAssistantContent": true,
@@ -135,6 +143,7 @@ describe("createSettingsAwareStreamFn", () => {
 		expect(send({ apiKey: "k" })).toMatchObject({
 			apiKey: "k",
 			openrouterVariant: "floor",
+			antigravityEndpointMode: "sandbox",
 			maxInFlightRequests: { openrouter: 4 },
 			loopGuard: { enabled: true, checkAssistantContent: true },
 			streamFirstEventTimeoutMs: 600_000,
@@ -146,6 +155,7 @@ describe("createSettingsAwareStreamFn", () => {
 		});
 		const overrides: SimpleStreamOptions = {
 			openrouterVariant: "nitro",
+			antigravityEndpointMode: "production",
 			maxInFlightRequests: { openrouter: 1 },
 			loopGuard: { enabled: false },
 			streamFirstEventTimeoutMs: 15_000,
@@ -310,6 +320,35 @@ describe("createSettingsAwareStreamFn", () => {
 		const send = captureOptions(enabled ? { "providers.anthropic.serverSideFallback": true } : {}, disabled);
 		const options = send({ apiKey: "k", ...(caller ? { fallbacks: [{ model: caller }] } : {}) }, model);
 		expect(options?.fallbacks).toEqual(expected ? [{ model: expected }] : undefined);
+	});
+
+	it.each([false, true])("preserves the Factory wire opt-out through streamSimple: %p", async disabled => {
+		const model = factoryModel("claude-fable-5", ["anthropic"]);
+		const chunks = anthropicChunks("OK").map(chunk => {
+			const frame = JSON.parse(chunk) as { type?: string; message?: { model?: string } };
+			if (frame.type === "message_start" && frame.message) frame.message.model = model.id;
+			return JSON.stringify(frame);
+		});
+		const captured: CapturedRequest[] = [];
+		const wrapped = createSettingsAwareStreamFn(
+			Settings.isolated({ "providers.anthropic.serverSideFallback": true }),
+			undefined,
+			{ disableServerSideFallback: disabled },
+		);
+		const stream = await wrapped(
+			model,
+			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			{ apiKey: WORKOS_TOKEN, fetch: captureFetch(captured, chunks) },
+		);
+		const result = await stream.result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(captured).toHaveLength(1);
+		const request = captured[0]!;
+		expect(request.body.fallbacks).toEqual(disabled ? undefined : [{ model: "claude-opus-5" }]);
+		const betas = request.headers["anthropic-beta"] ?? "";
+		expect(betas.includes("server-side-fallback-2026-06-01")).toBe(!disabled);
+		expect(betas.includes("fallback-credit-2026-06-01")).toBe(!disabled);
 	});
 
 	describe("providers.muse-code.storeResponses (opt-in)", () => {

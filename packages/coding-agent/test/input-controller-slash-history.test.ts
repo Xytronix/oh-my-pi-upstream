@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -32,7 +33,7 @@ function makeCtx(isStreaming = false, messages: AgentMessage[] = [], session: ob
 	});
 	const controller = new InputController(t.ctx);
 	controller.setupEditorSubmitHandler();
-	t.ctx.handleQueueCommand = message => controller.handleQueueCommand(message);
+	t.ctx.handleQueueCommand = (message, detached) => controller.handleQueueCommand(message, detached);
 	const submit = (text: string) => submitDraft(t.editor, text);
 	const texts = () => onInput.mock.calls.map(call => call[0].text);
 	return { ...t, controller, onInput, sessionManager, submit, texts };
@@ -181,20 +182,51 @@ describe("input controller — slash command history (#3148)", () => {
 		{ input: "-> /new", readOnly: false, compacting: false },
 		{ input: "=>\n1. /new\n2. inspect the result", readOnly: true, compacting: false },
 		{ input: "-> inspect the result", readOnly: false, compacting: true },
-	])("refuses guest queue shorthand ($input, readOnly=$readOnly)", async ({ input, readOnly, compacting }) => {
-		const t = makeCtx(true, [], { isCompacting: compacting });
-		const sendPrompt = vi.fn();
-		Object.assign(t.ctx, { collabGuest: { readOnly, sendPrompt } });
-		// The real editor clears its text before invoking the submit callback.
-		t.editor.setText("");
-		await t.submit(input);
+		{ input: "-> inspect [Image #2]", readOnly: false, compacting: true, expected: '-> inspect <IMG id="2"/>' },
+	])(
+		"refuses guest queue shorthand ($input, readOnly=$readOnly)",
+		async ({
+			input,
+			readOnly,
+			compacting,
+			expected,
+		}: {
+			input: string;
+			readOnly: boolean;
+			compacting: boolean;
+			expected?: string;
+		}) => {
+			const t = makeCtx(true, [], { isCompacting: compacting });
+			const sendPrompt = vi.fn();
+			Object.assign(t.ctx, { collabGuest: { readOnly, sendPrompt } });
+			const originalImage = pngImage("b3JpZ2luYWw=");
+			const retainedImage: ImageContent = { type: "image", mimeType: "image/jpeg", data: "cmV0YWluZWQ=" };
+			t.editor.setDraft(input, [originalImage, retainedImage]);
+			t.editor.pendingImageLinks.splice(
+				0,
+				t.editor.pendingImageLinks.length,
+				"local://original.png",
+				"local://retained.jpg",
+			);
+			const submit = t.editor.onSubmit;
+			let submission: unknown;
+			t.editor.onSubmit = (text, richText) => {
+				submission = submit?.(text, richText);
+			};
+			// The real composer clears its draft before invoking the submit callback.
+			t.editor.submit();
+			await submission;
 
-		expect(t.ctx.showStatus).toHaveBeenCalledWith("/queue is host-only during a collab session");
-		expect(t.editor.text()).toBe(input);
-		for (const fn of [t.editor.addToHistory, t.session.followUp, t.session.prompt, t.onInput, sendPrompt])
-			expect(fn).not.toHaveBeenCalled();
-		expect(t.ctx.compactionQueuedMessages).toEqual([]);
-	});
+			expect(t.ctx.showStatus).toHaveBeenCalledWith("/queue is host-only during a collab session");
+			expect(t.editor.expandedText()).toBe(expected ?? input);
+			expect(t.editor.pendingImages).toEqual([originalImage, retainedImage]);
+			expect(t.editor.pendingImageLinks).toEqual(["local://original.png", "local://retained.jpg"]);
+			expect(t.session.stagePendingInput).not.toHaveBeenCalled();
+			for (const fn of [t.editor.addToHistory, t.session.followUp, t.session.prompt, t.onInput, sendPrompt])
+				expect(fn).not.toHaveBeenCalled();
+			expect(t.ctx.compactionQueuedMessages).toEqual([]);
+		},
+	);
 
 	it.each([
 		["/queue inspect the final result", ["inspect the final result"]],
@@ -208,6 +240,17 @@ describe("input controller — slash command history (#3148)", () => {
 		await t.submit(input);
 		expect(t.session.followUp.mock.calls.map(call => call[0])).toEqual(queued);
 		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain(input);
+	});
+
+	it("forwards the staged queue id with a /queue follow-up", async () => {
+		const t = makeCtx(true);
+		t.session.stagePendingInput.mockImplementation(async () => "queue-history-id");
+		t.editor.setText("/queue inspect the final result");
+		await t.submit("/queue inspect the final result");
+		expect(t.session.followUp).toHaveBeenCalledWith("inspect the final result", undefined, {
+			queuedInputId: "queue-history-id",
+			humanTyped: true,
+		});
 	});
 });
 

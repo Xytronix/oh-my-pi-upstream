@@ -130,7 +130,7 @@ async function approve(session: AgentSession, name: string) {
 describe("AgentSession plan-mode convergence", () => {
 	it("T1/T2: an advisor concern or an idle IRC message does not wake the primary in plan mode", async () => {
 		const { session, mock, advisorMock } = createPlanSession([], {
-			advisorResponses: [call("advise", { note: "tighten the plan", severity: "concern" })],
+			advisorResponses: [call("advise", { action: "advise", note: "tighten the plan", severity: "concern" })],
 		});
 		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
 		expect(session.setAdvisorEnabled(true)).toBe(true);

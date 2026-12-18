@@ -114,6 +114,7 @@ function createRuntime() {
 		modelRegistry: {
 			getAll: (): FakeModel[] => session.getAvailableModels(),
 			getAvailable: (): FakeModel[] => session.getAvailableModels(),
+			getModelUsageBlock: (_model: unknown) => undefined,
 			awaitBackgroundRefresh: async () => {},
 		},
 		setModel: async (_model: unknown) => {},
@@ -292,7 +293,6 @@ describe("ACP builtin slash commands", () => {
 		"/loop",
 		"/hotkeys",
 		"/extensions",
-		"/agents",
 		"/copy",
 		"/btw hi",
 		"/new",

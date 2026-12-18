@@ -33,7 +33,11 @@ describe("Refuseless discovery", () => {
 		const specs = (await refuselessModelManagerOptions({ apiKey: "abl_test", fetch }).fetchDynamicModels?.()) ?? [];
 		const models = new Map(specs.map(spec => [spec.id, buildModel(spec)]));
 
-		expect(calls).toMatchObject([{ url: "https://api.refuseless.com/v1/models", authorization: "Bearer abl_test" }]);
+		// Discovery also gap-fills rows from the vendor catalog through this same
+		// fetch, so assert only the keyed roster request.
+		expect(calls.filter(call => call.url.startsWith("https://api.refuseless.com/"))).toMatchObject([
+			{ url: "https://api.refuseless.com/v1/models", authorization: "Bearer abl_test" },
+		]);
 		const glm = models.get(GLM_ROW.id)!;
 		expect(glm).toMatchObject({
 			name: "GLM 5.3 Abliterated",

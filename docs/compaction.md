@@ -10,6 +10,7 @@ Both are persisted as session entries and converted back into user-context messa
 ## Key implementation files
 
 - `packages/agent/src/compaction/compaction.ts` (context-full summarization and handoff generation)
+- `packages/agent/src/compaction/number-check.ts` (opt-in numeric faithfulness check on summaries)
 - `packages/snapcompact/src/snapcompact.ts` (snapcompact strategy: history archived as dense bitmap images)
 - `packages/agent/src/compaction/branch-summarization.ts`
 - `packages/agent/src/compaction/pruning.ts`
@@ -35,7 +36,7 @@ Compaction and branch summaries are first-class session entries, not plain assis
    - `summary`, optional `shortSummary`
    - `firstKeptEntryId` (compaction boundary)
    - `tokensBefore`
-   - optional `details`, `preserveData`, `fromExtension`
+   - optional `details`, `preserveData`, `fromExtension` (`details` carries `readFiles`/`modifiedFiles`, plus `numberCheck` when the [number check](#number-check) found unseen numbers)
    - optional `method`, `tokensAfter`, `warning` (maintenance/display metadata)
    - optional `providerReplayThroughEntryId` (last entry covered by a native replay snapshot)
 - `BranchSummaryEntry`
@@ -384,6 +385,17 @@ Handoff output is capped at the summary budget (`MAX_SUMMARY_TOKENS`), so a serv
 
 When `compaction.handoffSaveToDisk` is enabled, an **automatically triggered** handoff also writes `handoff-<ISO timestamp>.md` in the persisted session's artifact directory. Manual handoffs are not written by this setting, and non-persisted sessions have no artifact directory.
 
+### Number check
+
+With `compaction.numberCheck` enabled (default `false`), every locally generated summary (each folded window and the split-turn prefix) and every handoff document is checked for numbers its writer was never shown. The check is ported from nace-ai/intern (Apache-2.0).
+
+1. Numbers are extracted from the summary as standalone tokens: integers, decimals, thousands-grouped values (`1,234.5`), dotted versions (`18.20.2`), and numbers with one unit suffix (`88.4%`, `73.25s`, `4KB`, `3x`). Digits inside an identifier are not numbers the summary states and are never checked: `base64url`, `IPv6`, `HTTP/2`, `claude-sonnet-4-5`, `oauth2.ts` and commit hashes stay as written. Fenced code blocks and inline code spans are skipped, and so are a list item's own number at the start of a line (`2. step`, `3) step`) and a heading's section number (`## 2. Next`, `### 1.2 Scope`).
+2. Each number is compared by value (`1,234.50` equals `1234.5`) with every number in the request the writer received: system prompt, tool descriptions, message text, reasoning, tool-call arguments and tool results. A packed list such as `120,126` counts as seen only when one list in the input holds every item.
+3. When numbers are unseen, they are named back to the writer once, each with the summary line that holds it, as the next user turn after its own reply with the same request options, so the provider reuses the cached prefix of the summary request. The writer replies with `OLD:`/`NEW:` line pairs. A pair applies only when its `OLD` line matches exactly one summary line that holds an unseen number, so the fix round can only rewrite or drop lines that hold an unseen number.
+4. Numbers still unseen after that round are replaced with `?`.
+
+The check never blocks compaction: a failed or empty fix reply skips straight to blanking, and only an abort propagates. Findings are stored on the entry as `details.numberCheck = { unseenNumbers, blanked }` (absent when every number was seen). Remote summarizer endpoints (`compaction.remoteEndpoint`) and provider-native compaction are not checked, since they offer no request fork to send the fix through.
+
 ### File-operation context in summaries
 
 Compaction tracks cumulative file activity using assistant tool calls:
@@ -568,10 +580,34 @@ Defined in `packages/coding-agent/src/session/context-settings.ts`:
 - `compaction.idleTimeoutSeconds` = `300` (fallback unless a confirmed 1h prompt-cache entry sets the timing)
 - `compaction.supersedeReads` = `true`
 - `compaction.dropUseless` = `true`
+- `compaction.numberCheck` = `false`. Opt-in numeric faithfulness check on local summaries and handoff documents; see [Number check](#number-check).
 - `snapcompact.systemPrompt` = `"none"` (`"agents-md"` and `"all"` opt into transient system-prompt imaging)
 - `snapcompact.toolResults` = `false` (transient imaging of large tool results, the newest one included; `read` results stay text unless the model's catalog rule sets `snapcompact-image-reads` (Opus 5.5+). An imaged `read` draws each row's leading indentation as a count bracket (`[»2]` two tabs, `[·4]` four spaces) because frames collapse whitespace, and keeps its `[path#TAG]` header as text beside the frames, so edits can copy both. The planner keeps a result in the form it was first sent in until the `snapcompact.*` settings, the model or earlier history change, or later images push the request past the provider's image cap; a downstream request-byte limit can still drop older inline frames, as it can any inline image)
 - `snapcompact.shape` = `"auto"`
+- `snapcompact.frameJudge` = `false` and `snapcompact.frameJudgeDeadlineMs` = `3500` (see [Judge-guided image retention and frame selection](#judge-guided-image-retention-and-frame-selection))
+- `compaction.imageJudge` = `false` and `compaction.imageJudgeDeadlineMs` = `3500` (same section)
 - `branchSummary.enabled` = `false`
 - `branchSummary.reserveTokens` = `16384`
 
 These values are consumed at runtime by `AgentSession`, `SessionMaintenance`, and the compaction/branch-summarization modules.
+
+
+## Optional requirement coverage reminders
+
+`compaction.coverageCheck` defaults to `false`. Enabling it checks model-generated manual/automatic compaction and handoff summaries through the shared judgment provider. The policy uses standard `/login typesafe`, `judgment.typesafe.model`, shared privacy controls and authorized fallback; it never establishes a separate API client.
+
+Every nonempty user-authored request in the compacted portion is considered, including short prohibitions and code blocks. Agent-attributed and synthetic messages are excluded. Ordered current user/assistant history includes retained turns, so the judge can distinguish an enduring constraint, a fulfilled task, and a later user instruction that supersedes an old request. Assistant text is evidence, not authority to override prohibitions.
+
+Three judgments per request check summary coverage, continued applicability and whether it is an enduring constraint. They are policy signals, not a guarantee of correct interpretation. Missing, strongly applicable items become quoted candidate reminders; uncertain enduring constraints are explicitly labeled for verification. The note never declares historical requests automatically authoritative, grants permission, or tells the agent to redo completed work.
+
+Budgets: at most 96 candidate requests, 48,000 summary characters and 200,000 serialized evidence bytes, in batches of 24 requests under one 8-second deadline. Overflow skips the check rather than silently discarding middle requests. The appended note is capped at 6,000 characters, prioritizes enduring constraints, and omits whole quotes rather than truncating instructions. An explicit omission count warns when output is incomplete. Provider failure or the coverage deadline keeps the generated summary; caller cancellation propagates. Advice is discarded if current history changes while the check is running.
+
+Quotes are secret-redacted and escaped, inserted ahead of the file-operation tail. Anthropic's opaque native block remains byte-identical, with reminders carried in the existing separate replay slot. OpenAI remote-compaction placeholders, Snapcompact and extension-owned summaries are not checked. The ordinary raw transcript remains the source for requirements beyond these budgets.
+
+## Judge-guided image retention and frame selection
+
+Both policies are off by default, use the live `judge` role chain with its fallback candidates, image fitting, shared privacy controls and shared answer cache, and bill each judgment to the session (`compaction-images` and `snapcompact-frames` usage). Each run asks one yes/no probability per item under one absolute deadline; a failed, malformed or late answer for any item makes the whole run fall back to the deterministic rule. Caller cancellation propagates.
+
+`compaction.imageJudge`: when a request carries more images than the provider's image-count budget, the older images (those before the newest user request) are judged against the newest three user requests: is the image still needed for the current task? The least needed are dropped, the newer of two equal scores kept, and only the newest 32 older images are judged; anything older is dropped first. Images of the current turn are never dropped while older ones remain, an image the user pasted gets a +0.25 bias, and a referenced image the judge cannot see (provider file, blob or `file_id`) scores 0.5. Scores are reused until the user sends a new request. A failure or a `compaction.imageJudgeDeadlineMs` timeout drops the oldest images, and the judge is not consulted again until the next user request.
+
+`snapcompact.frameJudge`: with `snapcompact.toolResults` on, each frame-eligible tool result is judged once, the first time it ships, against the user requests before it: does the task need its exact text? A probability of 0.7 or more keeps it as text, so low-relevance results claim the frame budget first. The judgment state is built from the history before the result, so the shared cache answers it the same way after a restart and the planner stays prefix-stable. A failure or a `snapcompact.frameJudgeDeadlineMs` timeout leaves that batch on the deterministic choice for the rest of the session. The `/context` savings estimate uses the same answers.

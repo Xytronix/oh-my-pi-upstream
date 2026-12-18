@@ -123,6 +123,8 @@ describe("idle display messages during initial transcript render", () => {
 			for (let tick = 0; tick < offset; tick++) await Promise.resolve();
 		};
 		await h.ctx.renderInitialMessages({ preserveExistingChat: true });
+		// The final pass ran through the patched renderer, so the message really landed as it ended.
+		expect(sent).toBeDefined();
 		await sent;
 		expect(h.copiesOf("FINAL_PASS_BODY")).toBe(1);
 	});

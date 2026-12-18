@@ -94,7 +94,7 @@ function toDecision({ choice, probabilities, confidence }: ChoiceAnswer<PrewalkR
 
 /**
  * Classify where `input.request`'s reasoning belongs.
- * @returns `undefined` when the request is low-signal or the `judge` role does not resolve first to a native
+ * @returns `undefined` when the request is low-signal or the `judge` role has no native
  * System One backend.
  * @throws when the judge cannot produce a usable answer within `timeoutMs`.
  */

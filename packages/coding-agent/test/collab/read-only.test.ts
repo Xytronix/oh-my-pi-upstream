@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { ExternalAgentControls } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { defer, hostContext, joinRawGuest, joinWelcomed, RELAY_URL, runDeferred } from "../helpers/tcodingagen21";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
@@ -55,6 +56,108 @@ afterAll(async () => {
 });
 
 describe("collab read-only links", () => {
+	it("scopes external transcripts to the host session and preserves read-only control permissions", async () => {
+		const registry = AgentRegistry.global();
+		const ownId = `sub_owned_${crypto.randomUUID()}`;
+		const foreignId = `sub_foreign_${crypto.randomUUID()}`;
+		const text = `${JSON.stringify({ type: "message", id: "remote", message: { role: "user", content: "owned transcript" } })}\n`;
+		const steered = Promise.withResolvers<string>();
+		let cancellations = 0;
+		let generation = 0;
+		const unavailable = { available: false, reason: "Unsupported fixture operation" } as const;
+		const external: ExternalAgentControls = {
+			capabilities: {
+				steer: { available: true },
+				followUp: unavailable,
+				interrupt: unavailable,
+				cancel: { available: true },
+				resume: unavailable,
+				images: unavailable,
+			},
+			messages: [],
+			subscribe(listener) {
+				listener({ type: "reset", messages: [], events: [] });
+				return () => {};
+			},
+			followUp: async () => {
+				throw new Error(unavailable.reason);
+			},
+			resume: async () => {
+				throw new Error(unavailable.reason);
+			},
+			readTranscript: async () => ({
+				text,
+				newSize: generation + Buffer.byteLength(text),
+				...(generation ? { reset: true } : {}),
+			}),
+			steer: async (message: string) => {
+				steered.resolve(message);
+			},
+			cancel: async () => {
+				cancellations++;
+			},
+		};
+		const own = registry.register({
+			id: ownId,
+			displayName: "owned Supervisor child",
+			kind: "external",
+			session: null,
+			parentSessionId: "sess-test",
+			rootSessionId: "sess-test",
+			status: "running",
+			execution: { backend: "supervisor", jobId: ownId, machine: "remote-host" },
+			external,
+		});
+		const foreign = registry.register({
+			id: foreignId,
+			displayName: "other session",
+			kind: "external",
+			session: null,
+			parentSessionId: "other-session",
+			rootSessionId: "other-session",
+			status: "running",
+			execution: { backend: "supervisor", jobId: foreignId },
+			external,
+		});
+		try {
+			const reader = await joinRawGuest(host.viewLink, { name: "external-reader" });
+			const welcome = await reader.expect("welcome");
+			expect(welcome.agents.some(agent => agent.id === ownId && agent.execution?.machine === "remote-host")).toBe(
+				true,
+			);
+			expect(welcome.agents.some(agent => agent.id === foreignId)).toBe(false);
+			reader.send({ t: "fetch-transcript", reqId: 1, agentId: ownId, fromByte: 0 });
+			expect(await reader.next()).toMatchObject({ t: "transcript", text, newSize: Buffer.byteLength(text) });
+			generation = 1_000_000;
+			reader.send({ t: "fetch-transcript", reqId: 3, agentId: ownId, fromByte: Buffer.byteLength(text) });
+			expect(await reader.next()).toMatchObject({
+				t: "transcript",
+				text,
+				newSize: generation + Buffer.byteLength(text),
+				reset: true,
+			});
+			reader.send({ t: "fetch-transcript", reqId: 2, agentId: foreignId, fromByte: 0 });
+			expect(await reader.next()).toMatchObject({ t: "transcript", text: "", error: expect.any(String) });
+			reader.send({ t: "agent-cmd", cmd: "kill", agentId: ownId });
+			expect(await reader.next()).toMatchObject({ t: "error" });
+			expect(cancellations).toBe(0);
+			const writer = await joinWelcomed(host.link, { name: "external-writer" });
+			writer.send({ t: "agent-cmd", cmd: "chat", agentId: ownId, text: "Continue remotely" });
+			expect(await steered.promise).toBe("Continue remotely");
+			writer.send({ t: "agent-cmd", cmd: "revive", agentId: ownId });
+			expect(await writer.next()).toMatchObject({
+				t: "error",
+				message: expect.stringContaining("cannot be revived"),
+			});
+			writer.send({ t: "agent-cmd", cmd: "kill", agentId: foreignId });
+			expect(await writer.next()).toMatchObject({ t: "error" });
+			expect(cancellations).toBe(0);
+		} finally {
+			registry.unregister(ownId, own);
+			registry.unregister(foreignId, foreign);
+		}
+	});
+
 	it.each([
 		["a view link", undefined],
 		["a forged write token", Buffer.alloc(16, 0xab).toString("base64url")],

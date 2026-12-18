@@ -5,9 +5,10 @@ import type { AssistantMessage, ImageContent, ToolResultMessage, Usage } from "@
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { batch, jsx } from "@oh-my-pi/pi-tui";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { AbortError } from "@oh-my-pi/pi-utils/abortable";
 import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
-import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
+import { legacyTextToRichText, richTextToLlmText } from "../../atoms";
 import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
@@ -15,6 +16,7 @@ import type { AgentSession } from "../../session/agent-session";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
 import type { QueueSnapshot } from "../../session/agent-session-types";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
+import type { PendingInputRecovery } from "../../session/agent-session-types";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
 import type { SessionEntry } from "../../session/session-entries";
 import { listSessionRecaps } from "../../session/session-index";
@@ -23,6 +25,7 @@ import { detectCacheInvalidation } from "../../session/transcript/cache-invalida
 import {
 	assistantMessageLinkTargets,
 	getAssistantMessageLinkTargets,
+	isDetachedWorkerView,
 	refreshAssistantMessageLinkTargets,
 } from "../../session/transcript/link-targets";
 import { isLiveTranscriptMessage } from "../../session/transcript/messages";
@@ -349,6 +352,8 @@ export class UiHelpers {
 	#replayTail: Promise<void> = Promise.resolve();
 	/** Bumped by every replay request; a queued or in-flight replay is stale once it moves on. */
 	#replayGeneration = 0;
+	/** Link I/O may outlive its view; superseding replay must release the serialized render chain. */
+	#replayAbortController: AbortController | undefined;
 	/** Requested replays that have not settled yet. */
 	#replaysInFlight = 0;
 	/** `initialChatRendered` to restore when the latest replay ends without committing. */
@@ -526,16 +531,22 @@ export class UiHelpers {
 		sessionContext: SessionContext,
 		options: RenderSessionContextOptions,
 		renderChunk?: () => void,
+		isCurrent?: () => boolean,
 	): Promise<void> {
-		await this.#renderChunks(this.#renderSessionContextSteps(sessionContext, options), renderChunk);
+		await this.#renderChunks(this.#renderSessionContextSteps(sessionContext, options), renderChunk, isCurrent);
 	}
 
-	async #renderChunks(steps: Generator<void, void, void>, renderChunk?: () => void): Promise<void> {
+	async #renderChunks(
+		steps: Generator<void, void, void>,
+		renderChunk?: () => void,
+		isCurrent?: () => boolean,
+	): Promise<void> {
 		const session = this.ctx.viewSession;
 		const buildChunk = (): boolean => {
 			const start = performance.now();
 			for (let i = 0; i < TRANSCRIPT_RENDER_CHUNK_MESSAGES; i++) {
-				if (steps.next().done) return true;
+				// A superseded render stops between messages.
+				if (!(isCurrent?.() ?? true) || steps.next().done) return true;
 				if (performance.now() - start >= TRANSCRIPT_RENDER_CHUNK_MS) break;
 			}
 			return false;
@@ -564,10 +575,17 @@ export class UiHelpers {
 		const transcript = ctx.shell.transcript;
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		if (!resume) ctx.pendingTools.clear();
+		// A focused worker without a session of its own shows a detached backend snapshot over the
+		// main session: the main session's live executions and jobs are not its own.
+		const detachedWorker = !replica && Boolean(this.ctx.focusedWorker && this.ctx.viewSession === this.ctx.session);
+		const isStreaming = (replica ? undefined : this.ctx.focusedWorker?.isStreaming) ?? ctx.viewSession.isStreaming;
 		const activeFrames = new Map(
-			ctx.viewSession.activeToolExecutionUpdates?.().map(event => [event.toolCallId, event.partialResult]),
+			(detachedWorker ? undefined : ctx.viewSession.activeToolExecutionUpdates?.())?.map(event => [
+				event.toolCallId,
+				event.partialResult,
+			]),
 		);
-		const runningAsyncJobs = ctx.viewSession.getAsyncJobSnapshot?.()?.running ?? [];
+		const runningAsyncJobs = detachedWorker ? [] : (ctx.viewSession.getAsyncJobSnapshot?.()?.running ?? []);
 		// Reseed the cache-invalidation baseline: this rebuild re-derives every
 		// turn's marker from usage, and the last turn becomes the live baseline.
 		if (!resume) {
@@ -582,7 +600,8 @@ export class UiHelpers {
 
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
 		// When each replayed call began running: with its result's time it dates the card's run, as live.
-		const entries = resume?.addedEntries ?? ctx.viewSession.sessionManager.getEntries();
+		// A detached worker's calls and jobs are not in the view session's records.
+		const entries = detachedWorker ? [] : (resume?.addedEntries ?? ctx.viewSession.sessionManager.getEntries());
 		// A subagent's view opens with its spawn's shared context; a replica shows history only.
 		const sharedContext = replica || resume ? undefined : extractSessionInit(entries)?.context;
 		if (sharedContext) {
@@ -590,13 +609,21 @@ export class UiHelpers {
 				jsx(SharedContextBlock, { context: sharedContext, expanded: () => this.ctx.toolOutputExpanded }),
 			);
 		}
-		const toolStarts = toolExecutionStartTimes(entries);
+		const toolStarts = options.toolStarts ?? toolExecutionStartTimes(entries);
 		// The last frames of jobs that settled after their calls returned: the calls' results predate them.
 		const settledJobs = jobResults(entries);
 		let readGroup: PendingTool | null = null;
 		const sealReadGroup = (): void => {
-			readGroup?.seal();
+			const group = readGroup;
 			readGroup = null;
+			if (!group) return;
+			// Immutable history seals; a mid-turn rebuild hands a group with a read still in
+			// flight to the controller, which settles it once its last read result lands.
+			if (isStreaming && ctx.eventController && [...ctx.pendingTools.values()].includes(group)) {
+				ctx.eventController.inheritClosedReadGroup(group);
+			} else {
+				group.seal();
+			}
 		};
 		const ensureReadGroup = (id: string): PendingTool => {
 			readGroup ??= ctx.presentReadGroup({ firstReadId: id });
@@ -689,6 +716,7 @@ export class UiHelpers {
 		// (not finalized) so replayed and live frames still route to the card;
 		// the ids are handed back to the controller after the loop (#10447).
 		const backgroundCallIds = resume?.backgroundCallIds ?? new Set<string>();
+		const lastAssistantToolCallIds = detachedWorker && isStreaming ? new Set<string>() : undefined;
 		if (resume) {
 			// A returned call's final job frame is a journal entry, not a second tool-result message.
 			for (const frame of settledJobs.values()) {
@@ -751,6 +779,12 @@ export class UiHelpers {
 			if (resume || transcript.repairing) this.ctx.noteDisplayableThinkingContent(message);
 			if (message.role !== "toolResult") flushPendingUsage();
 			if (message.role === "assistant") {
+				if (lastAssistantToolCallIds) {
+					lastAssistantToolCallIds.clear();
+					for (const content of message.content) {
+						if (content.type === "toolCall") lastAssistantToolCallIds.add(content.id);
+					}
+				}
 				const timeline = splitAssistantMessageToolTimeline(message);
 				const assistant = ctx.presentAssistant(timeline.beforeTools, {
 					linkTargets: assistantMessageLinkTargets(message, linkTargets),
@@ -765,14 +799,22 @@ export class UiHelpers {
 				);
 				if (usage.cacheRead + usage.cacheWrite + usage.input > 0) ctx.lastAssistantUsage = usage;
 				assistant.servedModelMismatch.set(ctx.servedModelTracker.check(message));
-				// Rebuild reconstructs immutable history; seal (not finalize) because
-				// a pending entry otherwise keeps the group active indefinitely.
+				// Visible prose closes the read run (see `sealReadGroup`) and a waiting poll's run.
 				if (assistantHasVisibleContent(message)) {
 					sealReadGroup();
 					closeWaitingPoll();
 				}
-				const errorPresentation = resolveAssistantErrorPresentation(message, ctx.viewSession.retryAttempt);
+				const errorPresentation = resolveAssistantErrorPresentation(
+					message,
+					detachedWorker ? undefined : ctx.viewSession.retryAttempt,
+				);
 				const errorMessage = errorPresentation.kind === "full" ? errorPresentation.text : null;
+				// The error answers the turn's calls as the request ended: the result's wire time.
+				const errorResult = errorMessage && {
+					content: [{ type: "text", text: errorMessage }],
+					isError: true,
+					timestamp: message.completedAt ?? message.timestamp + (message.duration ?? 0),
+				};
 				// The turn's footer goes under the last answer drawn, as live.
 				let lastSegment: AssistantView | undefined;
 				// Only the final visible segment carries the completed turn's usage.
@@ -799,14 +841,10 @@ export class UiHelpers {
 					const run = resolveWaitingPoll(renderToolName);
 
 					if (renderToolName === "read" && readArgsCollapseIntoGroup(content.arguments)) {
-						if (errorMessage) {
+						if (errorResult) {
 							const group = ensureReadGroup(content.id);
 							group.updateArgs(content.arguments, content.id, message.timestamp);
-							group.updateResult(
-								{ content: [{ type: "text", text: errorMessage }], isError: true },
-								false,
-								content.id,
-							);
+							group.updateResult(errorResult, false, content.id);
 							erroredCalls.set(content.id, group);
 						} else {
 							if (afterToolSegment) {
@@ -818,8 +856,7 @@ export class UiHelpers {
 							readToolCallArgs.set(content.id, args);
 							// A live completion can arrive at the next chunk yield. It needs the assistant
 							// for inline images now, not a stale re-inheritance at the end of replay.
-							if (!resume && ctx.viewSession.isStreaming)
-								ctx.eventController?.inheritReadToolCall(content.id, args, assistant);
+							if (!resume && isStreaming) ctx.eventController?.inheritReadToolCall(content.id, args, assistant);
 						}
 						readToolCallAssistants.set(content.id, assistant);
 						appendAssistantSegment(content.id);
@@ -848,16 +885,13 @@ export class UiHelpers {
 						id: content.id,
 						cwd: ctx.viewSession.sessionManager.getCwd(),
 						timestamp: message.timestamp,
+						replayed: true,
 						replayResult: errorMessage ? undefined : results?.get(content.id),
 					});
 					// A card a repair reuses may hold the run it had live: the replay's own run replaces it.
 					if (renderToolName === "wait") pending.call?.setRun(run);
-					if (errorMessage) {
-						pending.updateResult(
-							{ content: [{ type: "text", text: errorMessage }], isError: true },
-							false,
-							content.id,
-						);
+					if (errorResult) {
+						pending.updateResult(errorResult, false, content.id);
 						erroredCalls.set(content.id, pending);
 					} else {
 						ctx.pendingTools.set(content.id, pending);
@@ -899,7 +933,7 @@ export class UiHelpers {
 				const renderToolName = toolRenderName(message.toolName, tool);
 				if (renderToolName === "read" && (!pendingRead || pendingRead.group)) {
 					const assistant = readToolCallAssistants.get(message.toolCallId);
-					if (!resume && ctx.viewSession.isStreaming) ctx.eventController?.clearReadToolCall(message.toolCallId);
+					if (!resume && isStreaming) ctx.eventController?.clearReadToolCall(message.toolCallId);
 					const images: ImageContent[] = message.content.filter(
 						(content): content is ImageContent => content.type === "image",
 					);
@@ -965,7 +999,9 @@ export class UiHelpers {
 					// A background job call's persisted result is only its "still running"
 					// snapshot; the job's latest frame supersedes it. Until that frame
 					// settles, keep the card parked and in `pendingTools` so later live
-					// progress frames land on it (#10447).
+					// progress frames land on it (#10447). The call itself returned with that snapshot:
+					// its span ends there, not at the job's last frame or this rebuild.
+					if (isBackground) pending.parkAsBackground(message.timestamp);
 					if (settled) {
 						settleWithJobFrame(pending, frame, message.toolCallId);
 					} else if (frame && isBackground) {
@@ -978,7 +1014,6 @@ export class UiHelpers {
 						pending.updateResult(message, partial, message.toolCallId, message.timestamp);
 					}
 					if (isBackground && !settled) {
-						pending.parkAsBackground();
 						// The call has returned; only the job is still running.
 						transcript.settle(pending.block);
 						backgroundCallIds.add(message.toolCallId);
@@ -1032,7 +1067,7 @@ export class UiHelpers {
 		// compaction) seal it as final.
 		if (resume) {
 			resume.todo = todoSnapshot ?? undefined;
-		} else if (todoSnapshot && ctx.viewSession.isStreaming) {
+		} else if (todoSnapshot && isStreaming) {
 			ctx.eventController?.inheritDisplaceableTodo(todoSnapshot);
 			todoSnapshot = null;
 		} else {
@@ -1040,7 +1075,7 @@ export class UiHelpers {
 		}
 		// Same mid-turn handoff for the prompt→yield delta (see inheritDisplaceableTodo).
 		// The tally carries the turn's clock; an idle rebuild hands no clock on to the next run.
-		if (!resume && !ctx.viewSession.isStreaming) turnUsage.dropStaleStart(Number.POSITIVE_INFINITY);
+		if (!resume && !isStreaming) turnUsage.dropStaleStart(Number.POSITIVE_INFINITY);
 		if (!resume) ctx.eventController?.inheritTurnUsage(turnUsage);
 		// Re-register parked background cards with the controller: focus attach
 		// resets its background ids before replaying, and a background job keeps
@@ -1050,8 +1085,11 @@ export class UiHelpers {
 		// (resume, /restart, rebuild) would drop it. Re-show the newest one while the conversation
 		// has not moved since it was recorded and the view still stands at that point.
 		const sessionManager = ctx.viewSession.sessionManager;
-		// A replica shows history only.
-		const tip = replica || resume || ctx.viewSession.isStreaming ? undefined : sessionManager.getConversationTip();
+		// A replica shows history only; a detached worker's snapshot is not the view session's conversation.
+		const tip =
+			replica || resume || detachedWorker || ctx.viewSession.isStreaming
+				? undefined
+				: sessionManager.getConversationTip();
 		if (tip) {
 			const [recap] = listSessionRecaps(
 				{ sessionIds: [sessionManager.getSessionId()], limit: 1 },
@@ -1071,24 +1109,38 @@ export class UiHelpers {
 		// during the replay — with `keepInFlightToolCalls` exactly the turn's
 		// in-flight calls. While the viewed session streams, keep them tracked so
 		// the live events route into the rebuilt blocks; their args are final.
-		// Idle rebuilds have no result coming: seal so the blocks can retire as
-		// history, then forget them.
-		if (ctx.viewSession.isStreaming) {
-			for (const [toolCallId, pending] of ctx.pendingTools) {
-				pending.setArgsComplete(toolCallId);
-				const startedAt = toolStarts.get(toolCallId);
-				if (startedAt !== undefined || ctx.eventController?.hasToolExecutionStarted(toolCallId))
-					pending.setExecutionStarted(toolCallId, startedAt);
+		// Detached backend snapshots do not use that builder: retain only their
+		// latest assistant's calls or known executions so stale cards cannot pin
+		// later history. Parked background jobs stay routable even while the model
+		// is idle (#10447). Idle rebuilds have no result coming: seal the rest so the
+		// blocks can retire as history, then forget them. Classify by block because
+		// several read ids may share one group.
+		const live = new Set<PendingTool>();
+		for (const [toolCallId, pending] of ctx.pendingTools) {
+			if (
+				backgroundCallIds.has(toolCallId) ||
+				(isStreaming &&
+					(!detachedWorker ||
+						lastAssistantToolCallIds?.has(toolCallId) ||
+						ctx.eventController?.hasToolExecutionStarted(toolCallId)))
+			) {
+				live.add(pending);
 			}
-		} else {
-			for (const [toolCallId, pending] of ctx.pendingTools) {
-				// A parked background job keeps running while the main session is idle (#10447).
-				if (backgroundCallIds.has(toolCallId)) {
-					pending.setArgsComplete(toolCallId);
-					continue;
-				}
+		}
+		for (const [toolCallId, pending] of ctx.pendingTools) {
+			if (!live.has(pending)) {
 				pending.seal();
 				ctx.pendingTools.delete(toolCallId);
+				continue;
+			}
+			pending.setArgsComplete(toolCallId);
+			const startedAt = toolStarts.get(toolCallId);
+			if (
+				startedAt !== undefined ||
+				activeFrames.has(toolCallId) ||
+				ctx.eventController?.hasToolExecutionStarted(toolCallId)
+			) {
+				pending.setExecutionStarted(toolCallId, startedAt);
 			}
 		}
 	}
@@ -1345,39 +1397,70 @@ export class UiHelpers {
 	 */
 	renderInitialMessages(options: RenderInitialMessagesOptions = {}): Promise<void> {
 		const generation = ++this.#replayGeneration;
+		this.#replayAbortController?.abort();
+		const replayAbortController = new AbortController();
+		this.#replayAbortController = replayAbortController;
+		const target = this.ctx.viewSession;
 		// Close the display gate at request time, not when the queued replay starts:
 		// a display message persisted in between must reach the chat only through
 		// the replay, never also live (issue #1955).
-		if (this.#replaysInFlight++ === 0) this.#chatRenderedBeforeReplay = this.ctx.initialChatRendered;
+		if (this.#replaysInFlight++ === 0 || this.ctx.initialChatRendered) {
+			this.#chatRenderedBeforeReplay = this.ctx.initialChatRendered;
+		}
 		this.ctx.initialChatRendered = false;
 		const run = this.#replayTail
-			.then(() => this.#renderInitialMessages(options, generation))
+			.then(() => this.#renderInitialMessages(options, generation, target, replayAbortController.signal))
 			.catch((error: unknown) => {
+				if (replayAbortController.signal.aborted && error instanceof AbortError) return;
 				// A replay that throws before its rollback (building the transcript context)
 				// must not leave live display closed until some later replay.
-				if (generation === this.#replayGeneration) this.ctx.initialChatRendered = this.#chatRenderedBeforeReplay;
+				if (
+					generation === this.#replayGeneration &&
+					target === this.ctx.viewSession &&
+					(options.isCurrent?.() ?? true)
+				) {
+					this.ctx.initialChatRendered = this.#chatRenderedBeforeReplay;
+				}
 				throw error;
 			})
 			.finally(() => {
 				this.#replaysInFlight--;
+				if (this.#replayAbortController === replayAbortController) this.#replayAbortController = undefined;
 			});
 		this.#replayTail = run.catch(() => {});
 		return run;
 	}
 
-	async #renderInitialMessages(options: RenderInitialMessagesOptions, generation: number): Promise<void> {
-		if (generation !== this.#replayGeneration) return;
+	async #renderInitialMessages(
+		options: RenderInitialMessagesOptions,
+		generation: number,
+		target: InteractiveModeContext["viewSession"],
+		signal: AbortSignal,
+	): Promise<void> {
+		// A newer replay, a focus switch to another view, or the caller's own guard supersedes this one.
+		const isCurrent = () =>
+			generation === this.#replayGeneration && target === this.ctx.viewSession && (options.isCurrent?.() ?? true);
+		if (!isCurrent()) return;
 		const ctx = this.ctx;
 		const transcript = ctx.shell.transcript;
 		const session = ctx.viewSession;
-		const superseded = () => generation !== this.#replayGeneration || ctx.viewSession !== session;
+		// Fork: the caller's own guard supersedes this replay too.
+		const superseded = () => !isCurrent();
 		// Collapsed replay keeps in-flight calls so pending tools remain routable during mid-turn rebuilds.
 		const buildContext = (): SessionContext =>
-			ctx.viewSession.buildTranscriptSessionContext({
+			target.buildTranscriptSessionContext({
 				collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
 				includeLiveTranscript: true,
-				keepInFlightToolCalls: ctx.viewSession.isStreaming,
+				keepInFlightToolCalls: target.isStreaming,
 			});
+		// A detached worker snapshot has no link resolver of its own; link I/O must not pin the
+		// serialized replay chain once a newer replay supersedes it.
+		const refreshLinkTargets = async (): Promise<void> => {
+			if (ctx.focusedWorker && target === ctx.session) return;
+			await untilAborted(signal, () =>
+				refreshAssistantMessageLinkTargets(ctx, assistantMessages(context), isCurrent),
+			);
+		};
 		const parked = options.focus && this.#parked?.session === session ? this.#parked : undefined;
 		let context = buildContext();
 
@@ -1414,7 +1497,7 @@ export class UiHelpers {
 			}
 			let replayEntryCount = session.sessionManager.getEntries().length;
 			// Resolve before replacing live block maps: streaming events may arrive during filesystem I/O.
-			await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
+			await refreshLinkTargets();
 			if (superseded()) return;
 
 			const stage = () => {
@@ -1451,14 +1534,16 @@ export class UiHelpers {
 				if (transcript.repairing || irc) {
 					await this.#renderChunks(
 						this.#renderSessionContextSteps(context, renderOptions, ctx, false, undefined, irc),
+						undefined,
+						isCurrent,
 					);
-				} else if (ctx.viewSession.isStreaming && !options.focus) {
+				} else if (target.isStreaming && !options.focus) {
 					ctx.renderSessionContext(context, renderOptions);
 				} else {
-					await ctx.renderSessionContextIncrementally(context, renderOptions);
+					await ctx.renderSessionContextIncrementally(context, renderOptions, undefined, isCurrent);
 				}
 				if (superseded()) return;
-				const entriesChanged = ctx.viewSession.sessionManager.getEntries().length !== replayEntryCount;
+				const entriesChanged = target.sessionManager.getEntries().length !== replayEntryCount;
 				if (!entriesChanged && passRendererSetVersion === this.#textRendererSetVersion) break;
 				replayAttempts++;
 				if (replayAttempts >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) {
@@ -1468,7 +1553,7 @@ export class UiHelpers {
 					logger.warn("renderInitialMessages: transcript replay did not converge; accepting current replay", {
 						attempts: replayAttempts,
 						replayEntryCount,
-						currentEntryCount: ctx.viewSession.sessionManager.getEntries().length,
+						currentEntryCount: target.sessionManager.getEntries().length,
 					});
 					break;
 				}
@@ -1477,8 +1562,8 @@ export class UiHelpers {
 				// initialChatRendered; discard the stale partial tree and replay the current session
 				// once more instead of letting a reentrant synchronous rebuild interleave.
 				context = buildContext();
-				replayEntryCount = ctx.viewSession.sessionManager.getEntries().length;
-				await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
+				replayEntryCount = target.sessionManager.getEntries().length;
+				await refreshLinkTargets();
 				if (superseded()) return;
 				transcript.abort();
 				stage();
@@ -1486,13 +1571,18 @@ export class UiHelpers {
 				ctx.pendingTools.clear();
 			}
 
+			if (!isCurrent()) return;
 			// Rows drawn with the old text renderer set are already in scrollback; retire them as
 			// the direct renderer-change rebuild does.
 			const staleRendererRows = this.#textRendererSetChangedDuringReplay && this.#chatRenderedBeforeReplay;
 			this.#textRendererSetChangedDuringReplay = false;
 			// A focus change away from the view `parkView` took parks its blocks; any other replay
-			// but a focus change between other sessions drops the parked view.
-			const parking = options.focus && this.#parking?.session !== ctx.viewSession ? this.#parking : undefined;
+			// but a focus change between other sessions drops the parked view. Fork: a view holding
+			// fold groups is dropped (unfolded first) and rebuilt on return, as before parking.
+			const parking =
+				options.focus && this.#parking?.session !== ctx.viewSession && !transcript.foldsShown
+					? this.#parking
+					: undefined;
 			this.#parking = undefined;
 			batch(() => {
 				// Don't uncover a stale inline document until its replacement is ready to paint.
@@ -1521,8 +1611,9 @@ export class UiHelpers {
 				ctx.servedModelTracker = previousServedModelTracker;
 			}
 			// A superseded replay leaves the gate closed for the newer one still queued.
+			// A focus transition owns its own gate and block maps.
 			if (committed) this.#chatRenderedBeforeReplay = true;
-			ctx.initialChatRendered = generation === this.#replayGeneration && this.#chatRenderedBeforeReplay;
+			if (isCurrent()) ctx.initialChatRendered = this.#chatRenderedBeforeReplay;
 		}
 	}
 
@@ -1539,6 +1630,9 @@ export class UiHelpers {
 	 * plan · Acme 2", once per model the viewed session switches to or first runs.
 	 */
 	showActiveModelNotice(): void {
+		// A detached worker's transcript is on screen while `viewSession` is still main: main's
+		// notice waits for its own view.
+		if (isDetachedWorkerView(this.ctx)) return;
 		const session: NoticeSession = this.ctx.viewSession;
 		// Focus replays an open run's agent_start while the outgoing transcript is still on screen.
 		if (session !== (this.#shown ?? this.ctx.session)) return;
@@ -1580,22 +1674,33 @@ export class UiHelpers {
 
 	/** Feed the queued-message band: the session's steering and follow-ups, plus the compaction queue. */
 	updatePendingMessagesDisplay(): void {
+		const queue = this.ctx.hud.queue;
+		// A detached worker snapshot has no queue of its own; the main session's is not its.
+		if (this.ctx.focusedWorker && this.ctx.viewSession === this.ctx.session) {
+			queue.groups.set([]);
+			return;
+		}
 		const queued: QueueSnapshot = this.ctx.viewSession.getQueuedMessages();
 		const steering = queued.richText?.steering ?? queued.steering.map(text => legacyTextToRichText(text));
 		const followUp = queued.richText?.followUp ?? queued.followUp.map(text => legacyTextToRichText(text));
 		let steeringMessages: RichText[] | undefined;
 		let followUpMessages: RichText[] | undefined;
-		if (!this.ctx.focusedAgentId) {
-			if (this.ctx.yieldCompaction) followUpMessages = [...followUp, this.ctx.yieldCompaction.text];
+		if (!this.ctx.focusedAgentId && !this.ctx.focusedWorker) {
+			if (this.ctx.yieldCompaction) {
+				followUpMessages = [...followUp, this.ctx.yieldCompaction.richText ?? this.ctx.yieldCompaction.text];
+			}
 			for (const entry of this.ctx.compactionQueuedMessages) {
 				const richText = entry.richText ?? entry.text;
 				if (entry.mode === "steer") (steeringMessages ??= [...steering]).push(richText);
 				else (followUpMessages ??= [...followUp]).push(richText);
 			}
 		}
-		const queue = this.ctx.hud.queue;
 		queue.dequeueKey.set(this.ctx.keybindings.keysFor("app.message.dequeue")[0] ?? "alt+up");
-		queue.onEdit = () => this.ctx.handleDequeue();
+		queue.onEdit = () => {
+			void this.ctx
+				.handleDequeue()
+				.catch(error => this.ctx.showError(error instanceof Error ? error.message : String(error)));
+		};
 		const groups: QueuedMessageGroup[] = [
 			{ kind: "steering", messages: steeringMessages ?? steering },
 			{ kind: "follow-up", messages: followUpMessages ?? followUp },
@@ -1603,26 +1708,104 @@ export class UiHelpers {
 		queue.groups.set(groups.filter(group => group.messages.length > 0));
 	}
 
-	queueCompactionMessage(
+	async queueCompactionMessage(
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
-	): void {
-		const queuedImages = images?.length ? images : undefined;
+		options?: {
+			preserveDraft?: boolean;
+			richText?: readonly RichTextPart[];
+			queuedInputId?: string;
+			rawText?: string;
+			imageLinks?: (string | undefined)[];
+			rawImages?: ImageContent[];
+			rawImageLinks?: (string | undefined)[];
+		},
+	): Promise<void> {
+		const composer = this.ctx.composer;
+		const epoch = this.ctx.pendingInputAdmissionEpoch;
+		const queuedImages = images?.length ? [...images] : undefined;
 		const richText = options?.richText;
+		const draft = composer.expandedText();
+		const rawText = options?.rawText ?? text;
+		const imageLinks = options?.imageLinks
+			? [...options.imageLinks]
+			: queuedImages?.map((_, index) => composer.pendingImageLinks[index]);
+		const rawImages = options && Object.hasOwn(options, "rawImages") ? options.rawImages?.slice() : queuedImages;
+		const rawImageLinks =
+			options && Object.hasOwn(options, "rawImages") ? options.rawImageLinks?.slice() : imageLinks;
+		const queuedInputId =
+			options?.queuedInputId ??
+			(await this.ctx.session.stagePendingInput(text, mode, queuedImages, {
+				source: "compaction",
+				rawText,
+				richText,
+			}));
+		if (options?.queuedInputId) {
+			await this.ctx.session.updatePendingInputDispatch(queuedInputId, text, queuedImages);
+		}
+		if (this.ctx.pendingInputAdmissionEpoch !== epoch) {
+			this.ctx.session.releasePendingInput(queuedInputId);
+			throw new Error("Input admission stopped; review /pending-inputs before sending it.");
+		}
 		this.ctx.compactionQueuedMessages.push({
-			text: richText === undefined ? text : richTextToPlainCopy(richText),
+			queuedInputId,
+			text,
+			...(richText === undefined ? {} : { richText }),
+			rawText,
 			mode,
 			images: queuedImages,
-			...(richText === undefined ? {} : { richText }),
+			imageLinks,
+			rawImages,
+			rawImageLinks,
 		});
-		this.ctx.composer.addToHistory(text, richText);
-		if (!options?.preserveDraft) this.ctx.composer.clearDraft({ recall: false });
+		// Admission may outlive a keystroke or paste. Never clear a newer draft.
+		composer.addToHistory(text, richText);
+		if (
+			!options?.preserveDraft &&
+			composer.expandedText() === draft &&
+			(draft === rawText || draft === text) &&
+			composer.pendingImages.length === (rawImages?.length ?? 0) &&
+			(rawImages?.every((image, index) => composer.pendingImages[index] === image) ?? true)
+		) {
+			composer.clearDraft({ recall: false });
+		} else if (
+			!options?.preserveDraft &&
+			rawImages?.every((image, index) => composer.pendingImages[index] === image)
+		) {
+			composer.pendingImages.splice(0, rawImages.length);
+			composer.pendingImageLinks.splice(0, rawImages.length);
+		}
 		this.ctx.updatePendingMessagesDisplay();
 		this.ctx.showStatus(
 			queuedImages ? "Queued message with image for after compaction" : "Queued message for after compaction",
 		);
+	}
+
+	showPendingInputRecoveryNotice(): void {
+		const count = this.ctx.session.getPendingInputRecovery().length;
+		if (count === 0) return;
+		this.ctx.showWarning(
+			`${count} pending human input${count === 1 ? "" : "s"} recovered; use /pending-inputs to review. Nothing will run until you confirm.`,
+		);
+	}
+
+	async dispatchPendingInput(input: PendingInputRecovery): Promise<void> {
+		try {
+			await this.#deliverQueuedMessage(
+				{
+					queuedInputId: input.id,
+					text: input.text,
+					rawText: input.rawText,
+					mode: input.mode,
+					images: input.images,
+				},
+				{ queueOnly: true },
+			);
+		} catch (error) {
+			this.ctx.session.releasePendingInput(input.id);
+			throw error;
+		}
 	}
 
 	/**
@@ -1634,29 +1817,45 @@ export class UiHelpers {
 		if (!forwarded && this.ctx.loopPrompt === text) this.ctx.pauseLoop();
 	}
 
-	/** Deliver one compaction-queued message; `onQueued` receives what it pushes onto the session queues. */
+	/** Deliver one compaction-queued message, tracking only the session messages it queues. */
 	async #deliverQueuedMessage(
 		message: CompactionQueuedMessage,
-		onQueued: (queued: readonly AgentMessage[]) => void,
+		options?: { queueOnly?: boolean; onPromptQueued?: (queued: readonly AgentMessage[]) => void },
 	): Promise<void> {
+		const session = this.ctx.session;
+		await session.markPendingInputInFlight(message.queuedInputId);
+		let promptSubmitted = false;
 		const text = message.richText ? richTextToLlmText(message.richText) : message.text;
 		const builtin = await executeBuiltinSlashCommand(text, {
 			ctx: this.ctx,
-			input: message.images || message.richText ? { images: message.images, richText: message.richText } : undefined,
+			input: {
+				images: message.images,
+				imageLinks: message.imageLinks,
+				richText: message.richText,
+				queuedInputId: message.queuedInputId,
+				queueOnly: options?.queueOnly,
+			},
 			draftDetached: true,
+			onSessionCommandConsumed: () => session.completePendingInput(message.queuedInputId),
+			onPromptSubmitted: () => {
+				promptSubmitted = true;
+			},
 		});
 		if (builtin === true) {
-			this.#parkLoopOnLocalConsume(message.text, false);
+			if (!promptSubmitted) await session.completePendingInput(message.queuedInputId);
+			this.#parkLoopOnLocalConsume(message.text, promptSubmitted);
 			return;
 		}
 		if (typeof builtin === "string") {
-			const forwarded = await this.ctx.session.prompt(builtin, {
+			const forwarded = await session.prompt(builtin, {
 				streamingBehavior: message.mode,
 				images: message.images,
 				richText: text.endsWith(builtin)
 					? stripDraftPrefix(message.richText, text.length - builtin.length)
 					: undefined,
-				onPromptQueued: onQueued,
+				queuedInputId: message.queuedInputId,
+				...(options?.queueOnly ? { queueOnly: true } : {}),
+				onPromptQueued: options?.onPromptQueued,
 			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
@@ -1667,24 +1866,41 @@ export class UiHelpers {
 				queueOnly: true,
 				images: message.images,
 				richText: message.richText,
-				onPromptQueued: onQueued,
+				queuedInputId: message.queuedInputId,
+				onPromptQueued: options?.onPromptQueued,
 			})
 		) {
 			return;
 		}
-		if (this.ctx.isKnownSlashCommand(text)) {
-			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
-			const forwarded = await this.ctx.session.prompt(text, { richText: message.richText, images: message.images });
+		if (options?.queueOnly || this.ctx.isKnownSlashCommand(text)) {
+			const forwarded = await session.prompt(text, {
+				streamingBehavior: message.mode,
+				images: message.images,
+				richText: message.richText,
+				queuedInputId: message.queuedInputId,
+				...(options?.queueOnly ? { queueOnly: true } : {}),
+				onPromptQueued: options?.onPromptQueued,
+			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
-		const options = { onPromptQueued: onQueued, richText: message.richText };
+		// Only the compaction queue reaches here, and it holds what the user typed meanwhile.
 		await this.ctx.withLocalSubmission(
 			message.text,
 			() =>
 				message.mode === "followUp"
-					? this.ctx.session.followUp(message.text, message.images, options)
-					: this.ctx.session.steer(message.text, message.images, options),
+					? session.followUp(message.text, message.images, {
+							queuedInputId: message.queuedInputId,
+							onPromptQueued: options?.onPromptQueued,
+							humanTyped: true,
+							richText: message.richText,
+						})
+					: session.steer(message.text, message.images, {
+							queuedInputId: message.queuedInputId,
+							onPromptQueued: options?.onPromptQueued,
+							humanTyped: true,
+							richText: message.richText,
+						}),
 			{ imageCount: message.images?.length ?? 0, richText: message.richText },
 		);
 	}
@@ -1724,166 +1940,138 @@ export class UiHelpers {
 			return;
 		}
 
-		const queuedMessages = [...(this.ctx.compactionQueuedMessages as CompactionQueuedMessage[])];
-		this.ctx.compactionQueuedMessages = [] as CompactionQueuedMessage[];
+		const queuedMessages = this.ctx.compactionQueuedMessages;
+		this.ctx.compactionQueuedMessages = [];
 		this.ctx.updatePendingMessagesDisplay();
-		// On failure the batch goes back to the compaction queue, so the messages this flush pushed
-		// onto the session queues must leave them. Only those: what other sources queue (an
-		// extension's message, input sent through other paths), before, during or after the flush,
-		// stays queued.
+		const session = this.ctx.session;
+		// A failed batch is quarantined in the durable input journal, never replayed
+		// automatically. Take back only the messages this flush queued, leaving
+		// extension messages and input admitted through other paths untouched.
 		const deliveredByFlush: AgentMessage[] = [];
 		const onDelivered = (queued: readonly AgentMessage[]) => {
 			deliveredByFlush.push(...queued);
 		};
-		let restored = false;
-		// The fire-and-forget first prompt belongs to the session once admitted (queued, or its turn
-		// started): a restore then leaves it out of the batch, and keeps its queued messages, instead
-		// of sending it again on the next flush — unless the prompt itself fails.
+		let quarantined = false;
 		let firstPrompt: CompactionQueuedMessage | undefined;
-		/** Set once the first prompt is admitted: the messages it queued, or none if its turn started. */
 		let firstAdmitted: readonly AgentMessage[] | undefined;
 		let firstQueued: readonly AgentMessage[] = [];
 		let firstFailed = false;
 		let firstLeftOut = false;
 
-		const reportFailure = (count: number, error: unknown) => {
+		const release = (message: CompactionQueuedMessage) => {
+			session.releasePendingInput(message.queuedInputId);
+			if (this.ctx.loopPrompt === message.text) this.ctx.pauseLoop();
+		};
+		const reportFailure = (error: unknown) => {
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.showError(
-				`Failed to send queued message${count > 1 ? "s" : ""}: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
+				`Failed to send queued input: ${error instanceof Error ? error.message : String(error)}. Review /pending-inputs before retrying; an in-flight input may already have been delivered.`,
 			);
 		};
-
-		const restoreQueue = (error: unknown) => {
-			// A `rest` delivery and the fire-and-forget first prompt can both fail; restore once.
-			if (restored) return;
-			restored = true;
+		const quarantine = (error: unknown) => {
+			// The first fire-and-forget prompt and a later delivery can both fail.
+			if (quarantined) return;
+			quarantined = true;
 			firstLeftOut = firstAdmitted !== undefined && !firstFailed;
-			this.ctx.session.dropQueuedMessages(firstLeftOut ? deliveredByFlush : [...deliveredByFlush, ...firstQueued]);
-			const batch = firstLeftOut ? queuedMessages.filter(message => message !== firstPrompt) : queuedMessages;
-			this.ctx.compactionQueuedMessages = batch;
-			reportFailure(batch.length, error);
+			session.dropQueuedMessages(firstLeftOut ? deliveredByFlush : [...deliveredByFlush, ...firstQueued]);
+			for (const message of queuedMessages) {
+				if (!firstLeftOut || message !== firstPrompt) release(message);
+			}
+			reportFailure(error);
 		};
 
 		try {
 			if (options?.willRetry) {
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message, onDelivered);
+					await this.#deliverQueuedMessage(message, { onPromptQueued: onDelivered });
 				}
 				this.ctx.updatePendingMessagesDisplay();
 				return;
 			}
 
-			let firstPromptIndex = -1;
-			for (let i = 0; i < queuedMessages.length; i++) {
-				const message = queuedMessages[i];
-				if (!this.ctx.isKnownSlashCommand(message.richText ? richTextToLlmText(message.richText) : message.text)) {
-					firstPromptIndex = i;
-					break;
-				}
-			}
+			const firstPromptIndex = queuedMessages.findIndex(
+				message =>
+					!this.ctx.isKnownSlashCommand(message.richText ? richTextToLlmText(message.richText) : message.text),
+			);
 			if (firstPromptIndex === -1) {
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message, onDelivered);
+					await this.#deliverQueuedMessage(message, { onPromptQueued: onDelivered });
 				}
 				return;
 			}
 
-			const preCommands = queuedMessages.slice(0, firstPromptIndex);
+			for (let i = 0; i < firstPromptIndex; i++) {
+				await this.#deliverQueuedMessage(queuedMessages[i], { onPromptQueued: onDelivered });
+			}
 			const first = queuedMessages[firstPromptIndex];
 			firstPrompt = first;
-			const rest = queuedMessages.slice(firstPromptIndex + 1);
-
-			for (const message of preCommands) {
-				// preCommands are all slash commands; #deliverQueuedMessage handles
-				// that branch (no local-submission marking needed since slash
-				// commands don't generate a matching user message_start).
-				await this.#deliverQueuedMessage(message, onDelivered);
-			}
-
+			await session.markPendingInputInFlight(first.queuedInputId);
 			const onFirstQueued = (queued: readonly AgentMessage[]) => {
 				firstQueued = queued;
 			};
 			const onFirstAdmitted = () => {
 				firstAdmitted = firstQueued;
-				// Admitted after the batch was already restored with it: the session must not send
-				// it as well. Take a queued prompt back out (the batch keeps it); a prompt whose turn
-				// already started leaves the batch instead.
-				if (!restored || firstLeftOut) return;
-				if (firstAdmitted.length > 0) {
-					this.ctx.session.dropQueuedMessages(firstAdmitted);
-				} else {
-					firstLeftOut = true;
-					this.ctx.compactionQueuedMessages = this.ctx.compactionQueuedMessages.filter(m => m !== first);
-					this.ctx.updatePendingMessagesDisplay();
-				}
-			};
-			/** Put the first prompt back into the batch, after the slash commands that preceded it. */
-			const putFirstBack = () => {
-				firstLeftOut = false;
-				const current = this.ctx.compactionQueuedMessages;
-				let at = 0;
-				for (let i = 0; i < current.length; i++) if (preCommands.includes(current[i])) at = i + 1;
-				this.ctx.compactionQueuedMessages = [...current.slice(0, at), first, ...current.slice(at)];
+				// Late admission must not resend input already released for explicit
+				// recovery. If its turn started, that in-flight turn owns it instead.
+				if (!quarantined || firstLeftOut) return;
+				if (firstAdmitted.length > 0) session.dropQueuedMessages(firstAdmitted);
+				else firstLeftOut = true;
 			};
 			const onFirstFailed = (error: unknown) => {
 				firstFailed = true;
 				if (!firstLeftOut) {
-					restoreQueue(error);
+					quarantine(error);
 					return;
 				}
-				// A restore left the admitted first prompt out of the batch, but it failed after all.
-				putFirstBack();
-				reportFailure(1, error);
+				// The first prompt was admitted before the other deliveries failed,
+				// but has now failed itself: release its durable record for review.
+				firstLeftOut = false;
+				session.dropQueuedMessages(firstQueued);
+				release(first);
+				reportFailure(error);
 			};
-			// A skill prompt the session dropped before sending it (usage preflight, cost cap, an
-			// interrupt) resolves `false` even after admission, and nothing hands a custom prompt
-			// back to the editor: the session does not own it after all, so a restore keeps it in
-			// the batch, or puts it back if one already left it out.
 			const onFirstDropped = () => {
 				firstAdmitted = undefined;
-				if (!firstLeftOut) return;
-				putFirstBack();
+				firstLeftOut = false;
+				release(first);
 				this.ctx.updatePendingMessagesDisplay();
 			};
 
-			// First prompt is fire-and-forget — its rejection is funneled through
-			// `onFirstFailed` rather than rethrown. Plain prompts use primitive
-			// recordLocalSubmission and dispose manually in the catch. Skill prompts
-			// are rebuilt as user-attributed custom messages so queued `/skill:` text
-			// is not sent as a literal prompt after compaction.
+			// The first prompt is fire-and-forget; admission callbacks distinguish
+			// a running/queued prompt from one that still belongs in recovery.
+			let promptPromise: Promise<unknown>;
 			if (isKnownSkillCommand(this.ctx, first.text, first.richText)) {
 				const built = await buildSkillCommandPrompt(
 					this.ctx,
 					first.text,
 					first.mode,
 					first.images,
+					first.queuedInputId,
 					undefined,
 					first.richText,
 				);
-				if (built) {
-					this.ctx.session
-						.promptCustomMessage(built.message, {
-							...built.options,
-							onPromptQueued: onFirstQueued,
-							onPromptAdmitted: onFirstAdmitted,
-						})
-						.then(sent => {
-							if (sent === false) onFirstDropped();
-						}, onFirstFailed);
-				}
+				if (!built) throw new Error("Queued skill is no longer available");
+				promptPromise = session
+					.promptCustomMessage(built.message, {
+						...built.options,
+						onPromptQueued: onFirstQueued,
+						onPromptAdmitted: onFirstAdmitted,
+					})
+					.then(sent => {
+						if (sent === false) onFirstDropped();
+					}, onFirstFailed);
 			} else {
 				const disposeFirstPrompt = this.ctx.recordLocalSubmission(
 					first.text,
 					first.images?.length ?? 0,
 					first.richText,
 				);
-				this.ctx.session
+				promptPromise = session
 					.prompt(first.text, {
-						streamingBehavior: first.mode === "followUp" ? "followUp" : "steer",
+						streamingBehavior: first.mode,
 						images: first.images,
 						richText: first.richText,
+						queuedInputId: first.queuedInputId,
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,
 					})
@@ -1892,28 +2080,26 @@ export class UiHelpers {
 						onFirstFailed(error);
 					});
 			}
+			void promptPromise;
 
-			for (const message of rest) {
-				await this.#deliverQueuedMessage(message, onDelivered);
-				// The first prompt failed while the rest was still being delivered: the whole batch is
-				// back in the compaction queue, so take back what was delivered since and stop.
-				if (restored) {
-					this.ctx.session.dropQueuedMessages(deliveredByFlush);
+			for (let i = firstPromptIndex + 1; i < queuedMessages.length; i++) {
+				await this.#deliverQueuedMessage(queuedMessages[i], { onPromptQueued: onDelivered });
+				if (quarantined) {
+					session.dropQueuedMessages(deliveredByFlush);
 					return;
 				}
 			}
 			this.ctx.updatePendingMessagesDisplay();
-			// The dispatch above bypasses `getUserInput`, so nothing would schedule
-			// the next loop iteration for a prompt queued during compaction.
 			if (this.ctx.loopModeEnabled) this.ctx.armLoopAutoSubmit();
 		} catch (error) {
-			restoreQueue(error);
+			quarantine(error);
 		}
 	}
 
 	findLastAssistantMessage(): AssistantMessage | undefined {
-		for (let i = this.ctx.viewSession.messages.length - 1; i >= 0; i--) {
-			const message = this.ctx.viewSession.messages[i];
+		const messages = this.ctx.focusedWorker?.messages ?? this.ctx.viewSession.messages;
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const message = messages[i];
 			if (message?.role === "assistant") {
 				return message as AssistantMessage;
 			}

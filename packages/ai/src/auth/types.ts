@@ -1,3 +1,4 @@
+import type { GatewayHeaderOptions } from "@oh-my-pi/pi-catalog/wire/bifrost";
 import type { ApiKeyResolver, ResolvedApiKey } from "../auth-retry";
 import type { SessionCredential } from "./affinity";
 import type {
@@ -24,6 +25,16 @@ import type {
 
 /** Default remaining quota protected for accounts without an explicit policy override. */
 export const DEFAULT_USAGE_RESERVE_PCT = 10;
+
+/**
+ * `auth.paidOverage`: whether an account whose renewable allowance is spent may
+ * still serve on paid overage (Codex credits, Claude extra usage). `last-resort`
+ * serves it only when no sibling has allowance left; `never` refuses it.
+ */
+export type AuthPaidOverage = "last-resort" | "never";
+
+/** Default `auth.paidOverage`. */
+export const DEFAULT_PAID_OVERAGE: AuthPaidOverage = "last-resort";
 
 /** Stored API key used by credential selection. */
 export type ApiKeyCredential = {
@@ -198,8 +209,8 @@ export interface CredentialCompletionResult {
  * Credential payload handed to {@link CompletionProbe}. For API-key
  * credentials only the bytes are exposed; for OAuth, every identity field
  * carried by the refreshed credential is included so the probe can compose
- * provider-specific apiKey shapes (e.g. a JSON blob carrying the token and an
- * account or project id instead of the raw access token).
+ * provider-specific apiKey shapes (e.g. GitHub Copilot / Google Gemini CLI
+ * expect a JSON blob with `token` + `projectId`, not the raw access token).
  *
  * `refreshToken` may be {@link REMOTE_REFRESH_SENTINEL} when the credential
  * lives behind a broker; the chat endpoint never reads it, so the probe can
@@ -349,6 +360,8 @@ export type AuthStorageOptions = {
 	accountPolicies?: AuthAccountPolicies;
 	/** Global reserve fallback for accounts without a matching reservePct policy. */
 	defaultReservePct?: number;
+	/** See {@link AuthPaidOverage}; defaults to {@link DEFAULT_PAID_OVERAGE}. */
+	paidOverage?: AuthPaidOverage;
 	usageFetch?: typeof fetch;
 	/**
 	 * Learn an unknown GitHub Copilot billing mode with a background
@@ -468,8 +481,12 @@ export interface UsageLimitMarkResult {
 /** Combined model availability state across stored accounts. */
 export type ModelUsageHealthState = "healthy" | "reserve" | "depleted" | "unknown";
 
-/** Usage health of one stored credential for a model. */
+/** {@link ModelUsageAccountHealth.credentialId} of a static runtime/config/env key, which has no stored row. */
+export const STATIC_KEY_CREDENTIAL_ID = -1;
+
+/** Usage health of one credential for a model. */
 export interface ModelUsageAccountHealth {
+	/** Stored row id, or {@link STATIC_KEY_CREDENTIAL_ID} for a static key. */
 	credentialId: number;
 	credentialType: AuthCredential["type"];
 	/** True when this credential is currently sticky for options.sessionId. */
@@ -535,6 +552,12 @@ export type AuthApiKeyOptions = {
 	/** Explicit provider-401 recovery; generic force refreshes leave this unset. */
 	refreshReason?: OAuthRefreshReason;
 	/**
+	 * Refuse with {@link AIError.ProviderCooldownError} while the provider's
+	 * cooldown latch holds (`oauth.accessById` only): a keep-alive refresh that no
+	 * request asked for must not outlast a provider pause.
+	 */
+	respectCooldown?: boolean;
+	/**
 	 * The access token the provider rejected with a 401, when this resolve is
 	 * that 401's recovery. A refresh adopts a stored token that differs from it
 	 * instead of exchanging the refresh token again: with single-use refresh
@@ -543,13 +566,33 @@ export type AuthApiKeyOptions = {
 	rejectedAccessToken?: string;
 	/** When false, select as `sessionId` would without recording the choice as that session's sticky credential. */
 	recordAffinity?: boolean;
+	/**
+	 * `"valid-only"` (`oauth.accessAll` only): return accounts whose stored access
+	 * token is still valid and skip, without refreshing or waiting out a broker's
+	 * announced rotation, the ones that would need a refresh. Each skipped account
+	 * resolves as `{ ok: false, skipped: "expired" }`.
+	 */
+	refresh?: "valid-only";
+	/**
+	 * Restrict OAuth selection to stored rows whose access token was issued by one of these issuers
+	 * (trailing slashes ignored). The check runs inside the selector on the stored token, before any
+	 * ranking or refresh, so a non-matching row's refresh token is never sent to refresh. Rows whose
+	 * access token does not decode to a matching `iss` are ineligible. Unset: no issuer restriction.
+	 */
+	accessTokenIssuers?: readonly string[];
+	/**
+	 * When true, a runtime/config API-key override does not suppress OAuth selection for this call.
+	 * Scoped to callers that target a fixed endpoint of their own (never the overridden provider
+	 * endpoint); session account restrictions still apply inside the selector.
+	 */
+	ignoreGenericOverride?: boolean;
 };
 
 /**
  * Identity that multi-account discovery records in `Model.accountAccess` and
  * that {@link AuthApiKeyOptions.accountIds} selection matches: the provider
  * account id (Codex `chatgpt_account_id`), else the login email for providers
- * whose credentials carry no account id, else the project id for
+ * whose credentials carry no account id (Antigravity), else the project id for
  * a login whose email lookup failed. Same precedence as the credential store's
  * identity key.
  */
@@ -588,6 +631,8 @@ export interface OAuthAccess {
 	accountId?: string;
 	email?: string;
 	projectId?: string;
+	/** Provider-reported tier id (e.g. Antigravity `currentTier.id`); rides with the serving credential. */
+	userTier?: string;
 	enterpriseUrl?: string;
 	apiEndpoint?: string;
 	/** Organization/workspace the credential is scoped to (Anthropic/ChatGPT multi-subscription). */
@@ -618,19 +663,22 @@ export interface OAuthAccessFailure {
 	accountId?: string;
 	email?: string;
 	projectId?: string;
+	userTier?: string;
 	enterpriseUrl?: string;
 	apiEndpoint?: string;
 	/** Organization/workspace the credential is scoped to (Anthropic/ChatGPT multi-subscription). */
 	orgId?: string;
 	orgName?: string;
 	error: string;
+	/** Set when `accessAll(…, { refresh: "valid-only" })` left the account alone because its token needs a refresh. */
+	skipped?: "expired";
 }
 
 /**
  * Identity of the OAuth credential a session is currently routed to. Read-only
  * display/metadata shape: `accountId` is the provider's account UUID, `email`
  * the user-facing login, `projectId` the GCP-style project for providers that
- * key usage on it.
+ * key usage on it (Gemini CLI / Antigravity).
  */
 export interface OAuthAccountIdentity {
 	accountId?: string;
@@ -728,8 +776,10 @@ export interface ResetCreditRedeemOutcome {
 	 * `no_credit`, `nothing_to_reset`. Locally-synthesized: `no_account`
 	 * (target not found), `account_unavailable` (token refresh failed),
 	 * `credit_list_failed` (transport/auth failure while listing credits —
-	 * retryable, unlike a genuine `no_credit`), `http_<status>` (unexpected
-	 * HTTP).
+	 * retryable, unlike a genuine `no_credit`), `credit_choice_required`
+	 * (Claude account banks grants that clear different limits and the target
+	 * named none), `offer_changed` (the named grant is not the one the provider
+	 * offers next), `http_<status>` (unexpected HTTP).
 	 */
 	code: string;
 	provider?: string;
@@ -869,7 +919,7 @@ export type RotateCredentialOptions = {
  * `switched` is `true` when a usable same-type sibling credential is available,
  * so the caller's next resolve hands it out. `afterSiblingWait` is `true` when
  * no sibling was free at the failure but rotation slept out a sibling's short
- * block (e.g. a capacity 429 that resets in under a second);
+ * block (e.g. a Cloud Code Assist capacity 429 that resets in under a second);
  * the freed credential may be one the caller already sent in this request, so
  * attempted-bearer dedupe must let it through once.
  */
@@ -1263,7 +1313,8 @@ export interface OAuthApi {
 	 * Refreshes credentials through the same broker/local path as
 	 * {@link AuthStorage.oauth.access}, but does not rank, round-robin, or
 	 * stop after the first usable account. Intended for diagnostics that must
-	 * exercise each stored account exactly once.
+	 * exercise each stored account exactly once. With `refresh: "valid-only"`
+	 * no account is refreshed; one that would need it is reported as skipped.
 	 */
 	accessAll(provider: string, options?: AuthApiKeyOptions): Promise<OAuthAccessResolution[]>;
 	/**
@@ -1393,8 +1444,10 @@ export interface SessionsApi {
 	 * re-runs native pool ranking. This never blocks or penalizes the released
 	 * account; usage-aware routing uses it when another sibling has more
 	 * headroom, before considering a model/provider fallback.
+	 * `automaticOnly` limits discretionary headroom reselection to automatic
+	 * affinities; an explicit user pin remains authoritative.
 	 */
-	release(provider: string, sessionId: string): boolean;
+	release(provider: string, sessionId: string, options?: { automaticOnly?: boolean }): boolean;
 	/**
 	 * Read-only display and usage-attribution surface: the credential row that
 	 * most recently served `sessionId` for `provider`, including API-key rows
@@ -1404,6 +1457,13 @@ export interface SessionsApi {
 	 */
 	sticky?(provider: string, sessionId: string | undefined): SessionCredential | undefined;
 }
+
+/** Configured gateway identity for one usage HTTP attempt; never carries session metadata. */
+export type UsageGatewayRouteResolver = (
+	provider: Provider,
+	requestUrl: string,
+	baseUrl?: string,
+) => Pick<GatewayHeaderOptions, "provider" | "providerType" | "baseUrl" | "gateway"> | undefined;
 
 /** Usage reporting, observation, and provider configuration. */
 export interface UsageApi {
@@ -1470,6 +1530,8 @@ export interface UsageApi {
 	 * built-in fallback. Removing the override restores that resolver unchanged.
 	 */
 	setProvider(provider: Provider, usageProvider: UsageProvider, apiKey?: string): void;
+	/** Resolve configured gateway routes at the usage HTTP boundary. */
+	setGatewayRouteResolver(resolver: UsageGatewayRouteResolver | undefined): void;
 	/**
 	 * How long a fetched usage report stays fresh before the next read refetches it
 	 * (default 5 minutes); a shorter interval also shortens reports cached under a
@@ -1500,6 +1562,21 @@ export interface HealthApi {
 	 * they bypass the managed account pool.
 	 */
 	model(provider: Provider, options: ModelUsageHealthOptions): Promise<ModelUsageHealth>;
+	/**
+	 * Read known quota state for one model without network I/O, key commands,
+	 * or credential rotation — every eligible account in the pool already has a
+	 * cached, still-current exhausted usage window.
+	 */
+	depleted(provider: Provider, options?: Pick<ModelUsageHealthOptions, "modelId" | "baseUrl">): boolean;
+	/**
+	 * When a {@link depleted} model is next expected to serve, from the same cached
+	 * state: the soonest time one eligible account's exhausted windows have all reset.
+	 * `undefined` while the model is not depleted or a reset time is unknown.
+	 */
+	depletedUntil(
+		provider: Provider,
+		options?: Pick<ModelUsageHealthOptions, "modelId" | "baseUrl">,
+	): number | undefined;
 	/**
 	 * Probe each stored credential against its provider's auth-verifying usage
 	 * endpoint and report per-credential auth health.

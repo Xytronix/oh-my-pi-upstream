@@ -18,12 +18,22 @@ const KAGI_SEARCH_URL = "https://kagi.com/api/v1/search";
 /** V1 search request body. */
 export interface KagiSearchRequest {
 	query: string;
-	/** Workflow mode: "search" | "research". */
-	workflow?: string;
-	/** Number of results (1-100). */
+	/** Result type: "search" (default), "images", "videos", "news" or "podcasts". */
+	workflow?: "search" | "images" | "videos" | "news" | "podcasts";
+	/** Cap on returned results (1-1024); it does not change how many Kagi fetches. */
 	limit?: number;
-	/** Lens identifier (e.g. "news", "reddit"). */
-	lens?: string;
+	/** Built-in or shared lens id, or its `https://kagi.com/lenses/ID` URL. */
+	lens_id?: string;
+	/** Inline lens; its options take precedence over operators in the query. */
+	lens?: {
+		sites_included?: string[];
+		sites_excluded?: string[];
+		keywords_included?: string[];
+		keywords_excluded?: string[];
+		file_type?: string;
+		time_after?: string;
+		time_before?: string;
+	};
 	/** Time-based filters as ISO date strings (YYYY-MM-DD). */
 	filters?: {
 		after?: string;

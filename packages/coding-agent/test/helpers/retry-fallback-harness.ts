@@ -4,6 +4,7 @@ import { Agent, type AgentOptions, type AgentState } from "@oh-my-pi/pi-agent-co
 import { createCompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Api, AssistantMessage, Context, Model, ModelUsageHealth, ToolCall } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { CodexApiError } from "@oh-my-pi/pi-ai/providers/openai-codex/response-handler";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -35,12 +36,21 @@ export function bundled(selector: string): Model<Api> {
 	return model;
 }
 
-/** Isolated settings with compaction off, a 5ms retry base delay, and the given roles assigned. */
+/**
+ * Isolated settings with compaction off, a 5ms retry base delay, the given roles assigned, and the
+ * fork's transient same-model floor (`retry.transientFallbackAfter`) off so a retryable failure
+ * consults the chain at once; tests of the floor set it explicitly.
+ */
 export function retrySettings(
 	overrides: Readonly<Record<string, unknown>> = {},
 	roles: Readonly<Record<string, string>> = {},
 ): Settings {
-	const settings = Settings.isolated({ "compaction.enabled": false, "retry.baseDelayMs": 5, ...overrides });
+	const settings = Settings.isolated({
+		"compaction.enabled": false,
+		"retry.baseDelayMs": 5,
+		"retry.transientFallbackAfter": 0,
+		...overrides,
+	});
 	for (const role in roles) settings.setModelRole(role, roles[role]);
 	return settings;
 }
@@ -375,6 +385,8 @@ export function useRetryFallbackHarness(): RetryFallbackHarness {
 		tempDir.removeSync();
 	});
 	beforeEach(() => {
+		// Ambient provider keys from the developer's environment must not shadow the fixture credentials.
+		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
 		registry = shared;
 		registry.clearSuppressedSelectors();
 	});

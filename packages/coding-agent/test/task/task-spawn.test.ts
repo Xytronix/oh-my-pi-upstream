@@ -5,13 +5,15 @@ import * as fs from "node:fs/promises";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { snapshotJobs } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { type AsyncJob, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { cfgTaskRoutingProfiles } from "@oh-my-pi/pi-coding-agent/config/fork-settings";
+import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { createAgentsHubDeps } from "@oh-my-pi/pi-coding-agent/modes/agents-hub-deps";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
@@ -21,6 +23,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { createTaskToolForFixture } from "../helpers/task-role-fixture";
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -142,7 +145,7 @@ describe("task spawn routing", () => {
 			asyncJobManager: manager,
 			...extra,
 		} as unknown as ToolSession;
-		const tool = await TaskTool.create(session);
+		const tool = await createTaskToolForFixture(session);
 		const spawn = async (name: string, params: Partial<TaskParams> = {}) => {
 			const result = await tool.execute(`tc-${name}`, { agent: "task", name, task: `Work ${name}.`, ...params });
 			const job = manager.getJob(result.details?.async?.jobId ?? "");
@@ -175,7 +178,7 @@ describe("task spawn routing", () => {
 	it("returns immediately on spawn and delivers the follow-up hint when the job completes", async () => {
 		useAgent({ model: ["anthropic/claude-sonnet-4"] });
 		const runs = mockGatedRuns();
-		const { manager, tool } = await setup({ "task.agentModelOverrides": { task: "openai/gpt-4.1-mini" } });
+		const { manager, tool } = await setup({ "task.agentModelOverrides": { task: "@fixtureTask" } });
 		const result = await tool.execute("tc-spawn", { agent: "task", name: "Spawnling", task: "Do the thing." });
 		const text = result.content.find(part => part.type === "text")?.text ?? "";
 		const jobId = result.details!.async!.jobId;
@@ -191,7 +194,7 @@ describe("task spawn routing", () => {
 		await job.promise;
 		expect(job.status).toBe("completed");
 		expect(job.resultText).toContain("history://Spawnling");
-		expect(runs.spy.mock.calls.map(([options]) => options.modelOverride)).toEqual([["openai/gpt-4.1-mini"]]);
+		expect(runs.spy.mock.calls.map(([options]) => options.modelOverride)).toEqual([["test/task-model"]]);
 	});
 
 	it("owes the parent no reply once the spawn job of the child it messaged has delivered", async () => {
@@ -221,29 +224,98 @@ describe("task spawn routing", () => {
 		});
 	});
 
-	it("uses the persisted /agents model after replacing a session-only task selection", async () => {
+	it("uses the persisted /agents role after replacing a session-only task selection", async () => {
 		useAgent({ model: ["@task"] });
 		const runSpy = mockRuns();
 		const { session, settle } = await setup();
+		const registry = session.modelRegistry;
+		if (!registry) throw new Error("fixture registry missing");
+		const replacement = buildModel({
+			provider: "test",
+			id: "replacement-model",
+			name: "Replacement",
+			api: "openai-completions",
+			baseUrl: "https://example.invalid",
+			reasoning: true,
+			input: ["text", "image"],
+			supportsTools: true,
+			contextWindow: 128000,
+			maxTokens: 4096,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+		const models = [...registry.getAvailable(), replacement];
+		registry.getAvailable = () => models;
+		registry.getAll = () => models;
+		registry.find = (provider: string, id: string) =>
+			models.find(model => model.provider === provider && model.id === id);
+		cfgModelRoles.override(session.settings, {
+			...cfgModelRoles.get(session.settings),
+			fixtureTask: "test/task-model",
+			replacement: "test/replacement-model",
+		});
+		cfgTaskRoutingProfiles.override(session.settings, { investigation: "@fixtureTask", review: "@replacement" });
+		const deps = createAgentsHubDeps(session.cwd, session.settings, registry, () => ({
+			explicit: [],
+			configured: [],
+			configuredLevel: "user",
+			mode: "explicit-only",
+		}));
+		cfgTaskAgentModelOverrides.override(session.settings, { task: "@fixtureTask" });
+		await settle("Old");
+		deps.setAgentOverride("model", "task", "@replacement");
+		await settle("New");
+		expect(runSpy.mock.calls.map(([options]) => options.modelOverride)).toEqual([
+			["test/task-model"],
+			["test/replacement-model"],
+		]);
+	});
+
+	it("shows only bundled/user frontmatter model, prewalk and advisor as effective, keeping operator overrides", async () => {
+		const frontmatter = {
+			model: ["test/frontmatter-model"],
+			prewalk: "test/frontmatter-prewalk",
+			advisor: "test/frontmatter-advisor",
+		};
+		const agents = ["project", "user", "bundled", "legacy"].map(source => ({
+			name: `${source}-agent`,
+			description: source,
+			systemPrompt: source,
+			source,
+			...frontmatter,
+		})) as AgentDefinition[];
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents, projectAgentsDir: null });
+		const { session } = await setup();
 		const auth = createInMemoryAuthStorage();
-		try {
-			const deps = createAgentsHubDeps(session.cwd, session.settings, new ModelRegistry(auth), () => ({
-				explicit: [],
-				configured: [],
-				configuredLevel: "user",
-				mode: "explicit-only",
-			}));
-			cfgTaskAgentModelOverrides.override(session.settings, { task: "anthropic/claude-opus-5" });
-			await settle("Old");
-			deps.setAgentOverride("model", "task", "anthropic/claude-opus-5-5");
-			await settle("New");
-			expect(runSpy.mock.calls.map(([options]) => options.modelOverride)).toEqual([
-				["anthropic/claude-opus-5"],
-				["anthropic/claude-opus-5-5"],
-			]);
-		} finally {
-			auth.close();
-		}
+		const registry = new ModelRegistry(auth);
+		const deps = createAgentsHubDeps(
+			session.cwd,
+			session.settings,
+			registry,
+			() => ({ explicit: [], configured: [], configuredLevel: "user", mode: "explicit-only" }),
+			"test/parent-model",
+		);
+		const view = async () =>
+			Object.fromEntries(
+				(await deps.loadAgents()).map(agent => [
+					agent.source,
+					{
+						model: deps.effectiveModelPatterns(agent),
+						prewalk: deps.effectivePrewalkPattern(agent),
+						advisor: deps.effectiveAdvisorPattern(agent),
+					},
+				]),
+			);
+		const untrusted = { model: ["test/parent-model"], prewalk: undefined, advisor: undefined };
+		expect(await view()).toEqual({ project: untrusted, user: frontmatter, bundled: frontmatter, legacy: untrusted });
+		deps.setAgentOverride("model", "project-agent", "test/operator-model");
+		deps.setAgentOverride("prewalk", "project-agent", "test/operator-prewalk");
+		deps.setAgentOverride("advisor", "project-agent", "test/operator-advisor");
+		expect((await view()).project).toEqual({
+			model: ["test/operator-model"],
+			prewalk: "test/operator-prewalk",
+			advisor: "test/operator-advisor",
+		});
+		auth.close();
 	});
 
 	it("fires before_subagent_spawn once per child even though the task preflight resolves policy first", async () => {

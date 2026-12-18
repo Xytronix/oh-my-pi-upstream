@@ -95,7 +95,10 @@ describe("in-band 429/5xx bodies (openai-completions stream)", () => {
 		expect(result.errorStatus).toBe(status);
 		expect(retriable(result.errorId) && is(result.errorId, Flag.Transient)).toBe(true);
 		expect(result.errorMessage).toBe(message);
-		expectNoCredentialBurn(message);
+		// Fork policy (f5a8bcd7e9): a 503 capacity refusal rotates to a sibling credential, so only the
+		// usage-limit half of the no-burn contract applies to it.
+		if (status === 503) expect(isUsageLimitOutcome(429, message)).toBe(false);
+		else expectNoCredentialBurn(message);
 	});
 
 	it("leaves the normal stream path alone", async () => {

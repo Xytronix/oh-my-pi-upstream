@@ -139,6 +139,8 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			registry,
 			sessionModel,
 			sessionId: this.session.getSessionId?.() ?? undefined,
+			inferenceSession:
+				this.session.getInferenceSessionContext?.() ?? this.session.sessionManager?.getInferenceSessionContext?.(),
 			purpose: "find",
 			onUsage: journalJudgmentUsage(this.session.sessionManager),
 			telemetry: this.session.getTelemetry?.(),
@@ -163,7 +165,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				extraKeywords: params.grep_keywords,
 				judge,
 				verifyJudge,
-				spotlight: experiment ? { client: experiment.client, thinking: experiment.thinking } : undefined,
+				spotlight: experiment?.client ? { client: experiment.client, thinking: experiment.thinking } : undefined,
 				slots: ((this.session as SessionWithJudgeSlots)[kJudgeSlots] ??= new Semaphore(PARALLEL)),
 				includeHidden: false,
 				signal,

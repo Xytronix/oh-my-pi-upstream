@@ -7,6 +7,8 @@ import {
 	Frown,
 	LayoutGrid,
 	type LucideIcon,
+	MessagesSquare,
+	Network,
 	PlugZap,
 	ScanSearch,
 	Sparkles,
@@ -18,7 +20,9 @@ export type DashboardSection =
 	| "overview"
 	| "models"
 	| "providers"
+	| "gateway"
 	| "costs"
+	| "sessions"
 	| "requests"
 	| "errors"
 	| "traces"
@@ -49,12 +53,14 @@ export const NAV: readonly NavGroup[] = [
 			{ id: "overview", label: "Overview", icon: LayoutGrid, hotkey: "o" },
 			{ id: "models", label: "Models", icon: Cpu, hotkey: "m" },
 			{ id: "providers", label: "Providers", icon: PlugZap, hotkey: "p" },
+			{ id: "gateway", label: "Gateway", icon: Network, hotkey: "w" },
 			{ id: "costs", label: "Costs", icon: Coins, hotkey: "c" },
 		],
 	},
 	{
 		heading: "Activity",
 		items: [
+			{ id: "sessions", label: "Sessions", icon: MessagesSquare, hotkey: "s" },
 			{ id: "requests", label: "Requests", icon: Activity, hotkey: "r" },
 			{ id: "errors", label: "Errors", icon: CircleAlert, hotkey: "e" },
 			{ id: "traces", label: "Traces", icon: SquareChartGantt, hotkey: "t" },
@@ -67,7 +73,7 @@ export const NAV: readonly NavGroup[] = [
 			{ id: "frustration", label: "Frustration", icon: Frown, hotkey: "f" },
 			{ id: "projects", label: "Projects", icon: FolderGit2, hotkey: "j" },
 			{ id: "gain", label: "Gain", icon: Sparkles, hotkey: "g" },
-			{ id: "spotlight", label: "Spotlight", icon: ScanSearch, hotkey: "s" },
+			{ id: "spotlight", label: "Spotlight", icon: ScanSearch, hotkey: "h" },
 		],
 	},
 ];

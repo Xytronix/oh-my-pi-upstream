@@ -24,6 +24,9 @@ import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
+import { cfgStatsJournaledGatewayClients } from "../../config/fork-settings";
+import { formatModelSelectorLabel } from "../../config/model-selector";
+import { formatModelStringWithRouting } from "../../config/model-resolver";
 import { unsavedModelPresetWarning } from "../../config/model-presets";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
@@ -73,6 +76,7 @@ import {
 	runtimeIdentityHistory,
 	sameRuntimeIdentity,
 } from "../../session/runtime-identity";
+import { formatRetryFallbackSelectorLabel } from "../../session/retry-fallback-chains";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
 	cleanSourceCheckoutIfConfigured,
@@ -457,7 +461,9 @@ export class CommandController {
 			// Lazy: the stats dashboard (server + sqlite) loads on demand only,
 			// matching src/cli/stats-cli.ts, to keep CLI startup fast.
 			const { formatStatsDashboardUrl, startServer } = await import("@oh-my-pi/omp-stats");
-			const { hostname, port } = await startServer();
+			const { hostname, port } = await startServer(undefined, undefined, {
+				journaledGatewayClients: cfgStatsJournaledGatewayClients.get(this.ctx.settings),
+			});
 			const url = `${formatStatsDashboardUrl(hostname, port)}/#/traces?s=${encodeURIComponent(sessionFile)}`;
 			this.openInBrowser(url);
 			this.ctx.showStatus(`Trace: ${url}`);
@@ -702,6 +708,15 @@ export class CommandController {
 				providerSessionState: session.providerSessionState,
 			});
 			info += renderProviderSection(providerDetails, currentTheme());
+			// A retry fallback owns the model: name the hop, both sides with their effort.
+			const fallback = session.retryFallbackOrigin;
+			if (fallback) {
+				const from = formatRetryFallbackSelectorLabel(fallback.originalSelector, session.modelRegistry);
+				const to = formatModelSelectorLabel(formatModelStringWithRouting(model), session.configuredThinkingLevel());
+				const hop = replaceTabs(sanitizeText(`${from} -> ${to}`));
+				const chain = replaceTabs(sanitizeText(fallback.role));
+				info += `${currentTheme().fg("dim", "Fallback:")} ${hop} ${currentTheme().fg("dim", `(${chain} chain)`)}\n`;
+			}
 			if (stats.routedModels !== undefined) {
 				const routed = Object.entries(stats.routedModels)
 					.sort(([aId, aCount], [bId, bCount]) => bCount - aCount || aId.localeCompare(bId))
@@ -786,7 +801,8 @@ export class CommandController {
 								: "error";
 				const statusText =
 					server.status === "error" && server.error ? `${server.status}: ${server.error}` : server.status;
-				info += `${currentTheme().fg("dim", `${server.name}:`)} ${currentTheme().fg(statusColor, statusText)} ${currentTheme().fg("dim", `(${server.fileTypes.join(", ")})`)}\n`;
+				const detail = server.notice ?? `(${server.fileTypes.join(", ")})`;
+				info += `${currentTheme().fg("dim", `${server.name}:`)} ${currentTheme().fg(statusColor, statusText)} ${currentTheme().fg("dim", detail)}\n`;
 			}
 		}
 
@@ -1504,7 +1520,7 @@ export class CommandController {
 		// Unfocus any subagent before resetting the transcript so the new session starts on main.
 		await this.ctx.unfocusSession();
 		this.ctx.eventController.resetTranscriptAnchors();
-		this.ctx.resetObserverRegistry();
+		await this.ctx.resetObserverRegistry();
 		setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
 
 		this.ctx.statusLine.refresh();
@@ -2113,6 +2129,24 @@ export class CommandController {
 		const presentation = this.ctx.presentExecRun(run, { deferred: isDeferred });
 		let detachInput: (() => void) | undefined;
 		let finished = false;
+		const session = this.ctx.session;
+		const sessionId = this.ctx.sessionManager.getSessionId();
+		const ownsInput = (): boolean =>
+			!finished &&
+			this.ctx.session === session &&
+			this.ctx.sessionManager.getSessionId() === sessionId &&
+			!this.ctx.focusedAgentId;
+		// Only the owning main view hands keys to the PTY; a focus or session switch drops passthrough
+		// at the next input event so worker drafts keep their own editor.
+		let passthrough = false;
+		const syncPassthrough = (): boolean => {
+			const owns = ownsInput();
+			if (owns !== passthrough) {
+				passthrough = owns;
+				this.ctx.composer.setKeyPassthrough(owns);
+			}
+			return owns;
+		};
 
 		try {
 			const result = await this.ctx.session.executeBash(command, chunk => run.appendOutput(chunk), {
@@ -2129,8 +2163,8 @@ export class CommandController {
 						// A TSP field without a mode handles printable keys itself and sends
 						// `edit` packets instead of raw input. Mark it while the PTY owns
 						// the keyboard so Tern delivers those keys to the interceptor.
-						detachInput = this.#forwardKeysToPty(run, write);
-						this.ctx.composer.setKeyPassthrough(true);
+						detachInput = this.#forwardKeysToPty(run, write, syncPassthrough);
+						syncPassthrough();
 					},
 				},
 			});
@@ -2158,7 +2192,7 @@ export class CommandController {
 		} finally {
 			finished = true;
 			detachInput?.();
-			if (detachInput) this.ctx.composer.setKeyPassthrough(false);
+			if (detachInput && passthrough) this.ctx.composer.setKeyPassthrough(false);
 			if (this.ctx.bashRun === run) this.ctx.bashRun = undefined;
 			// The recorded run is context now (the context meter counts it), and it may have moved HEAD.
 			this.ctx.statusLine.refreshVcs();
@@ -2175,12 +2209,13 @@ export class CommandController {
 	/**
 	 * Routes composer keystrokes to a running `!` command's PTY so it can answer
 	 * its own prompts (`read`, shell-startup questions), like a foreground job.
+	 * Only the owning main view supplies stdin; worker drafts keep their own editor.
 	 * The interrupt key still cancels; focused dialogs and mouse reports keep
 	 * their input. Returns the detach function.
 	 */
-	#forwardKeysToPty(run: ExecRun, write: (data: string) => void): () => void {
+	#forwardKeysToPty(run: ExecRun, write: (data: string) => void, ownsInput: () => boolean): () => void {
 		return this.ctx.interceptInput(event => {
-			if (this.ctx.shell.focused() !== this.ctx.composer.field) return false;
+			if (!ownsInput() || this.ctx.shell.focused() !== this.ctx.composer.field) return false;
 			if (event.type === "paste") {
 				write(`\x1b[200~${event.paste.text}\x1b[201~`);
 				return true;
@@ -2874,8 +2909,8 @@ export function renderUsageReports(
 		for (const report of providerReports) {
 			for (const limit of report.limits) {
 				const windowId = limit.window?.id ?? limit.scope.windowId ?? "default";
-				// Distinct buckets can share a label and window (e.g. two weekly
-				// buckets both labelled "Gemini") and must stay separate rows instead of
+				// Distinct buckets can share a label and window (Antigravity's Gemini
+				// vs Gemini (Argon) weekly) and must stay separate rows instead of
 				// averaging into "50% free", so the id joins the key. Label and window
 				// stay in it too: some providers build ids positionally or per plan
 				// (kimi's `${index}`, copilot's allowance), where ids differ across

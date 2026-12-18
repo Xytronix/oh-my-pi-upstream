@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, type AgentToolContext, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	EVAL_TIMEOUT_PAUSE_OP,
@@ -8,7 +10,12 @@ import {
 	isEvalTimeoutControlEvent,
 } from "@oh-my-pi/pi-coding-agent/eval/bridge-timeout";
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
+import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { type TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { TodoTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -34,6 +41,47 @@ function createSession(tools: AgentTool[]): ToolSession {
 		getSessionSpawns: () => null,
 		settings: Settings.isolated(),
 		getToolByName: name => registry.get(name),
+	};
+}
+
+function createAgentSession(tools: AgentTool[], activeTools: AgentTool[] = tools) {
+	const cwd = "/tmp/test";
+	const settings = Settings.isolated({ "compaction.enabled": false });
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model, systemPrompt: ["Test"], tools: activeTools, messages: [] },
+		convertToLlm,
+		streamFn: () => new AssistantMessageEventStream(),
+	});
+	const agentSession = new AgentSession({
+		agent,
+		sessionManager: SessionManager.inMemory(cwd),
+		settings,
+		modelRegistry: {} as never,
+		toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+	});
+	const toolSession: ToolSession = {
+		cwd,
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => null,
+		settings,
+		getToolByName: name => agentSession.getToolByName(name),
+		getToolForEvalBridge: name => agentSession.getToolForEvalBridge(name),
+		getEvalBridgeToolNames: () => agentSession.getEvalBridgeToolNames(),
+	};
+	return { agentSession, toolSession };
+}
+
+function createMCPTool(serverName: string, toolName: string, execute: AgentTool["execute"]) {
+	return {
+		...createTool(createMCPToolName(serverName, toolName), execute),
+		loadMode: "discoverable" as const,
+		mcpServerName: serverName,
+		mcpToolName: toolName,
+		mcpReadOnlyHint: true,
 	};
 }
 
@@ -312,6 +360,106 @@ describe("callSessionTool", () => {
 		expect(statuses).toEqual([expect.objectContaining({ op: "read", path: "/tmp/demo.txt", chars: 5 })]);
 	});
 
+	it("calls registered discoverable MCP tools before activation through canonical and normalized aliases", async () => {
+		const execute = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "mcp body" }] });
+		const mcpTool = createMCPTool("fixture-server", "read-value", execute);
+		const read = createTool("read", async () => ({ content: [] }));
+		const { agentSession, toolSession } = createAgentSession([read, mcpTool], [read]);
+		const aliases = [mcpTool.name, "mcp__fixture-server__read-value", "mcp__fixture_server_read_value"];
+		try {
+			expect(agentSession.getActiveToolNames()).toEqual(["read"]);
+			expect(agentSession.getMountedToolCommandNames()).toEqual([]);
+			expect(agentSession.getEvalBridgeToolNames()).toContain(mcpTool.name);
+			for (const name of aliases) {
+				expect(agentSession.getToolForEvalBridge(name)?.name).toBe(mcpTool.name);
+				expect(await callSessionTool(name, {}, { session: toolSession })).toBe("mcp body");
+			}
+			expect(execute).toHaveBeenCalledTimes(aliases.length);
+		} finally {
+			await agentSession.dispose();
+		}
+	});
+
+	it("calls an unmounted discoverable tool through the session resolver", async () => {
+		const execute = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "report" }] });
+		const report = { ...createTool("report", execute), loadMode: "discoverable" as const };
+		const read = createTool("read", async () => ({ content: [] }));
+		const { agentSession, toolSession } = createAgentSession([read, report], [read]);
+		try {
+			expect(agentSession.getActiveToolNames()).toEqual(["read"]);
+			expect(agentSession.getMountedToolCommandNames()).toEqual([]);
+			expect(await callSessionTool("report", {}, { session: toolSession })).toBe("report");
+			expect(execute).toHaveBeenCalledTimes(1);
+		} finally {
+			await agentSession.dispose();
+		}
+	});
+
+	it("refuses an ambiguous MCP alias without executing either registered tool", async () => {
+		const execute = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "unexpected" }] });
+		const first = createMCPTool("foo", "bar__foo_bar_baz", execute);
+		const second = createMCPTool("foo__bar", "foo_bar_baz", execute);
+		const read = createTool("read", async () => ({ content: [] }));
+		const { agentSession, toolSession } = createAgentSession([read, first, second], [read]);
+		try {
+			expect(() => agentSession.getToolForEvalBridge("mcp__foo__bar__foo_bar_baz")).toThrow(ToolError);
+			await expect(callSessionTool("mcp__foo__bar__foo_bar_baz", {}, { session: toolSession })).rejects.toThrow(
+				/ambiguous/i,
+			);
+			expect(execute).not.toHaveBeenCalled();
+		} finally {
+			await agentSession.dispose();
+		}
+	});
+
+	it("refuses an ambiguous custom wire alias without executing either registered tool", async () => {
+		const execute = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "unexpected" }] });
+		const first = { ...createTool("first", execute), customWireName: "shared" };
+		const second = { ...createTool("second", execute), customWireName: "shared" };
+		const { agentSession, toolSession } = createAgentSession([first, second]);
+		try {
+			expect(() => agentSession.getToolForEvalBridge("shared")).toThrow(ToolError);
+			await expect(callSessionTool("shared", {}, { session: toolSession })).rejects.toThrow(/ambiguous/i);
+			expect(execute).not.toHaveBeenCalled();
+		} finally {
+			await agentSession.dispose();
+		}
+	});
+
+	it("reports disabled canonical and custom wire names without falling back to registry execution", async () => {
+		const execute = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "unexpected" }] });
+		const edit = { ...createTool("edit", execute), customWireName: "apply_patch" };
+		const read = createTool("read", async () => ({ content: [] }));
+		const { agentSession, toolSession } = createAgentSession([edit, read]);
+		try {
+			await agentSession.setActiveToolsByName(["read"]);
+			for (const name of ["edit", "apply_patch"]) {
+				expect(agentSession.getToolByName(name)?.name).toBe("edit");
+				expect(agentSession.getToolForEvalBridge(name)).toBeUndefined();
+				expect(agentSession.getEvalBridgeToolNames()).not.toContain(name);
+				await expect(callSessionTool(name, {}, { session: toolSession })).rejects.toThrow(
+					`${name} is disabled in this session`,
+				);
+			}
+			expect(execute).not.toHaveBeenCalled();
+		} finally {
+			await agentSession.dispose();
+		}
+	});
+
+	it("suggests a close authorized name for an unknown session tool", async () => {
+		const execute = vi.fn().mockResolvedValue({ content: [] });
+		const { agentSession, toolSession } = createAgentSession([createTool("read", execute)]);
+		try {
+			await expect(callSessionTool("reed", {}, { session: toolSession })).rejects.toThrow(
+				/Unknown tool reed[\s\S]*read/,
+			);
+			expect(execute).not.toHaveBeenCalled();
+		} finally {
+			await agentSession.dispose();
+		}
+	});
+
 	it("returns a large result whole, without the model's artifact spill or notices", async () => {
 		const payload = JSON.stringify({
 			items: Array.from({ length: 4000 }, (_, i) => ({ id: i, title: `item ${i}` })),
@@ -475,7 +623,7 @@ describe("callSessionTool", () => {
 	});
 
 	it("resolves tools through the eval-bridge lookup, never the raw registry", async () => {
-		await expect(harness([]).call("missing", {})).rejects.toThrow("Unknown tool from js runtime");
+		await expect(harness([]).call("missing", {})).rejects.toThrow("Unknown tool missing");
 		const rawExecute = vi.fn().mockResolvedValue(text("raw"));
 		const authorized = createTool("write", async () => text("authorized"));
 		const raw = [createTool("write", rawExecute)];

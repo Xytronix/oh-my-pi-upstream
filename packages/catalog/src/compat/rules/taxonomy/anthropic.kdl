@@ -1,4 +1,5 @@
 class "anthropic" {
+	logo "anthropic"
 	namespace "anthropic" bounded=#true
 	bounded "anthropic"
 	bounded "claude"

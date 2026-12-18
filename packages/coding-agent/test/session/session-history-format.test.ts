@@ -111,6 +111,64 @@ describe("formatSessionHistoryMarkdown", () => {
 		expect(output).not.toContain("Available Tools");
 	});
 
+	it.each(["incoming", "autoreply", "relay", "workpool"] as const)(
+		"renders snapshotted %s identities without a live registry",
+		kind => {
+			const message = JSON.parse(
+				JSON.stringify({
+					role: "custom",
+					customType: `irc:${kind}`,
+					content: "model-facing envelope",
+					details: {
+						from: "peer-a",
+						to: "peer-b",
+						fromPeer: { name: "Research", title: "Queue audit", route: "supervisor" },
+						toPeer: { name: "Worker", title: "Index scan", route: "omp" },
+						pool: "ReviewPool",
+						message: "message body",
+						body: "message body",
+					},
+					timestamp: 1,
+				}),
+			);
+			const output = formatSessionHistoryMarkdown([message]);
+			expect(output).toContain("message body");
+			expect(output).not.toContain("model-facing envelope");
+			if (kind === "incoming" || kind === "relay") {
+				for (const value of ["peer-a", "Research", "Queue audit", "supervisor"]) expect(output).toContain(value);
+			}
+			if (kind !== "incoming") {
+				for (const value of ["peer-b", "Worker", "Index scan", "omp"]) expect(output).toContain(value);
+			}
+		},
+	);
+
+	it.each([false, true])(
+		"keeps full steering protocol and observed sender metadata in history (watched=%s)",
+		watchedRoles => {
+			const raw = '<irc from="parent" agent="Main">\nPreserve every line.\nSecond line.\n</irc>';
+			const message = {
+				role: "user",
+				content: raw,
+				attribution: "agent",
+				steering: true,
+				agentCommunication: {
+					kind: "irc",
+					from: "Main",
+					fromPeer: { name: "Coordinator", title: "Queue audit", route: "omp" },
+					body: "Preserve every line.\nSecond line.",
+				},
+				timestamp: 1,
+			};
+			const output = formatSessionHistoryMarkdown([JSON.parse(JSON.stringify(message))], { watchedRoles });
+			for (const value of ["Main", "Coordinator", "Queue audit", "omp", raw]) expect(output).toContain(value);
+			expect(message.content).toBe(raw);
+			const human = formatSessionHistoryMarkdown([{ ...message, attribution: "user" }], { watchedRoles });
+			expect(human).not.toContain("Coordinator");
+			expect(human).toContain(raw);
+		},
+	);
+
 	it("prefixes an H1 title and renders watched roles as bold labels instead of headers", () => {
 		expect(formatSessionHistoryMarkdown(messages, { title: "Spawnling (idle)" })).toStartWith("# Spawnling (idle)\n");
 		const watched = formatSessionHistoryMarkdown(messages, { watchedRoles: true });

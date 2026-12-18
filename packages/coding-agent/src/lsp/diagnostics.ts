@@ -13,7 +13,7 @@ import {
 	waitForProjectLoaded,
 } from "./client";
 import { getLinterClient } from "./clients";
-import { hasRootMarkerAncestor } from "./config";
+import { hasRootMarkerAncestor, resolveLspClientRoot } from "./config";
 import { applyTextEditsToString } from "./edits";
 import { resolveFormatOptions } from "./format-options";
 import { isProjectAwareLspServer } from "./servers";
@@ -566,12 +566,18 @@ export async function captureDiagnosticVersions(
 	servers: Array<[string, ServerConfig]>,
 	initTimeoutMs?: number,
 	signal?: AbortSignal,
+	absolutePath?: string,
 ): Promise<ServerVersionMap> {
 	const versions = new Map<string, number>();
 	await Promise.allSettled(
 		servers.map(async ([serverName, serverConfig]) => {
 			if (serverConfig.createClient) return;
-			const client = await getOrCreateClient(serverConfig, cwd, initTimeoutMs, signal);
+			const client = await getOrCreateClient(
+				serverConfig,
+				resolveLspClientRoot(cwd, absolutePath),
+				initTimeoutMs,
+				signal,
+			);
 			versions.set(serverName, client.diagnosticsVersion);
 		}),
 	);
@@ -588,7 +594,13 @@ export async function captureOpenFileVersions(
 	const versions = new Map<string, number>();
 	await Promise.allSettled(
 		servers.map(async ([serverName, serverConfig]) => {
-			const client = await getOrCreateClient(serverConfig, cwd, undefined, signal);
+			if (serverConfig.createClient) return;
+			const client = await getOrCreateClient(
+				serverConfig,
+				resolveLspClientRoot(cwd, absolutePath),
+				undefined,
+				signal,
+			);
 			const version = client.openFiles.get(uri)?.version;
 			if (version !== undefined) {
 				versions.set(serverName, version);
@@ -647,7 +659,12 @@ export async function getDiagnosticsForFile(
 				}
 
 				// Default: use LSP
-				const client = await getOrCreateClient(serverConfig, cwd, undefined, boundSignal);
+				const client = await getOrCreateClient(
+					serverConfig,
+					resolveLspClientRoot(cwd, absolutePath),
+					undefined,
+					boundSignal,
+				);
 				throwIfAborted(boundSignal);
 				// Content already synced + didSave sent, wait for fresh diagnostics
 				const minVersion = minVersions?.get(serverName);
@@ -772,7 +789,12 @@ export async function formatContent(
 
 			// Default: use LSP. Initialization failures are formatter failures;
 			// a successfully initialized server without formatting support is unsupported.
-			const client = await getOrCreateClient(serverConfig, cwd, undefined, signal);
+			const client = await getOrCreateClient(
+				serverConfig,
+				resolveLspClientRoot(cwd, absolutePath),
+				undefined,
+				signal,
+			);
 			throwIfAborted(signal);
 
 			const caps = client.serverCapabilities;

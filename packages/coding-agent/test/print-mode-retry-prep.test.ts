@@ -28,7 +28,7 @@ function createMockSession() {
 		refreshMCPTools: record("refreshMCPTools"),
 		waitForIdle: record("waitForIdle"),
 	};
-	return { session: fakePrintSession(spies), spies, order };
+	return { session: fakePrintSession({ ...spies, getModelReport: () => ({ switches: [] }) }), spies, order };
 }
 
 describe("print-mode dispatched builtins", () => {
@@ -69,7 +69,7 @@ describe("print-mode dispatched builtins", () => {
 		const { session, spies } = createMockSession();
 		expect(await runPrintMode(session, { mode: "text", messages: ["/stats"] })).toBe(0);
 		expect(spies.prompt).toHaveBeenCalledTimes(1);
-		expect(spies.prompt.mock.calls[0]?.[0]).toBe("/stats");
+		expect(spies.prompt).toHaveBeenCalledWith("/stats", { humanTyped: true });
 		expect(spies.retry).not.toHaveBeenCalled();
 	});
 });

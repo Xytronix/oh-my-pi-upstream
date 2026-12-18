@@ -70,8 +70,10 @@ describe("Chutes provider discovery", () => {
 		});
 		// A metadata-less unbundled row invents no capabilities.
 		const bare = models.get("chutes-test/Bare");
-		expect(bare).toMatchObject({ input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
+		expect(bare).toMatchObject({ input: ["text"] });
 		expect(bare?.reasoning).toBeUndefined();
 		expect(bare?.thinking).toBeUndefined();
+		// An unpriced row stays unknown rather than reading as free.
+		expect(bare?.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true });
 	});
 });

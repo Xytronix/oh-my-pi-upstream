@@ -73,6 +73,8 @@ const exportCache = new Map<
 	{
 		base: Record<string, string>;
 		envrc: string;
+		/** Content hash of the root `.envrc` the builtin approved and evaluated. */
+		envrcHash: string;
 		diff: DirenvExportDiff;
 		watches: DirenvWatch[];
 	}
@@ -97,18 +99,24 @@ async function statWatch(watchedPath: string): Promise<DirenvWatch> {
 	}
 }
 
+/** direnv's content pin for `file`: SHA-256 over its path line and bytes. */
+async function contentHash(file: string, signal: AbortSignal): Promise<string> {
+	const bytes = await fs.readFile(file, { signal });
+	return new Bun.SHA256().update(`${file}\n`).update(bytes).digest("hex");
+}
+
 async function snapshotNativeWatches(
 	encoded: string,
 	envrc: string,
 	loadStartedNs: bigint,
 	signal: AbortSignal,
-): Promise<DirenvWatch[] | null> {
+): Promise<{ watches: DirenvWatch[]; envrcHash: string } | null> {
 	try {
 		const inflated = Bun.inflateSync(Buffer.from(encoded, "base64url"), { windowBits: 15 });
 		const decoded: unknown = JSON.parse(utf8Decoder.decode(inflated));
 		if (!Array.isArray(decoded) || decoded.length === 0) return null;
 		const watches: DirenvWatch[] = [];
-		let rootPinned = false;
+		let envrcHash: string | undefined;
 		for (const watch of decoded) {
 			signal.throwIfAborted();
 			if (
@@ -126,9 +134,8 @@ async function snapshotNativeWatches(
 			// content, not timestamp. Bind our finer stat to those same bytes.
 			if (watch.hash !== undefined) {
 				if (typeof watch.hash !== "string" || !watch.exists) return null;
-				const bytes = await fs.readFile(watch.path, { signal });
-				if (new Bun.SHA256().update(`${watch.path}\n`).update(bytes).digest("hex") !== watch.hash) return null;
-				if (watch.path === envrc) rootPinned = true;
+				if ((await contentHash(watch.path, signal)) !== watch.hash) return null;
+				if (watch.path === envrc) envrcHash = watch.hash;
 			} else if (snapshot.ctimeNs !== null && snapshot.ctimeNs >= loadStartedNs) {
 				// Only a whole-second observation came from the builtin. If this
 				// input was touched during evaluation, its new high-resolution
@@ -137,7 +144,7 @@ async function snapshotNativeWatches(
 			}
 			if (watch.path !== envrc) watches.push(snapshot);
 		}
-		return rootPinned ? watches : null;
+		return envrcHash === undefined ? null : { watches, envrcHash };
 	} catch {
 		return null;
 	}
@@ -261,7 +268,10 @@ export async function loadDirenvEnv(
 			cached &&
 			sameEnv(cached.base, base) &&
 			(cached.envrc === candidate || (await findEnvrc(candidateDir)) === cached.envrc) &&
-			(await watchesUnchanged(cached.watches, signal))
+			(await watchesUnchanged(cached.watches, signal)) &&
+			// Filesystem timestamps can be coarser than a same-size rewrite (tmpfs
+			// ticks), so the root must also still hold the bytes that were evaluated.
+			(await contentHash(cached.envrc, signal)) === cached.envrcHash
 		)
 			return cached.diff;
 		exportCache.delete(candidate);
@@ -288,10 +298,16 @@ export async function loadDirenvEnv(
 		// High-resolution stats supplement direnv's whole-second watch protocol.
 		// Pin the pre-run envrc and config stats, never ones taken after execution.
 		if (diff.set.DIRENV_WATCHES) {
-			const watches = await snapshotNativeWatches(diff.set.DIRENV_WATCHES, envrc, loadStartedNs, signal);
-			if (watches && (await watchesUnchanged([rc, ...config], signal))) {
+			const snapshot = await snapshotNativeWatches(diff.set.DIRENV_WATCHES, envrc, loadStartedNs, signal);
+			if (snapshot && (await watchesUnchanged([rc, ...config], signal))) {
 				if (exportCache.size >= CACHE_MAX) exportCache.clear();
-				exportCache.set(candidate, { base, envrc, diff, watches: [rc, ...config, ...watches] });
+				exportCache.set(candidate, {
+					base,
+					envrc,
+					envrcHash: snapshot.envrcHash,
+					diff,
+					watches: [rc, ...config, ...snapshot.watches],
+				});
 			}
 		}
 		return signal.aborted ? null : diff;

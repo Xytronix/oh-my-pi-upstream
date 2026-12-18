@@ -1,0 +1,512 @@
+{
+	"models": [
+		{
+			"name": "default",
+			"supportsThinking": false,
+			"supportsImages": true,
+			"clientDisplayName": "Auto",
+			"supportsNonMaxMode": true,
+			"variants": [
+				{
+					"displayName": "Auto",
+					"isDefaultMaxConfig": true,
+					"isDefaultNonMaxConfig": true,
+					"variantStringRepresentation": "default[]",
+					"legacySlug": "default"
+				}
+			]
+		},
+		{
+			"name": "grok-4.7",
+			"supportsThinking": true,
+			"supportsImages": false,
+			"contextTokenLimit": 500000,
+			"clientDisplayName": "Grok 4.7",
+			"supportsNonMaxMode": true,
+			"variants": [
+				{
+					"parameterValues": [
+						{
+							"id": "context",
+							"value": "256k"
+						},
+						{
+							"id": "reasoning_effort",
+							"value": "low"
+						},
+						{
+							"id": "fast",
+							"value": "false"
+						}
+					],
+					"displayName": "Grok 4.7  Low",
+					"variantStringRepresentation": "grok-4.7[context=256k,reasoning_effort=low,fast=false]",
+					"legacySlug": "grok-4.7-low"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "context",
+							"value": "256k"
+						},
+						{
+							"id": "reasoning_effort",
+							"value": "low"
+						},
+						{
+							"id": "fast",
+							"value": "true"
+						}
+					],
+					"displayName": "Grok 4.7  Low Fast​​",
+					"variantStringRepresentation": "grok-4.7[context=256k,reasoning_effort=low,fast=true]",
+					"legacySlug": "grok-4.7-low-fast"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "context",
+							"value": "256k"
+						},
+						{
+							"id": "reasoning_effort",
+							"value": "medium"
+						},
+						{
+							"id": "fast",
+							"value": "false"
+						}
+					],
+					"displayName": "Grok 4.7  Medium",
+					"variantStringRepresentation": "grok-4.7[context=256k,reasoning_effort=medium,fast=false]",
+					"legacySlug": "grok-4.7-medium"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "context",
+							"value": "256k"
+						},
+						{
+							"id": "reasoning_effort",
+							"value": "medium"
+						},
+						{
+							"id": "fast",
+							"value": "true"
+						}
+					],
+					"displayName": "Grok 4.7  Medium Fast​​",
+					"variantStringRepresentation": "grok-4.7[context=256k,reasoning_effort=medium,fast=true]",
+					"legacySlug": "grok-4.7-medium-fast"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "context",
+							"value": "256k"
+						},
+						{
+							"id": "reasoning_effort",
+							"value": "high"
+						},
+						{
+							"id": "fast",
+							"value": "false"
+						}
+					],
+					"displayName": "Grok 4.7  High",
+					"variantStringRepresentation": "grok-4.7[context=256k,reasoning_effort=high,fast=false]",
+					"legacySlug": "grok-4.7-high"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "context",
+							"value": "256k"
+						},
+						{
+							"id": "reasoning_effort",
+							"value": "high"
+						},
+						{
+							"id": "fast",
+							"value": "true"
+						}
+					],
+					"displayName": "Grok 4.7  High Fast​​",
+					"isDefaultNonMaxConfig": true,
+					"variantStringRepresentation": "grok-4.7[context=256k,reasoning_effort=high,fast=true]",
+					"legacySlug": "grok-4.7-high-fast"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "context",
+							"value": "256k"
+						},
+						{
+							"id": "reasoning_effort",
+							"value": "xhigh"
+						},
+						{
+							"id": "fast",
+							"value": "false"
+						}
+					],
+					"displayName": "Grok 4.7  Extra High",
+					"variantStringRepresentation": "grok-4.7[context=256k,reasoning_effort=xhigh,fast=false]",
+					"legacySlug": "grok-4.7-xhigh"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "context",
+							"value": "256k"
+						},
+						{
+							"id": "reasoning_effort",
+							"value": "xhigh"
+						},
+						{
+							"id": "fast",
+							"value": "true"
+						}
+					],
+					"displayName": "Grok 4.7  Extra High Fast​​",
+					"variantStringRepresentation": "grok-4.7[context=256k,reasoning_effort=xhigh,fast=true]",
+					"legacySlug": "grok-4.7-xhigh-fast"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "context",
+							"value": "500k"
+						},
+						{
+							"id": "reasoning_effort",
+							"value": "low"
+						},
+						{
+							"id": "fast",
+							"value": "false"
+						}
+					],
+					"displayName": "Grok 4.7  Low",
+					"isMaxMode": true,
+					"variantStringRepresentation": "grok-4.7[context=500k,reasoning_effort=low,fast=false]",
+					"legacySlug": "grok-4.7-low"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "context",
+							"value": "500k"
+						},
+						{
+							"id": "reasoning_effort",
+							"value": "low"
+						},
+						{
+							"id": "fast",
+							"value": "true"
+						}
+					],
+					"displayName": "Grok 4.7  Low Fast​​",
+					"isMaxMode": true,
+					"variantStringRepresentation": "grok-4.7[context=500k,reasoning_effort=low,fast=true]",
+					"legacySlug": "grok-4.7-low-fast"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "context",
+							"value": "500k"
+						},
+						{
+							"id": "reasoning_effort",
+							"value": "medium"
+						},
+						{
+							"id": "fast",
+							"value": "false"
+						}
+					],
+					"displayName": "Grok 4.7  Medium",
+					"isMaxMode": true,
+					"variantStringRepresentation": "grok-4.7[context=500k,reasoning_effort=medium,fast=false]",
+					"legacySlug": "grok-4.7-medium"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "context",
+							"value": "500k"
+						},
+						{
+							"id": "reasoning_effort",
+							"value": "medium"
+						},
+						{
+							"id": "fast",
+							"value": "true"
+						}
+					],
+					"displayName": "Grok 4.7  Medium Fast​​",
+					"isMaxMode": true,
+					"variantStringRepresentation": "grok-4.7[context=500k,reasoning_effort=medium,fast=true]",
+					"legacySlug": "grok-4.7-medium-fast"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "context",
+							"value": "500k"
+						},
+						{
+							"id": "reasoning_effort",
+							"value": "high"
+						},
+						{
+							"id": "fast",
+							"value": "false"
+						}
+					],
+					"displayName": "Grok 4.7  High",
+					"isMaxMode": true,
+					"variantStringRepresentation": "grok-4.7[context=500k,reasoning_effort=high,fast=false]",
+					"legacySlug": "grok-4.7-high"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "context",
+							"value": "500k"
+						},
+						{
+							"id": "reasoning_effort",
+							"value": "high"
+						},
+						{
+							"id": "fast",
+							"value": "true"
+						}
+					],
+					"displayName": "Grok 4.7  High Fast​​",
+					"isMaxMode": true,
+					"isDefaultMaxConfig": true,
+					"variantStringRepresentation": "grok-4.7[context=500k,reasoning_effort=high,fast=true]",
+					"legacySlug": "grok-4.7-high-fast"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "context",
+							"value": "500k"
+						},
+						{
+							"id": "reasoning_effort",
+							"value": "xhigh"
+						},
+						{
+							"id": "fast",
+							"value": "false"
+						}
+					],
+					"displayName": "Grok 4.7  Extra High",
+					"isMaxMode": true,
+					"variantStringRepresentation": "grok-4.7[context=500k,reasoning_effort=xhigh,fast=false]",
+					"legacySlug": "grok-4.7-xhigh"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "context",
+							"value": "500k"
+						},
+						{
+							"id": "reasoning_effort",
+							"value": "xhigh"
+						},
+						{
+							"id": "fast",
+							"value": "true"
+						}
+					],
+					"displayName": "Grok 4.7  Extra High Fast​​",
+					"isMaxMode": true,
+					"variantStringRepresentation": "grok-4.7[context=500k,reasoning_effort=xhigh,fast=true]",
+					"legacySlug": "grok-4.7-xhigh-fast"
+				}
+			]
+		},
+		{
+			"name": "grok-4.6",
+			"supportsThinking": true,
+			"supportsImages": true,
+			"contextTokenLimit": 256000,
+			"contextTokenLimitForMaxMode": 256000,
+			"clientDisplayName": "Grok 4.6",
+			"supportsNonMaxMode": true,
+			"variants": [
+				{
+					"parameterValues": [
+						{
+							"id": "effort",
+							"value": "low"
+						},
+						{
+							"id": "fast",
+							"value": "false"
+						}
+					],
+					"displayName": "Grok 4.6",
+					"variantStringRepresentation": "grok-4.6[effort=low,fast=false]",
+					"legacySlug": "cursor-grok-4.6-low"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "effort",
+							"value": "low"
+						},
+						{
+							"id": "fast",
+							"value": "true"
+						}
+					],
+					"displayName": "Grok 4.6",
+					"variantStringRepresentation": "grok-4.6[effort=low,fast=true]",
+					"legacySlug": "cursor-grok-4.6-low-fast"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "effort",
+							"value": "medium"
+						},
+						{
+							"id": "fast",
+							"value": "false"
+						}
+					],
+					"displayName": "Grok 4.6",
+					"variantStringRepresentation": "grok-4.6[effort=medium,fast=false]",
+					"legacySlug": "cursor-grok-4.6-medium"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "effort",
+							"value": "medium"
+						},
+						{
+							"id": "fast",
+							"value": "true"
+						}
+					],
+					"displayName": "Grok 4.6",
+					"variantStringRepresentation": "grok-4.6[effort=medium,fast=true]",
+					"legacySlug": "cursor-grok-4.6-medium-fast"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "effort",
+							"value": "high"
+						},
+						{
+							"id": "fast",
+							"value": "false"
+						}
+					],
+					"displayName": "Grok 4.6",
+					"variantStringRepresentation": "grok-4.6[effort=high,fast=false]",
+					"legacySlug": "cursor-grok-4.6-high"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "effort",
+							"value": "high"
+						},
+						{
+							"id": "fast",
+							"value": "true"
+						}
+					],
+					"displayName": "Grok 4.6",
+					"isDefaultMaxConfig": true,
+					"isDefaultNonMaxConfig": true,
+					"variantStringRepresentation": "grok-4.6[effort=high,fast=true]",
+					"legacySlug": "cursor-grok-4.6-high-fast"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "effort",
+							"value": "xhigh"
+						},
+						{
+							"id": "fast",
+							"value": "false"
+						}
+					],
+					"displayName": "Grok 4.6",
+					"variantStringRepresentation": "grok-4.6[effort=xhigh,fast=false]",
+					"legacySlug": "cursor-grok-4.6-xhigh"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "effort",
+							"value": "xhigh"
+						},
+						{
+							"id": "fast",
+							"value": "true"
+						}
+					],
+					"displayName": "Grok 4.6",
+					"variantStringRepresentation": "grok-4.6[effort=xhigh,fast=true]",
+					"legacySlug": "cursor-grok-4.6-xhigh-fast"
+				}
+			]
+		},
+		{
+			"name": "composer-2.5",
+			"supportsThinking": true,
+			"supportsImages": false,
+			"contextTokenLimit": 200000,
+			"contextTokenLimitForMaxMode": 200000,
+			"clientDisplayName": "Composer 2.5",
+			"supportsNonMaxMode": true,
+			"variants": [
+				{
+					"parameterValues": [
+						{
+							"id": "fast",
+							"value": "true"
+						}
+					],
+					"displayName": "Composer 2.5",
+					"isDefaultMaxConfig": true,
+					"isDefaultNonMaxConfig": true,
+					"variantStringRepresentation": "composer-2.5[fast=true]",
+					"legacySlug": "composer-2.5-fast"
+				},
+				{
+					"parameterValues": [
+						{
+							"id": "fast",
+							"value": "false"
+						}
+					],
+					"displayName": "Composer 2.5",
+					"variantStringRepresentation": "composer-2.5[fast=false]",
+					"legacySlug": "composer-2.5"
+				}
+			]
+		}
+	]
+}

@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentOptions, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -25,6 +25,7 @@ import {
 	cfgCompactionHandoffSaveToDisk,
 	cfgCompactionIdleMethodOrder,
 	cfgCompactionMethodOrder,
+	cfgCompactionNumberCheck,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -566,6 +567,28 @@ describe("AgentSession handoff", () => {
 		});
 	});
 
+	it("records the number check on the handoff compaction entry when compaction.numberCheck is on", async () => {
+		cfgCompactionNumberCheck.set(session.settings, true);
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async (_context, _model, options) => {
+			if (!options.numberCheck) throw new Error("Expected the number check to be enabled");
+			// The writer's fix reply fails, so the fabricated count is blanked.
+			return options.numberCheck.verify(
+				"## Goal\n- 9731 files left",
+				compactionModule.numbersSeenIn([]),
+				async () => undefined,
+			);
+		});
+
+		const result = await session.compact(undefined, { mode: "handoff" });
+		const compaction = sessionManager.getBranch().at(-1);
+
+		expect(result.summary).toContain("## Goal\n- ? files left");
+		expect(result.details).toMatchObject({ numberCheck: { unseenNumbers: ["9731"], blanked: ["9731"] } });
+		if (compaction?.type !== "compaction") throw new Error("Expected handoff compaction entry");
+		expect(compaction.summary).toContain("- ? files left");
+		expect(compaction.details).toMatchObject({ numberCheck: { unseenNumbers: ["9731"], blanked: ["9731"] } });
+	});
+
 	it.each([
 		["after a final yield", ["handoff", "soft"], true],
 		["when the method order is empty", [], false],
@@ -683,6 +706,73 @@ describe("AgentSession handoff", () => {
 		// while cache affinity follows the main conversation.
 		expect(streamOptions.sessionId).toContain(":side:");
 		expect(streamOptions.parentSessionId).toBe(session.sessionId);
+		expect(streamOptions.inferenceSession?.id).toBe(sessionManager.getSessionId());
+		expect(streamOptions.requestPurpose).toBe("handoff");
+	});
+
+	it("tags side-stream handoff generation with the requester and journals its gateway ids", async () => {
+		const handoffText = "## Goal\nContinue via side stream";
+		const requests: SimpleStreamOptions[] = [];
+		const sideStreamFn: StreamFn = (requestModel, _context, options) => {
+			requests.push(options ?? {});
+			const stream = new AssistantMessageEventStream();
+			const message = assistantMessage(requestModel, [{ type: "text", text: handoffText }], {
+				gatewayRequestId: "handoff-final",
+				gatewayRequestIds: ["handoff-first", "handoff-final"],
+			});
+			queueMicrotask(() => stream.push({ type: "done", reason: "stop", message }));
+			return stream;
+		};
+		await rebuild({ config: { sideStreamFn } });
+		const preHandoffSessionId = session.sessionId;
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(
+			async (context, requestModel, options) => {
+				const message = await options.completeImpl!(requestModel, context, options.streamOptions);
+				options.onUsage?.(message);
+				return message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+			},
+		);
+
+		const result = await session.compact(undefined, { mode: "handoff" });
+
+		expect(result.summary).toContain(handoffText);
+		expect(requests).toHaveLength(1);
+		expect(requests[0]!.sessionId).toStartWith(`${preHandoffSessionId}:side:`);
+		expect(requests[0]!.inferenceSession?.id).toBe(sessionManager.getSessionId());
+		expect(requests[0]!.requestPurpose).toBe("handoff");
+		expect(sessionManager.getEntries().find(entry => entry.type === "model_usage")).toMatchObject({
+			purpose: "compaction:handoff",
+			gatewayRequestId: "handoff-final",
+			gatewayRequestIds: ["handoff-first", "handoff-final"],
+		});
+	});
+
+	it.each([
+		// Output-only usage is not a context measurement: the live estimate must win.
+		["output-only usage as full context", usage(0, 2_790), "architecture findings ".repeat(8_000), "live"],
+		// A provider-reported prompt is trustworthy and stays the recorded pre-handoff size.
+		["trustworthy provider context", usage(80_000, 100), "seed", 80_100],
+	] as const)("records %s correctly on a persisted handoff", async (_label, reported, userText, expected) => {
+		const history = [
+			userMessage(userText, Date.now() - 2),
+			assistantMessage(model, [{ type: "text", text: "done" }], { usage: reported, timestamp: Date.now() - 1 }),
+		];
+		await rebuild({ agent: { initialState: { model, messages: history } }, seed: history });
+		const liveTokens = session.getContextUsage()?.tokens ?? 0;
+		mockHandoff("## Goal\nContinue");
+
+		await session.compact(undefined, { mode: "handoff" });
+
+		const compaction = lastCompaction();
+		if (expected === "live") {
+			expect(liveTokens).toBeGreaterThan(2_790);
+			expect(compaction.tokensBefore).toBeGreaterThan(2_790);
+			expect(compaction.tokensBefore).toBeGreaterThanOrEqual(liveTokens);
+			expect(compaction.tokensAfter).toBeLessThan(compaction.tokensBefore);
+		} else {
+			expect(compaction.tokensBefore).toBe(expected);
+		}
+		expect(compaction.tokensAfter).toBeGreaterThan(0);
 	});
 
 	it("saves auto-handoff but not manual handoff when artifact writing is enabled", async () => {

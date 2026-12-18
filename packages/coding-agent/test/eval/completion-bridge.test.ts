@@ -169,15 +169,8 @@ async function runPythonCompletionsInSubprocess(tempDir: TempDir): Promise<Pytho
 		'structured = await completion("hi", schema={"type": "object"})',
 		'print(json.dumps({"plain": plain, "attempts": plain_handle.attempts, "structured": structured}))',
 	].join("\n");
-	const reply = (content: unknown) =>
-		JSON.stringify({
-			role: "assistant",
-			api: "openai-responses",
-			provider: "p",
-			model: "smol",
-			stopReason: "stop",
-			content,
-		});
+	// A full assistant message, usage included.
+	const reply = (content: unknown) => JSON.stringify({ ...assistant({}), model: SMOL.id, content });
 	await Bun.write(
 		scriptPath,
 		`
@@ -215,7 +208,11 @@ await Bun.write(${JSON.stringify(resultPath)}, JSON.stringify(result));
 process.exit(0);
 `,
 	);
-	const child = await $`${process.execPath} ${scriptPath}`.cwd(repoRoot).quiet().nothrow();
+	const child = await $`${process.execPath} ${scriptPath}`
+		.cwd(repoRoot)
+		.env({ ...process.env, PI_TEST_RUNTIME: undefined })
+		.quiet()
+		.nothrow();
 	if (child.exitCode !== 0) {
 		throw new Error(
 			child.stderr.toString() ||
@@ -223,7 +220,9 @@ process.exit(0);
 				`Python completion subprocess exited with ${child.exitCode}`,
 		);
 	}
-	return (await Bun.file(resultPath).json()) as PythonResult;
+	const result = (await Bun.file(resultPath).json()) as PythonResult;
+	if (result.exitCode !== 0) throw new Error(`Python completion failed:\n${result.output}`);
+	return result;
 }
 
 afterEach(() => {

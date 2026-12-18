@@ -13,7 +13,7 @@ import {
 	type StandardEmbeddingModel,
 } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
-import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
+import { withMnemopiInferenceSession, withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { getFastembedCacheDir } from "@oh-my-pi/pi-utils";
 import packageJson from "../package.json" with { type: "json" };
 
@@ -113,6 +113,9 @@ describe("optional embeddings", () => {
 				expect(request.headers.get("x-openrouter-categories")).toBe("cli-agent");
 				expect(request.headers.get("x-title")).toBeNull();
 				expect(request.headers.get("authorization")).toBeNull();
+				expect(request.headers.get("x-bf-session-id")).toBeNull();
+				expect(request.headers.get("x-bf-lh-purpose")).toBeNull();
+				expect(request.headers.get("x-request-id")).toBeNull();
 				expect(new URL(request.url).pathname).toBe("/embeddings");
 				const payload = (await request.json()) as { model: string; input: string[] };
 				expect(payload.model).toBe("openai/text-embedding-3-small");
@@ -135,6 +138,64 @@ describe("optional embeddings", () => {
 			expect(await embed(["hi", "world"])).toEqual([new Float32Array([2, 1]), new Float32Array([5, 2])]);
 			expect(getEmbeddingApiCallCountForTests()).toBe(1);
 			expect(requests).toBe(1);
+		} finally {
+			server.stop(true);
+		}
+	});
+
+	it("correlates every gateway retry while isolating requesters sharing one memory instance", async () => {
+		const requests: Array<{ text: string; headers: Headers }> = [];
+		const server = Bun.serve({
+			port: 0,
+			async fetch(request) {
+				const payload = (await request.json()) as { input: string[] };
+				const text = payload.input[0]!;
+				requests.push({ text, headers: request.headers });
+				if (text === "parent" && requests.filter(entry => entry.text === text).length === 1) {
+					return new Response("retry", { status: 429, headers: { "Retry-After": "0" } });
+				}
+				return Response.json({ data: payload.input.map(() => ({ embedding: [1, 0] })) });
+			},
+		});
+		try {
+			using _settings = environment({ MNEMOPI_NO_EMBEDDINGS: undefined });
+			const memory = new Mnemopi({
+				dbPath: ":memory:",
+				llm: false,
+				embeddings: {
+					model: "embedding-not-in-catalog",
+					apiUrl: server.url.toString().replace(/\/+$/, ""),
+					apiKey: "",
+					gateway: "bifrost",
+				},
+			});
+			try {
+				await Promise.all([
+					withMnemopiInferenceSession(
+						async () => ({ id: "parent", projectId: "project", agent: "Main" }),
+						() => withMnemopiRuntimeOptions(memory.runtimeOptions, () => embed(["parent"])),
+					),
+					withMnemopiInferenceSession(
+						async () => ({ id: "child", parentId: "parent", projectId: "project", agent: "MemoryWorker" }),
+						() => withMnemopiRuntimeOptions(memory.runtimeOptions, () => embed(["child"])),
+					),
+				]);
+				await withMnemopiRuntimeOptions(memory.runtimeOptions, () => embed(["anonymous"]));
+			} finally {
+				memory.close();
+			}
+			expect(requests).toHaveLength(4);
+			expect(new Set(requests.map(entry => entry.headers.get("x-request-id"))).size).toBe(4);
+			for (const { text, headers } of requests) {
+				expect(headers.get("x-request-id")).toMatch(/^[0-9a-f-]{36}$/);
+				expect(headers.get("x-bf-lh-purpose")).toBe("embedding");
+				expect(headers.get("x-bf-session-id")).toBe(text === "anonymous" ? null : text);
+				expect(headers.get("x-bf-lh-parent-session")).toBe(text === "child" ? "parent" : null);
+				expect(headers.get("x-bf-lh-project")).toBe(text === "anonymous" ? null : "project");
+				expect(headers.get("x-bf-lh-agent")).toBe(
+					text === "anonymous" ? null : text === "child" ? "MemoryWorker" : "Main",
+				);
+			}
 		} finally {
 			server.stop(true);
 		}

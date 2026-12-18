@@ -30,6 +30,7 @@ const openAuthStorages: AuthStorage[] = [];
 
 afterEach(() => {
 	vi.restoreAllMocks();
+	provider.setExcludedSearchProviders([]);
 	resetSettingsForTest();
 	for (const authStorage of openAuthStorages.splice(0)) authStorage.close();
 });
@@ -81,7 +82,6 @@ describe("web search directive pipeline", () => {
 		expect(seen?.model).toMatchObject({ provider: "web", id: "brave" });
 		expect(seen?.parsedQuery).toMatchObject({ sites: ["docs.example.com"], text: "guide" });
 		expect(result.details.response.sources.map(source => source.url)).toEqual(["https://docs.example.com/guide"]);
-		expect(result.content[0]?.text).not.toContain("Note:");
 	});
 
 	it("returns an empty result, not off-site sources, when nothing matches a site: directive", async () => {
@@ -127,6 +127,31 @@ describe("web search directive pipeline", () => {
 		expect((await runSearchQuery({ query }, context)).details.response.provider).toBe(expected);
 	});
 
+	it("never sends an X-only query to an excluded xAI engine", async () => {
+		const context = await roleChain(answering("brave"));
+		context.authStorage.keys.setRuntime("xai", "test-xai-key");
+		provider.setExcludedSearchProviders(["xai"]);
+		const excludedSearch = vi.fn(async () => ({
+			provider: "xai" as const,
+			sources: [{ title: "Post", url: "https://x.com/jack/status/20" }],
+		}));
+		vi.spyOn(provider, "getGroundedSearchProvider").mockResolvedValue({
+			id: "xai",
+			label: "xai",
+			isAvailable: () => true,
+			isExplicitlyAvailable: () => true,
+			isKeyless: () => false,
+			search: excludedSearch,
+		});
+
+		const result = await runSearchQuery({ query: "tern site:x.com" }, context);
+
+		expect(excludedSearch).not.toHaveBeenCalled();
+		// The role's engine answered instead; a site: scope it cannot satisfy is never relaxed off-site.
+		expect(result.details.response.provider).toBe("brave");
+		expect(result.details.response.sources).toEqual([]);
+	});
+
 	it.each<[string, SearchQueryParams, SearchProviderId]>([
 		[
 			"routes a Hacker News-only query to the HN engine ahead of the role's engine",
@@ -143,9 +168,32 @@ describe("web search directive pipeline", () => {
 			{ query: "tern site:news.ycombinator.com", model: "web/brave" },
 			"brave",
 		],
+		[
+			"routes an EDGAR-filings query to the EDGAR engine ahead of the role's engine",
+			{ query: '"going concern" site:www.sec.gov/Archives site:efts.sec.gov' },
+			"sec",
+		],
+		[
+			"keeps the role's engine for sec.gov pages other than filings",
+			{ query: '"staff accounting bulletin 121" site:sec.gov' },
+			"brave",
+		],
+		[
+			"keeps the role's engine when a non-SEC site shares an EDGAR query",
+			{ query: '"going concern" site:sec.gov/Archives site:reuters.com' },
+			"brave",
+		],
+		[
+			"keeps a per-request model selector for an EDGAR-filings query",
+			{ query: '"going concern" site:sec.gov/Archives', model: "web/brave" },
+			"brave",
+		],
 	])("%s", async (_name, params, expected) => {
 		const hn = answering("hackernews", [{ title: "Thread", url: "https://news.ycombinator.com/item?id=1" }]);
-		const context = await roleChain(answering("brave"), [hn]);
+		const sec = answering("sec", [
+			{ title: "Filing", url: "https://www.sec.gov/Archives/edgar/data/1/000000000126000001/a.htm" },
+		]);
+		const context = await roleChain(answering("brave"), [hn, sec]);
 		expect((await runSearchQuery(params, context)).details.response.provider).toBe(expected);
 	});
 

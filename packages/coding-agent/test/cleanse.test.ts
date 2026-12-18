@@ -13,7 +13,14 @@ import type {
 	CleanseDiagnosticReport,
 } from "@oh-my-pi/pi-coding-agent/cleanse/types";
 import { createProgressReporter } from "@oh-my-pi/pi-coding-agent/cli/progress-reporter";
+import * as modelResolver from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as structured from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createTaskModelFixture } from "./helpers/model-fixtures";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -591,3 +598,47 @@ function report(diagnostics: CleanseDiagnostic[]): CleanseDiagnosticReport {
 		skipped: [],
 	};
 }
+
+describe("cleanse host model", () => {
+	test("passes the operator model outside the per-call gate for discovery and workers", async () => {
+		const fixture = createTaskModelFixture();
+		const manager = SessionManager.inMemory("/tmp");
+		const selector = fixture.selectors.primary;
+		vi.spyOn(Settings, "init").mockResolvedValue(Settings.isolated({ "modelPolicy.select": "off" }));
+		vi.spyOn(sdk, "discoverAuthStorage").mockResolvedValue(fixture.authStorage);
+		vi.spyOn(ModelRegistry.prototype, "refresh").mockResolvedValue(undefined);
+		vi.spyOn(modelResolver, "resolveCliModel").mockReturnValue({
+			model: fixture.models.primary,
+			selector,
+			error: undefined,
+			warning: undefined,
+		});
+		vi.spyOn(SessionManager, "create").mockReturnValue(manager);
+		vi.spyOn(manager, "getSessionFile").mockReturnValue("/tmp/cleanse-host-test.jsonl");
+		const dispatch = vi.spyOn(structured, "runStructuredSubagent").mockResolvedValue({
+			result: { exitCode: 0, output: "done", structuredOutput: { data: { checkers: [] } } },
+			policy: {},
+			mergeSummary: "",
+			changesApplied: null,
+			artifactsDir: "/tmp",
+			temporaryArtifacts: false,
+		} as unknown as structured.StructuredSubagentResult);
+		try {
+			const runtime = await cleanseAgent.createCleanseAgentRuntime({ cwd: "/tmp", model: selector });
+			try {
+				expect(await runtime.discoverCheckers("Find checkers")).toEqual([]);
+				await runtime.dispatchWorker({ index: 0, groups: [], weight: 1 }, { worker: 1, peers: [], checkers: [] });
+				expect(dispatch).toHaveBeenCalledTimes(2);
+				for (const [request] of dispatch.mock.calls) {
+					expect(request.model).toBe(selector);
+					expect(request.perCallModel).toBeUndefined();
+				}
+			} finally {
+				await runtime.close();
+			}
+		} finally {
+			await manager.close();
+			fixture.close();
+		}
+	});
+});

@@ -6,6 +6,7 @@ import { type Api, type Context, Effort, type Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { cfgRetryCacheHoldMaxMs, cfgRetryTransientFallbackAfter } from "@oh-my-pi/pi-coding-agent/config/fork-settings";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CustomToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/wrapper";
@@ -412,11 +413,18 @@ describe("AgentSession prewalk", () => {
 		expect(created.session.model?.id).toBe(created.target.id);
 
 		const context = manager.buildSessionContext();
-		expect(getRestorableSessionModels(context.models, manager.getLastModelChangeRole())[0]).toBe(
-			`${created.target.provider}/${created.target.id}`,
-		);
+		expect(
+			getRestorableSessionModels(
+				context.models,
+				manager.getLastModelChangeRole(),
+				manager.getActiveModelRole(),
+				context.retryFallback,
+			)[0],
+		).toBe(`${created.target.provider}/${created.target.id}`);
 		expect(context.configuredThinkingLevel).toBe(Effort.Low);
 		expect(manager.getLastModelChangeRole({ skipEphemeral: true })).toBe("slow");
+		expect(manager.getActiveModelRole()).toBe("slow");
+		expect(manager.getSessionLocalModelChange()?.role).toBe("prewalk");
 	});
 
 	it.each([
@@ -445,6 +453,8 @@ describe("AgentSession prewalk", () => {
 			...run("fresh", "write", "todo", "write"),
 		]);
 		cfgRetryBaseDelayMs.override(created.settings, 5);
+		cfgRetryCacheHoldMaxMs.override(created.settings, 0);
+		cfgRetryTransientFallbackAfter.override(created.settings, 0);
 		cfgRetryFallbackChains.override(created.settings, {
 			[`${created.target.provider}/${created.target.id}`]: [`${fallback.provider}/${fallback.id}:high`],
 		});

@@ -2,8 +2,10 @@ import { describe, expect, it, spyOn } from "bun:test";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
 	computeNonMessageBreakdown,
+	computeNonMessageTokens,
 	estimateToolSchemaTokens,
 	invalidateToolSchemaMetadata,
+	type NonMessageTokenSource,
 	toolSchemaFragments,
 } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { applyToolProxy } from "../../src/extensibility/tool-proxy";
@@ -73,5 +75,64 @@ describe("extension tool context accounting", () => {
 			tokenizer.countTokens(toolSchemaFragments(tool, { pruneDescriptions: true }).fragments),
 		);
 		expect(count).toHaveBeenCalledTimes(5);
+	});
+});
+
+describe("tool schema serialization failures", () => {
+	it("reports cyclic schema serialization without charging unavailable schema text", () => {
+		const parameters: Record<string, unknown> = { type: "object" };
+		parameters.properties = { self: parameters };
+		const tool = { name: "cyclic", description: "cyclic tool", parameters } as never;
+		const result = toolSchemaFragments(tool, { displayIndent: 2 });
+		expect(result.schemaError).toBeDefined();
+		expect(result.fragments).toEqual(["cyclic", "cyclic tool"]);
+		expect(result.display).toEqual(result.fragments);
+		expect(estimateToolSchemaTokens([tool], tokenizer)).toBe(tokenizer.countTokens(result.fragments));
+	});
+});
+
+describe("effective tool accounting", () => {
+	it("uses effective tools with pruning and tracks raw plus effective metadata revisions", () => {
+		const raw = [{ name: "hidden", description: "Not sent. ".repeat(100), parameters: {} }] as never[];
+		let name = "allowed";
+		const effective = [
+			{
+				get name() {
+					return name;
+				},
+				description: "Visible tool instructions. ".repeat(30),
+				parameters: { type: "object", properties: { value: { type: "string", description: "A value." } } },
+			},
+		] as never[];
+		let prune = true;
+		const revisions: [number, number][] = [];
+		const session: NonMessageTokenSource = {
+			systemPrompt: ["base"],
+			agent: {
+				state: { tools: raw },
+				getContextTools: (sourceRevision = 0, metadataRevision = 0) => {
+					revisions.push([sourceRevision, metadataRevision]);
+					return effective;
+				},
+				prunesToolDescriptions: () => prune,
+			},
+		};
+		const pruned = computeNonMessageBreakdown(session, tokenizer, 7).toolsTokens;
+		expect(pruned).toBe(
+			estimateToolSchemaTokens(effective, tokenizer, { sourceRevision: 7, pruneDescriptions: true }),
+		);
+		expect(computeNonMessageTokens(session, tokenizer, 7)).toBe(tokenizer.countTokens(["base"]) + pruned);
+		invalidateToolSchemaMetadata(raw);
+		computeNonMessageTokens(session, tokenizer, 7);
+		expect(revisions.at(-1)).toEqual([7, 1]);
+
+		name = "expanded_tool_name_".repeat(20);
+		invalidateToolSchemaMetadata(effective);
+		const expanded = computeNonMessageBreakdown(session, tokenizer, 7).toolsTokens;
+		expect(expanded).toBeGreaterThan(pruned);
+		prune = false;
+		const full = computeNonMessageBreakdown(session, tokenizer, 7).toolsTokens;
+		expect(full).toBe(estimateToolSchemaTokens(effective, tokenizer, { sourceRevision: 7 }));
+		expect(full).toBeGreaterThan(expanded);
 	});
 });

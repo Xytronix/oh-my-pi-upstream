@@ -36,6 +36,7 @@ it("does not revert to the primary model while an automatic retry saga is in fli
 			"compaction.enabled": false,
 			"retry.baseDelayMs": 5,
 			"retry.maxRetries": 3,
+			"retry.transientFallbackAfter": 0,
 			"retry.fallbackChains": { default: fallbacks.map(model => `${model.provider}/${model.id}`) },
 		},
 		defaultRole: true,

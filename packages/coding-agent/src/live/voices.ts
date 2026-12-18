@@ -54,3 +54,67 @@ export function matchLiveVoice(requested: string, voices: readonly LiveVoice[]):
 	);
 	throw new Error(`Live voice "${wanted}" is not available. Available voices: ${available.join(", ")}.`);
 }
+
+/** Built-in Grok Voice voices (`GET https://api.x.ai/v1/tts/voices`), shared by TTS and realtime. */
+export const XAI_LIVE_VOICE_VALUES = [
+	"altair",
+	"ara",
+	"atlas",
+	"aurora",
+	"carina",
+	"castor",
+	"celeste",
+	"cosmo",
+	"eve",
+	"helios",
+	"helix",
+	"iris",
+	"kepler",
+	"leo",
+	"liora",
+	"lumen",
+	"luna",
+	"lux",
+	"naksh",
+	"orion",
+	"perseus",
+	"rex",
+	"rigel",
+	"sal",
+	"sirius",
+	"ursa",
+	"zagan",
+	"zenith",
+] as const;
+
+/** Grok Voice default voice. */
+export const DEFAULT_XAI_LIVE_VOICE = "eve";
+
+/** Voices accepted by OpenAI Realtime (`gpt-realtime`) sessions. */
+export const OPENAI_LIVE_VOICE_VALUES = [
+	"alloy",
+	"ash",
+	"ballad",
+	"cedar",
+	"coral",
+	"echo",
+	"marin",
+	"sage",
+	"shimmer",
+	"verse",
+] as const;
+
+/** OpenAI Realtime default voice. */
+export const DEFAULT_OPENAI_LIVE_VOICE = "marin";
+
+/** Settings options for the Grok Voice live voice. */
+export const XAI_LIVE_VOICE_OPTIONS = XAI_LIVE_VOICE_VALUES.map(value => ({
+	value,
+	label: value.charAt(0).toUpperCase() + value.slice(1),
+}));
+
+/** Settings options for the OpenAI Realtime live voice. */
+export const OPENAI_LIVE_VOICE_OPTIONS = OPENAI_LIVE_VOICE_VALUES.map(value => ({
+	value,
+	label: value.charAt(0).toUpperCase() + value.slice(1),
+}));

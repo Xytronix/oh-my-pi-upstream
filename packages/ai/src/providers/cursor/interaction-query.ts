@@ -1,11 +1,16 @@
 import {
 	AgentClientMessageSchema,
+	type AskQuestionArgs,
+	AskQuestionErrorSchema,
 	AskQuestionInteractionResponseSchema,
 	AskQuestionRejectedSchema,
 	AskQuestionResultSchema,
+	AskQuestionSuccessSchema,
+	type CreatePlanArgs,
 	CreatePlanErrorSchema,
 	CreatePlanRequestResponseSchema,
 	CreatePlanResultSchema,
+	CreatePlanSuccessSchema,
 	ExaFetchRequestResponse_ApprovedSchema,
 	ExaFetchRequestResponseSchema,
 	ExaSearchRequestResponse_ApprovedSchema,
@@ -13,6 +18,7 @@ import {
 	type InteractionQuery,
 	type InteractionResponse,
 	InteractionResponseSchema,
+	SwitchModeRequestResponse_ApprovedSchema,
 	SwitchModeRequestResponse_RejectedSchema,
 	SwitchModeRequestResponseSchema,
 	WebFetchRequestResponse_ApprovedSchema,
@@ -22,6 +28,7 @@ import {
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { $env, logger } from "@oh-my-pi/pi-utils";
+import type { CursorExecHandlers } from "../../types";
 import { frameConnectMessage } from "../connect-frame";
 
 const NOT_IMPLEMENTED_SUFFIX = "not implemented by this client";
@@ -104,7 +111,11 @@ function sendUnknownApprovedInteractionResponse(
  * Unsupported interactive queries are rejected so the server is not stranded.
  * VM setup is left unanswered rather than reporting a fake success.
  */
-export function handleInteractionQuery(query: InteractionQuery, h2Request: CursorInteractionWriter): void {
+export async function handleInteractionQuery(
+	query: InteractionQuery,
+	h2Request: CursorInteractionWriter,
+	execHandlers?: CursorExecHandlers,
+): Promise<void> {
 	const queryCase = query.query.case;
 	log("interactionQuery", queryCase, query.query.value);
 	if (!queryCase) {
@@ -154,47 +165,13 @@ export function handleInteractionQuery(query: InteractionQuery, h2Request: Curso
 			});
 			return;
 		case "askQuestionInteractionQuery":
-			sendInteractionResponse(h2Request, query.id, {
-				case: "askQuestionInteractionResponse",
-				value: create(AskQuestionInteractionResponseSchema, {
-					result: create(AskQuestionResultSchema, {
-						result: {
-							case: "rejected",
-							value: create(AskQuestionRejectedSchema, {
-								reason: `Interactive questions are ${NOT_IMPLEMENTED_SUFFIX}`,
-							}),
-						},
-					}),
-				}),
-			});
+			await answerAskQuestion(h2Request, query.id, query.query.value.args, execHandlers);
 			return;
 		case "switchModeRequestQuery":
-			sendInteractionResponse(h2Request, query.id, {
-				case: "switchModeRequestResponse",
-				value: create(SwitchModeRequestResponseSchema, {
-					result: {
-						case: "rejected",
-						value: create(SwitchModeRequestResponse_RejectedSchema, {
-							reason: `Mode switches are ${NOT_IMPLEMENTED_SUFFIX}`,
-						}),
-					},
-				}),
-			});
+			await answerSwitchMode(h2Request, query.id, query.query.value.args, execHandlers);
 			return;
 		case "createPlanRequestQuery":
-			sendInteractionResponse(h2Request, query.id, {
-				case: "createPlanRequestResponse",
-				value: create(CreatePlanRequestResponseSchema, {
-					result: create(CreatePlanResultSchema, {
-						result: {
-							case: "error",
-							value: create(CreatePlanErrorSchema, {
-								error: `Plan files are ${NOT_IMPLEMENTED_SUFFIX}`,
-							}),
-						},
-					}),
-				}),
-			});
+			await answerCreatePlan(h2Request, query.id, query.query.value.args, execHandlers);
 			return;
 		case "setupVmEnvironmentArgs":
 			// Result oneof is success-only. Do not invent a VM; silence is better
@@ -205,5 +182,154 @@ export function handleInteractionQuery(query: InteractionQuery, h2Request: Curso
 			const _exhaustive: InteractionQueryCase = queryCase;
 			log("warn", "unhandledInteractionQuery", { queryCase: _exhaustive, id: query.id });
 		}
+	}
+}
+
+function rejectAsk(h2Request: CursorInteractionWriter, queryId: number, reason: string): void {
+	sendInteractionResponse(h2Request, queryId, {
+		case: "askQuestionInteractionResponse",
+		value: create(AskQuestionInteractionResponseSchema, {
+			result: create(AskQuestionResultSchema, {
+				result: { case: "rejected", value: create(AskQuestionRejectedSchema, { reason }) },
+			}),
+		}),
+	});
+}
+
+function failAsk(h2Request: CursorInteractionWriter, queryId: number, errorMessage: string): void {
+	sendInteractionResponse(h2Request, queryId, {
+		case: "askQuestionInteractionResponse",
+		value: create(AskQuestionInteractionResponseSchema, {
+			result: create(AskQuestionResultSchema, {
+				result: { case: "error", value: create(AskQuestionErrorSchema, { errorMessage }) },
+			}),
+		}),
+	});
+}
+
+async function answerAskQuestion(
+	h2Request: CursorInteractionWriter,
+	queryId: number,
+	args: AskQuestionArgs | undefined,
+	execHandlers: CursorExecHandlers | undefined,
+): Promise<void> {
+	const handler = execHandlers?.askQuestion;
+	if (!handler) {
+		rejectAsk(h2Request, queryId, `Interactive questions are ${NOT_IMPLEMENTED_SUFFIX}`);
+		return;
+	}
+	try {
+		const outcome = await handler(args ?? { title: "", questions: [], runAsync: false, asyncOriginalToolCallId: "" });
+		if ("rejected" in outcome) {
+			rejectAsk(h2Request, queryId, outcome.rejected);
+			return;
+		}
+		if ("error" in outcome) {
+			failAsk(h2Request, queryId, outcome.error);
+			return;
+		}
+		sendInteractionResponse(h2Request, queryId, {
+			case: "askQuestionInteractionResponse",
+			value: create(AskQuestionInteractionResponseSchema, {
+				result: create(AskQuestionResultSchema, {
+					result: {
+						case: "success",
+						value: create(AskQuestionSuccessSchema, { answers: outcome.answers }),
+					},
+				}),
+			}),
+		});
+	} catch (error) {
+		failAsk(h2Request, queryId, error instanceof Error ? error.message : String(error));
+	}
+}
+
+function rejectMode(h2Request: CursorInteractionWriter, queryId: number, reason: string): void {
+	sendInteractionResponse(h2Request, queryId, {
+		case: "switchModeRequestResponse",
+		value: create(SwitchModeRequestResponseSchema, {
+			result: { case: "rejected", value: create(SwitchModeRequestResponse_RejectedSchema, { reason }) },
+		}),
+	});
+}
+
+async function answerSwitchMode(
+	h2Request: CursorInteractionWriter,
+	queryId: number,
+	args: { targetModeId: string; explanation?: string; toolCallId: string } | undefined,
+	execHandlers: CursorExecHandlers | undefined,
+): Promise<void> {
+	const target = args?.targetModeId ?? "";
+	const handler = execHandlers?.switchMode;
+	if (target !== "agent" && target !== "plan") {
+		rejectMode(
+			h2Request,
+			queryId,
+			handler
+				? `Mode ${target || "unset"} is not supported by this client`
+				: `Mode switches are ${NOT_IMPLEMENTED_SUFFIX}`,
+		);
+		return;
+	}
+	if (!handler) {
+		rejectMode(h2Request, queryId, `Mode switches are ${NOT_IMPLEMENTED_SUFFIX}`);
+		return;
+	}
+	try {
+		const outcome = await handler({ targetModeId: target, explanation: args?.explanation });
+		if ("rejected" in outcome) {
+			rejectMode(h2Request, queryId, outcome.rejected);
+			return;
+		}
+		sendInteractionResponse(h2Request, queryId, {
+			case: "switchModeRequestResponse",
+			value: create(SwitchModeRequestResponseSchema, {
+				result: { case: "approved", value: create(SwitchModeRequestResponse_ApprovedSchema, {}) },
+			}),
+		});
+	} catch (error) {
+		rejectMode(h2Request, queryId, error instanceof Error ? error.message : String(error));
+	}
+}
+
+function failPlan(h2Request: CursorInteractionWriter, queryId: number, error: string): void {
+	sendInteractionResponse(h2Request, queryId, {
+		case: "createPlanRequestResponse",
+		value: create(CreatePlanRequestResponseSchema, {
+			result: create(CreatePlanResultSchema, {
+				result: { case: "error", value: create(CreatePlanErrorSchema, { error }) },
+			}),
+		}),
+	});
+}
+
+async function answerCreatePlan(
+	h2Request: CursorInteractionWriter,
+	queryId: number,
+	args: CreatePlanArgs | undefined,
+	execHandlers: CursorExecHandlers | undefined,
+): Promise<void> {
+	const handler = execHandlers?.createPlan;
+	if (!handler || !args) {
+		failPlan(h2Request, queryId, `Plan files are ${NOT_IMPLEMENTED_SUFFIX}`);
+		return;
+	}
+	try {
+		const outcome = await handler(args);
+		if ("error" in outcome) {
+			failPlan(h2Request, queryId, outcome.error);
+			return;
+		}
+		sendInteractionResponse(h2Request, queryId, {
+			case: "createPlanRequestResponse",
+			value: create(CreatePlanRequestResponseSchema, {
+				result: create(CreatePlanResultSchema, {
+					planUri: outcome.planUri,
+					result: { case: "success", value: create(CreatePlanSuccessSchema, {}) },
+				}),
+			}),
+		});
+	} catch (error) {
+		failPlan(h2Request, queryId, error instanceof Error ? error.message : String(error));
 	}
 }

@@ -260,6 +260,7 @@ describe("Cursor discovered effort wire fallback", () => {
 			}),
 			expect.objectContaining({ modelId: "gpt-5.6-sol-medium", parameters: [] }),
 		]);
+		expect(requests[0].modelDetails?.modelId).toBe("gpt-5.6-sol-medium");
 		expect(requests[1].modelDetails?.modelId).toBe("gpt-5.6-sol-medium");
 	});
 
@@ -306,6 +307,31 @@ describe("Cursor discovered effort wire fallback", () => {
 
 		expect(result.stopReason).toBe("error");
 		expect(requests).toHaveLength(1);
+	});
+
+	it("never retries a declared requested-model route without its parameters", async () => {
+		responses = [
+			{ kind: "error", code: "not_found", message: "declared route unavailable" },
+			{ kind: "success", text: "must not be requested" },
+		];
+		const baseUrl = await startServer();
+		const route = {
+			modelId: "gpt-5.6-sol",
+			parameters: [
+				{ id: "context", value: "1m" },
+				{ id: "reasoning", value: "medium" },
+				{ id: "fast", value: "false" },
+			],
+			maxMode: true,
+		};
+		const { result } = await drain(
+			fixtureStream(baseUrl, {}, { cursorRequestedModels: { "gpt-5.6-sol-medium": route } }),
+		);
+		expect(result.stopReason).toBe("error");
+		expect(requests).toHaveLength(1);
+		expect(requests[0].requestedModel).toMatchObject(route);
+		expect(requests[0].requestedModel?.parameters).toHaveLength(3);
+		expect(requests[0].modelDetails).toBeUndefined();
 	});
 
 	it("does not retry when onPayload replaced the normalized effort model", async () => {

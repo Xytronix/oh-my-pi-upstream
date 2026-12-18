@@ -631,6 +631,9 @@ async function readSessionOrigin(file: string, storage: SessionStorage): Promise
 	}
 }
 
+/** Receives a session file that exists but could not be read; the listing omits it. */
+export type SessionReadErrorHandler = (file: string, error: unknown) => void;
+
 /**
  * Scan a single session file into a {@link SessionInfo}. Reads the 4 KB
  * prefix, plus the 32 KB tail when `withStatus` is set; a record the windows
@@ -641,12 +644,14 @@ async function scanSessionFile(
 	storage: SessionStorage,
 	withStatus: boolean,
 	knownStat?: SessionStorageStat,
+	onReadError?: SessionReadErrorHandler,
 ): Promise<SessionInfo | undefined> {
 	let stat: SessionStorageStat;
 	try {
 		stat = knownStat ?? storage.statSync(file);
-	} catch {
+	} catch (error) {
 		// Missing/unstatable file: no stat identity to cache under.
+		if (!isEnoent(error)) onReadError?.(file, error);
 		return undefined;
 	}
 	const cache = getSessionScanCache(storage);
@@ -723,7 +728,11 @@ async function scanSessionFile(
 		// window. Recover both in one line-boundary pass rather than trusting the gap.
 		let needPrompt = !firstMessage;
 		let needTurn = assistantTurns === 0;
-		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES) {
+		// A gzip-content file can be smaller on disk than the prefix window while its content is not.
+		if (
+			(needPrompt || needTurn) &&
+			(size > SESSION_LIST_PREFIX_BYTES || Buffer.byteLength(content, "utf8") >= SESSION_LIST_PREFIX_BYTES)
+		) {
 			const recover = (line: string): boolean => {
 				// A skill-started session's first record holds the whole SKILL.md, past the prefix window.
 				const invocation = needPrompt ? skillInvocationLine(line) : undefined;
@@ -753,7 +762,13 @@ async function scanSessionFile(
 				}
 				return !needPrompt && !needTurn;
 			};
-			if (withStatus && size <= SESSION_LIST_SUFFIX_BYTES) {
+			// A gzip-content file's on-disk size understates its content: the tail holds the
+			// whole transcript only when the read returned less than the window asked for.
+			if (
+				withStatus &&
+				size <= SESSION_LIST_SUFFIX_BYTES &&
+				Buffer.byteLength(suffix, "utf8") < SESSION_LIST_SUFFIX_BYTES
+			) {
 				// The tail already holds the entire transcript, including the first
 				// prompt. A second open/line scan cannot uncover any more records.
 				if ((needPrompt && suffix.includes('"user"')) || (needTurn && suffix.includes('"assistant"'))) {
@@ -796,7 +811,8 @@ async function scanSessionFile(
 		// callers can never mutate the shared cached object.
 		cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: { ...info } });
 		return info;
-	} catch {
+	} catch (error) {
+		if (!isEnoent(error)) onReadError?.(file, error);
 		return undefined;
 	}
 }
@@ -825,8 +841,11 @@ async function collectSessionsFromFiles(
 	files: string[],
 	storage: SessionStorage,
 	withStatus: boolean,
+	onReadError?: SessionReadErrorHandler,
 ): Promise<SessionInfo[]> {
-	const sessions = await mapSessionFiles(files, file => scanSessionFile(file, storage, withStatus));
+	const sessions = await mapSessionFiles(files, file =>
+		scanSessionFile(file, storage, withStatus, undefined, onReadError),
+	);
 	return sessions.filter(session => session !== undefined).sort(compareNewestFirst);
 }
 
@@ -930,10 +949,11 @@ async function scanSessionDirReadOnly(
 	sessionDir: string,
 	storage: SessionStorage,
 	withStatus: boolean,
+	onReadError?: SessionReadErrorHandler,
 ): Promise<SessionInfo[]> {
 	try {
 		const files = storage.listFilesSync(sessionDir, "*.jsonl");
-		return await collectSessionsFromFiles(files, storage, withStatus);
+		return await collectSessionsFromFiles(files, storage, withStatus, onReadError);
 	} catch {
 		return [];
 	}
@@ -949,9 +969,14 @@ export async function listSessions(sessionDir: string, storage: SessionStorage):
 
 /**
  * List sessions without repairing orphaned backups or mutating the directory.
+ * A session file that cannot be read is omitted and passed to `onReadError`.
  */
-export function listSessionsReadOnly(sessionDir: string, storage: SessionStorage): Promise<SessionInfo[]> {
-	return scanSessionDirReadOnly(sessionDir, storage, true);
+export function listSessionsReadOnly(
+	sessionDir: string,
+	storage: SessionStorage,
+	onReadError?: SessionReadErrorHandler,
+): Promise<SessionInfo[]> {
+	return scanSessionDirReadOnly(sessionDir, storage, true, onReadError);
 }
 
 /** List the terminal's sessions across all project directories (newest first); see {@link isForeignSession}. */
@@ -967,8 +992,9 @@ async function scanAllSessions(
 	storage: SessionStorage,
 	sessionsRoot: string = getSessionsDir(),
 ): Promise<SessionInfo[]> {
+	// Unreadable buckets are skipped by the scan itself; anything else propagates.
+	const files = await dedupeRealPaths(await scanBucketFiles(sessionsRoot, "*.jsonl"));
 	try {
-		const files = await dedupeRealPaths(await scanBucketFiles(sessionsRoot, "*.jsonl"));
 		return await collectSessionsFromFiles(files, storage, true);
 	} catch {
 		return [];
@@ -1057,12 +1083,8 @@ export async function listAllSessionsForPicker(
 	pinnedIds: ReadonlySet<string>,
 	sessionsRoot: string = getSessionsDir(),
 ): Promise<PickerListing> {
-	let files: string[];
-	try {
-		files = await scanBucketFiles(sessionsRoot, "*.jsonl");
-	} catch {
-		return settledListing([]);
-	}
+	// Unreadable buckets are skipped by the scan itself; anything else propagates.
+	const files = await scanBucketFiles(sessionsRoot, "*.jsonl");
 	return pickerListing(files, storage, pinnedIds, true);
 }
 
@@ -1296,7 +1318,9 @@ async function lastActivity(session: SessionInfo, storage: SessionStorage): Prom
 			const time = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
 			if (Number.isFinite(time)) return { time, id: typeof entry.id === "string" ? entry.id : undefined };
 		}
-		if (reachedHeader || window >= session.size) {
+		// The window covers the whole content once it returns less than asked; a gzip-content
+		// file's on-disk size understates its content, so the size alone cannot tell.
+		if (reachedHeader || (window >= session.size && Buffer.byteLength(suffix, "utf8") < window)) {
 			const created = session.created.getTime();
 			return { time: Number.isFinite(created) ? created : Number.NEGATIVE_INFINITY, id: undefined };
 		}
@@ -1805,16 +1829,21 @@ async function newestSessionFiles(
 	// pattern within one directory has no bucket level to bound.
 	const slash = pattern.lastIndexOf("/");
 	let files: string[];
-	try {
-		if (!(storage instanceof FileSessionStorage)) files = storage.listFilesSync(root, pattern);
-		else if (slash >= 0) files = await scanBucketFiles(root, pattern.slice(slash + 1));
-		else {
-			files = await Array.fromAsync(new Bun.Glob(pattern).scan({ cwd: root, followSymlinks: true }), name =>
-				path.join(root, name),
-			);
+	if (storage instanceof FileSessionStorage && slash >= 0) {
+		// Scan across buckets outside the best-effort single-directory scan
+		// below: scanBucketFiles skips unavailable buckets, not unexpected errors.
+		files = await scanBucketFiles(root, pattern.slice(slash + 1));
+	} else {
+		try {
+			files =
+				storage instanceof FileSessionStorage
+					? await Array.fromAsync(new Bun.Glob(pattern).scan({ cwd: root, followSymlinks: true }), name =>
+							path.join(root, name),
+						)
+					: storage.listFilesSync(root, pattern);
+		} catch {
+			return [];
 		}
-	} catch {
-		return [];
 	}
 	if (slash >= 0 && storage instanceof FileSessionStorage) files = await dedupeRealPaths(files);
 	return statNewestFirst(files, storage);

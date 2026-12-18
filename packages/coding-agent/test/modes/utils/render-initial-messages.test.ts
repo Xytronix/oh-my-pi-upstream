@@ -100,18 +100,23 @@ const count = (haystack: string, needle: string) => haystack.split(needle).lengt
 interface RenderOptions {
 	showImages?: boolean;
 	toolActivity?: ToolActivityMode;
+	readPreview?: boolean;
 	sessionManager?: SessionManager;
 }
 
 /** A context over `transcript` whose replay methods run through one real {@link UiHelpers}. */
 function makeRenderCtx(
 	transcript: SessionContext | ((options?: TranscriptSessionContextOptions) => SessionContext),
-	{ showImages = true, toolActivity = "detailed", sessionManager }: RenderOptions = {},
+	{ showImages = true, toolActivity = "detailed", readPreview = false, sessionManager }: RenderOptions = {},
 ) {
 	const transcriptSpy = vi.fn(typeof transcript === "function" ? transcript : () => transcript);
 	const ctx = createInteractiveModeContext({
 		sessionManager,
-		settings: Settings.isolated({ "terminal.showImages": showImages, "composer.recallClearedDrafts": false }),
+		settings: Settings.isolated({
+			"terminal.showImages": showImages,
+			"composer.recallClearedDrafts": false,
+			"read.toolResultPreview": readPreview,
+		}),
 		session: {
 			buildTranscriptSessionContext: transcriptSpy,
 			getQueuedMessages: () => ({ steering: [], followUp: [], liveSteered: 0 }),
@@ -159,7 +164,7 @@ describe("UiHelpers.renderInitialMessages", () => {
 
 		expect(harness.transcriptSpy).toHaveBeenCalledWith(expect.objectContaining({ collapseCompactedHistory: true }));
 		expect(llmContextSpy).not.toHaveBeenCalled();
-		expect(renderSpy).toHaveBeenCalledWith(transcript, { updateFooter: true });
+		expect(renderSpy).toHaveBeenCalledWith(transcript, { updateFooter: true }, undefined, expect.any(Function));
 		expect(harness.commits()).toEqual([false]);
 	});
 
@@ -289,24 +294,29 @@ describe("UiHelpers.renderInitialMessages", () => {
 	it("renders Cursor exec-channel tool results inside their tool cards", async () => {
 		// Synthesized toolCall blocks own their results instead of orphan `⎿` lines.
 		const text = (
-			await rendered([
-				assistant(
-					[
-						{ type: "text", text: "Reading and listing:" },
-						{ type: "toolCall", id: "tc-read", name: "read", arguments: { path: "src/foo.ts" } },
-						{ type: "toolCall", id: "tc-bash", name: "bash", arguments: { command: "ls -1" } },
-					],
-					{ api: "cursor-agent", provider: "cursor", model: "cursor-composer-2.5" },
-				),
-				toolResult("tc-read", "read", "READ_RESULT_MARKER content of foo.ts"),
-				toolResult("tc-bash", "bash", "BASH_RESULT_MARKER file1\nfile2"),
-			])
+			await rendered(
+				[
+					assistant(
+						[
+							{ type: "text", text: "Reading and listing:" },
+							{ type: "toolCall", id: "tc-read", name: "read", arguments: { path: "src/foo.ts" } },
+							{ type: "toolCall", id: "tc-bash", name: "bash", arguments: { command: "ls -1" } },
+						],
+						{ api: "cursor-agent", provider: "cursor", model: "cursor-composer-2.5" },
+					),
+					toolResult("tc-read", "read", "READ_RESULT_MARKER content of foo.ts"),
+					toolResult("tc-bash", "bash", "BASH_RESULT_MARKER file1\nfile2"),
+				],
+				{ readPreview: true },
+			)
 		).text();
 		expect(text).toContain("Reading and listing:");
 		expect(text).toContain("ls -1");
 		expect(text).toContain("BASH_RESULT_MARKER");
-		// The read preview is gated off here; the path only shows once the result attaches.
+		// The read call shows its path and, with `read.toolResultPreview` on, the previewed result content; both
+		// are only reachable once the result attaches.
 		expect(text).toContain("Read src/foo.ts");
+		expect(text).toContain("READ_RESULT_MARKER");
 	});
 
 	it("keeps the queued-message bar after a mid-turn rebuild such as rewind (#13680)", async () => {
@@ -587,6 +597,38 @@ describe("UiHelpers.renderInitialMessages — hidden tool activity", () => {
 		// A live reveal restores them without a transcript rebuild.
 		harness.showTools();
 		for (const marker of markers) expect(harness.text()).toContain(marker);
+	});
+
+	it("hides IRC cards without losing peer identities when tool activity is revealed", async () => {
+		const transcript = transcriptWith([
+			{
+				role: "custom",
+				customType: "irc:relay",
+				content: "",
+				display: true,
+				details: {
+					from: "sender-id",
+					to: "receiver-id",
+					fromPeer: { name: "Sender", route: "supervisor" },
+					toPeer: { name: "Receiver", route: "omp" },
+					body: "IRC_BODY_MARKER",
+				},
+				timestamp: 1,
+			},
+		]);
+		const harness = makeRenderCtx(transcript, { toolActivity: "hidden" });
+		await harness.helpers.renderInitialMessages();
+
+		const hidden = harness.text();
+		expect(hidden).not.toContain("Sender");
+		expect(hidden).not.toContain("Receiver");
+		expect(hidden).not.toContain("IRC_BODY_MARKER");
+
+		contextDisplay(harness.ctx).toolActivity.set("detailed");
+		const visible = harness.text();
+		expect(visible).toContain("Sender (sender-id) [supervisor]");
+		expect(visible).toContain("receiver-id · Receiver [omp]");
+		expect(visible).toContain("IRC_BODY_MARKER");
 	});
 
 	it("keeps normal warnings visible and hides warnings tied to tool activity", () => {

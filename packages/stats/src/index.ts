@@ -4,10 +4,11 @@ import { parseArgs } from "node:util";
 import { formatDuration, formatNumber, formatPercent, normalizePremiumRequests } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { formatErrorRate } from "./client/data/formatters";
-import { getDashboardStats, getTotalMessageCount, syncAllSessions } from "./aggregator";
+import { getDashboardStats, getTimeRangeConfig, getTotalMessageCount, syncAllSessions } from "./aggregator";
 import { closeDb } from "./db";
 import { refreshRollups } from "./rollup";
 import { formatStatsDashboardUrl, startServer } from "./server";
+import { getUnpricedModelStats } from "./sources/queries";
 
 export {
 	getDashboardStats,
@@ -37,6 +38,60 @@ export {
 	getSpotlightSessionContext,
 	smokeTestSpotlightWorker,
 } from "./spotlight-aggregator";
+export { parseRouteFilter, parseSourceFilter, withSourceFilter, withStatsFilter } from "./sources/filter";
+export { getGatewayStats, getSourceStats, getUnpricedModelStats } from "./sources/queries";
+export {
+	canonicalProject,
+	inferenceProjectIdForRemote,
+	type CanonicalProject,
+	type CanonicalProjectInput,
+} from "./sources/projects";
+export {
+	getUnifiedProjects,
+	getUnifiedSessionDetail,
+	getUnifiedSessions,
+	parseSessionQuery,
+	type SessionQueryOptions,
+	SessionQueryError,
+} from "./sources/sessions";
+export type {
+	AgentsViewSessionMetadata,
+	CostProvenance,
+	GatewayClientStats,
+	GatewayLatency,
+	GatewayModelStats,
+	GatewayOutcomeStats,
+	GatewayProviderStats,
+	GatewayRequestClassStats,
+	GatewayStats,
+	GatewayStatusStats,
+	GatewayTotals,
+	GatewayVirtualKeyStats,
+	SessionMetadataValue,
+	SessionOrigin,
+	SourcesStats,
+	StatsSource,
+	StatsSourceTotals,
+	StatsPage,
+	UnifiedDashboardStats,
+	SupervisorSessionMetadata,
+	UnifiedProjectSort,
+	UnifiedProjectSummary,
+	UnifiedProjectsStats,
+	UnifiedSessionDetail,
+	UnifiedSessionGatewayObservation,
+	UnifiedSessionMetadata,
+	UnifiedSessionProject,
+	UnifiedSessionRequest,
+	UnifiedSessionSort,
+	UnifiedSessionSummary,
+	UnifiedSessionToolSummary,
+	UnifiedSessionTreeNode,
+	UnifiedSessionUsage,
+	UnifiedSessionsStats,
+	UnjournaledGatewayTotals,
+	UnpricedModelStats,
+} from "./shared-types";
 export type {
 	AggregatedStats,
 	DashboardStats,
@@ -66,7 +121,8 @@ function formatCost(n: number, unpricedRequests = 0): string {
  */
 export async function printStatsSummary(): Promise<void> {
 	const stats = await getDashboardStats();
-	const { overall, byModel, byFolder } = stats;
+	const { overall, byModel, byFolder, sources } = stats;
+	const unpricedModels = await getUnpricedModelStats(getTimeRangeConfig().cutoff);
 
 	console.log(chalk.bold("\n=== AI Usage Statistics ===\n"));
 
@@ -87,6 +143,30 @@ export async function printStatsSummary(): Promise<void> {
 	console.log(`  Avg TTFT: ${overall.avgTtft !== null ? formatDuration(overall.avgTtft) : "-"}`);
 	if (overall.avgTokensPerSecond !== null) {
 		console.log(`  Avg Tokens/s: ${overall.avgTokensPerSecond.toFixed(1)}`);
+	}
+
+	if (sources) {
+		console.log(chalk.bold("\nBy Source (additive requests):"));
+		for (const source of sources) {
+			const unknown =
+				source.unknownTokenRequests > 0 ? `, ${formatNumber(source.unknownTokenRequests)} unknown-token reqs` : "";
+			const estimated =
+				source.estimatedRequests > 0 ? `, ${formatNumber(source.estimatedRequests)} estimated reqs` : "";
+			const free = source.freeRequests > 0 ? ` (${formatNumber(source.freeRequests)} free)` : "";
+			console.log(
+				`  ${source.source}: ${formatNumber(source.totalRequests)} reqs, ${formatNumber(source.totalTokens)} known tokens, ${formatCost(source.totalCost, source.unpricedRequests)}, ${formatNumber(source.pricedRequests)} priced${free} / ${formatNumber(source.unpricedRequests)} unpriced reqs${unknown}${estimated}`,
+			);
+		}
+	}
+
+	if (unpricedModels.length > 0) {
+		console.log(chalk.bold("\nUnpriced Models (unknown spend, not free):"));
+		for (const row of unpricedModels.slice(0, 10)) {
+			const reason = row.reason ? ` — ${row.reason}` : "";
+			console.log(
+				`  ${row.provider}/${row.model} via ${row.route}: ${formatNumber(row.requests)} reqs, ${formatNumber(row.totalTokens)} tokens${reason}`,
+			);
+		}
 	}
 
 	if (byModel.length > 0) {
@@ -173,7 +253,7 @@ Examples:
 	try {
 		if (!values.json && !values.sync) {
 			// The dashboard ingests sessions in the background and streams progress to the page.
-			const { port: actualPort } = await startServer(values.port, values.host);
+			const { port: actualPort } = await startServer(values.port, values.host, { ingest: true });
 			console.log(`Dashboard available at: ${formatStatsDashboardUrl(values.host, actualPort)}`);
 			console.log("Press Ctrl+C to stop\n");
 			process.on("SIGINT", () => {

@@ -17,6 +17,9 @@ import eagerTasksTemplate from "./fixtures/system-prompt-template/eager-tasks.md
 import literalDataTemplate from "./fixtures/system-prompt-template/literal-data.md" with { type: "text" };
 import liveDataTemplate from "./fixtures/system-prompt-template/live-data.md" with { type: "text" };
 import { beginSettingsTest, restoreEnvValue, restoreSettingsTestState } from "./helpers/settings-test-state";
+import liveInstructions from "../src/live/prompts/live-instructions.md" with { type: "text" };
+import liveToolInstructions from "../src/live/prompts/live-instructions-tool.md" with { type: "text" };
+import advisorSystemPrompt from "../src/prompts/advisor/system.md" with { type: "text" };
 
 const LITERAL = "literal prompt text";
 const MALFORMED = "{% if eagerTasks %}";
@@ -318,6 +321,66 @@ describe("per-model system prompt template", () => {
 				warn.mockRestore();
 			}
 		});
+	});
+});
+
+// Cloud Code Assist answers a request whose prompt cites RFC 2119 next to the
+// canonical keyword list with a bare 429 RESOURCE_EXHAUSTED (upstream #18706),
+// so no bundled prompt cites the RFC or spells out the canonical comma run.
+const RFC2119_CITATION = /RFC[\s-]*2119/i;
+const CANONICAL_KEYWORD_RUN = /MUST,\s*REQUIRED,\s*SHOULD,\s*RECOMMENDED,\s*MAY,\s*OPTIONAL/i;
+
+describe("bundled prompts and the RFC 2119 fingerprint", () => {
+	it("builds a system prompt with no RFC 2119 citation and no canonical keyword run", async () => {
+		await withDiscoveryHome(async ({ cwd }) => {
+			const { text } = await render(cwd, { model: "google-antigravity/gemini-3-flash" });
+			expect(text).not.toMatch(RFC2119_CITATION);
+			expect(text).not.toMatch(CANONICAL_KEYWORD_RUN);
+		});
+	});
+
+	it("keeps every other bundled prompt that states requirement words free of both", () => {
+		const prompts = { advisorSystemPrompt, liveInstructions, liveToolInstructions };
+		for (const [name, prompt] of Object.entries(prompts)) {
+			expect({
+				name,
+				citation: RFC2119_CITATION.test(prompt),
+				canonicalRun: CANONICAL_KEYWORD_RUN.test(prompt),
+			}).toEqual({ name, citation: false, canonicalRun: false });
+		}
+	});
+
+	it("detects both historical fingerprinted wordings", () => {
+		for (const line of [
+			"RFC 2119 keywords: MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL.",
+			"RFC 2119 applies to MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL.",
+		]) {
+			expect(RFC2119_CITATION.test(line)).toBe(true);
+			expect(CANONICAL_KEYWORD_RUN.test(line)).toBe(true);
+		}
+	});
+});
+
+// The sentence `Read xd://<tool> for full docs + JSON schema before first use.`
+// alone draws the same bare 429 from Cloud Code Assist (CLIProxyAPI #7562);
+// bundled prompts word it as "Consult the tool documentation and JSON schema
+// before first use." instead.
+const XD_DOC_POINTER = /xd:\/\/<tool>\s+for full docs/i;
+
+describe("bundled prompts and the xd:// doc-pointer fingerprint", () => {
+	it("leaves the sentence out of the built system prompt and every bundled prompt file", async () => {
+		await withDiscoveryHome(async ({ cwd }) => {
+			const { text } = await render(cwd, { model: "google-antigravity/gemini-3-flash" });
+			expect(text).not.toMatch(XD_DOC_POINTER);
+		});
+		const offenders: string[] = [];
+		for (const dir of ["../src", "../../ai/src"]) {
+			const root = path.join(import.meta.dir, dir);
+			for await (const file of new Bun.Glob("**/*.{md,txt}").scan(root)) {
+				if (XD_DOC_POINTER.test(await Bun.file(path.join(root, file)).text())) offenders.push(file);
+			}
+		}
+		expect(offenders).toEqual([]);
 	});
 });
 

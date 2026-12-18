@@ -73,7 +73,7 @@ function oauthMatchesActiveIdentity(
 		}
 	}
 	// When both sides carry an email it decides: Codex Team seats share an
-	// account id.
+	// account id and Antigravity accounts share one Google project.
 	if (activeIdentity.email !== undefined && credential.email !== undefined) {
 		return credential.email === activeIdentity.email;
 	}

@@ -25,9 +25,13 @@ export function isWorkerHostSelector(value: string | undefined): value is string
  */
 let workerHostMain: string | null = null;
 
-/** Called by CLI entrypoints whose main module dispatches worker argv selectors. */
-export function declareWorkerHostEntry(): void {
-	workerHostMain = stripWindowsExtendedLengthPathPrefix(Bun.main);
+/**
+ * Called by CLI entrypoints whose main module dispatches worker argv selectors,
+ * and by a worker thread handed its parent's entry (so it spawns its own
+ * workers the same way).
+ */
+export function declareWorkerHostEntry(entry: string = Bun.main): void {
+	workerHostMain = stripWindowsExtendedLengthPathPrefix(entry);
 }
 
 /** Main-module path of the self-dispatching CLI host, or null outside it. */

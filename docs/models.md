@@ -15,6 +15,22 @@ Primary implementation files:
 - `packages/catalog/src/compat/resolve.ts` and `compat/rules/` — compatibility and model policy resolution
 - `packages/catalog/src/models.ts` and `packages/catalog/src/types.ts` — built-in providers/models and public model types
 
+## Explicit worker selection scope
+
+`modelPolicy.select` controls model-facing selectors on task items, eval `agent()` and `workpool()`: `off` (default) rejects them, `eval` accepts them only through the eval helpers, and `on` accepts them everywhere. Pass one exact `provider/model-id[@upstream][:level]`, a configured chat `@role[:level]`, or a non-empty ordered array; candidates are tried in order at spawn. An aggregator's `@upstream` pin is part of the model identity. `@default`, built-in role defaults, legacy aliases, comma lists, globs and partial ids are not selectors. An exact-name `task.agentModelOverrides` entry conflicts with a per-call model.
+
+Which models and efforts may run is decided by the operator's [model policy](./settings.md#model-policy): once `modelPolicy.models` is set, a pick runs only when its model is listed (directly or through a `modelPolicy.routes` prefix) and any explicit effort is in that model's list. The same rule checks implicit spawn models (agent overrides, frontmatter, routing profiles, `modelRoles.default`, an inherited parent model), fallback chain hops and `omp -p` children. `modelPolicy.mode: report` runs an out-of-policy pick and reports it; `enforce` refuses it with the allowed menu. While `modelPolicy.models` is empty, only configured chat-role values, the selected enabled bundled/user agent's own frontmatter, and the live parent's exactly representable route grant requestable models. Project settings and frontmatter, catalog membership, credentials and retry chains grant none. Every main-loop request and cold revival rechecks current authority; revival restores the saved exact identity and separate effort selector, never re-resolving a requested role. Omitted selectors retain ordinary routing, authentication fallback, retries, effort/AUTO and prewalk; SDK host `model` callers remain outside this gate.
+
+Per-call workers disable context promotion and prewalk. `modelPolicy.fallback` is `off` by default; `within-policy` permits checked client-side retries on later candidates or concrete operator-configured retry-chain models inside the policy, never an implicit parent-model fallback. An explicit effort survives each hop: the target runs at that level when its policy entry lists it, else the nearest listed level below, else the lowest listed above. Factory models with attached server-side fallback chains are always refused. See [Per-call `model`](./task-agent-discovery.md#per-call-model) for full matching, approval and revival rules.
+
+## Live model scores
+
+Set `OMP_AA_API_KEY` to opt into [Artificial Analysis](https://artificialanalysis.ai/) scores in the model picker. `OMP_AA_METRIC=coding` selects the Coding Index; the default is the Intelligence Index. Without a key, no AA request is sent and bundled scores remain available.
+
+OMP uses the current [`/api/v2/language/models` contract](https://artificialanalysis.ai/api/v2/openapi), falling back to `/language/models/free` only when the Pro endpoint returns 403. It reads creator identity, nested performance measurements, and the response's numeric `intelligence_index_version`, accepting only complete, version-consistent pagination. Null measurements remain unmeasured rather than becoming zero or reviving an older bundled score.
+
+Snapshots are cached for six hours and isolated by metric and cache database. Artificial Analysis's quota is shared at organisation level in a fixed 24-hour window; OMP does not add automatic quota retries. The picker marks attributed scores with `AA` and links to the source, including the selected index/version. Unrelated catalog scores and locally measured throughput are not attributed to AA.
+
 ## Config file location and legacy behavior
 
 Default-profile config paths, in precedence order:
@@ -129,23 +145,20 @@ selecting the extended window.
 Custom `models` entries can set their own `baseUrl`; otherwise they inherit the provider URL.
 For built-in models, a provider `baseUrl` override is scoped to the effective APIs of custom models
 that inherit it, or to the provider's `api` for an override-only configuration. Without either
-scope it applies provider-wide. `transport: pi-native` always applies the gateway URL provider-wide.
+scope it applies provider-wide. `transport: pi-native` applies the gateway URL provider-wide except that an explicit native judgment `api` and per-model `baseUrl` retain their own route.
 An unscoped OpenRouter `baseUrl` names the `/api/v1` chat root, so OpenRouter Decisions (judge)
 models use its `/api/alpha` sibling on the same host, e.g. a `.../api/v1` relay serves judges at
 `.../api/alpha/decisions`.
 
 `omitMaxOutputTokens` omits the model-derived output cap.
 
-Speech (`openai-speech`/`xai-tts`/`xiaomi-tts`) models take `voice`, sent when the `tts` tool or the vocalizer names none (some OpenAI-compatible gateways, such as Bifrost, answer a voiceless speech request with 400 `voice is required`), and `speechFormats`, the only containers the endpoint returns (`mp3`, `wav`, `pcm`, `opus`, `aac`, `flac`; absent means any). A WAV-only model asked for MP3 is asked for WAV instead and the `tts` tool writes the sibling `.wav`:
+Speech (`openai-speech`/`xai-tts`/`xiaomi-tts`) models take `voice`, sent when the `tts` tool or the vocalizer names none (Bifrost answers a voiceless speech request with 400 `voice is required`), and `speechFormats`, the only containers the endpoint returns (`mp3`, `wav`, `pcm`, `opus`, `aac`, `flac`; absent means any). A WAV-only model asked for MP3 is asked for WAV instead and the `tts` tool writes the sibling `.wav`:
 
 ```yaml
 providers:
-  my-gateway:
-    baseUrl: https://gateway.example.com/v1
-    api: openai-completions
-    apiKey: GATEWAY_API_KEY
+  bifrost:
     models:
-      - id: gemini/gemini-2.5-flash-preview-tts
+      - id: gemini/gemini-3.8-flash-tts
         api: openai-speech
         voice: kore
         speechFormats: [wav]
@@ -357,6 +370,7 @@ override matching model tags. These fields do not configure the Anthropic Messag
 - `anthropic-messages`
 - `bedrock-converse-stream`
 - `google-generative-ai`
+- `google-gemini-cli`
 - `google-vertex`
 - `typesafe`
 - `openrouter-decisions`
@@ -364,8 +378,8 @@ override matching model tags. These fields do not configure the Anthropic Messag
 - `google-decisions`
 - `workers-ai-systemone`
 
-`typesafe`, `openrouter-decisions`, `openai-decisions`, `google-decisions`, and `workers-ai-systemone` are judgment APIs, not chat transports: a model declared with one answers judgment requests and is selected by the `judge` model role. `typesafe` posts TypeSafe's System One body to `{baseUrl}/v1/systemone` (any System One server: TypeSafe, OpenJEV, Kev, self-hosted Clef); `openrouter-decisions` posts the same body to `{baseUrl}/decisions`; `openai-decisions` translates questions and answers to OpenAI's Decisions API at `{baseUrl}/decisions` (the bundled `openai/gpt-6-luna-decisions` row sends the wire model `gpt-6-luna`); `google-decisions` translates them to Google's Gemini Decisions API at `{baseUrl}/decisions` with the key in `x-goog-api-key` (the bundled `google/gemini-decision-1` row); `workers-ai-systemone` posts the System One body to Cloudflare Workers AI at `{baseUrl}/{model id}`, where `<account>` in the base URL is filled from the stored credential's account id or `CLOUDFLARE_ACCOUNT_ID`; a base URL without the placeholder (a proxy) needs no account id, and its response may be Cloudflare's `{ result }` envelope or the bare System One body. The key is sent as `Authorization: Bearer`; `headers` carry gateway routing or authentication (`cf-aig-gateway-id`, `cf-aig-authorization`) or custom headers for that traffic.
-Judgment requests can share image attachments with vision-chat requests. Native OpenAI Decisions, Gemini Decisions, TypeSafe Jev, OpenRouter Jev, and Workers AI judges, plus prompted vision-chat models, support images; text-only candidates are skipped for image requests. `Judge.supportsImages` identifies compatible candidates, and a judge chain with no image-capable model fails explicitly rather than dropping images. Prompted judgments normalize images for the selected candidate, including upscaling undersized rasters and converting WebP for models with STB-backed decoders; native judges continue to receive the original image bytes. When constructing a `NativeJudge` directly for System One, set `supportsImages: true`; `createNativeJudge` derives this flag from the catalog.
+`typesafe`, `openrouter-decisions`, `openai-decisions`, `google-decisions`, and `workers-ai-systemone` are judgment APIs, not chat transports: a model declared with one answers judgment requests and is selected by the `judge` model role. `typesafe` posts TypeSafe's System One body to `{baseUrl}/v1/systemone` (any System One server: TypeSafe, OpenJEV, Kev, self-hosted Clef); `openrouter-decisions` posts the same body to `{baseUrl}/decisions`; `openai-decisions` translates questions and answers to OpenAI's Decisions API at `{baseUrl}/decisions` (the bundled `openai/gpt-6-luna-decisions` row sends the wire model `gpt-6-luna`); `google-decisions` translates them to Google's Gemini Decisions API at `{baseUrl}/decisions` with the key in `x-goog-api-key` (the bundled `google/gemini-decision-1` row), serializing structured instructions, choice descriptions, and score levels to JSON text; `workers-ai-systemone` posts the System One body to Cloudflare Workers AI at `{baseUrl}/{model id}`, where `<account>` in the base URL is filled from the stored credential's account id or `CLOUDFLARE_ACCOUNT_ID`; a base URL without the placeholder (a proxy) needs no account id, and its response may be Cloudflare's `{ result }` envelope or the bare System One body. The key is sent as `Authorization: Bearer`; `headers` carry gateway routing or authentication (`cf-aig-gateway-id`, `cf-aig-authorization`) or custom headers for that traffic.
+Judgment requests can share image attachments with vision-chat requests. Native OpenAI Decisions, Gemini Decisions, TypeSafe Jev, OpenRouter Jev, and Workers AI judges support separate `images` when the selected model accepts image input; incompatible native candidates are skipped. `Judge.supportsImages` describes these separate image blocks, independently of caller-supplied SystemOne reference `assets` described below. A chain with no compatible native candidate fails explicitly rather than dropping images. The coding-agent judge chain fits separate image attachments into the selected native model's bounds before dispatch; a direct `NativeJudge` validates its inputs without resizing them. When constructing a `NativeJudge` directly for System One, opt in with `supportsImages: true`; `createNativeJudge` derives the flag from the selected model.
 
 Catalog-backed native judges apply the selected model's image bounds. Direct `NativeJudge` constructors can supply `imageInput` bounds explicitly; opting into images does not inherit Jev's size limits for unrelated System One models.
 
@@ -387,19 +401,19 @@ OpenAI Decisions forwards embedded `ImageContent.detail`, and different explicit
 
 Image inputs are validated before any candidate runs; malformed images fail as caller errors rather than exhausting the chain. Providers may enforce additional limits. Workers AI Clef accepts at most 4 PNG, JPEG, or WebP images of up to 4 MiB and 16 MP each, 8 MiB in total. Valid padded and unpadded base64, and MIME case variants, share one cache identity.
 
-After image filtering, the same native-only tail policy used for text judgments applies: a failed native judge may fall through to another compatible native, never to a prompted chat model. Filtering removes natives without image support and natives whose image-count cap the request exceeds, so when no compatible native remains, eligible prompted candidates and a vision-capable session-model fallback can still answer. Size bounds never filter a native: each image is fitted into them first (see below).
+Every `judge`-role consumer, including generic runtime chains and standalone `@judge` selection, attempts only native judgment-API candidates in their configured relative order. Eligibility depends on the API, not the provider name, model locality, or a JEV identity. Image requests additionally filter for image capability and image-count limits; the coding-agent chain fits separate images into each candidate's size bounds before sending. Exhausting the eligible native candidates fails the judgment; no prompted chat/tiny fallback or active-session model is appended.
 
 #### Jev images (experimental)
 
 Native image judgments for Jev are experimental. Direct TypeSafe Jev supports `jev-latest`, `jev-preview`, `jev-1.13.0`, and `jev-1.14.0` (the default `judge` role uses `typesafe/jev-1.14.0`; `jev-latest` is TypeSafe's stable alias and has served `jev-1.14.0` since 2026-10-22). OpenRouter supports `typesafe/jev-1.13`, `typesafe/jev-1.14`, and `~typesafe/jev-latest`.
 
-Images join `state` without replacing it: an object root keeps its fields and gains them under a collision-safe `__omp_judgment_images` key (with a numeric suffix if the key is taken), an array root gains them at the end, and a string root becomes `[original, ...images]`. Direct TypeSafe requests add each image as a referenced `assets` entry and put its reference in `state`, setting `TypeSafe-Danger-Zone-Images: true` only when images are attached; caller-supplied assets (auth gateway) must each be referenced in `state`, `instructions`, or `criteria`, and each split request carries only the assets it references. OpenRouter encodes each image as an `image_url` data URL part and uses neither the TypeSafe header nor a top-level `images` field.
+Images join `state` without replacing it: an object root keeps its fields and gains them under a collision-safe `__omp_judgment_images` key (with a numeric suffix if the key is taken), an array root gains them at the end, and a string root becomes `[original, ...images]`. Direct TypeSafe requests add each image as a referenced `assets` entry and put its reference in `state`, setting `TypeSafe-Danger-Zone-Images: true` only when images are attached; caller-supplied assets (auth gateway) must each be referenced in `state`, `instructions`, or `criteria`, and each split request carries only the assets it references. OpenRouter encodes each image as an `image_url` data URL part and uses neither the TypeSafe header nor a top-level `images` field. Existing caller-supplied referenced assets retain their independent opt-in and transport contract; attachment image-capability and minimum-size checks do not apply to that path.
 
 Text-only requests retain their original request shape and bytes. Image support is limited to the listed TypeSafe Jev and OpenRouter Jev models; it does not imply support for other System One-compatible servers or OpenRouter Decisions models.
 
-Both paths accept PNG and JPEG of 280–1568 pixels per side and 78,400–2,458,624 pixels in total, and reject anything else rather than resizing it. The judge chain therefore fits every image into a native judge's bounds before sending: an image already inside them keeps its original bytes; any other is scaled down past a maximum, or up toward a minimum as far as the maximums allow, without distortion, then padded with its top-left pixel when an extreme aspect ratio still leaves a side short (a 401×41 toolbar crop becomes 1568×160 centered on 1568×280), and re-encoded as PNG, or JPEG when the PNG exceeds the byte cap. TypeSafe Jev has no image-detail equivalent, so `ImageContent.detail` is ignored on direct TypeSafe requests.
+Both attachment paths accept PNG and JPEG of 280–1568 pixels per side and 78,400–2,458,624 pixels in total, up to 16 MiB per image. A direct native call rejects images outside those bounds rather than resizing them. The coding-agent judge chain fits separate image attachments before sending: an image already inside the bounds keeps its original bytes; otherwise it is scaled down past a maximum, or up toward a minimum as far as the maximums allow, without distortion, then padded with its top-left pixel when an extreme aspect ratio still leaves a side short (a 401×41 toolbar crop becomes 1568×160 centered on 1568×280), and re-encoded as PNG, or JPEG when the PNG exceeds the byte cap. Caller-supplied reference `assets` (`request.assets`) retain their original bytes; OMP checks their encoding, format, and references, not their dimensions, so the provider may still reject an out-of-bounds asset. Separate `imageAssets` passed directly to a `NativeJudge` call are checked against the model's image bounds like `images`, without resizing. TypeSafe Jev has no image-detail equivalent, so `ImageContent.detail` is ignored on direct TypeSafe requests.
 
-[Box questions](https://docs.typesafe.ai/primitives/box) (`{ type: "box", instructions, image }`) need Jev 1.14 and go only to TypeSafe and OpenRouter Decisions judges; the chain skips every other candidate for a request that has one, with no prompted or session-model fallback. `image` indexes the request's `images` and never reaches the wire, so `instructions` must still name the image to search among several. Jev answers with edges as fractions of the image it was sent; when fitting padded that image, the chain maps the edges back onto the image you passed and clamps any edge that lands in the padding.
+For [Box questions](https://docs.typesafe.ai/primitives/box) over separate images, `image` indexes the request's `images` and never reaches the wire, so `instructions` must still name the image to search among several. The chain uses only native candidates that support Box and the supplied images, without a prompted or session-model fallback. Jev answers with edges as fractions of the image it was sent; when fitting padded that image, the chain maps the edges back onto the image you passed and clamps any edge that lands in the padding. Native reference-asset Box requests follow the explicit opt-in rules below.
 
 See TypeSafe's [image documentation](https://docs.typesafe.ai/images) and OpenRouter's [multimodal Decisions guide](https://openrouter.ai/docs/guides/community/multimodal-decisions) for their image constraints.
 
@@ -420,7 +434,60 @@ await judge(state, question, { images: ["./chart.png"] });
 await judge(state, question, images=["./chart.png"])
 ```
 
-A model or `modelOverrides` entry may also use a runner API, which serves one model `kind`; `RUNNER_API_KINDS` in `packages/catalog/src/types.ts` lists them (for example `openai-images` serves `image`, `openai-embeddings` serves `embedding`, `openai-speech` serves `tts`). `web-search` is built in and cannot be named here, so neither can `kind: search`. `kind` defaults to the api's kind (`chat` for chat transports), and an explicit `kind` must be one its api serves. Chat transports serve `chat` and `tiny` (small models for the `tiny`, `memory`, and `judge` roles); those that `generate_image` runs (`openai-responses`, `openai-codex-responses`, `google-generative-ai`) also serve `image`: on `openai-responses`, the image is generated through the Responses `image_generation` tool, carried by a GPT-5+ chat model on the same provider, instead of `/images/generations`. This moves discovered gateway models to the image role:
+`requestModelId` is the outbound routing selector. Native proxies may separately declare a non-empty `expectedResponseModelId` for strict response-model validation; otherwise validation uses `requestModelId ?? id`. This does not relax matching, infer an identity from arbitrary prefixes, or rewrite the actual returned model. Only documented JEV aliases may resolve to a concrete producer version. A proxy must implement and permit the native operation independently of this declaration.
+
+Through a Bifrost gateway (`gateway: bifrost`, or a `bifrost` provider), a native judgment also passes when Bifrost reports that it served another model: its `x-bifrost-routing-info-requested-provider`/`-requested-model` response headers must name exactly the selector sent, `x-bifrost-routing-info-model` must differ from the requested model (a routing rule rewrote it, or a fallback to another model answered), and the returned model must match that served model under the same rules. This lets a logical alias such as `judge` be routed by Bifrost. A bare id Bifrost only resolved to a provider, or a fallback to the same model on another provider, keeps its model name and stays strict. The answer records the served model as its model and the reported route as `gatewayRoute`, and is never cached.
+
+When such a routed answer reports no billed cost, it is priced from the catalog entry for the served model: the gateway-qualified id `<gateway provider>/<provider>/<model>`, then the upstream `<provider>/<model>`. Entries with unknown pricing are skipped (a declared free tier counts as priced); if none is priced, the configured model's rates apply. A judgment split into several requests prices each request at its own route.
+
+With a Bifrost decision model as a judge, keep one fallback layer: omp's judge chain (`retry.fallbackChains.judge`) or Bifrost's own retries and routing-rule fallbacks. omp sends no `fallbacks` to `/decisions`, but Bifrost can still retry (provider `network_config.max_retries`) and fall back (routing-rule `fallbacks`) on its side, while each native judge candidate gets up to 3 HTTP attempts within `judgment.attemptTimeoutMs` before the next `retry.fallbackChains.judge` entry. Both layers together multiply upstream calls during an outage, and omp can give up at its deadline while Bifrost keeps retrying. Use either omp's judge chain (Bifrost judge routes with `max_retries` 0 and no rule fallbacks) or Bifrost's (one omp judge candidate with `judgment.attemptTimeoutMs` above the gateway's worst case, and `judgment.hedgeAfterMs` off).
+
+### JEV images, Box, and long context
+
+The TypeSafe catalog includes `jev-latest` (stable), `jev-preview`, `jev-1.13.0`, and `jev-1.14.0`; adding these models does not change the selected Judge or its fallback order. The documented models advertise text/image input and a 64k default context. Image input requires JEV 1.13 or later; **Box** requires JEV 1.14 or a compatible third-party native model.
+
+Native SystemOne requests accept structured instructions and criteria, image `assets`, and per-call `headers`. Image assets use PNG/JPG/JPEG base64 JSON, or `Blob` data serialized as multipart by the native library. Eval helpers accept the base64 form. References occur in state, instructions, or criteria **values**, not object keys.
+
+- Images and Box are experimental and require explicit `TypeSafe-Danger-Zone-Images: true`.
+- `TypeSafe-Danger-Zone-Long-Context: true` explicitly opts into the vendor's 262k total/per-question limit instead of the default 64k total/32k per-question limits. It is never enabled automatically.
+- Header names are case-insensitive; per-call values override model defaults, but selected credentials and transport framing remain authoritative. Compatible third-party SystemOne routes receive the same options without a TypeSafe provider-name requirement.
+- Box returns normalized `{top, bottom, left, right}` coordinates and native confidence, not a probability distribution. Choice/Score retain distributions and Score may include a structured `legend`; Noul has no confidence field.
+- Text/OpenAI Decisions adapters reject native reference assets and Box rather than dropping evidence; separate `images` follow the capability rules above. Native feature requests preserve the configured native candidate order.
+
+See [eval judgment helpers](tools/eval.md), [TypeSafe images](https://docs.typesafe.ai/images.md), and [Box](https://docs.typesafe.ai/primitives/box.md). The auth gateway accepts JSON and multipart SystemOne requests and forwards the two explicit danger-zone headers, not arbitrary client headers.
+
+### Editing native Judge routes
+
+Open `/model`, choose **Global** scope, then **Roles** → **Judge**. The Judge screen validates native eligibility before saving a primary or adding a fallback. Supported protocols are:
+
+| Protocol                                          | Appended request path | Requirements                                                                                                   |
+| ------------------------------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------- |
+| **TypeSafe SystemOne** (`typesafe`)               | `/v1/systemone`       | A native SystemOne server; provider-owned bearer credentials                                                   |
+| **OpenRouter Decisions** (`openrouter-decisions`) | `/decisions`          | OpenRouter's native Decisions root, normally `https://openrouter.ai/api/alpha`                                 |
+| **OpenAI Decisions** (`openai-decisions`)         | `/decisions`          | An OpenAI-native Decisions endpoint, normally under `https://api.openai.com/v1`                                |
+| **Workers AI SystemOne** (`workers-ai-systemone`) | `/{model}`            | Cloudflare API token **and account ID**; root `https://api.cloudflare.com/client/v4/accounts/<account>/ai/run` |
+
+Use an explicit absolute HTTP(S) endpoint root without embedded credentials, a query, a fragment, or a full judgment operation path. The form previews the appended `POST` path. Workers AI preserves nested model IDs (for example `@cf/cloudflare/clef`), and fills `<account>` from its structured credential or `CLOUDFLARE_ACCOUNT_ID`; an account ID is required even when the root already names a concrete account.
+
+**Adding an unlisted model:** choose **Add native Judge model** (`Ctrl+N`) on the Judge role/fallback screen or in its picker. This Global-only action is available even when the current selector or candidate does not resolve:
+
+1. Enter a provider namespace separately from the exact model ID. New provider IDs must be canonical lowercase ASCII, start with a letter, and contain letters, digits, or single hyphens/underscores; reserved object-property names and case-colliding namespaces are rejected. Nested model IDs are kept intact.
+2. Select one of the native protocols and enter its endpoint root. The protocol list, each protocol's appended path and its root guidance come from the judgment wire definitions in `@oh-my-pi/pi-ai`. Under a provider the catalog seeds with exactly one judgment protocol, that protocol is preselected and the catalog's root for it is prefilled (OpenRouter, Liquid, Google, TypeSafe, OpenAI, Workers AI with its `<account>` placeholder); a new provider namespace gets no defaults.
+3. Optionally enter distinct **Request model ID** and **Expected response model ID** identities for a native proxy. Blank values use the selector ID and then the wire identity respectively; neither identity is inferred from a model prefix.
+4. Optionally enter a masked provider API token. Blank input reuses a token already stored for the provider and never clears another account or enables anonymous access. When the provider's requests already authenticate with a key that outranks a stored token (`--api-key`, a models.yml `apiKey`, an OAuth login, a key stored by `/login`, or the provider's environment variable), the form names that source and asks for no token, since a stored one would be ignored; storing one there is also refused. Workers AI accepts its existing structured Cloudflare token/account-ID credential; a new plain token prompts for a masked account ID. Tokens and account IDs go to the credential store, not model configuration.
+5. Save the model metadata, then explicitly press `Enter` on the selected new model to assign it. To append a fallback, first open **Add fallback** (`f`), create the model there, and explicitly pick it afterward. Creation preserves the pending primary/fallback target and existing fallback order; it never assigns, replaces, or reorders anything by itself.
+
+Creation writes a minimal per-model native declaration (`kind: judge`, `supportsTools: false`) atomically through the effective global models config. It does not require discovery or probe the endpoint. Existing provider defaults, headers, discovery settings, credentials, and sibling declarations remain intact. A provider without usable credentials stays visibly unavailable.
+
+Metadata and credential storage are separate operations. If metadata saves but credential storage fails, the form reports the partial save; retry saves **credentials only**, without re-creating the model. Cancel retains saved metadata and leaves assignments unchanged. If saved metadata cannot be reloaded, close and reopen Models to finish configuration; that form does not repeat creation. Re-entering an exactly matching saved route reloads it without rewriting metadata, so its credential prompts remain usable after a restart or canceled partial save. An existing route with different metadata is a conflict: repair it with **Native route** instead of replacing it through creation.
+
+**Repairing an existing catalog model:** highlight its primary row, an exact fallback row, or a candidate in the Judge picker and choose **Native route** (`Ctrl+R`). Select the protocol, enter the root, then save or cancel with `Esc`. The protocol is preselected from the model's current judgment API, else the provider's only catalog judgment API. The root field is prefilled, and says where the value came from, from the first of: the model's own root when it already speaks the chosen protocol; the catalog's root for that provider and protocol; and, for OpenAI Decisions only, the `baseUrl` of one of the provider's OpenAI-compatible chat models (a gateway's `…/v1`). Only roots that pass validation are proposed; a prefill is never saved until you press `Enter`, and nothing else derives a native root from a chat URL. Existing invalid entries remain visible and can still be cleared, removed, or reordered.
+
+**Testing a drafted route:** on the endpoint step of either form, and on every later `Ctrl+N` step (wire and expected response model IDs, token, account ID), **Test route** (`Ctrl+T`) sends one yes/no question to the route as it would be saved, authenticated as the saved model would be (on `Ctrl+N`, a typed token is used unless a higher-precedence key applies). The status line reports the latency or why it failed: a refused key (401/403), billing (402), a root or model the endpoint does not serve (404), a response that is not the protocol's judgment, an answer from a model the route's response-model check rejects, transient failures on every attempt, or a timeout. When a protocol without that check reports serving a different model (an alias or gateway routing), the test still passes and names it. The test saves nothing and bypasses the judge chain's cooldowns, cache and usage ledger; saving itself sends no request.
+
+Both actions use the active agent directory's effective models config (`models.yml`/`models.yaml`, or an explicitly configured JSON/JSONC file), not role settings. The existing route editor writes the exact `providers.<provider>.models` row and also reconciles matching route-affecting `modelOverrides`: explicit `api`/`supportsTools` values are updated and incompatible `kind` values removed, while unrelated override fields and existing wire/response identities remain unchanged. Metadata saving does not change role/fallback effort or the active conversation. Session/Project scope cannot create or save this provider metadata; switch to Global with `Ctrl+S`. Both the editor and runtime require a native judgment API for judge-role candidates; other roles are unchanged.
+
+A model or `modelOverrides` entry may also use a runner API, which serves one model `kind`; `RUNNER_API_KINDS` in `packages/catalog/src/types.ts` lists them (for example `openai-images` serves `image`, `openai-embeddings` serves `embedding`, `openai-speech` serves `tts`). `web-search` is built in and cannot be named here, so neither can `kind: search`. `kind` defaults to the api's kind (`chat` for chat transports), and an explicit `kind` must be one its api serves. Chat transports serve `chat` and `tiny` (small models for the `tiny` and `memory` roles); those that `generate_image` runs (`openai-responses`, `openai-codex-responses`, `google-generative-ai`, `google-gemini-cli`) also serve `image`: on `openai-responses`, the image is generated through the Responses `image_generation` tool, carried by a GPT-5+ chat model on the same provider, instead of `/images/generations`. This moves discovered gateway models to the image role:
 
 ```yaml
 providers:
@@ -445,8 +512,11 @@ Loading models.yml checks a `modelOverrides` `kind` only against an api the file
 - `type`: an engine or gateway id from the [Endpoint type](#endpoint-type-type) table.
 - `discovery.type`: `ollama`, `llama.cpp`, `lm-studio`, `openai-models-list`, `proxy`, `litellm`, `openrouter`, or `apple-foundation-models`. Apple's transport is registered implicitly on supported Macs; `apple-foundation-models` is not an allowed `api` value in this YAML schema.
 - `discovery.injectV1`: optional boolean, default `true`, for `openai-models-list`. Set `false` to fetch the model list from `{baseUrl}/models` without injecting `/v1` — for gateways that root their OpenAI-compatible surface at a versioned path (e.g. `https://api.opper.ai/v3/compat`) where the forced `/v1/models` returns a different, smaller model list. Query strings in `baseUrl` are ignored, matching the default mode.
-- `discovery.advertisedReasoning`: optional boolean, default `true`, for `openai-models-list`, `lm-studio`, and `proxy`. Discovery reads what a `/v1/models` row states about its own reasoning surface (`supported_reasoning_levels` / `default_reasoning_level`, or the OpenRouter-style `reasoning: { supported_efforts, default_effort, mandatory }` object, plus a boolean `reasoning`, top-level or under `metadata`; a row sending both ladder shapes keeps the flat ladder and its default) and lets it outrank the bundled-reference guess, so a gateway that dispatches with its own catalog offers exactly the tiers its route accepts. A row that lists `none` gets `reasoningDisableMode: none-effort`, so a thinking-off request sends the off-switch instead of being clamped to the lowest tier. An advertised ladder also pins `defaultLevel` inside itself, so catalog policy cannot inject a tier the row omits. A row reporting `reasoning: false` overrides a reasoning-enabled reference for that id. Set the flag to `false` when an endpoint advertises levels its route rejects: discovery then builds each model's thinking surface from the bundled reference alone. A row that says nothing about reasoning is unaffected either way. Explicit `modelOverrides.<id>.thinking` and `compat.supportsReasoningEffort` still win over both. `litellm` does not accept the flag: its authoritative reasoning metadata comes from `/model_group/info`, so the setting would only apply to its `/v1/models` fallback.
-- `transport`: `pi-native` only. When set, every model under that provider is sent to an `omp auth-gateway` compatible `baseUrl` via `POST /v1/pi/stream`; `apiKey` is the gateway bearer. The provider's model list is the gateway's: omp reads it from `GET /v1/pi/models`, so models the gateway discovered at runtime are selectable and models it cannot route disappear. A gateway without that route leaves the provider on the bundled list.
+- `discovery.openaiResponses`: optional boolean, default `false`, for `openai-models-list`. Set `true` when the provider `api` is `openai-completions` but direct OpenAI models must use the Responses API (`{baseUrl}/responses`). A discovered id is routed to `openai-responses` only when it is `openai/<id>` or a bare `<id>` and `<id>` matches the OpenAI Responses heuristic (`gpt-`, `o1`, `o3`, `o4`, `chatgpt`, excluding embeddings and other non-chat surfaces). Reseller routes such as `openrouter/openai/...` and `Opera/...` keep the provider api. A routed model whose base id is a reviewed pro-reasoning alias (`gpt-5.6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-6-luna`, `gpt-6-sol`, `gpt-6-astra`) also gains an `<id>-pro` entry with `reasoningMode: "pro"` that still requests the base wire id (so `openai/gpt-6-luna-pro` sends `openai/gpt-6-luna`).
+- `discovery.bifrost` paginates OpenAI-compatible model lists through top-level `next_page_token`, retains authentication and custom headers on each request, validates pages, and rejects repeated or malformed cursors without publishing partial results. This flag is optional, defaults to `false`, and applies only to `openai-models-list`; its TypeSafe models continue to use the native `/typesafe` root. The configured inference `baseUrl` and provider routing are unchanged. A listing that loses a whole gateway sub-provider (the first id segment, such as `team-gateway`) keeps that sub-provider's previous rows and is cached non-authoritative, so the next session refetches after the five-minute retry instead of trusting it for the full TTL. A sub-provider counts as lost when the response's `key_statuses` reports `list_models_failed` for it with no successful key and some cached snapshot ever held rows for it, or when the previous authoritative snapshot held rows for it and the listing has none; a sub-provider still missing from the following listing is then dropped. A sub-provider that fails without ever having listed a model (a dead upstream key) does not make the listing non-authoritative. The cache is kept per app version, so the first listing after an upgrade compares against, and restores lost rows from, the newest snapshot an earlier version wrote. Sub-providers whose rows merely changed update as usual. The `apiKey` of a `bifrost` provider is resolved (including `!command` values) before it authenticates the Bifrost metadata-catalog request as well.
+- `discovery.advertisedReasoning`: optional boolean, default `true`, for `openai-models-list`, `lm-studio`, and `proxy`. Discovery reads what a `/v1/models` row states about its own reasoning surface (`supported_reasoning_levels` / `default_reasoning_level`, or the shared bifrost/omp `reasoning: { supported_efforts, default_effort, mandatory }` object, plus a boolean `reasoning`, top-level or under `metadata`; a row sending both ladder shapes keeps the flat ladder and its default) and lets it outrank the bundled-reference guess, so a gateway that dispatches with its own catalog offers exactly the tiers its route accepts. A row that lists `none` gets `reasoningDisableMode: none-effort`, so a thinking-off request sends the off-switch instead of being clamped to the lowest tier. `mandatory: true` locks reasoning on unless a flat `reasoning_required` says otherwise; `mandatory: false` never unlocks a thinking-variant model. An advertised ladder also pins `defaultLevel` inside itself, so catalog policy cannot inject a tier the row omits. A row reporting `reasoning: false` overrides a reasoning-enabled reference for that id. Set the flag to `false` when an endpoint advertises levels its route rejects: discovery then builds each model's thinking surface from the bundled reference alone. A row that says nothing about reasoning is unaffected either way. Explicit `modelOverrides.<id>.thinking` and `compat.supportsReasoningEffort` still win over both. `litellm` does not accept the flag: its authoritative reasoning metadata comes from `/model_group/info`, so the setting would only apply to its `/v1/models` fallback.
+- `gateway: bifrost`: mark a provider or model alias as a Bifrost route for correlation headers; providers identified as `bifrost` and aliases under the configured gateway URL are detected automatically. Discovery and usage requests carry their purpose without session metadata; direct routes are unchanged.
+- `transport`: `pi-native` only. When set, models under that provider are sent to an `omp auth-gateway` compatible `baseUrl` via `POST /v1/pi/stream`; `apiKey` is the gateway bearer. Explicit native judgment metadata is the exception: it keeps its own API and endpoint while retaining provider authentication and headers. The provider's model list is the gateway's: omp reads it from `GET /v1/pi/models`, so models the gateway discovered at runtime are selectable and models it cannot route disappear. A gateway without that route leaves the provider on the bundled list.
 - `imageInputDecoder`: `stb` only. Set this on a custom model or `modelOverrides` entry when the serving backend uses an STB-compatible image decoder that cannot accept WebP; OMP converts attached and historical WebP images before provider dispatch.
 - `imageCountBudget`: positive integer. Set this on a custom model or `modelOverrides` entry to state how many images one request to its host may carry. It replaces the catalog budget, which is `fallbackImageCountBudget` (default 5) for a provider no catalog rule names. A gateway in front of a vendor with a higher limit needs it: once a session holds more images than the budget, OMP drops the oldest ones, which changes the cached prompt prefix.
 - `snapcompactShape`: `{ variant, frameSize? }`. Set this on a custom model or `modelOverrides` entry to choose the snapcompact frame shape its archive pages use, in place of the shape OMP picks for the model line. `variant` is a `snapcompact.shape` value other than `auto` (for example `11on16-bw`); `frameSize` is the frame edge in px, an integer from 64 to 2576, and defaults to the variant's own. The `snapcompact.shape` setting, when not `auto`, still wins, the frame is still shrunk to the host's `image-max-edge`, and billing estimates still follow the model.
@@ -461,6 +531,10 @@ Required:
 - `baseUrl`
 - `apiKey` unless `auth: none` or `auth: oauth`
 - `api` at provider level or each model (provider `type` defaults it to `openai-completions`)
+
+The provider-wide `baseUrl` and `apiKey` requirements are waived for a native-only `models` list where every entry declares its own judgment `api` and `baseUrl`. Credentials still resolve through existing provider auth storage/environment/configuration; omitting a key does not imply anonymous access. The native editor saves `supportsTools: false`.
+
+Ordinary chat providers, mixed chat/native lists, and runtime provider registration keep their existing validation requirements.
 
 ### Override-only provider (`models` missing or empty)
 
@@ -646,7 +720,7 @@ For the first-party `deepseek` provider, the catalog follows [DeepSeek's officia
 - Flash pricing covers `deepseek-flash` and the retired-but-still-accepted `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` ids, all billed at the Flash card. Peak rates per million tokens are $0.30 uncached input, $0.006 cached input, and $1.20 output.
 - `deepseek-v4-pro` initially uses peak rates of $1.32 uncached input, $0.044 cached input, and $3.96 output per million tokens. From **2026-09-14 04:00 UTC**, its estimates use the Flash rate card, with the same peak/off-peak schedule.
 
-Some catalog prices change on a date without a peak/off-peak tariff. Gemini 4 Argon on `google`, `google-vertex`, and `cursor` is estimated at $2 input / $0.10 cached input / $10 output per million tokens through 2026-11-30, and at Google's $4 / $0.20 / $20 list price from **2026-12-01 08:00 UTC** (midnight US Pacific). The request's timestamp picks the price, so a model loaded before the change prices later requests at the new rate without a catalog update, and the model browser and `omp models --json` show the price in force.
+Some catalog prices change on a date without a peak/off-peak tariff. Gemini 4 Argon on `google`, `google-vertex`, `google-antigravity`, and `cursor` is estimated at $2 input / $0.10 cached input / $10 output per million tokens through 2026-11-30, and at Google's $4 / $0.20 / $20 list price from **2026-12-01 08:00 UTC** (midnight US Pacific). The request's timestamp picks the price, so a model loaded before the change prices later requests at the new rate without a catalog update, and the model browser and `omp models --json` show the price in force.
 
 Local estimates use the assistant message's **request-start timestamp** to choose both the rate card and tariff for the whole request. This is OMP's estimation convention: DeepSeek's pricing page does not specify how its server bills a request spanning a boundary. When importing historical usage without recorded cost, the stats importer leaves scheduled pricing unpriced if no request timestamp can be recovered, rather than choosing a wall-clock tariff.
 
@@ -657,9 +731,13 @@ An explicit model `cost` in `models.yml`, including `modelOverrides`, is a flat-
 A new custom model in `models.yml` that omits `cost` inherits its bundled reference row's card,
 schedule included. References are matched by model id and prefer larger context/output limits,
 then complete cache pricing and first-party OpenAI rows. A same-provider, same-id custom entry
-instead preserves the existing model's pricing when `cost` is omitted. Generic proxy and
-OpenAI-model-list discovery keeps pricing local-unknown (zero) rather than borrowing upstream
-prices; rich provider discovery such as LiteLLM can supply its own prices.
+instead preserves the existing model's pricing when `cost` is omitted.
+
+Discovered gateway models prefer published upstream prices, including explicit free prices. Missing prices can use a matching catalog or models.dev reference; configuring Bifrost does not disable the models.dev fallback for models Bifrost leaves unpriced. Reference rates are estimates, not a claim about subscription charges. Models without a known price remain unpriced rather than being advertised as free.
+
+The auth gateway publishes known rates in `/v1/models` as USD-per-token `pricing` strings, including cache-read and cache-write rates, long-context tiers, and time-based schedules; see [Auth broker and gateway](./auth-broker-gateway.md). Bifrost needs its pricing overrides populated separately: importing OpenAI-compatible model IDs alone does not import their prices.
+
+Failed or canceled Cursor and Devin turns retain estimated costs for tokens reported before the failure. Existing recorded session costs are not retroactively recalculated.
 
 ## Runtime discovery integration
 
@@ -772,18 +850,23 @@ providers:
 
 `openai-models-list` reads `{baseUrl}/v1/models` by default (without adding a second `/v1`).
 `discovery.injectV1: false` treats the configured URL as the complete API root. Reported
-`max_model_len` wins over `context_length`. If both are absent, nested
+`context_length` wins over `max_model_len`, followed by a top-level `max_input_tokens` cap. If these are absent, nested
 `limits.max_input_tokens` and `limits.max_output_tokens` supply their sum as context only when both
 are positive safe integers and the sum is safe. A valid `limits.max_output_tokens` independently sets the
 chat output cap, clamped to the resolved context; an incomplete or invalid context pair does not
 discard a valid output limit. Without it, a valid top-level `max_output_tokens`, then
 `max_completion_tokens`, then `top_provider.max_completion_tokens`, then the generic `max_tokens`
 sets the cap, ahead of any bundled-reference limit. Each spelling is validated on its own, so an
-unusable value on one never suppresses a usable sibling. Otherwise, context and output follow the
-existing native/reference/default fallback.
+unusable value on one never suppresses a usable sibling. Direct published output caps remain exact;
+nested serving caps and inferred native/reference/default limits fit the resolved context window.
 Silent endpoints can inherit bundled-reference limits, reasoning, and input modalities; unknown models
-use 128,000 context and 32,768 output as generic chat defaults. Output caps are bounded by the resolved context;
-Anthropic-routed models use an 8,192-token fallback output cap.
+use 128,000 context and 32,768 output as generic chat defaults, or 8,192 output for Anthropic routes.
+
+Discovery preserves source identity and quoted metadata: an explicit zero price is free, while an
+unpublished price remains unknown rather than borrowing another deployment's rate card. Factory
+catalogs refresh current organization policy on every online-eligible refresh; a fresh cache is an
+offline or fetch-failure snapshot, not current entitlement. Providers configured to keep bundled
+display names retain those names across cached and live refreshes.
 
 When neither configuration, discovery nor the catalog establishes reasoning support, thinking is
 **unverified**, not disabled. The first request with a thinking level (including the session default)
@@ -791,6 +874,10 @@ runs small, separate capability probes before sending your turn. The requested l
 all six levels are tested in parallel. If that format fails, alternate effort, toggle or token-budget
 formats are tried for the API. Probes contain only a fixed arithmetic question, never your conversation
 or tools. They add requests and latency on the first use of an unknown model.
+
+Discovered rows whose effort support stays unknown are the exception. An `openai-models-list` or
+`lm-studio` row that publishes no effort tiers gets no thinking controls and is never probed, and with
+`discovery.advertisedReasoning: false` a row without a bundled reference stays non-reasoning.
 
 Accepted levels, request format and observed reasoning are saved in `models.db`, scoped to provider,
 API, endpoint and wire model ID. Later turns reuse the result and clamp unsupported levels. Positive
@@ -800,12 +887,13 @@ acceptance counts even if the provider returns no visible reasoning. Explicit ca
 including `reasoning: false`, take precedence over probing.
 
 A row advertising only image output becomes an image-generation runner; embedding-only output
-becomes an embedding runner. `speech` as the only output becomes a `tts` runner on `openai-speech`,
-and `transcription` an `stt` runner on `openai-transcriptions`. Outputs come from the row's
-modality arrays or OpenRouter's `architecture.modality` summary
-(`text->speech`). Mixed outputs, a bare `audio` output (Poe lists TTS voices and music generators
-alike as `text->audio`), and rows that declare no modalities remain chat models. These runners are
-visible with `omp models --kind all`, not the default chat listing.
+becomes an embedding runner. OpenRouter's `speech` output, or audio as the only output of a row
+that takes text (or declares no input), becomes a `tts` runner on `openai-speech`; OpenRouter's
+`transcription` output becomes an `stt` runner; and `decisions` output becomes an
+`openai-decisions` judge. Modalities come from `architecture.output_modalities` and the other
+modality arrays, or from OpenRouter's `architecture.modality` summary (`text+image->decisions`).
+Rows that declare no modalities, and rows that also output text, remain chat models. These runners
+are visible with `omp models --kind all`, not the default chat listing.
 
 ### Explicit provider discovery
 
@@ -991,8 +1079,10 @@ Model roles assign model selectors to workloads. Configure them under `modelRole
 
 Built-in roles are grouped in the model picker:
 
-- **Chat roles:** `default`, `smol`, `slow`, `vision`, `plan`, `commit`, `tiny`, `memory`, `task`, `advisor`, and `widget`. The `tiny` and `memory` roles accept both ordinary chat models and `tiny` catalog models.
-- **Model-kind roles:** `image`, `web`, `speech`, `dictation`, and `judge`. These select image generation, search/grounded chat, text-to-speech, speech-to-text, and judgment runners respectively. The `judge` role also accepts tiny and chat models.
+- **Chat roles:** `default`, `smol`, `slow`, `vision`, `video`, `plan`, `commit`, `tiny`, `memory`, `task`, `advisor`, and `widget`. The `tiny` and `memory` roles accept both ordinary chat models and `tiny` catalog models. The `widget` role authors background-job widget specs and resolves like `smol` until assigned.
+- **Model-kind roles:** `image`, `web`, `speech`, `dictation`, `live`, `judge`, and `rerank`. These select image generation, search/grounded chat, text-to-speech, speech-to-text, realtime voice (`/live`), judgment, and rerank runners respectively. The Live role lists catalog `realtime` models (`xai-grok-build/grok-voice-latest`, `xai-oauth/grok-voice-latest`, `openai/gpt-realtime-2.1`); its value is one `<provider>/<model>` selector, takes precedence over the `live.model` setting, and accepts any `/live` target, including `openai-codex/live` and gateway routes. The Judge role and generic runtime judge chains accept only native judgment APIs, regardless of provider or locality; see [Editing native Judge routes](#editing-native-judge-routes). The Rerank role accepts catalog `rerank` models and runs only when assigned; see [Rerank model role](../packages/coding-agent/docs/decision-layer.md#rerank-model-role).
+
+`video` selects the chat model that answers `read clip.mp4?q=...`, `read <youtube-url>&q=...` and `read <x|tiktok|reddit-post-url>?q=...`; it only accepts models a video part reaches on their wire (Gemini SKUs on `google-antigravity`, `google-gemini-cli`, `google` and `google-vertex`) and otherwise falls back to `vision`, `default`, the active model, then any video-capable model, Antigravity first.
 
 `vision` and `image` are different workloads: `vision` selects a chat model for image analysis, such as `read screenshot.png?q=...`; `image` selects a model with catalog kind `image` for `generate_image`. Assigning a model to `vision` does not give it image-input support: image questions additionally check that the model can send image input to its provider.
 
@@ -1001,6 +1091,8 @@ The `tiny` role selects lightweight models for background work such as session t
 Assigning a non-default role in `/models` normally saves its selector without switching the active conversation model. A workload uses the role when invoked; assigning `plan` does not itself enter plan mode, and calling `todo` does not itself select the plan model. While plan mode is active, changing the `plan` role reapplies its model. Assigning `default` normally also switches the active model, unless a higher-priority settings layer overrides the edited assignment. The session-only model picker changes the active model without rewriting role assignments.
 
 Role aliases like `@smol` expand through `settings.modelRoles`; `*` selects `@default`. Quote `@` aliases in YAML values (`plan: "@slow"`). Chat-role values can append a thinking selector such as `:minimal`, `:low`, `:medium`, or `:high`; model-kind roles do not use chat thinking suffixes.
+
+`@best` consistently selects the configured `best` role, then `slow`, then `review` across CLI model selection, session switches and handoffs. It follows those configured roles, not an automatic ranking of all models. Explicit effort selectors such as `@best:high` remain supported where model selectors accept effort suffixes. Model-facing per-call selectors follow the stricter rules above: `@best` requires an explicitly configured chat role named `best`, not the CLI's quality-role fallback.
 
 Role values can contain comma-separated selectors; selection uses the first available match,
 not a per-request retry chain. Request-failure fallbacks are configured separately under
@@ -1050,6 +1142,8 @@ Assigning or clearing a role in `/models` while on a preset changes only that se
 When several config layers define a preset of the same name, the highest layer (command line, then `--config` file, then project config, then global config) wins whole: entries are never merged across layers, so a project `deep` that only sets `default` applies without the global `deep`'s other roles. A `null` entry in a `--config` file (or a command-line override) hides the preset from lists and switches; a `null` entry in a project config is ignored, so the global preset of that name still applies. Saving always writes the named entry to the global config and reports when a higher layer still takes precedence for that name.
 
 On a session with no preset, saving captures the effective assignments — including any `--model` session override — and the configured `defaultThinkingLevel`, not the session's live thinking level.
+
+Presets also carry the per-role fast-mode preferences (`modelRoleFast`) when any role has one. A session on a preset uses them in place of the configured `modelRoleFast`, whole: a preset without `modelRoleFast` leaves every role without a preference. A fast-mode edit made while on it (`F` on a `/models` role row, `/settings`, `cfg://`) stays the session's own, like a role edit, until `/modelpreset save` writes it back.
 
 Related settings:
 
@@ -1433,7 +1527,7 @@ providers:
 `disableStrictTools` is a provider-level flag that applies to all models in the provider. It disables the Anthropic `strict` marker only for tools that OMP would otherwise mark strict; it does not change runtime tool argument validation. OMP can automatically retry without strict tools after Anthropic reports a strict-grammar-too-large error before the first streamed token, but proxies that reject the `strict` field for other reasons should set this flag explicitly. Claude on `google-vertex` can also reject strict tools when the GCP organization policy `vertexai.allowedPartnerModelFeatures` disallows `structured_outputs`; OMP retries once without `strict` and pins `strictToolsDisabled` for the session. Set `disableStrictTools: true` for `google-vertex` to skip that failed first request.
 
 Tool schemas going on the wire are normalized by the unified flow in
-`packages/ai/src/utils/schema/normalize.ts` (Google/MCP dispatchers
+`packages/ai/src/utils/schema/normalize.ts` (Google/CCA/MCP dispatchers
 plus the OpenAI strict-mode sanitize+enforce pipeline). See
 [`ai-schema-normalize.md`](./ai-schema-normalize.md) for the strict-mode
 edge cases (local `$ref` inlining, single-item `allOf` collapse,
@@ -1540,3 +1634,9 @@ If `models.yml` / `models.yaml` fails schema or validation checks:
 
 - registry keeps operating with built-in models
 - error is exposed via `ModelRegistry.getError()` and surfaced in UI/notifications
+
+### Unknown fallback models after discovery
+
+Startup validation waits for pending provider discovery before reporting unresolved fallback selectors. An unknown model after discovery has settled means that the configured provider does not expose that exact model to this client; a similarly named model under another provider is not equivalent access.
+
+For gateway-backed providers, compare the configured selector with `/v1/models` using the same client credential. A model can exist in the gateway's upstream catalog but be absent from a client's catalog because its virtual-key provider/model allowlist excludes it. Restore only the intended routes through the gateway's access policy, then run `omp models refresh` to refresh discovery. Updating OMP or clearing a local cache cannot grant missing gateway access, and changing providers to silence the warning may change routing or billing.

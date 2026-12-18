@@ -61,14 +61,17 @@ export interface AsyncJobWire {
 	readonly errorText?: string;
 	readonly structured?: AsyncJob["structured"];
 	readonly progressText?: string;
+	readonly lastProgressAt?: number;
 	readonly latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;
 	readonly agentId?: string;
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
+	/** Wave key of the completion-push gate; see {@link AsyncJob.deliveryGroup}. */
 	readonly deliveryGroup?: string;
 	readonly waveHeldUntil?: number;
+	readonly deliver?: "now" | "idle";
 	readonly foregroundWindowSpent?: boolean;
 	/** The job's process: command line, start directory, and its live pids at projection time. */
 	readonly process?: {
@@ -130,8 +133,10 @@ export interface WireRegisterOptions {
 	readonly onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
+	/** Wave key of the completion-push gate; see {@link AsyncJob.deliveryGroup}. */
 	readonly deliveryGroup?: string;
 	readonly intent?: string;
+	readonly deliver?: "now" | "idle";
 	readonly feed?: WireJobFeed;
 }
 
@@ -142,6 +147,9 @@ export interface WireRunContext {
 	readonly signal: AbortSignal;
 	readonly reportProgress: (text: string, details?: AsyncJobDetails) => Promise<void>;
 	readonly markRunning: WireCallback<[]>;
+	readonly suspendRunning: WireCallback<[]>;
+	/** Rejects with the wire form of the job's abort reason when it is cancelled first. */
+	readonly resumeRunning: () => Promise<void>;
 	/** Present for jobs registered with a feed: applies the body's final delta before its result lands. */
 	readonly pushFeed?: WireCallback<[delta: JobFeedDelta]>;
 }

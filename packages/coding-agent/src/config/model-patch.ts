@@ -14,9 +14,11 @@ import type { ModelOverride } from "./models-config-schema";
 /** Provider override config (baseUrl, headers, apiKey, compat, transport). */
 export interface ProviderOverride {
 	baseUrl?: string;
+	providerType?: string;
+	gateway?: Model<Api>["gateway"];
 	/** APIs covered by the provider `baseUrl`: effective APIs of custom models
-	 * inheriting that URL, plus a provider-level `api` for override-only
-	 * configs. `undefined` preserves the historical provider-wide override. */
+	 * inheriting that URL, or the provider-level `api` when none inherit it.
+	 * `undefined` preserves the historical provider-wide override. */
 	baseUrlApis?: readonly Api[];
 	headers?: Record<string, string>;
 	apiKey?: string;
@@ -91,7 +93,7 @@ export function mergeDiscoveredModel<TApi extends Api>(
 	existing: Model<TApi> | undefined,
 	providerOverride?: Pick<
 		ProviderOverride,
-		"baseUrl" | "baseUrlApis" | "headers" | "transport" | "authHeader" | "apiKey"
+		"baseUrl" | "baseUrlApis" | "providerType" | "gateway" | "headers" | "transport" | "authHeader" | "apiKey"
 	> &
 		Pick<ModelSpec<TApi>, "compat" | "remoteCompaction">,
 ): Model<TApi> {
@@ -99,6 +101,10 @@ export function mergeDiscoveredModel<TApi extends Api>(
 	const spec = toModelSpec(model);
 	const baseUrl = existing ? (model.baseUrl ?? existing.baseUrl) : model.baseUrl;
 	spec.baseUrl = resolveProviderBaseUrl(model.api, baseUrl, providerOverride);
+	const providerType = providerOverride?.providerType ?? model.providerType ?? existing?.providerType;
+	if (providerType !== undefined) spec.providerType = providerType;
+	const gateway = providerOverride?.gateway ?? model.gateway ?? existing?.gateway;
+	if (gateway !== undefined) spec.gateway = gateway;
 	spec.headers = undefined;
 	spec.resolveHeaders = createConfigHeaderResolver(
 		[existing?.resolveHeaders ?? existing?.headers, model.resolveHeaders ?? model.headers, providerOverride?.headers],
@@ -243,6 +249,8 @@ export interface ModelPatch {
 	name?: string;
 	api?: Api;
 	kind?: ModelKind;
+	providerType?: string;
+	gateway?: Model<Api>["gateway"];
 	reasoning?: boolean;
 	thinking?: ThinkingConfig;
 	input?: ("text" | "image")[];
@@ -287,6 +295,8 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 		result.kind = patch.kind;
 		result.kindConfig = patch.kind;
 	}
+	if (patch.providerType !== undefined) result.providerType = patch.providerType;
+	if (patch.gateway !== undefined) result.gateway = patch.gateway;
 	if (patch.reasoning !== undefined) {
 		result.reasoning = patch.reasoning;
 		// A configured capability replaces the catalog's unverified guess.
@@ -316,13 +326,22 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	if (patch.voice !== undefined) result.voice = patch.voice;
 	if (patch.speechFormats !== undefined) result.speechFormats = patch.speechFormats;
 	if (patch.cost) {
-		const longContext = patch.cost.longContext ?? base.cost.longContext;
+		const { cost: patchCost } = patch;
+		// A patched leg is a user quote; an unpatched leg keeps the base card's
+		// presence (an unknown base leg stays unknown, never free).
+		const baseUnknown =
+			base.cost.unknown === true
+				? (["input", "output", "cacheRead", "cacheWrite"] as const)
+				: (base.cost.unknownLegs ?? []);
+		const unknownLegs = baseUnknown.filter(leg => patchCost[leg] === undefined);
+		const longContext = patchCost.longContext ?? base.cost.longContext;
 		result.cost = {
-			input: patch.cost.input ?? base.cost.input,
-			output: patch.cost.output ?? base.cost.output,
-			cacheRead: patch.cost.cacheRead ?? base.cost.cacheRead,
-			cacheWrite: patch.cost.cacheWrite ?? base.cost.cacheWrite,
+			input: patchCost.input ?? base.cost.input,
+			output: patchCost.output ?? base.cost.output,
+			cacheRead: patchCost.cacheRead ?? base.cost.cacheRead,
+			cacheWrite: patchCost.cacheWrite ?? base.cost.cacheWrite,
 			...(longContext ? { longContext } : {}),
+			...(unknownLegs.length === 4 ? { unknown: true as const } : unknownLegs.length > 0 ? { unknownLegs } : {}),
 		};
 	}
 	let compat: ModelSpec<Api>["compat"];

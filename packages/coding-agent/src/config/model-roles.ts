@@ -2,6 +2,7 @@
  * Built-in model roles and role metadata helpers.
  */
 
+import { sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { type Model, modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
 	KIND_ROLE_IDS,
@@ -9,6 +10,7 @@ import {
 	type ModelBrowserRegistry,
 	type ModelRole,
 } from "../modes/view-model/overlays/model-browser";
+import type { ModelRoleSelectionScope } from "../modes/view-model/overlays/model-hub";
 import type { ModelRegistry } from "./model-registry";
 import type { Settings } from "./settings";
 import { cfgCycleOrder, cfgModelTags } from "./model-settings";
@@ -43,6 +45,11 @@ function acceptsTinyOrChat(model: Model): boolean {
 	return kind === "tiny" || kind === "chat";
 }
 
+/** Chat models a video part reaches on their wire (Gemini SKUs on Google wires). */
+export function acceptsVideoChat(model: Model): boolean {
+	return modelKind(model) === "chat" && sendsVideoInputOnWire(model);
+}
+
 function acceptsWeb(model: Model): boolean {
 	const kind = modelKind(model);
 	return kind === "search" || (kind === "chat" && model.webSearch !== undefined);
@@ -58,6 +65,7 @@ export const MODEL_ROLES: Record<ModelRole, ModelRoleInfo> = {
 	smol: { tag: "SMOL", name: "Fast", color: "warning", section: "chat", accepts: acceptsChat },
 	slow: { tag: "SLOW", name: "Thinking", color: "accent", section: "chat", accepts: acceptsChat },
 	vision: { tag: "VISION", name: "Vision", color: "error", section: "chat", accepts: acceptsChat },
+	video: { tag: "VIDEO", name: "Video", color: "accent", section: "chat", accepts: acceptsVideoChat },
 	plan: { tag: "PLAN", name: "Architect", color: "muted", section: "chat", accepts: acceptsChat },
 	commit: { tag: "COMMIT", name: "Commit", color: "dim", section: "chat", accepts: acceptsChat },
 	tiny: { tag: "TINY", name: "Tiny", color: "dim", section: "chat", accepts: acceptsTinyOrChat },
@@ -87,7 +95,21 @@ export const MODEL_ROLES: Record<ModelRole, ModelRoleInfo> = {
 		section: "kind",
 		accepts: model => modelKind(model) === "stt",
 	},
+	live: {
+		tag: "LIVE",
+		name: "Live voice",
+		color: "accent",
+		section: "kind",
+		accepts: model => modelKind(model) === "realtime",
+	},
 	judge: { tag: "JUDGE", name: "Judge", color: "muted", section: "kind", accepts: acceptsJudge },
+	rerank: {
+		tag: "RERANK",
+		name: "Rerank",
+		color: "muted",
+		section: "kind",
+		accepts: model => modelKind(model) === "rerank",
+	},
 };
 
 export type RoleInfo = ModelRoleInfo;
@@ -123,8 +145,8 @@ export function providerRoleCandidatePool(
  * tag metadata can introduce additional custom roles without requiring duplicate
  * entries across settings.
  */
-export function getKnownRoleIds(settings: Settings): string[] {
-	const roles: string[] = [...MODEL_ROLE_IDS];
+export function getKnownRoleIds(settings: Settings, scope: ModelRoleSelectionScope = "session"): string[] {
+	const roles: string[] = MODEL_ROLE_IDS.filter(role => !MODEL_ROLES[role].hidden);
 	const seen = new Set<string>(roles);
 	const addRole = (role: string) => {
 		if (seen.has(role)) return;
@@ -132,9 +154,13 @@ export function getKnownRoleIds(settings: Settings): string[] {
 		roles.push(role);
 	};
 
-	for (const role of cfgCycleOrder.get(settings)) addRole(role);
-	for (const role in settings.getModelRoles()) addRole(role);
-	for (const role in cfgModelTags.get(settings)) addRole(role);
+	const cycleOrder = scope === "global" ? settings.getTrustedGlobal(cfgCycleOrder) : cfgCycleOrder.get(settings);
+	if (scope !== "project") {
+		for (const role of cycleOrder) addRole(role);
+	}
+	for (const role in settings.getModelRoles(scope === "session" ? undefined : scope)) addRole(role);
+	const tags = scope === "global" ? settings.getTrustedGlobal(cfgModelTags) : cfgModelTags.get(settings);
+	for (const role in tags) addRole(role);
 
 	return roles;
 }
@@ -143,9 +169,9 @@ export function getKnownRoleIds(settings: Settings): string[] {
  * Get role info for a role name (built-in or custom).
  * Configured metadata overrides built-in defaults when present.
  */
-export function getRoleInfo(role: string, settings: Settings): RoleInfo {
+export function getRoleInfo(role: string, settings: Settings, scope: ModelRoleSelectionScope = "session"): RoleInfo {
 	const builtIn = isModelRole(role) ? MODEL_ROLES[role] : undefined;
-	const configuredTags = cfgModelTags.get(settings);
+	const configuredTags = scope === "global" ? settings.getTrustedGlobal(cfgModelTags) : cfgModelTags.get(settings);
 	const configured = Object.hasOwn(configuredTags, role) ? configuredTags[role] : undefined;
 
 	if (configured) {

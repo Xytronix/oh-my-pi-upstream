@@ -26,6 +26,12 @@ function loadLaunchHelp(): typeof LaunchHelp.launchHelp {
 
 export const commands: CommandEntry[] = [
 	{
+		name: "rule-review",
+		load: () => import("./commands/rule-review").then(m => m.default),
+		help: commandHelp.ruleReviewHelp,
+	},
+	{ name: "judgment", load: () => import("./commands/judgment").then(m => m.default), help: commandHelp.judgmentHelp },
+	{
 		name: "launch",
 		load: () => import("./commands/launch").then(m => m.default),
 		get help() {
@@ -319,6 +325,11 @@ export const commands: CommandEntry[] = [
 		name: "usage",
 		load: () => import("./commands/usage").then(m => m.default),
 		help: commandHelp.usageHelp,
+	},
+	{
+		name: "workload",
+		load: () => import("./commands/workload").then(m => m.default),
+		help: commandHelp.workloadHelp,
 	},
 	{
 		name: "wrapped",

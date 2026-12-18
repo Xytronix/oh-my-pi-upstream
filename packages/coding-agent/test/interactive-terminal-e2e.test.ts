@@ -1,5 +1,8 @@
 import { describe, expect, it } from "bun:test";
+import type { AgentEvent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { ExternalAgentControls, ExternalAgentViewEvent } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { interactiveFixture } from "./helpers/ucodingagen25";
 
@@ -21,6 +24,125 @@ describe("libkitty end-to-end", () => {
 		fixture.term.type(text);
 		await fixture.term.waitFor(() => viewport().some(row => row.includes(text)));
 	}
+
+	it("renders an external orphan partial before completion and preserves it across a worker rebuild", async () => {
+		const { mode, session, term } = fixture;
+		term.resize(120, 50);
+		await mode.init({ suppressWelcomeIntro: true });
+		mode.setTodos([{ name: "Root", tasks: [{ content: "ROOT_ONLY_TODO", status: "pending" }] }]);
+		const listeners = new Set<(update: ExternalAgentViewEvent) => void>();
+		const replay: AgentEvent[] = [];
+		const unavailable = { available: false, reason: "Read-only stream fixture" } as const;
+		const controls: ExternalAgentControls = {
+			capabilities: {
+				steer: unavailable,
+				followUp: unavailable,
+				interrupt: unavailable,
+				cancel: unavailable,
+				resume: unavailable,
+				images: unavailable,
+			},
+			messages: [],
+			subscribe(next) {
+				listeners.add(next);
+				next({ type: "reset", messages: [], events: replay });
+				return () => {
+					listeners.delete(next);
+				};
+			},
+			readTranscript: async () => ({ text: "", newSize: 0 }),
+			steer: async () => {
+				throw new Error(unavailable.reason);
+			},
+			followUp: async () => {
+				throw new Error(unavailable.reason);
+			},
+			cancel: async () => {
+				throw new Error(unavailable.reason);
+			},
+			resume: async () => {
+				throw new Error(unavailable.reason);
+			},
+		};
+		const registry = AgentRegistry.global();
+		const id = `sub_partial_${crypto.randomUUID()}`;
+		const rootId = session.sessionManager.getSessionId();
+		const ref = registry.register({
+			id,
+			displayName: "External partial worker",
+			kind: "external",
+			session: null,
+			parentId: MAIN_AGENT_ID,
+			parentSessionId: rootId,
+			rootSessionId: rootId,
+			status: "running",
+			execution: { backend: "supervisor", jobId: id, machine: "fixture-host", status: "running" },
+			external: controls,
+		});
+		try {
+			await mode.focusAgentSession(id);
+			expect(mode.todoPhases.flatMap(phase => phase.tasks)).toEqual([]);
+			const message: AssistantMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "EXTERNAL_ORPHAN_PARTIAL" }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "fixture-model",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 1,
+			};
+			replay.push(
+				{
+					type: "message_update",
+					message,
+					assistantMessageEvent: {
+						type: "text_delta",
+						contentIndex: 0,
+						delta: "EXTERNAL_ORPHAN_PARTIAL",
+						partial: message,
+					},
+				},
+				{
+					type: "tool_execution_start",
+					toolCallId: "external-tool",
+					toolName: "bash",
+					args: { command: "fixture" },
+				},
+				{
+					type: "tool_execution_update",
+					toolCallId: "external-tool",
+					toolName: "bash",
+					args: {},
+					partialResult: { content: [{ type: "text", text: "EXTERNAL_TOOL_PROGRESS" }] },
+				},
+			);
+			for (const event of replay) {
+				for (const listener of listeners) listener({ type: "event", event });
+			}
+			await term.waitFor(() => viewport().some(row => row.includes("EXTERNAL_ORPHAN_PARTIAL")));
+			await term.waitFor(() => viewport().some(row => row.includes("EXTERNAL_TOOL_PROGRESS")));
+			expect(viewport().join("\n")).toContain("EXTERNAL_ORPHAN_PARTIAL");
+			expect(viewport().join("\n")).not.toContain("ROOT_ONLY_TODO");
+
+			mode.rebuildChatFromMessages();
+			await term.waitFor(() => viewport().some(row => row.includes("EXTERNAL_ORPHAN_PARTIAL")));
+			await term.waitFor(() => viewport().some(row => row.includes("EXTERNAL_TOOL_PROGRESS")));
+			expect(mode.focusedAgentId).toBe(id);
+			expect(viewport().join("\n")).toContain("EXTERNAL_ORPHAN_PARTIAL");
+			expect(mode.todoPhases.flatMap(phase => phase.tasks)).toEqual([]);
+		} finally {
+			await mode.unfocusSession();
+			registry.unregister(id, ref);
+		}
+	});
 
 	it("paints the submitted user message before any model reply", async () => {
 		await fixture.mode.init({ suppressWelcomeIntro: true });

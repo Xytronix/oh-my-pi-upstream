@@ -10,7 +10,7 @@
  * methods below.
  */
 import type { UnitScope } from "../../daemon/daemon-types";
-import { stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { resolveEquivalentPath, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import { TOOL_TIMEOUTS } from "../../tools/tool-timeouts";
 
 /** Daemon unit kind and `call` module name. */
@@ -193,7 +193,7 @@ export function muxServerKey(params: LspServerParams): string {
 	const identity = stableStringifyJson([
 		params.command,
 		params.args,
-		params.cwd,
+		resolveEquivalentPath(params.cwd),
 		params.env ?? {},
 		params.initializationOptions ?? {},
 	]);

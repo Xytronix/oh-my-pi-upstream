@@ -223,6 +223,7 @@ function owner(): AgentSession {
 		model: undefined,
 		costGate: undefined,
 		prepareSimpleStreamOptions: (options: unknown) => options,
+		getInferenceSessionContext: async () => ({ id: "s" }),
 	} as unknown as AgentSession;
 }
 

@@ -19,14 +19,18 @@ import {
 import { renderStructuredJson, structuredStatusLabel, taskAgentHandles } from "../session/async-job-delivery";
 import { AGENT_KILL_LABEL, type InterruptReason } from "../session/messages";
 import type { StructuredSubagentOutput } from "../task/task-details";
+import { agentDisplayState, agentRuntime } from "../modes/view-model/overlays/agent-hub-projection";
+import { formatAgentPeer, parseAgentPeerMetadata } from "../irc/irc-types";
+import { snapshotAgentPeer } from "../irc/bus";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
+import type { AgentRef, AgentRegistryApi } from "../registry/agent-registry";
 
 import type { ToolSession } from "../tools";
 
 import { formatDuration, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentActivitySnapshot, CancelOutcome, CoordinationDetails, JobSnapshot } from "../tools/details/wait";
 
-import { isWaitingPollDetails } from "../tools/details/wait";
+import { agentActivityDuration, isWaitingPollDetails } from "../tools/details/wait";
 import { shellStep } from "../tools/shell-commands";
 
 /**
@@ -129,19 +133,66 @@ export function runningAgentsOutsideJobs(session: ToolSession): AgentActivitySna
 	const staleAccepted = new Set(registry.staleAcceptedRuns().map(ref => ref.id));
 	const out: AgentActivitySnapshot[] = [];
 	for (const ref of registry.list()) {
-		if (ref.kind !== "sub" || ref.status !== "running") continue;
+		if (ref.status !== "running") continue;
+		if (ref.kind !== "sub" && !(ref.kind === "external" && session.getSupervisorJobs?.()?.getRef(ref.id))) continue;
 		if (ref.id === selfId || covered.has(ref.id)) continue;
-		const acceptedAt = staleAccepted.has(ref.id) ? ref.lifecycle?.acceptedAt : undefined;
-		out.push({
-			id: ref.id,
-			...(ref.parentId ? { parentId: ref.parentId } : {}),
-			...(ref.activity ? { activity: ref.activity } : {}),
-			ageMs: Math.max(0, now - ref.createdAt),
-			live: registry.isRunning(ref),
-			...(acceptedAt !== undefined ? { acceptedAt } : {}),
-		});
+		out.push(agentActivitySnapshot(registry, ref, staleAccepted.has(ref.id), now));
 	}
 	return out;
+}
+
+/**
+ * The caller's own Supervisor children still executing, as roster rows. A
+ * wait that only they can end lists them so its card says what it waits on;
+ * another agent's remote jobs are never included.
+ */
+export function runningSupervisorAgents(session: ToolSession): AgentActivitySnapshot[] {
+	const registry = session.agentRegistry;
+	const selfId = session.getAgentId?.() ?? undefined;
+	if (!registry || !selfId) return [];
+	const refs = session.getSupervisorJobs?.()?.running(selfId) ?? [];
+	if (refs.length === 0) return [];
+	const now = Date.now();
+	const staleAccepted = new Set(registry.staleAcceptedRuns().map(ref => ref.id));
+	return refs.map(ref => agentActivitySnapshot(registry, ref, staleAccepted.has(ref.id), now));
+}
+
+function agentActivitySnapshot(
+	registry: AgentRegistryApi,
+	ref: AgentRef,
+	staleAccepted: boolean,
+	now: number,
+): AgentActivitySnapshot {
+	const acceptedAt = staleAccepted ? ref.lifecycle?.acceptedAt : undefined;
+	const peer = snapshotAgentPeer(ref);
+	const execution = ref.execution;
+	const runtime = agentRuntime(ref, undefined, ref.history?.metrics, now);
+	const state = agentDisplayState(ref);
+	const machine = ref.kind === "external" ? execution?.machine : undefined;
+	return {
+		id: ref.id,
+		name: peer?.name,
+		sessionTitle: peer?.title,
+		route: peer?.route,
+		durationMs: runtime?.ms,
+		status: state.executing ? "running" : execution?.status,
+		...(ref.parentId ? { parentId: ref.parentId } : {}),
+		...(ref.kind === "external"
+			? {
+					activity: `[Supervisor] ${machine ? `${machine} · ` : ""}${
+						ref.activity ??
+						(execution?.status && execution.status !== "running"
+							? "draining transcript"
+							: (execution?.connection ?? "unobserved"))
+					}`,
+				}
+			: ref.activity
+				? { activity: ref.activity }
+				: {}),
+		ageMs: Math.max(0, now - ref.createdAt),
+		live: registry.isRunning(ref),
+		...(acceptedAt !== undefined ? { acceptedAt } : {}),
+	};
 }
 
 /**
@@ -165,7 +216,10 @@ function describeAgents(agents: AgentActivitySnapshot[]): string[] {
 	for (const agent of agents) {
 		const parent = agent.parentId ? ` (spawned by \`${agent.parentId}\`)` : "";
 		const activity = agent.activity ? ` — ${agent.activity}` : "";
-		lines.push(`- \`${agent.id}\`${parent} — up ${formatDuration(agent.ageMs)}${activity}${agentStaleNote(agent)}`);
+		const elapsed = ` — ${agentActivityDuration(agent)}`;
+		const state = agent.status && agent.status !== "running" ? ` — ${agent.status} · draining` : "";
+		const peer = formatAgentPeer(agent.id, { name: agent.name, title: agent.sessionTitle, route: agent.route });
+		lines.push(`- ${peer}${parent}${state}${elapsed}${activity}${agentStaleNote(agent)}`);
 	}
 	lines.push(
 		"",
@@ -181,6 +235,7 @@ function describeAgents(agents: AgentActivitySnapshot[]): string[] {
 
 interface TrackedJobLike {
 	id: string;
+	agentId?: string;
 	/** See {@link AsyncJob.deliveryGroup}. */
 	deliveryGroup?: string;
 	/** See {@link AsyncJob.waveHeldUntil}. */
@@ -193,6 +248,7 @@ interface TrackedJobLike {
 	startTime: number;
 	endTime?: number;
 	latestDetails?: AsyncJobDetails;
+	latestDetailsAt?: number;
 	resultText?: string;
 	errorText?: string;
 	structured?: StructuredSubagentOutput;
@@ -205,6 +261,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 	return jobs.map(j => {
 		const current = session.asyncJobManager?.getJob(j.id);
 		const latest = current ?? j;
+		const agentId = latest.agentId ?? latest.id;
 		const resultConsumed = session.asyncJobManager?.isJobResultConsumed(latest.id) === true;
 		let resolvedModel: string | undefined;
 		const exitCode = typeof latest.latestDetails?.exitCode === "number" ? latest.latestDetails.exitCode : undefined;
@@ -212,6 +269,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 		let resolvedThinkingLevel: JobSnapshot["resolvedThinkingLevel"];
 		let advisor = false;
 		let completionPercent: number | undefined;
+		let taskDurationMs: number | undefined;
 		let stage: string | undefined;
 		let requests: number | undefined;
 		let cost: number | undefined;
@@ -219,9 +277,21 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 		let contextWindow: number | undefined;
 		let retry: JobSnapshot["retry"];
 		if (latest.type === "task") {
+			// A batch job's progress lists every spawn of the call, keyed by agent id.
 			// A collided job id is suffixed (`Foo-2`) while its agent id stays `Foo`.
-			const progressRecord = agentProgress(latest.latestDetails, current?.agentId ?? latest.id);
+			const candidate = agentProgress(latest.latestDetails, agentId);
+			const progressRecord = candidate?.id === agentId ? candidate : undefined;
 			if (progressRecord) {
+				const duration = progressRecord.durationMs;
+				if (typeof duration === "number" && Number.isFinite(duration) && duration >= 0) {
+					// A running agent's frame was current when it arrived: age it through silent tool
+					// calls up to now (or the job's end). A settled agent's frame is its final duration.
+					const frameAt = latest.latestDetailsAt;
+					taskDurationMs =
+						progressRecord.status === "running" && frameAt !== undefined
+							? duration + Math.max(0, (latest.endTime ?? now) - frameAt)
+							: duration;
+				}
 				const modelValue = progressRecord?.resolvedModel;
 				if (typeof modelValue === "string") {
 					const trimmed = modelValue.trim();
@@ -263,9 +333,16 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 			type: latest.type,
 			status: running ? "running" : (latest.status as JobSnapshot["status"]),
 			label: latest.label,
+			...(latest.type === "task"
+				? {
+						peer:
+							parseAgentPeerMetadata(latest.latestDetails?.peer) ??
+							snapshotAgentPeer(session.agentRegistry?.get(agentId)),
+					}
+				: {}),
 			...(step ? { step } : {}),
 			...(latest.intent ? { intent: latest.intent } : {}),
-			durationMs: Math.max(0, (latest.endTime ?? now) - latest.startTime),
+			durationMs: taskDurationMs ?? Math.max(0, (latest.endTime ?? now) - latest.startTime),
 			...(live && running ? { startedAtMs: latest.startTime } : {}),
 			...(latest.endTime !== undefined ? { settledAtMs: latest.endTime } : {}),
 			...(exitCode !== undefined ? { exitCode } : {}),
@@ -285,7 +362,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 			...(!resultConsumed && latest.errorText ? { errorText: latest.errorText } : {}),
 			...(!resultConsumed && latest.latestDetails?.meta ? { meta: latest.latestDetails.meta } : {}),
 			...(!resultConsumed && latest.structured ? { structured: latest.structured } : {}),
-			...(latest.type === "task" ? { agentUrlId: current?.agentId ?? latest.id } : {}),
+			...(latest.type === "task" ? { agentUrlId: agentId } : {}),
 			...(latest.agentOutputPublished !== undefined ? { agentOutputPublished: latest.agentOutputPublished } : {}),
 		};
 	});
@@ -613,9 +690,6 @@ export function buildJobResult(
 	return {
 		content: [{ type: "text", text: lines.join("\n").trimEnd() }],
 		details,
-		// A wait where everything is still running carries no new information
-		// once a later wait exists — same predicate the TUI uses to displace
-		// stale waiting frames.
 		...(isWaitingPollDetails(details) ? { useless: true } : {}),
 	};
 }
@@ -719,7 +793,7 @@ export function agentRunOf(job: AsyncJob): string | undefined {
 }
 
 /** What killing an agent registration reaches: the registry it lives in and the lifecycle that releases it. */
-export type AgentKillScope = Pick<ToolSession, "agentRegistry" | "agentLifecycle">;
+export type AgentKillScope = Pick<ToolSession, "agentRegistry" | "agentLifecycle" | "getSupervisorJobs">;
 
 /**
  * Stop agent `id` for good on its parent's behalf, as cancelling its task job
@@ -761,7 +835,7 @@ export async function cancelAgentRegistration(
 ): Promise<CancelOutcome> {
 	const registry = session.agentRegistry;
 	const ref = registry?.get(id);
-	if (ref?.kind !== "sub") {
+	if (ref?.kind !== "sub" && ref?.kind !== "external") {
 		return { id, status: "not_found", message: `Background job not found: ${id}` };
 	}
 	if (id === ownerId) {
@@ -769,6 +843,24 @@ export async function cancelAgentRegistration(
 	}
 	if (ref.parentId !== ownerId) {
 		return { id, status: "not_found", message: `Agent ${id} was not spawned by you and cannot be cancelled.` };
+	}
+	if (ref.kind === "external") {
+		const owned = session.getSupervisorJobs?.()?.getRef(id);
+		if (owned !== ref || !ref.external)
+			return { id, status: "not_found", message: `Background job not found: ${id}` };
+		const capability = ref.external.capabilities.cancel;
+		if (!capability.available)
+			return { id, status: "already_completed", message: `Cannot cancel ${id}: ${capability.reason}.` };
+		try {
+			await ref.external.cancel();
+			return { id, status: "cancelled", message: `Cancelled Supervisor job ${id}.` };
+		} catch (error) {
+			return {
+				id,
+				status: "already_completed",
+				message: `Supervisor job ${id} could not be cancelled: ${error instanceof Error ? error.message : String(error)}.`,
+			};
+		}
 	}
 	const lifecycle = session.agentLifecycle?.();
 	try {

@@ -4,14 +4,15 @@
 // members together, in menu order.
 login-order "google-ai-ultra" "google" "openai-codex" "openai-codex-device" "anthropic" "anthropic-long-lived" \
 	"zai" "zai-coding-plan" "zhipu-coding-plan" "kimi-code-global" "kimi-code" "moonshot" "openrouter" "github-copilot" \
-	"cursor" "devin" "devin-cli" "devin-windsurf" "antigravity-cli" "xai" "xai-oauth" "kiro" "gitlab-duo" "gitlab-duo-agent" \
-	"alibaba-coding-plan" "alibaba-token-plan" "qwen-portal" "aiand" "abliteration" "arkanecloud" "refuseless" "umans" "sakana" \
+	"cursor" "devin" "devin-manual" "devin-cli" "devin-windsurf" "devin-windsurf-manual" "antigravity-cli" "google-antigravity" \
+	"xai" "xai-oauth" "xai-grok-build" "kiro" "gitlab-duo" "gitlab-duo-agent" \
+	"alibaba-coding-plan" "alibaba-token-plan" "qwen-portal" "qoder" "aiand" "abliteration" "arkanecloud" "refuseless" "umans" "sakana" \
 	"sambanova" "minimax-code" "minimax-code-cn" "xiaomi" "xiaomi-token-plan-sgp" "xiaomi-token-plan-ams" "xiaomi-token-plan-cn" \
 	"firepass" "fireworks" "cline-pass" "factory-droid" "commandcode" "charm-hyper" "deepseek" "stepfun" "muse-code" "meta" \
 	"inception" "cerebras" "chutes" "baseten" "helmcode" "together" "nvidia" "novita" "deepinfra" "huggingface" "perplexity" \
 	"modal" "qianfan" "venice" "siliconflow" "siliconflow-cn" "synthetic" "nanogpt" "wafer-serverless" "coreweave" \
 	"vercel-ai-gateway" "cloudflare-ai-gateway" "cloudflare-workers-ai" "snowflake" "litellm" "bifrost" "kilo" "zenmux" \
-	"opencode-zen" "opencode-go" "yolo-auto" "tavily" "kagi" "exa" "parallel" "typesafe" "liquid" "nace" "ollama" "ollama-cloud" \
+	"opencode-zen" "opencode-go" "yolo-auto" "tavily" "serpapi" "kagi" "exa" "parallel" "typesafe" "liquid" "nace" "ollama" "ollama-cloud" \
 	"lm-studio" "llama.cpp" "vllm" "gmi-cloud" "stencil" "singularityapi-dev" "singularityapi-tech" "coralbricks" "coralbricks-subscription" "modular" \
 	"mistral" "scaleway" "otari" "verda"
 
@@ -23,8 +24,8 @@ login-group "openai-codex" "openai-codex-device" title="OpenAI" label="OpenAI (C
 login-group "anthropic" "anthropic-long-lived" title="Anthropic" label="Anthropic (Claude Pro/Max)"
 login-group "zai" "zai-coding-plan" "zhipu-coding-plan" title="Z.AI" label="Z.AI / Zhipu (GLM Coding Plan)"
 login-group "kimi-code-global" "kimi-code" "moonshot" title="Kimi" label="Kimi (Kimi Code or Moonshot API)"
-login-group "devin" "devin-cli" "devin-windsurf" title="Devin" label="Devin (sign in, CLI credentials or Windsurf Enterprise)"
-login-group "xai" "xai-oauth" title="xAI" label="xAI (API key or Grok subscription)"
+login-group "devin" "devin-manual" "devin-cli" "devin-windsurf" "devin-windsurf-manual" title="Devin" label="Devin (sign in, CLI credentials or Windsurf Enterprise)"
+login-group "xai" "xai-oauth" "xai-grok-build" title="xAI" label="xAI (API key or Grok subscription)"
 login-group "gitlab-duo" "gitlab-duo-agent" title="GitLab Duo" label="GitLab Duo (Non-Agentic or Agent)"
 login-group "alibaba-coding-plan" "alibaba-token-plan" "qwen-portal" title="Qwen" label="Qwen (Alibaba Coding Plan, QwenCloud Token Plan or Qwen Portal)"
 login-group "minimax-code" "minimax-code-cn" title="MiniMax" label="MiniMax Token Plan (International or China)"

@@ -19,6 +19,7 @@ import {
 	transcriptEntryMessage,
 } from "../../session/transcript/transcript-entry";
 import { type Shell, showsAnything, Transcript, type TranscriptBlock, ViewList } from "../../ui/shell";
+import type { ToolActivityMode } from "../settings";
 import type { ReplayContext, ReplayTarget } from "../utils/ui-helpers";
 import type { MessageFaceEnv } from "./messages";
 import { type DisplayFlags, TranscriptPresenter } from "./transcript";
@@ -59,16 +60,24 @@ interface MutableTurn {
 	blocks: TranscriptBlock[];
 }
 
+/** Options of a {@link TranscriptReplica}. */
+export interface ReplicaOptions {
+	/** Start with tool output and finished thinking expanded (the transcript search). */
+	readonly expandAll?: boolean;
+	/** The entries are a later part of the session, so the run they open in may have started above them. */
+	readonly clipped?: boolean;
+}
+
 /** See the module docs. */
 export class TranscriptReplica {
 	/** Tool output and thinking expanded, for this replica only. */
-	readonly expanded: Signal<boolean> = signal(false);
+	readonly expanded: Signal<boolean>;
 	/** The selectable turns, in transcript order. */
 	readonly turns: readonly ReplicaTurn[];
 	readonly #transcript = new Transcript();
 
-	/** `clipped`: the entries are a later part of the session, so the run they open in may have started above them. */
-	constructor(host: ReplicaHost, entries: readonly TranscriptEntryLike[], clipped: boolean) {
+	constructor(host: ReplicaHost, entries: readonly TranscriptEntryLike[], options?: ReplicaOptions) {
+		this.expanded = signal(options?.expandAll === true);
 		const mode = host.mode;
 		const transcript = this.#transcript;
 		const presenter = new TranscriptPresenter({
@@ -76,7 +85,17 @@ export class TranscriptReplica {
 			get viewSession() {
 				return mode.viewSession;
 			},
-			display: { ...host.display, toolOutputExpanded: this.expanded },
+			// A replica draws every turn as it is: nothing folds as its prompts replay. `expandAll`
+			// also opens finished thinking and draws tool activity the session hides or rows as
+			// one line (the transcript search reads it).
+			display: {
+				...host.display,
+				toolOutputExpanded: this.expanded,
+				...(options?.expandAll
+					? { expandThinkingBlocks: signal(true), toolActivity: signal<ToolActivityMode>("detailed") }
+					: {}),
+				autoCollapseOlder: signal(false),
+			},
 			pendingShellRuns: new ViewList(),
 			linkTargets: () => getAssistantMessageLinkTargets(mode),
 			// The blocks carry the session's controls, as its own do; here they act on nothing.
@@ -129,7 +148,10 @@ export class TranscriptReplica {
 			const message = transcriptEntryMessage(entry);
 			if (message) replayed.push({ entry, message });
 		}
-		const steps = host.replaySteps(target, { messages: replayed.map(item => item.message), clipped });
+		const steps = host.replaySteps(target, {
+			messages: replayed.map(item => item.message),
+			clipped: options?.clipped === true,
+		});
 		const turns: MutableTurn[] = [];
 		const seen = new Set<TranscriptBlock>();
 		for (const { entry, message } of replayed) {

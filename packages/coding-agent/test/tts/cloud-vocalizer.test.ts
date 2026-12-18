@@ -9,7 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { AudioChunkChannel, ttsClient } from "@oh-my-pi/pi-coding-agent/tts/tts-client";
 import { resolveVocalizerSpeechChain, Vocalizer, type VocalizerPlayer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
-import { encodeWav } from "@oh-my-pi/pi-coding-agent/tts/wav";
+import { decodeWav, encodeWav, resamplePcm } from "@oh-my-pi/pi-coding-agent/tts/wav";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 
@@ -104,6 +104,36 @@ async function speakEach(vocalizer: Vocalizer, ...utterances: string[]): Promise
 		await vocalizer.idle();
 	}
 }
+
+describe("decodeWav", () => {
+	test("skips a LIST chunk and reads a streamed (0xFFFFFFFF) data size to the end", () => {
+		const encoded = encodeWav(new Float32Array([0, 0.5, -0.5]), 24_000);
+		const list = new Uint8Array([0x4c, 0x49, 0x53, 0x54, 2, 0, 0, 0, 0x61, 0x62]);
+		const bytes = new Uint8Array(encoded.length + list.length);
+		bytes.set(encoded.subarray(0, 36));
+		bytes.set(list, 36);
+		bytes.set(encoded.subarray(36), 36 + list.length);
+		new DataView(bytes.buffer).setUint32(36 + list.length + 4, 0xffffffff, true);
+
+		const { pcm, sampleRate } = decodeWav(bytes);
+		expect(sampleRate).toBe(24_000);
+		expect(pcm.length).toBe(3);
+		expect(pcm[1]).toBeCloseTo(0.5, 3);
+		expect(pcm[2]).toBeCloseTo(-0.5, 3);
+	});
+
+	test("rejects a non-WAV buffer such as MP3", () => {
+		expect(() => decodeWav(new Uint8Array([0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 0, 0, 0]))).toThrow("WAVE");
+	});
+});
+
+describe("resamplePcm", () => {
+	test("halves a 48 kHz buffer to 24 kHz by interpolating, and returns matching rates untouched", () => {
+		const pcm = new Float32Array([0, 0.5, 1, 0.5]);
+		expect(Array.from(resamplePcm(pcm, 48_000, 24_000))).toEqual([0, 1]);
+		expect(resamplePcm(pcm, 24_000, 24_000)).toBe(pcm);
+	});
+});
 
 describe("resolveVocalizerSpeechChain", () => {
 	const ids = (settings: Settings, provider?: string) =>

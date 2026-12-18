@@ -12,6 +12,9 @@ import {
 	visibleUnits,
 } from "@oh-my-pi/pi-coding-agent/modes/controllers/streaming-reveal";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
+import "../src/ui/styles/messages";
+import { printRows } from "../src/ui/print-rows";
+import { AssistantMessageBlock } from "../src/ui/transcript/messages/assistant-message";
 
 type TextBlock = Extract<AssistantMessage["content"][number], { type: "text" }>;
 
@@ -37,6 +40,29 @@ function makeMessage(content: AssistantMessage["content"]): AssistantMessage {
 
 const text = (value: string) => makeMessage([{ type: "text", text: value }]);
 const thinking = (value: string) => ({ type: "thinking" as const, thinking: value });
+
+/** A settled assistant block's plain rows, as the transcript draws it. */
+function renderSettled(
+	message: AssistantMessage,
+	options: { hideThinking?: boolean; expandThinking?: boolean; proseOnlyThinking?: boolean } = {},
+): string {
+	return printRows(
+		() =>
+			AssistantMessageBlock({
+				model: {
+					message: signal(message),
+					finalized: signal(true),
+					hideThinking: signal(options.hideThinking ?? false),
+					expandThinking: signal(options.expandThinking ?? false),
+					proseOnlyThinking: options.proseOnlyThinking,
+					now: () => 0,
+				},
+			}),
+		80,
+	)
+		.map(row => Bun.stripANSI(row))
+		.join("\n");
+}
 
 /** Text (or thinking) of block `index`, failing loudly on a different block type. */
 function blockText(message: AssistantMessage, index = 0): string {
@@ -85,6 +111,36 @@ afterEach(() => {
 describe("streaming reveal budget", () => {
 	const hidden = thinking("thought");
 	const placeholder = { ...thinking("..."), thinkingSignature: "reasoning_content" };
+	it("budgets leaked reasoning as hidden thinking before slicing assistant text", () => {
+		const raw = "<think>Private plan</think>Answer";
+		const target = text(raw);
+		expect(visibleUnits(target, true)).toBe("Answer".length);
+		expect(visibleUnits(target, false)).toBe("Private planAnswer".length);
+		const display = buildDisplayMessage(target, 3, true);
+		expect(display.content[0]?.type).toBe("thinking");
+		expect([blockText(display, 0), blockText(display, 1)]).toEqual(["Private plan", "Ans"]);
+		expect(blockText(target)).toBe(raw);
+		const rendered = renderSettled(display, { hideThinking: true });
+		expect(rendered).toContain("Ans");
+		expect(rendered).not.toContain("Private plan");
+		expect(rendered).not.toContain("<think>");
+	});
+
+	it("holds delimiter prefixes before reveal counting and preserves code in projected thinking", () => {
+		const partial = text("<thi");
+		expect(visibleUnits(partial, false)).toBe(0);
+		expect(buildDisplayMessage(partial, 100, false).content).toEqual([]);
+		const raw = "<thinking>Plan `</thinking>` literally.</thinking>";
+		const target = makeMessage([thinking(raw)]);
+		const display = buildDisplayMessage(target, 100, false, false);
+		expect(display.content[0]?.type).toBe("thinking");
+		expect(blockText(display)).toBe("Plan `</thinking>` literally.");
+		expect(blockText(target)).toBe(raw);
+		const rendered = renderSettled(display, { expandThinking: true, proseOnlyThinking: false });
+		expect(rendered).toContain("Plan </thinking> literally.");
+		expect(rendered).not.toContain("<thinking>");
+	});
+
 	it.each([
 		["slices at grapheme boundaries", [{ type: "text", text: "👨‍👩‍👧‍👦B" }], false, 2, 1, ["👨‍👩‍👧‍👦"], false],
 		[

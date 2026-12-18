@@ -246,6 +246,26 @@ interface Emitted {
 }
 
 /**
+ * What a view left in terminal history when the main region moved to another view (see
+ * {@link TermBackend.handoff}): the rows each of its blocks in history paints at `width`, in order,
+ * and the rows a live block of it had already written (a streaming head).
+ */
+interface ViewHistory {
+	readonly width: number;
+	readonly blocks: readonly (readonly string[])[];
+	readonly head?: { readonly rows: readonly string[]; readonly count: number; readonly width: number };
+}
+
+/** A {@link TermBackend.handoff} the next frame resolves against the main region it then shows. */
+interface Handoff {
+	/** Nodes in history before the handoff: one still in `main` (a head block both views share) stays there. */
+	readonly kept: ReadonlySet<UiNode>;
+	readonly emitted: ReadonlyMap<UiNode, Emitted>;
+	/** What the incoming view left in history when it was last handed off. */
+	readonly incoming: ViewHistory | undefined;
+}
+
+/**
  * The inline viewport's place on screen at a size, as far as the backend can tell: `below` history
  * rows were written since the screen was last cleared or resized, and once those plus the viewport
  * reached the screen's height the viewport sits at its bottom (`bottom`), holding `rows` rows and
@@ -424,6 +444,25 @@ function remapEmitted(
 	return { count: mapped, exact: matched === history.length };
 }
 
+function sameRows(a: readonly string[], b: readonly string[]): boolean {
+	if (a === b) return true;
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+	return true;
+}
+
+/**
+ * Where the `size`-row window a squeezed block shows of `rows` (from `base` on) ends: at its tail,
+ * but no earlier than its last row that paints a glyph. Background-tinted padding (a user bubble's
+ * or tool card's bottom row of styled spaces) never stands in for the block's text; a block of
+ * colored blanks only keeps its plain tail.
+ */
+function squeezedEnd(rows: readonly string[], base: number, size: number): number {
+	let last = rows.length - 1;
+	while (last >= base && !/\S/.test(Bun.stripANSI(rows[last]!))) last--;
+	return last < base ? rows.length : Math.max(base + size, last + 1);
+}
+
 /** Map the reading row only if its visible text, or the text before its blank run, still matches. */
 function remapReadingRow(before: readonly string[], row: number, after: readonly string[]): number | undefined {
 	const ink = (line: string): string => plainTranscriptText(line).replace(/\s+/gu, "");
@@ -532,6 +571,10 @@ export class TermBackend {
 	#historyTail: UiNode | undefined;
 	/** Rows of live main nodes already moved into history (streaming heads), not repainted in the viewport. */
 	readonly #emitted = new Map<UiNode, Emitted>();
+	/** What each view handed off left in history, by view (see {@link handoff}); a replay erases them all. */
+	readonly #views = new Map<string | undefined, ViewHistory>();
+	/** A handoff the next frame resolves. */
+	#handoff: Handoff | undefined;
 	/** Main nodes with rows of their own in terminal history: a separator alone does not count. */
 	readonly #withContent = new Set<UiNode>();
 	/** Covering or `fittable` dock nodes composed at a fixed height while the dock overflowed, with the block composed (absent: natural). */
@@ -680,8 +723,81 @@ export class TermBackend {
 	/** Whether `node` has rows in terminal history (retired whole, or a streaming head), or a batch writing them. */
 	retired(node: UiNode): boolean {
 		if (this.#committed.has(node) || this.#emitted.has(node) || this.#retiring.has(node)) return true;
+		const handoff = this.#handoff;
+		if (handoff && (handoff.kept.has(node) || handoff.emitted.has(node))) return true;
 		const pending = this.#pending;
 		return pending !== undefined && (pending.head?.node === node || pending.nodes.includes(node));
+	}
+
+	/**
+	 * The main region is about to present another view (`to`; `from` again when it is rebuilt) in
+	 * place of `from`'s blocks. Rows already in terminal history stay as written: nothing is erased
+	 * or replayed, and nothing in history is written again. `from`'s history is remembered; when `to`
+	 * shows again, its leading blocks that paint exactly what it left in history take those rows back
+	 * instead of retiring again (a live block starting with the rows it already wrote keeps them).
+	 * Every other block retires after what history holds now. Call it while `from`'s blocks are still
+	 * mounted, right before the main region changes.
+	 */
+	handoff(from: string | undefined, to: string | undefined): void {
+		const previous = this.#handoff;
+		// A handoff no frame resolved yet: `from` never drew, so history is what the earlier one left.
+		if (!previous) this.#views.set(from, this.#viewHistory());
+		this.#handoff = {
+			kept: previous?.kept ?? this.#committed,
+			emitted: previous?.emitted ?? new Map(this.#emitted),
+			incoming: this.#views.get(to),
+		};
+		this.#committed = new Set();
+		this.#emitted.clear();
+		// An unwritten batch of `from`'s blocks never reached history.
+		this.#pending = undefined;
+		this.#frontierChecked = undefined;
+		this.requestRender();
+	}
+
+	/** What the shown view has in history, painted at the current width (see {@link ViewHistory}). */
+	#viewHistory(): ViewHistory {
+		const width = Math.max(1, this.#driver.columns);
+		return untrack(() => {
+			const blocks: (readonly string[])[] = [];
+			for (const node of this.#committed) blocks.push(this.#paint(node, width).rows);
+			for (const [node, emitted] of this.#emitted) {
+				if (this.#committed.has(node)) continue;
+				return { width, blocks, head: { rows: emitted.rows, count: emitted.count, width: emitted.width } };
+			}
+			return { width, blocks };
+		});
+	}
+
+	/**
+	 * Resolve a {@link handoff} against the main region now shown: its leading blocks already in
+	 * history (a kept node, or one painting exactly what the incoming view left there) are committed,
+	 * in order. The first other block ends that prefix, keeping the rows it already wrote.
+	 */
+	#adopt(main: readonly UiNode[], width: number): void {
+		const { kept, emitted, incoming } = this.#handoff!;
+		this.#handoff = undefined;
+		const blocks = incoming?.width === width ? incoming.blocks : [];
+		let k = 0;
+		let i = 0;
+		for (; i < main.length; i++) {
+			const node = main[i]!;
+			const own = k < blocks.length && sameRows(this.#paint(node, width).rows, blocks[k]!);
+			if (!own && !kept.has(node)) break;
+			if (own) k++;
+			this.#committed.add(node);
+		}
+		const node = main[i];
+		if (!node) return;
+		const written = emitted.get(node);
+		if (written) {
+			this.#emitted.set(node, written);
+			return;
+		}
+		const head = incoming?.width === width && k === blocks.length ? incoming.head : undefined;
+		if (head?.width === width && startsWith(this.#paint(node, width).rows, head.rows, head.count)) {
+			this.#emitted.set(node, { rows: head.rows, count: head.count, width, verified: undefined });
+		}
 	}
 
 	/** Clear and replay the screen, optionally keeping the dock of the same transcript anchored. */
@@ -1188,6 +1304,7 @@ export class TermBackend {
 
 		// The committed prefix of main stays in history; the rest is live.
 		const main = this.#surface.main();
+		if (this.#handoff) this.#adopt(main, width);
 		let start = 0;
 		while (start < main.length && this.#committed.has(main[start]!)) start++;
 		this.#checkFrontier(main, start);
@@ -1222,6 +1339,8 @@ export class TermBackend {
 		let ledgerMarks: Map<object, HistoryRowMark> | undefined;
 		let remark = false;
 		if (this.#replay && !this.#pending) {
+			// The replay erases what handed-off views left in history.
+			this.#views.clear();
 			this.#emitted.clear();
 			this.#committed = new Set(main.slice(0, start));
 			ledger = [];
@@ -1486,23 +1605,26 @@ export class TermBackend {
 			let from = skipAt(i);
 			const content = block.rows.length - from;
 			let lead = 0;
+			let end = block.rows.length;
 			if (rows >= content) lead = rows - content;
-			else if (from === 0) {
+			else {
 				// Less room than the block takes: painted at that height (a tool's compact look), else its tail.
-				block = this.#paint(main[first + i]!, width, rows);
-				from = Math.max(0, block.rows.length - rows);
-			} else from = block.rows.length - rows;
+				if (from === 0) block = this.#paint(main[first + i]!, width, rows);
+				const size = Math.min(rows, block.rows.length - from);
+				end = squeezedEnd(block.rows, from, size);
+				from = end - size;
+			}
 			for (; lead > 0; lead--) viewport.push("");
 			const start = viewport.length;
 			const top = start - from;
-			for (let row = from; row < block.rows.length; row++) viewport.push(block.rows[row]!);
+			for (let row = from; row < end; row++) viewport.push(block.rows[row]!);
 			// Block rows above `from` sit right above it only when they are in history and the block opens the
 			// viewport; how many are still on screen is known once the viewport is placed (below).
 			if (start === 0 && from === skipAt(i)) joinedEnd = viewport.length;
 			else dropCutImages(viewport, start);
-			if (block.cursor && block.cursor.row >= from && this.#surface.focused())
+			if (block.cursor && block.cursor.row >= from && block.cursor.row < end && this.#surface.focused())
 				cursor = { row: top + block.cursor.row, col: block.cursor.col };
-			for (const hit of block.hits ?? []) if (hit.row >= from) hits.push({ hit, top, left: 0 });
+			for (const hit of block.hits ?? []) if (hit.row >= from && hit.row < end) hits.push({ hit, top, left: 0 });
 		}
 		const clipped = Math.max(0, viewport.length - capacity);
 		if (clipped > 0) {

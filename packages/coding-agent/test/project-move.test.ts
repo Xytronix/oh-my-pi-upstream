@@ -10,8 +10,10 @@ import {
 	getTerminalSessionsDir,
 	getTranscriptIndexDbPath,
 	hashPath,
+	peekFileInflated,
 	TempDir,
 } from "@oh-my-pi/pi-utils";
+import { encodeGzipContent, isGzipContent, readTextInflated } from "@oh-my-pi/pi-utils/gzip-content";
 import { readSessionHeaderPrefix } from "../src/session/session-header-id";
 import { sessionDirForCwd } from "../src/session/session-paths";
 import { RpcClient } from "../src/modes/rpc/rpc-client";
@@ -183,6 +185,26 @@ test("moves nested session buckets, sidecars and history without rewriting conve
 		indexed: current.length,
 	});
 	expect(getRow(composer, "SELECT project,value FROM entries")).toEqual({ project: newCwd, value: "preferences" });
+});
+
+test("moves gc-compressed (gzip-content) transcripts and keeps them compressed", async () => {
+	const id = crypto.randomUUID();
+	const body = `${JSON.stringify({ type: "message", id: "aaaaaaaa", parentId: null, message: { role: "user", content: "hi" } })}\n`;
+	const journal = sessionFile(source, id);
+	const initial = newJournal(source, id, body);
+	await Bun.write(journal, encodeGzipContent(Buffer.from(initial)));
+	const subagent = path.join(journal.slice(0, -6), "nested", "subagent.jsonl");
+	await Bun.write(subagent, encodeGzipContent(Buffer.from(newJournal(source, crypto.randomUUID(), body))));
+
+	const moved = await cli(path.basename(source), path.basename(destination));
+	expect(moved).toEqual({ code: 0, stdout: `${destination}\n`, stderr: "" });
+	const relocated = sessionFile(destination, id);
+	expect(isGzipContent(await Bun.file(relocated).bytes())).toBe(true);
+	const header = await readSessionHeaderPrefix(relocated, peekFileInflated);
+	expect(header?.header).toMatchObject({ id, cwd: destination });
+	expect((await readTextInflated(relocated)).endsWith(`\n${body}`)).toBe(true);
+	const relocatedSubagent = path.join(relocated.slice(0, -6), "nested", "subagent.jsonl");
+	expect((await readSessionHeaderPrefix(relocatedSubagent, peekFileInflated))?.header.cwd).toBe(destination);
 });
 
 test("refuses a move when another operation holds a journal but cannot pause it", async () => {

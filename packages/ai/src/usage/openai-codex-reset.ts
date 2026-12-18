@@ -19,7 +19,7 @@
  * share one wire contract.
  */
 import { toNumber } from "@oh-my-pi/pi-catalog/utils";
-import { USER_AGENT } from "@oh-my-pi/pi-utils";
+import { codexUserAgent, OPENAI_HEADER_VALUES, OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
 import type { FetchImpl } from "../types";
 import { isRecord } from "../utils";
 import { normalizeCodexBaseUrl } from "./openai-codex-base-url";
@@ -88,9 +88,12 @@ function buildUrl(baseUrl: string | undefined, routePath: string): string {
 }
 
 function buildHeaders(auth: CodexResetAuth, json: boolean): Record<string, string> {
+	// Same Codex backend, same client identity codex-rs presents on its
+	// `/wham` calls: `originator` plus the matching Codex `User-Agent`.
 	const headers: Record<string, string> = {
 		Authorization: `Bearer ${auth.accessToken}`,
-		"User-Agent": USER_AGENT,
+		[OPENAI_HEADERS.ORIGINATOR]: OPENAI_HEADER_VALUES.ORIGINATOR_CODEX,
+		"User-Agent": codexUserAgent(),
 	};
 	if (auth.accountId) headers["ChatGPT-Account-Id"] = auth.accountId;
 	if (json) headers["Content-Type"] = "application/json";

@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { devinCliCredentialPaths, readDevinCliCredentials } from "@oh-my-pi/pi-ai/registry/oauth/devin-cli";
+import { parseDevinCredential } from "@oh-my-pi/pi-catalog/wire/devin";
 
 let tempDir = "";
 
@@ -23,10 +24,23 @@ async function credentialsFile(content: string, name = "credentials.toml"): Prom
 
 describe("readDevinCliCredentials", () => {
 	it("skips missing candidates and returns the trimmed key from the first existing file", async () => {
-		const file = await credentialsFile(
-			'windsurf_api_key = "  sk-ws-01-abc  "\napi_server_url = "https://server.enterprise.windsurf.com"\n',
-		);
+		const file = await credentialsFile('windsurf_api_key = "  sk-ws-01-abc  "\n');
 		expect(await readDevinCliCredentials([path.join(tempDir, "missing.toml"), file])).toBe("sk-ws-01-abc");
+	});
+
+	it("adopts a tenant API server on a Windsurf domain so requests go there", async () => {
+		const file = await credentialsFile(
+			[
+				'windsurf_api_key = "sk-ws-01-abc"',
+				'api_server_url = "https://eu.windsurf.com/"',
+				'devin_webapp_host = "https://app.devin.ai"',
+				'devin_api_url = "https://api.devin.ai"',
+			].join("\n"),
+		);
+		expect(parseDevinCredential(await readDevinCliCredentials([file]))).toEqual({
+			token: "sk-ws-01-abc",
+			apiServerUrl: "https://eu.windsurf.com",
+		});
 	});
 
 	it("names every probed path when no candidate exists", async () => {
@@ -52,7 +66,13 @@ describe("readDevinCliCredentials", () => {
 		await expect(readDevinCliCredentials([file])).rejects.toThrow(/no windsurf_api_key/);
 	});
 
-	it.each(["https://dev.tenant.example.com", "not a url"])("rejects api_server_url %p", async serverUrl => {
+	it.each([
+		"https://dev.tenant.example.com",
+		"not a url",
+		// A plain-http server would expose the key even on an allowed host.
+		"http://server.codeium.com",
+		"https://server.codeium.com.evil.example",
+	])("refuses api_server_url %p so a tampered file cannot redirect the key", async serverUrl => {
 		const file = await credentialsFile(`windsurf_api_key = "sk-ws-01-abc"\napi_server_url = "${serverUrl}"\n`);
 		await expect(readDevinCliCredentials([file])).rejects.toThrow(/unsupported API server/);
 	});

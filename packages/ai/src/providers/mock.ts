@@ -94,6 +94,8 @@ export interface MockResponse {
 	demotedReasoningBlocks?: number;
 	/** Error text paired with an explicit `"error"` stop reason. */
 	errorMessage?: string;
+	/** Stable classification stub paired with `errorMessage` (fork: loop placeholders prefer it). */
+	errorClassificationMessage?: string;
 	/** Usage stats. Missing fields default to 0; missing `cost.total` is recomputed from components. */
 	usage?: Partial<Omit<Usage, "cost">> & { cost?: Partial<Usage["cost"]> };
 	/** Service tier the mock reports serving the turn, as a real provider's response echo would. */
@@ -420,6 +422,7 @@ async function runMock(
 	partial.fallbackCreditHandle = response.fallbackCreditHandle;
 	partial.demotedReasoningBlocks = response.demotedReasoningBlocks;
 	partial.errorMessage = response.errorMessage;
+	partial.errorClassificationMessage = response.errorClassificationMessage;
 	partial.usage = mergeUsage(response.usage);
 	partial.serviceTier = response.serviceTier;
 	partial.upstreamModel = response.upstreamModel;

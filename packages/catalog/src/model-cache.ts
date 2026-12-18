@@ -17,14 +17,14 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import rules from "./compat/rules.json" with { type: "json" };
-import type { Api, Model } from "./types";
+import type { Api, CatalogMetricSource, CatalogMetricSources, CatalogScoreMetric, Model } from "./types";
 
 // Rows persist fully materialized Models so compatible warm-cache reads do not
 // rerun the compat cascade. Request headers are intentionally omitted:
 // arbitrary provider-defined header names can carry credentials. v15
 // invalidates unbundled OpenAI-compatible rows that ignored provider-reported
-// token limits. v14 invalidates rows predating per-SKU
-// wire profiles (model_enum label, output cap, SKU thinking). v13 replaces
+// token limits. v14 invalidates Antigravity rows predating per-SKU
+// `antigravityWireProfiles` (model_enum label, output cap, SKU thinking). v13 replaces
 // sparse ModelSpec rows with materialized rows and records the exact app/rules/
 // builder policy that produced them. v12 invalidated Kimi Code rows carrying the blanket
 // maxTokens: 32000 that predate per-family output caps (k3/k3-256k -> 131072,
@@ -33,7 +33,7 @@ import type { Api, Model } from "./types";
 // headers and records which model ids lost headers or cannot be rebuilt.
 // v9 invalidated Kimi Code rows predating live effort and protocol metadata;
 // v8 invalidated Codex discovery rows predating provider-native V2 compaction
-// metadata; v7 invalidated rows predating the Gemini budget-mode
+// metadata; v7 invalidated rows predating the Antigravity Gemini budget-mode
 // migration (cached specs still carrying `thinking.mode: "google-level"` and
 // the old 3.5-flash effort routing); v6 invalidated rows that may contain the
 // retired unknown-limit sentinels (222222/8888); v5 invalidated rows predating
@@ -48,10 +48,17 @@ const HEADER_RESTORE_VERSION = 1;
  * semantics change without an app-version change. The compiled-rules content
  * hash catches every KDL policy edit even when the package version is unchanged.
  */
-const MODEL_MATERIALIZATION_VERSION = 2;
+// 4: long-context tiers are a list, cost cards carry `unknownLegs`, and
+//    discovery keeps published metadata; older rows rebuild once.
+// 5: rebuild sparse discovery metadata after presence-aware catalog enrichment.
+// 6: refetch native proxy rows with explicit expected response identities.
+// 7: rebuild rows whose missing reasoning evidence now yields provisional thinking ladders.
+const MODEL_MATERIALIZATION_VERSION = 7;
 const plainModelPolicy = `app-${VERSION}:builder-${MODEL_MATERIALIZATION_VERSION}:rules-${rules.version}-${rules.hash}`;
 // Old binaries must never mistake a compact compat reference for a resolved compat record.
-const compactModelPolicy = `${plainModelPolicy}:compat-ref-1`;
+// The suffix names the encoding, so rows another app version wrote compactly decode too.
+const COMPACT_POLICY_SUFFIX = ":compat-ref-1";
+const compactModelPolicy = `${plainModelPolicy}${COMPACT_POLICY_SUFFIX}`;
 
 interface CacheRowMeta {
 	provider_id: string;
@@ -354,6 +361,17 @@ function initializeDb(db: Database): void {
 	// loss at worst forgets the last refresh, which the next one rewrites.
 	db.run("PRAGMA synchronous = NORMAL");
 	db.run(`CREATE TABLE IF NOT EXISTS model_cache (${MODEL_CACHE_TABLE_BODY})`);
+	// Live catalog scores (intelligence / output speed) for every model the
+	// upstream catalog publishes, as one JSON snapshot. Model rows are per
+	// provider and expire with discovery; scores are provider-agnostic and only
+	// need to outlive a single CLI invocation, so they get their own row.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS catalog_metrics_cache (
+			key TEXT PRIMARY KEY,
+			updated_at INTEGER NOT NULL,
+			payload TEXT NOT NULL
+		)
+	`);
 	db.run(`
 		CREATE TABLE IF NOT EXISTS model_cache_freshness (
 			provider_id TEXT NOT NULL,
@@ -909,7 +927,8 @@ const MaterializedModel = type({
 	// configuration at request time, and their bundled rows carry "".
 	baseUrl: "string",
 	reasoning: "boolean",
-	input: "('text' | 'image' | 'audio')[] > 0",
+	input: "('text' | 'image' | 'audio')[]",
+	"reasoningEffortSupport?": "'unknown' | 'supported' | 'unsupported' | undefined",
 	"headers?": "undefined",
 	supportsComputerUseConfig: "boolean | null",
 	contextWindow: "number > 0 | null",
@@ -952,7 +971,7 @@ function parseMaterializedModels<TApi extends Api>(serialized: string, policy: s
 			const model = parsed[i];
 			const ref = model?.compat;
 			if (typeof ref === "number") {
-				if (policy !== compactModelPolicy || !Number.isInteger(ref) || ref < 0 || ref >= i) return null;
+				if (!policy.endsWith(COMPACT_POLICY_SUFFIX) || !Number.isInteger(ref) || ref < 0 || ref >= i) return null;
 				const compat = parsed[ref].compat;
 				if (compat === undefined) return null;
 				copies ??= [];
@@ -1072,6 +1091,75 @@ function readCache<TApi extends Api>(
 	} catch {
 		return null;
 	}
+}
+
+/**
+ * Newest snapshot of `providerId` written under another materialization policy
+ * (an earlier, or concurrently running, app version), parsed with this build's
+ * validator. Only a reference for repairing a degraded listing on a build that
+ * has no snapshot of its own yet; it is never served as this build's cache, and
+ * a row this build cannot parse is skipped rather than deleted.
+ */
+export function readNewestOtherPolicyModelCache<TApi extends Api>(
+	providerId: string,
+	ttlMs: number,
+	now: () => number,
+	dbPath?: string,
+): CacheEntry<TApi> | null {
+	try {
+		return withModelCacheDb(dbPath, db => {
+			const stmt = db.query<CacheRow, [string, string, string, number]>(
+				`SELECT m.*, ${CACHE_ROW_FRESHNESS_COLUMNS}
+				FROM model_cache m
+				LEFT JOIN model_cache_freshness f
+					ON f.provider_id = m.provider_id AND f.materialization_policy = m.materialization_policy
+				WHERE m.provider_id = ? AND m.materialization_policy NOT IN (?, ?) AND m.version = ?
+				ORDER BY m.updated_at DESC LIMIT 1`,
+			);
+			try {
+				const row = stmt.get(providerId, compactModelPolicy, plainModelPolicy, CACHE_SCHEMA_VERSION);
+				return parseCacheRow<TApi>(db, providerId, row, ttlMs, now, undefined, {
+					deleteRejected: false,
+				});
+			} finally {
+				stmt.finalize();
+			}
+		});
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * The `idPrefixes` that begin at least one model id in any stored snapshot of
+ * `providerId`, under any materialization policy. Matches the serialized
+ * payload, so no multi-MB row is parsed.
+ */
+export function modelCacheIdPrefixesWithRows(
+	providerId: string,
+	idPrefixes: Iterable<string>,
+	dbPath?: string,
+): Set<string> {
+	const found = new Set<string>();
+	try {
+		withModelCacheDb(dbPath, db => {
+			const stmt = db.query<{ hit: number }, [string, string]>(
+				"SELECT 1 AS hit FROM model_cache WHERE provider_id = ? AND instr(models, ?) > 0 LIMIT 1",
+			);
+			try {
+				for (const prefix of idPrefixes) {
+					// Rows are written with JSON.stringify: an id is `"id":"<id>"`.
+					const needle = `"id":${JSON.stringify(prefix).slice(0, -1)}`;
+					if (stmt.get(providerId, needle)) found.add(prefix);
+				}
+			} finally {
+				stmt.finalize();
+			}
+		});
+	} catch {
+		// An unreadable cache knows no rows.
+	}
+	return found;
 }
 
 function rememberRow<TApi extends Api>(
@@ -1210,6 +1298,7 @@ function parseCacheRow<TApi extends Api>(
 	ttlMs: number,
 	now: () => number,
 	knownModels: Model<TApi>[] | undefined,
+	{ deleteRejected = true }: { deleteRejected?: boolean } = {},
 ): CacheEntry<TApi> | null {
 	if (!row) return null;
 	const headerOmittedModelIds = parseModelIds(row.header_omitted_model_ids);
@@ -1225,10 +1314,12 @@ function parseCacheRow<TApi extends Api>(
 		// markers as empty could return a model with required credentials
 		// silently absent. Current-schema rows never persist headers, so the
 		// rejected payload needs no secure scrub.
-		db.run("DELETE FROM model_cache WHERE provider_id = ? AND materialization_policy = ?", [
-			providerId,
-			row.materialization_policy,
-		]);
+		if (deleteRejected) {
+			db.run("DELETE FROM model_cache WHERE provider_id = ? AND materialization_policy = ?", [
+				providerId,
+				row.materialization_policy,
+			]);
+		}
 		return null;
 	}
 	const { updatedAt, authoritative } = rowState(row);
@@ -1784,5 +1875,127 @@ function beginImmediateWithoutWaiting(db: Database): boolean {
 		throw error;
 	} finally {
 		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
+	}
+}
+
+/** One model's live catalog scores, keyed by the id the catalog published it under. */
+export interface CatalogMetricRow {
+	provider: string;
+	id: string;
+	int?: number;
+	tps?: number;
+	catalogMetricSources?: CatalogMetricSources;
+}
+
+/** One complete methodology vintage; pages and cached rows must never be combined across versions. */
+export interface CatalogMetricSnapshot {
+	metric: CatalogScoreMetric;
+	intelligenceIndexVersion: number;
+	rows: CatalogMetricRow[];
+}
+
+interface MetricsCacheRow {
+	updated_at: number;
+	payload: string;
+}
+
+const CATALOG_METRICS_CACHE_KEY = "artificial-analysis-language-v2-metrics-v2";
+
+function isMetricSource(value: unknown, metric: string, version: number): value is CatalogMetricSource {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"source" in value &&
+		value.source === "artificial-analysis" &&
+		"metric" in value &&
+		value.metric === metric &&
+		"intelligenceIndexVersion" in value &&
+		value.intelligenceIndexVersion === version
+	);
+}
+
+function isMetricSnapshot(value: unknown, metric: CatalogScoreMetric): value is CatalogMetricSnapshot {
+	if (!value || typeof value !== "object") return false;
+	if (!("metric" in value) || value.metric !== metric) return false;
+	if (
+		!("intelligenceIndexVersion" in value) ||
+		typeof value.intelligenceIndexVersion !== "number" ||
+		!Number.isFinite(value.intelligenceIndexVersion) ||
+		value.intelligenceIndexVersion <= 0
+	) {
+		return false;
+	}
+	const version = value.intelligenceIndexVersion;
+	if (!("rows" in value) || !Array.isArray(value.rows)) return false;
+	return value.rows.every((row: unknown) => {
+		if (!row || typeof row !== "object") return false;
+		if (!("provider" in row) || typeof row.provider !== "string" || !row.provider.trim()) return false;
+		if (!("id" in row) || typeof row.id !== "string" || !row.id.trim()) return false;
+		if ("int" in row && (typeof row.int !== "number" || !Number.isFinite(row.int))) return false;
+		if ("tps" in row && (typeof row.tps !== "number" || !Number.isFinite(row.tps) || row.tps <= 0)) return false;
+		if (
+			!("catalogMetricSources" in row) ||
+			!row.catalogMetricSources ||
+			typeof row.catalogMetricSources !== "object"
+		) {
+			return false;
+		}
+		const sources = row.catalogMetricSources;
+		return (
+			"int" in sources &&
+			isMetricSource(sources.int, metric, version) &&
+			"tps" in sources &&
+			isMetricSource(sources.tps, "output-speed", version)
+		);
+	});
+}
+
+/**
+ * The cached live-score snapshot, or null when absent/unreadable. `fresh` is
+ * false past `ttlMs`: a stale snapshot still beats the bundled scores, so
+ * callers refetch but keep it when the network fails.
+ */
+export function readCatalogMetricsCache(
+	metric: CatalogScoreMetric,
+	ttlMs: number,
+	now: () => number,
+	dbPath?: string,
+): { snapshot: CatalogMetricSnapshot; fresh: boolean; updatedAt: number } | null {
+	try {
+		return withModelCacheDb(dbPath, db => {
+			const stmt = db.query<MetricsCacheRow, [string]>(
+				"SELECT updated_at, payload FROM catalog_metrics_cache WHERE key = ?",
+			);
+			try {
+				const row = stmt.get(`${CATALOG_METRICS_CACHE_KEY}:${metric}`);
+				if (!row) return null;
+				const parsed: unknown = JSON.parse(row.payload);
+				if (!isMetricSnapshot(parsed, metric)) return null;
+				const ageMs = now() - row.updated_at;
+				return {
+					snapshot: parsed,
+					updatedAt: row.updated_at,
+					fresh: Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= ttlMs,
+				};
+			} finally {
+				stmt.finalize();
+			}
+		});
+	} catch {
+		return null;
+	}
+}
+
+export function writeCatalogMetricsCache(snapshot: CatalogMetricSnapshot, updatedAt: number, dbPath?: string): void {
+	try {
+		withModelCacheDb(dbPath, db => {
+			db.run("INSERT OR REPLACE INTO catalog_metrics_cache (key, updated_at, payload) VALUES (?, ?, ?)", [
+				`${CATALOG_METRICS_CACHE_KEY}:${snapshot.metric}`,
+				updatedAt,
+				JSON.stringify(snapshot),
+			]);
+		});
+	} catch {
+		// Cache writes are best-effort; failures should not break model resolution.
 	}
 }

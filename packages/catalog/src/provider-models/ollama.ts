@@ -182,7 +182,7 @@ export function ollamaCloudModelManagerOptions(
 						reasoning,
 						thinking,
 						input,
-						cost: reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						cost: reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true },
 						contextWindow,
 						maxTokens: isOllamaCloudOutputCapped(id)
 							? Math.min(contextWindow, OLLAMA_CLOUD_MAX_OUTPUT_TOKENS)

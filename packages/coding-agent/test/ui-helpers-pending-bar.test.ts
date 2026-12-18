@@ -62,7 +62,7 @@ function contextFor(
 		compactionQueuedMessages: options?.compactionQueuedMessages ?? [],
 		keybindings: { keysFor: () => ["alt+up"] },
 		hud: { queue },
-		handleDequeue: () => {
+		handleDequeue: async () => {
 			dequeued++;
 		},
 	} as unknown as InteractiveModeContext;
@@ -98,7 +98,9 @@ describe("UiHelpers.updatePendingMessagesDisplay", () => {
 	});
 
 	it("leaves the main session's compaction queue out of a focused subagent view", () => {
-		const compactionQueuedMessages: CompactionQueuedMessage[] = [{ text: "main compaction", mode: "steer" }];
+		const compactionQueuedMessages: CompactionQueuedMessage[] = [
+			{ queuedInputId: "queued-main-compaction", text: "main compaction", mode: "steer" },
+		];
 		const focused = contextFor(fixture.session, { focusedAgentId: "Worker", compactionQueuedMessages });
 		new UiHelpers(focused.ctx).updatePendingMessagesDisplay();
 		expect(focused.queue.groups.peek()).toEqual([]);

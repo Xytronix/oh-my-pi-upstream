@@ -7,10 +7,12 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -53,6 +55,7 @@ async function writeSubagent(
 		systemPrompt: ["sub prompt"],
 		task: `${id} task`,
 		tools: ["read", "yield"],
+		modelRole: "review",
 		agent,
 		parentToolCallId,
 	});
@@ -62,7 +65,8 @@ async function writeSubagent(
 }
 
 describe("restoreSession (omp --restore)", () => {
-	const ids = ["Cut", "Done", "Killed", "Fresh", "Kid"];
+	const queuedIds = Array.from({ length: 16 }, (_, index) => `Queued${index + 1}`);
+	const ids = ["Cut", "Done", "Killed", "Fresh", "Kid", ...queuedIds];
 	let root: AgentSession | undefined;
 	let authStorage: AuthStorage | undefined;
 	let tempDir: TempDir | undefined;
@@ -169,9 +173,11 @@ describe("restoreSession (omp --restore)", () => {
 		expect(followUp).toHaveBeenCalledTimes(1);
 		expect(followUp.mock.calls[0]![0]).toMatchObject({
 			id: "Cut",
-			agent: { name: "Cut" },
+			// The restored turn reports the ref's display name, which the persisted roster takes from the agent name.
+			agent: { name: "scout" },
 			restore: true,
 			message: "Cut task",
+			modelRole: "review",
 			softRequestBudget: 100,
 		});
 		await manager.getJob("Cut")!.promise;
@@ -250,6 +256,10 @@ describe("restoreSession (omp --restore)", () => {
 		const followUp = vi
 			.spyOn(executorModule, "runSubagentFollowUpTurn")
 			.mockImplementation(async ({ id }) => taskResult(id, id, { agentSource: "user", task: `${id} task` }));
+		// Kid's revival first restores its parent Cut's live session; this test installs no persisted reviver.
+		const ensureLive = vi
+			.spyOn(AgentLifecycleManager.global(), "ensureLive")
+			.mockResolvedValue({} as AgentSessionHandle);
 		const restoreTurn = vi.fn(async () => true);
 		const session = {
 			sessionManager: active,
@@ -262,6 +272,7 @@ describe("restoreSession (omp --restore)", () => {
 		expect(restoreTurn).toHaveBeenCalledWith({ call_cut: ["Cut"] });
 		await Promise.all([manager.getJob("Cut")!.promise, manager.getJob("Kid")!.promise]);
 		const continuing = Object.fromEntries(followUp.mock.calls.map(([options]) => [options.id, options.continuing]));
+		expect(ensureLive.mock.calls).toEqual([["Cut"]]);
 		expect(continuing).toEqual({ Cut: { call_kid: ["Kid"] }, Kid: {} });
 		await active.close();
 	});
@@ -388,5 +399,106 @@ describe("restoreSession (omp --restore)", () => {
 		} as unknown as AgentSession;
 
 		expect(await restoreSession(session)).toEqual({ turn: true, subagents: [] });
+	});
+
+	it("registers every interrupted subagent beyond the default job cap before restoring its parent", async () => {
+		setSystemTime(new Date("2026-10-09T00:00:00Z"));
+		tempDir = TempDir.createSync("@pi-restore-queued-subagents-");
+		const cwd = tempDir.path();
+		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		recordSessionActivation(main);
+		setSystemTime();
+		main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
+		const mainFile = main.getSessionFile();
+		if (!mainFile) throw new Error("Expected a persisted session file");
+		for (const id of queuedIds) await writeSubagent(mainFile, cwd, id, cutOff);
+		recordSessionActivation(main);
+		await main.ensureOnDisk();
+		await main.close();
+		const active = await SessionManager.open(mainFile);
+
+		const jobManager = new AsyncJobManager({});
+		manager = jobManager;
+		const delivered: string[] = [];
+		jobManager.registerDeliverySink(MAIN_AGENT_ID, jobId => {
+			delivered.push(jobId);
+		});
+		const allStarted = Promise.withResolvers<void>();
+		const releaseFollowUps = Promise.withResolvers<void>();
+		const started: string[] = [];
+		const settled: string[] = [];
+		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async ({ id }) => {
+			started.push(id);
+			if (started.length === queuedIds.length) allStarted.resolve();
+			await releaseFollowUps.promise;
+			settled.push(id);
+			return {
+				index: 0,
+				id,
+				agent: id,
+				agentSource: "user",
+				task: `${id} task`,
+				exitCode: 0,
+				output: "finished after the restart",
+				stderr: "",
+				truncated: false,
+				durationMs: 5,
+				tokens: 0,
+				requests: 1,
+			};
+		});
+		let registeredAtParentRestore: string[] = [];
+		let settledAtParentRestore = -1;
+		const restoreTurn = vi.fn(async () => {
+			registeredAtParentRestore = jobManager.getRunningJobs({ ownerId: MAIN_AGENT_ID }).map(job => job.id);
+			settledAtParentRestore = settled.length;
+			return true;
+		});
+		const session = {
+			sessionManager: active,
+			asyncJobManager: jobManager,
+			settings: Settings.isolated(),
+			restoreInterruptedTurn: restoreTurn,
+		} as unknown as AgentSession;
+		const expectedIds = queuedIds.toSorted();
+
+		try {
+			const outcome = await restoreSession(session);
+
+			expect(outcome.turn).toBe(true);
+			expect(outcome.subagents.toSorted()).toEqual(expectedIds);
+			expect(restoreTurn).toHaveBeenCalledTimes(1);
+			expect(registeredAtParentRestore.toSorted()).toEqual(expectedIds);
+			expect(settledAtParentRestore).toBe(0);
+			for (const id of queuedIds) {
+				expect(jobManager.getJob(id)).toMatchObject({
+					id,
+					agentId: id,
+					ownerId: MAIN_AGENT_ID,
+					status: "running",
+				});
+			}
+			await allStarted.promise;
+			expect(followUp).toHaveBeenCalledTimes(queuedIds.length);
+			expect(started.toSorted()).toEqual(expectedIds);
+			expect(settled).toEqual([]);
+			expect(delivered).toEqual([]);
+		} finally {
+			releaseFollowUps.resolve();
+			await jobManager.waitForAll();
+			await jobManager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID } });
+			await active.close();
+		}
+
+		expect(settled.toSorted()).toEqual(expectedIds);
+		expect(delivered.toSorted()).toEqual(expectedIds);
+		for (const id of queuedIds) {
+			expect(jobManager.getJob(id)).toMatchObject({
+				id,
+				agentId: id,
+				ownerId: MAIN_AGENT_ID,
+				status: "completed",
+			});
+		}
 	});
 });

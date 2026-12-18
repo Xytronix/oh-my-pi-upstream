@@ -169,6 +169,24 @@ describe("BashTool execution results", () => {
 		}
 	});
 
+	it("links Supervisor jobs a command launches to the conversation's root, and clears a stale link", async () => {
+		const probe = `printf '%s|%s|' "$OMP_SUPERVISOR_ROOT_SESSION_ID" "$OMP_SUPERVISOR_PARENT_TOOL_CALL_ID"`;
+		const fields = (result: { content: readonly { type: string; text?: string }[] }) =>
+			output(result).split("|").slice(0, 2);
+		const linked = new BashTool({
+			...makeSession(),
+			getSupervisorJobs: () => ({ rootSessionId: "root-session", armAdoption: () => {} }),
+		} as unknown as ToolSession);
+		expect(fields(await linked.execute("toolu_workload", { command: probe }))).toEqual([
+			"root-session",
+			"toolu_workload",
+		]);
+
+		const unlinked = new BashTool(makeSession());
+		await unlinked.execute("stale", { command: "export OMP_SUPERVISOR_ROOT_SESSION_ID=stale-root" });
+		expect(fields(await unlinked.execute("toolu_next", { command: probe }))).toEqual(["", ""]);
+	});
+
 	it("gives a call the identity of the session it started in, even if the session changes before it runs", async () => {
 		let sessionId = "session-a";
 		const tool = new BashTool({

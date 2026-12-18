@@ -118,6 +118,8 @@ const PRELUDE_GLOBAL_KEYS = [
 	"tool",
 	"functions",
 	"completion",
+	"decide",
+	"rank",
 	"output",
 	"agent",
 	"wait",

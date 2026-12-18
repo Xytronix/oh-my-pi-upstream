@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
+import { buildCodexLiveSidebandUrl } from "@oh-my-pi/pi-catalog/wire/codex-live";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
-import { buildLiveSessionUpdate } from "@oh-my-pi/pi-coding-agent/live/protocol";
+import { createLiveBackend } from "@oh-my-pi/pi-coding-agent/live/create-backend";
+import { parseLiveModel } from "@oh-my-pi/pi-coding-agent/live/models";
+import { buildLiveSessionPayload, buildLiveSessionUpdate } from "@oh-my-pi/pi-coding-agent/live/protocol";
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import {
-	buildLiveSidebandUrl,
 	type LiveEndpoint,
 	LiveTransport,
 	type LiveTransportOptions,
@@ -121,7 +123,7 @@ describe("live endpoint URLs", () => {
 	});
 
 	test("leaves the Codex sideband URL unchanged", () => {
-		expect(buildLiveSidebandUrl("rtc_1")).toBe("wss://api.openai.com/v1/live/rtc_1");
+		expect(buildCodexLiveSidebandUrl("rtc_1")).toBe("wss://api.openai.com/v1/live/rtc_1");
 	});
 });
 
@@ -344,5 +346,60 @@ describe("live session offline mode", () => {
 		const { controller, endpoints } = controllerFor(Settings.isolated({ "models.offline": true }));
 		await expect(controller.start()).rejects.toThrow("openai-codex session provider or live.endpoint");
 		expect(endpoints).toEqual([]);
+	});
+});
+
+describe("live transport relayed by a gateway", () => {
+	test("routes a gateway path ending in openai-codex/live to the Codex WebRTC call", () => {
+		expect(parseLiveModel("bifrost/team-gateway/openai-codex/live")).toEqual({
+			kind: "codex",
+			id: "bifrost/team-gateway/openai-codex/live",
+			relay: { provider: "bifrost", model: "team-gateway/openai-codex/live" },
+		});
+		expect(parseLiveModel("openai-codex/live")).toEqual({ kind: "codex", id: "openai-codex/live" });
+		expect(parseLiveModel("bifrost/team-gateway/xai-grok-build/grok-voice-latest").kind).toBe("realtime");
+	});
+
+	test("signals the Codex body with the gateway key and attaches the sideband by call id", async () => {
+		const local = realtimeServer();
+		const backend = await createLiveBackend({
+			selection: parseLiveModel("bifrost/team-gateway/openai-codex/live"),
+			registry: {
+				authStorage: noCodexLogin,
+				getApiKeyForProvider: async provider => (provider === "bifrost" ? "sk-bf-vk" : undefined),
+				getProviderBaseUrl: () => `http://127.0.0.1:${local.server.port}/v1`,
+				getProviderHeaders: async () => ({ "x-bf-client": "omp" }),
+			},
+			sessionId: "s1",
+			instructions: "Be brief.",
+			voice: "cove",
+			callbacks,
+			createPlayback: () => {
+				throw new Error("a relayed Codex call carries its audio over WebRTC");
+			},
+			sdpOffer: "v=0 offer",
+		});
+		try {
+			await backend.connect();
+			const [call] = local.calls;
+			const [upgrade] = local.upgrades;
+			expect(new URL(call.url).searchParams.get("model")).toBe("team-gateway/openai-codex/live");
+			expect(call.headers.get("content-type")).toBe("application/json");
+			expect(JSON.parse(local.offers[0])).toEqual({
+				sdp: "v=0 offer",
+				session: buildLiveSessionPayload("Be brief.", { voice: "cove" }),
+			});
+			const sideband = new URL(upgrade.url).searchParams;
+			expect(sideband.get("call_id")).toBe("rtc_local");
+			expect(sideband.get("model")).toBe("team-gateway/openai-codex/live");
+			for (const request of [call, upgrade]) {
+				expect(request.headers.get("authorization")).toBe("Bearer sk-bf-vk");
+				expect(request.headers.get("x-bf-client")).toBe("omp");
+				expectNoCodexHeaders(request);
+			}
+		} finally {
+			await backend.close().catch(() => {});
+			local.server.stop(true);
+		}
 	});
 });

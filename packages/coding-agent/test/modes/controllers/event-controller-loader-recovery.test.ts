@@ -28,7 +28,7 @@ afterEach(() => setSystemTime());
  * `focused` puts a subagent in view, whose events reach the controller through `handleEvent`.
  */
 function createContext(options: { terminalProgress?: boolean; focused?: boolean } = {}) {
-	const streamState = { isStreaming: false };
+	const streamState = { isStreaming: false, loopStreaming: false };
 	if (options.terminalProgress) cfgTerminalShowProgress.set(settings, true);
 	const setProgress = vi.fn((_active: boolean) => {});
 	const events = sessionEvents();
@@ -38,6 +38,13 @@ function createContext(options: { terminalProgress?: boolean; focused?: boolean 
 			subscribe: events.subscribe,
 			get isStreaming() {
 				return streamState.isStreaming;
+			},
+			agent: {
+				state: {
+					get isStreaming() {
+						return streamState.loopStreaming;
+					},
+				},
 			},
 		},
 		viewSession: options.focused ? { isCompacting: false, getLastAssistantMessage: () => undefined } : undefined,
@@ -87,10 +94,26 @@ describe("EventController loader recovery after overflow maintenance", () => {
 
 		// The held agent_end keeps the session streaming through recovery.
 		streamState.isStreaming = true;
+		streamState.loopStreaming = true;
 		await controller.handleEvent(overlay);
 		expect(ctx.working).toBe(transient);
 		await controller.handleEvent(resume);
 		expect(ctx.working).toBe("turn");
+		await controller.handleEvent(AGENT_START);
+		expect(ctx.working).toBe("turn");
+	});
+
+	it("keeps the Working… row down after auto-compaction until the retry continuation starts", async () => {
+		const { ctx, streamState, controller } = createContext();
+		await controller.handleEvent(AGENT_START);
+		streamState.isStreaming = true;
+		await controller.handleEvent(COMPACTION_START);
+		expect(ctx.working).toBe("compaction");
+		await controller.handleEvent(COMPACTION_END);
+		// Only `prompt()` still reports streaming; the agent loop is idle until the
+		// retry continuation, so the row stays down (see `visibleAgentLoopStreaming`).
+		expect(ctx.working).toBeUndefined();
+		streamState.loopStreaming = true;
 		await controller.handleEvent(AGENT_START);
 		expect(ctx.working).toBe("turn");
 	});
@@ -111,14 +134,17 @@ describe("EventController loader recovery after overflow maintenance", () => {
 	});
 
 	it.each([
-		[true, "turn"],
-		[false, undefined],
+		[true, true, "turn"],
+		[false, false, undefined],
+		// prompt() unwind still reports streaming, but the agent loop is idle: no "Working…" again.
+		[true, false, undefined],
 	] as const)(
-		"tool_execution_end after a transient row took the row down (streaming=%p) leaves %p",
-		async (streaming, working) => {
+		"tool_execution_end after a transient row took the row down (streaming=%p, loop=%p) leaves %p",
+		async (streaming, loopStreaming, working) => {
 			const { ctx, streamState, controller } = createContext();
 			await controller.handleEvent(AGENT_START);
 			streamState.isStreaming = streaming;
+			streamState.loopStreaming = loopStreaming;
 			ctx.clearWorking();
 			await controller.handleEvent(TASK_END);
 			expect(ctx.working).toBe(working);

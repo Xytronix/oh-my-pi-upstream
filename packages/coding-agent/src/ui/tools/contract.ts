@@ -76,8 +76,13 @@ export interface ToolView {
 	readonly inline?: boolean;
 	/** Head actions offered on hover (`copy`, `retry`). */
 	readonly tools?: readonly TspPickerAction[];
-	/** What a shell call did through its filesystem (the `tool` node's `access`). */
+	/** What the call did through the filesystem (the `tool` node's `access`); a presenter's own default otherwise. */
 	readonly access?: TspToolProps["access"];
+	/**
+	 * The step's line in Tern's work fold (the `tool` node's `intent`) in place of the model's `i` argument:
+	 * a message's recipient, what a wait waited for.
+	 */
+	readonly intent?: string;
 	/**
 	 * Facts only the terminal look needs (a bash timeout, a grep scope): the
 	 * tool block puts them on the node's `term` prop, which the native backend
@@ -112,6 +117,8 @@ export interface ToolPresenter<TArgs = unknown, TDetails = unknown> {
 	readonly inline?: boolean;
 	/** The body streams while the call is live: the transcript keeps the block open while pending/running. */
 	readonly streamsBody?: boolean;
+	/** What every call of the tool does to files (`read`, `write`); a view's own `access` overrides it. */
+	readonly access?: TspToolProps["access"];
 	figure?(args: TArgs, result: ToolResult<TDetails> | undefined, state: ToolViewState): ToolFigure | undefined;
 	activity?(args: TArgs, state: ToolViewState): ToolActivity;
 }

@@ -139,15 +139,18 @@ describe("AgentSession queue_update events", () => {
 		await running;
 	});
 
-	it("keeps a live-steered message listed until the run restores it", async () => {
+	it("keeps a live-steered message listed until the run releases it", async () => {
 		const { target, updates, running } = await claimLiveSteer(true);
 		await running;
 
-		// The run ends without recording the steer, so it is restored to the steering queue: it never drops out
-		// of the snapshot meanwhile, and the restore is announced (liveSteered 0).
-		expect(updates.every(update => update.steering.includes("use tabs"))).toBe(true);
-		expect(updates.at(-1)).toEqual({ steering: ["use tabs"], followUp: [], liveSteered: 0 });
+		// The run ends without recording the steer. The provider may already have seen it, so the durable
+		// input is held for explicit recovery rather than requeued: it stays listed until that release,
+		// which is announced as an empty queue.
+		expect(updates.slice(0, -1).every(update => update.steering.includes("use tabs"))).toBe(true);
+		expect(updates.at(-1)).toEqual(EMPTY);
+		// queue_update carries the chip texts; getQueuedMessages() also carries their rich text.
 		expect(target.getQueuedMessages()).toMatchObject(updates.at(-1)!);
+		expect(target.getPendingInputRecovery().map(input => input.text)).toEqual(["use tabs"]);
 	});
 
 	it("drops a claimed custom steer from queue_update once the transcript records it", async () => {

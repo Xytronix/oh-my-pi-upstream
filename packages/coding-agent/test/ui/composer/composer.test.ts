@@ -94,6 +94,36 @@ describe("editing chords", () => {
 		expect(sent).toEqual(["speaking", "ready"]);
 	});
 
+	test("a PTY owning the keyboard marks the field and blocks sends until it lets go", () => {
+		const { composer, sent } = make({ text: "draft before command" });
+		const send = (text: string) => composer.field.handlers.onSend?.(text, { type: "send", key: "input", text });
+		const field = () => composer.field.props() as { mode?: string; sendable?: boolean };
+
+		composer.setKeyPassthrough(true);
+		expect(field()).toMatchObject({ mode: "PTY", sendable: false });
+		send("should go to PTY");
+		expect(sent).toEqual([]);
+		expect(composer.text()).toBe("draft before command");
+
+		// A focused worker view takes the keyboard back: the field edits and sends again.
+		composer.setKeyPassthrough(false);
+		expect(field().mode).toBeUndefined();
+		expect(field().sendable).toBe(true);
+		send("worker prompt");
+		expect(sent).toEqual(["worker prompt"]);
+
+		composer.setText("draft before command");
+		composer.setKeyPassthrough(true);
+		expect(field()).toMatchObject({ mode: "PTY", sendable: false });
+		send("should still go to PTY");
+		expect(sent).toEqual(["worker prompt"]);
+		expect(composer.text()).toBe("draft before command");
+
+		composer.setKeyPassthrough(false);
+		send("next prompt");
+		expect(sent).toEqual(["worker prompt", "next prompt"]);
+	});
+
 	test("when Enter makes new lines and Shift+Enter sends, backslash + Enter sends without the backslash", () =>
 		withKeybindings({ "tui.input.newLine": "enter", "tui.input.submit": "shift+enter" }, () => {
 			const { composer, type, sent } = make();

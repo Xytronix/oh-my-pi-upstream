@@ -1,5 +1,5 @@
 /**
- * Translate a Pi frame's args into the local tool kwargs that run it.
+ * Translate Cursor frame args into the local tool kwargs that run them.
  *
  * Shared deliberately by three consumers: the provider synthesizes a display
  * block from these, the coding-agent bridge executes with them, and the legacy
@@ -95,6 +95,17 @@ export function cursorRawReadPath(readPath: string): string {
 		return `${chunks.join(":")}:raw:${range}`;
 	}
 	return `${readPath}:raw`;
+}
+
+/**
+ * The `read` path serving Cursor's `fetch` frame: the URL under `read`'s
+ * verbatim `:raw` selector, which returns the response body as the server sent
+ * it (error pages included) instead of rendered text. An authority-only
+ * `host:port` URL gets its root slash first, as the URL selector grammar
+ * requires, so the port is not parsed as a line selector.
+ */
+export function cursorFetchReadPath(url: string): string {
+	return `${/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*:\d+$/i.test(url) ? `${url}/` : url}:raw`;
 }
 
 /**

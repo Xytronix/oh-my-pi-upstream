@@ -1,5 +1,5 @@
 import type { Database, SQLQueryBindings, Statement } from "bun:sqlite";
-import { formatBytes } from "@oh-my-pi/pi-utils";
+import { formatBytes, openSqliteReader } from "@oh-my-pi/pi-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { ToolError } from "./tool-errors";
 
@@ -7,6 +7,11 @@ const SQLITE_MAGIC = new TextEncoder().encode("SQLite format 3\0");
 
 export function looksLikeSqlite(bytes: Uint8Array): boolean {
 	return bytes.byteLength >= SQLITE_MAGIC.byteLength && SQLITE_MAGIC.every((byte, index) => bytes[index] === byte);
+}
+
+function isSqliteError(error: unknown, code: string): boolean {
+	if (!(error instanceof Error) || error.name !== "SQLiteError" || !("code" in error)) return false;
+	return typeof error.code === "string" && error.code.startsWith(code);
 }
 
 const SQLITE_PATH_PATTERN = /\.(?:sqlite3?|db3?)(?=(?::|\?|$))/gi;
@@ -329,11 +334,27 @@ export function parseSqliteSelectorBoundaryCandidates(filePath: string): SqliteP
 	return candidates.reverse();
 }
 
+/** A live database's `-wal`/`-shm`/`-journal`: never a database, and opening one as such drops its owner's locks. */
+const SQLITE_SIDECAR_RE = /-(?:wal|shm|journal)$/;
+
 export async function isSqliteFile(absolutePath: string): Promise<boolean> {
+	if (SQLITE_SIDECAR_RE.test(absolutePath)) return false;
+	let db: Database | undefined;
 	try {
-		return looksLikeSqlite(await Bun.file(absolutePath).slice(0, SQLITE_MAGIC.byteLength).bytes());
-	} catch {
-		return false;
+		db = openSqliteReader(absolutePath);
+		const row = db.query("PRAGMA page_count").get() as { page_count: number };
+		return row.page_count > 0;
+	} catch (error) {
+		// Busy, corrupt, or otherwise recognized databases must not fall through
+		// to raw reads, which could cancel the connection's live POSIX locks.
+		return (
+			error instanceof Error &&
+			error.name === "SQLiteError" &&
+			!isSqliteError(error, "SQLITE_NOTADB") &&
+			!isSqliteError(error, "SQLITE_CANTOPEN")
+		);
+	} finally {
+		db?.close();
 	}
 }
 

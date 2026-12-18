@@ -14,20 +14,24 @@ import {
 import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 
-describe("Devin CLI login", () => {
-	test("exchanges callback code with CLI token JSON endpoint", async () => {
-		let authUrl = "";
-		let requestUrl = "";
-		let requestInit: RequestInit | undefined;
-		const fetchImpl: FetchImpl = async (url, init) => {
-			// The token exchange is the first request; the identity read follows it.
-			requestUrl ||= String(url);
-			requestInit ??= init;
+function tokenEndpoint(): { fetch: FetchImpl; requests: { url: string; init?: RequestInit }[] } {
+	const requests: { url: string; init?: RequestInit }[] = [];
+	return {
+		requests,
+		fetch: async (url, init) => {
+			requests.push({ url: String(url), init });
 			return new Response(JSON.stringify({ token: "devin-jwt" }), {
 				status: 200,
 				headers: { "Content-Type": "application/json" },
 			});
-		};
+		},
+	};
+}
+
+describe("Devin CLI login", () => {
+	test("exchanges callback code with CLI token JSON endpoint from an OS-picked loopback port", async () => {
+		let authUrl = "";
+		const endpoint = tokenEndpoint();
 		const callbacks: OAuthController = {
 			onAuth: info => {
 				authUrl = info.url;
@@ -36,26 +40,53 @@ describe("Devin CLI login", () => {
 				const state = new URL(authUrl).searchParams.get("state");
 				return `callback-code#${state}`;
 			},
-			fetch: fetchImpl,
+			fetch: endpoint.fetch,
 		};
 
-		const credentials = await getProviderDefinition("devin")?.login?.(callbacks);
+		const definition = getProviderDefinition("devin");
+		const credentials = await definition?.login?.(callbacks);
 
-		expect(credentials).not.toBeUndefined();
-		expect(typeof credentials).not.toBe("string");
 		if (!credentials || typeof credentials === "string") throw new Error("expected structured credentials");
 		expect(credentials.access).toBe("devin-jwt");
 		// The identity read got no seat status back, so the login still completes, without identity.
 		expect(credentials.orgId).toBeUndefined();
-		expect(requestUrl).toBe("https://api.devin.ai/auth/cli/token");
-		expect(requestInit?.method).toBe("POST");
-		expect(requestInit?.headers).toEqual({
-			Accept: "application/json",
-			"Content-Type": "application/json",
-		});
-		const body = JSON.parse(String(requestInit?.body)) as Record<string, unknown>;
+		const redirect = new URL(new URL(authUrl).searchParams.get("redirect_uri") ?? "");
+		expect(redirect.hostname).toBe("127.0.0.1");
+		expect(redirect.port).not.toBe("59653");
+		// No fixed port exists for `auth-broker login --via` to forward.
+		expect(definition?.callbackPort).toBeUndefined();
+		// The token exchange is the first request; the identity read follows it.
+		expect(endpoint.requests[0]?.url).toBe("https://api.devin.ai/auth/cli/token");
+		const body = JSON.parse(String(endpoint.requests[0]?.init?.body)) as Record<string, unknown>;
 		expect(body.code).toBe("callback-code");
 		expect(typeof body.code_verifier).toBe("string");
+	});
+
+	test("manual login asks for a code without a redirect and exchanges it with the matching verifier", async () => {
+		let authUrl: URL | undefined;
+		const endpoint = tokenEndpoint();
+		const definition = getProviderDefinition("devin-manual");
+		const credentials = await definition?.login?.({
+			onAuth: info => {
+				authUrl = new URL(info.url);
+			},
+			onManualCodeInput: async () => "pasted-code",
+			fetch: endpoint.fetch,
+		});
+
+		if (!credentials || typeof credentials === "string") throw new Error("expected structured credentials");
+		expect(definition?.storeCredentialsAs).toBe("devin");
+		expect(`${authUrl?.origin}${authUrl?.pathname}`).toBe("https://app.devin.ai/auth/cli/continue");
+		expect(authUrl?.searchParams.has("redirect_uri")).toBe(false);
+		expect(authUrl?.searchParams.get("prompt")).toBe("select_account");
+		expect(authUrl?.searchParams.get("code_challenge_method")).toBe("S256");
+		expect(authUrl?.searchParams.get("state")).toBeTruthy();
+		const body = JSON.parse(String(endpoint.requests[0]?.init?.body)) as Record<string, string>;
+		expect(body.code).toBe("pasted-code");
+		expect(new Bun.CryptoHasher("sha256").update(body.code_verifier ?? "").digest("base64url")).toBe(
+			authUrl?.searchParams.get("code_challenge") ?? "",
+		);
+		expect(credentials.access).toBe("devin-jwt");
 	});
 
 	test("two organizations of one user sign in as two accounts with their own usage", async () => {

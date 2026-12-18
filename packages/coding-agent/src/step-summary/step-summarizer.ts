@@ -103,6 +103,7 @@ export async function requestStepSummary(
 				modelRegistry: owner.modelRegistry,
 				// Credentials resolve under the session's own id so captions use its sticky or pinned account.
 				sessionId: () => sessionId,
+				inferenceSession: () => owner.getInferenceSessionContext(),
 				telemetry: () => owner.agent.telemetry,
 				// Captions run outside the session's metered stream, so they pass its cost gate there.
 				costGate: () => owner.costGate,
@@ -121,6 +122,7 @@ export async function requestStepSummary(
 				// A dedicated routing id keeps caption traffic out of the foreground conversation's provider state.
 				routingSessionId: `${sessionId}-step-summary`,
 				oneshotKind: "step_summary",
+				requestPurpose: STEP_SUMMARY_PURPOSE,
 				// A local primary is an explicit on-device boundary: its failure leaves the step uncaptioned.
 				localBoundary: true,
 				// A caption never takes a rationed slot the conversation's next request could be waiting for.

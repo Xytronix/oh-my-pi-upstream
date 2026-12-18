@@ -5,11 +5,14 @@ import { memoryNoticeErrorText } from "../memory-backend/messages";
 import { findPersistedRecall, persistRecall } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
+import { selectRetrievedContext } from "../decision/context-consumers";
+import { evidenceDigestId, rerankEvidence, retrievalDecisionEntry, type EvidenceItem } from "../decision/rerank";
 import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
 import type { HindsightClientApi } from "./client";
 import type { HindsightConfig } from "./config";
 import {
 	composeRecallQuery,
+	formatCurrentTime,
 	formatMemories,
 	HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 	type HindsightMessage,
@@ -439,8 +442,39 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			if (signal?.aborted) return { context: null, ok: false };
 			const results = response.results ?? [];
 			if (results.length === 0) return { context: null, ok: true };
-			const formatted = formatMemories(results);
-			const block = `<memories>\n${this.config.recallPromptPreamble}\n\n${formatted}\n</memories>`;
+			const evidence: EvidenceItem[] = results.map(result => ({
+				id: result.id
+					? `hindsight:${result.id}`
+					: evidenceDigestId("hindsight", [
+							this.bankId,
+							result.mentioned_at,
+							result.text.trim().replace(/\s+/g, " "),
+						]),
+				sourceKind: "hindsight",
+				sourceId: result.id ?? this.bankId,
+				timestamp: result.mentioned_at ?? undefined,
+				text: result.text,
+			}));
+			const decisionEntry = retrievalDecisionEntry(this.session.settings, this.sessionId, {
+				signal,
+				modelRegistry: this.session.modelRegistry,
+			});
+			const ranked = await rerankEvidence(evidence, query, decisionEntry);
+			const selection = await selectRetrievedContext(ranked, query, decisionEntry, signal);
+			const selectedIds = selection ? new Set(selection.appliedIds) : undefined;
+			const selectedRanked = selectedIds ? ranked.filter(item => selectedIds.has(item.id)) : ranked;
+			const byId = new Map(evidence.map((item, index) => [item.id, { result: results[index], text: item.text }]));
+			const reordered = selectedRanked
+				.map(item => {
+					const original = byId.get(item.id);
+					return original && item.text !== original.text
+						? { ...original.result, text: item.text }
+						: original?.result;
+				})
+				.filter((result): result is (typeof results)[number] => result !== undefined);
+			const formatted = formatMemories(reordered);
+			const block = `<memories>\n${this.config.recallPromptPreamble}\nCurrent time: ${formatCurrentTime()} UTC\n\n${formatted}\n</memories>`;
+
 			return { context: block, ok: true };
 		} catch (err) {
 			// A cancelled turn (Esc) is not a failure.
@@ -759,6 +793,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 		);
 		const { context, ok } = await this.recallForContext(truncated, signal);
+		if (this.#recallGeneration !== generation) return undefined;
 		// A cancelled turn sends nothing, so the next prompt is still the first turn.
 		if (signal?.aborted) return undefined;
 		// A failed recall still consumes the first turn: a later success would change the cached system prompt (#21424).

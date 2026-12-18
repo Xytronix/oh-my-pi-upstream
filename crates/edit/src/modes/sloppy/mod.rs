@@ -267,24 +267,30 @@ impl ModeEngine for SloppyEngine {
 	}
 
 	fn inspect(&self, args: &ArgSnapshot) -> Inspection {
+		// An unparseable payload targets nothing but its declared paths;
+		// `preview` and `stage` surface the error.
 		let input = args.input.as_deref().unwrap_or_default();
 		if let Some(result) = update_patch::parse(input) {
 			return update_patch::inspect(input, result);
 		}
-		let Ok(sections) = parse::all_sections(input, false) else {
+		let Ok(parsed) = parse::all_sections(input, false) else {
 			return Inspection { paths: parse::declared_paths(input), ..Inspection::default() };
 		};
+		let paths = parsed.iter().map(|section| section.path.clone()).collect();
+		let mut sections = Vec::new();
+		// Header-only sections carry no output, like `entries` below.
+		for section in parsed.iter().filter(|section| !section.body.is_empty()) {
+			super::push_section(&mut sections, &section.path, &section.body);
+		}
 		Inspection {
-			paths:    sections
-				.iter()
-				.map(|section| section.path.clone())
-				.collect(),
-			entries:  sections
+			paths,
+			entries: parsed
 				.into_iter()
 				.filter(|section| !section.body.is_empty())
 				.map(|section| (section.path, section.body))
 				.collect(),
 			file_ops: Vec::new(),
+			sections,
 		}
 	}
 }

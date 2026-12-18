@@ -52,7 +52,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import {
 	cfgTaskMaxConcurrency,
-	cfgTaskEnableEffort,
+	cfgTaskEnableLsp,
 	cfgTaskAgentModelOverrides,
 } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { cfgEditMode } from "@oh-my-pi/pi-coding-agent/edit/settings";
@@ -298,10 +298,10 @@ const migrationCases: MigrationCase[] = [
 	[{ power: { sleepPrevention: "off", preventIdleSleep: true } }, { "power.sleepPrevention": "off" }],
 	// Independently configured Codex web selectors are not the old generated pair, so they are not repaired.
 	[{ retry: { fallbackChains: { web: codexWeb } } }, { "retry.fallbackChains": { web: codexWeb } }],
-	// A legacy Gemini wire tier stays ahead of non-Gemini fallbacks.
+	// A legacy Gemini wire tier stays ahead of non-Gemini fallbacks: Antigravity first, then Google.
 	[
 		{ providers: { webSearch: "gemini", webSearchGeminiModel: "gemini-3.8-flash-high" } },
-		{ modelRoles: { web: "google/gemini-3.8-flash-high" } },
+		{ modelRoles: { web: "google-antigravity/gemini-3.8-flash-high" } },
 	],
 	// Nested legacy values win over flat forms.
 	[
@@ -891,9 +891,9 @@ describe("Settings", () => {
 		});
 
 		it("refreshes native project settings without changing overlay or runtime precedence", async () => {
-			await writeSettings({ task: { enableEffort: true, maxConcurrency: 2 }, retry: { modelFallback: true } });
+			await writeSettings({ task: { enableLsp: true, maxConcurrency: 2 }, retry: { modelFallback: true } });
 			const overlayPath = tempDir.join("reload-overlay.yml");
-			await writeYaml(overlayPath, { task: { enableEffort: false } });
+			await writeYaml(overlayPath, { task: { enableLsp: false } });
 			const reloadProjectDir = tempDir.join("reload-project");
 			await fsp.mkdir(reloadProjectDir, { recursive: true });
 			const projectConfig = path.join(getProjectAgentDir(reloadProjectDir), "config.yml");
@@ -906,12 +906,12 @@ describe("Settings", () => {
 			const expectPrecedence = (overrides: Record<string, string>, modelFallback: boolean) => {
 				expect(cfgTaskAgentModelOverrides.get(settings)).toEqual(overrides);
 				expect(cfgRetryModelFallback.get(settings)).toBe(modelFallback);
-				expect(cfgTaskEnableEffort.get(settings)).toBe(false);
+				expect(cfgTaskEnableLsp.get(settings)).toBe(false);
 				expect(cfgTaskMaxConcurrency.get(settings)).toBe(7);
 			};
 
 			await writeYaml(projectConfig, {
-				task: { agentModelOverrides: { task: "xai-oauth/grok-4.6:medium" }, enableEffort: true, maxConcurrency: 3 },
+				task: { agentModelOverrides: { task: "xai-oauth/grok-4.6:medium" }, enableLsp: true, maxConcurrency: 3 },
 				retry: { modelFallback: false },
 			});
 			await settings.reloadFromDisk();
@@ -1232,6 +1232,178 @@ describe("Settings", () => {
 		);
 	});
 
+	it("preserveRuntime persists a global role edit and clear without changing the runtime override", async () => {
+		await writeSettings({
+			modelRoles: { smol: "anthropic/original", advisor: "anthropic/advisor" },
+		});
+		const settings = await Settings.init({ cwd: projectDir, agentDir });
+		settings.overrideModelRoles({ smol: "anthropic/runtime" });
+
+		settings.setModelRole("smol", "anthropic/persisted", { preserveRuntime: true });
+		expect(settings.getModelRole("smol")).toBe("anthropic/runtime");
+		expect(settings.getGlobalModelRole("smol")).toBe("anthropic/persisted");
+		expect(settings.getModelRoleProvenance("smol")).toBe("runtime");
+		await settings.flush();
+		expect((await readSettings()).modelRoles).toEqual({
+			smol: "anthropic/persisted",
+			advisor: "anthropic/advisor",
+		});
+		expect(settings.getModelRole("smol")).toBe("anthropic/runtime");
+
+		settings.setModelRole("smol", undefined, { preserveRuntime: true });
+		expect(settings.getGlobalModelRole("smol")).toBeUndefined();
+		expect(settings.getModelRole("smol")).toBe("anthropic/runtime");
+		expect(settings.getModelRoleProvenance("smol")).toBe("runtime");
+		await settings.flush();
+		expect((await readSettings()).modelRoles).toEqual({ advisor: "anthropic/advisor" });
+		expect(settings.getModelRole("smol")).toBe("anthropic/runtime");
+
+		// Default callers still rewrite the runtime slot.
+		settings.setModelRole("smol", "anthropic/live");
+		expect(settings.getModelRole("smol")).toBe("anthropic/live");
+		expect(settings.getModelRoleProvenance("smol")).toBe("runtime");
+	});
+
+	it("preserveRuntime persists a project role edit and clear without changing the runtime override", async () => {
+		const settings = await Settings.init({ cwd: projectDir, agentDir });
+		const projectConfigPath = path.join(getProjectAgentDir(projectDir), "config.yml");
+		settings.overrideModelRoles({ default: "anthropic/runtime" });
+
+		settings.setProjectModelRole("default", "anthropic/project", { preserveRuntime: true });
+		expect(settings.getModelRole("default")).toBe("anthropic/runtime");
+		expect(settings.getProjectModelRole("default")).toBe("anthropic/project");
+		expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+		await settings.flush();
+		expect(YAML.parse(await Bun.file(projectConfigPath).text())).toEqual({
+			modelRoles: { default: "anthropic/project" },
+		});
+		expect(settings.getModelRole("default")).toBe("anthropic/runtime");
+
+		settings.clearProjectModelRole("default", { preserveRuntime: true });
+		expect(settings.getProjectModelRole("default")).toBeUndefined();
+		expect(settings.getModelRole("default")).toBe("anthropic/runtime");
+		expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+		await settings.flush();
+		expect(YAML.parse(await Bun.file(projectConfigPath).text())).toEqual({
+			modelRoles: { default: null },
+		});
+		expect(settings.getModelRole("default")).toBe("anthropic/runtime");
+	});
+
+	it("keeps a null runtime tombstone across sibling role updates", () => {
+		const settings = Settings.isolated();
+		settings.setModelRole("default", "anthropic/global");
+		settings.setModelRole("smol", "anthropic/smol-global");
+		settings.setProjectModelRole("default", "anthropic/project");
+		settings.overrideModelRoles({ default: null, smol: "anthropic/smol-runtime" });
+
+		expect(settings.getModelRole("default")).toBeUndefined();
+		expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+		expect(settings.getGlobalModelRole("default")).toBe("anthropic/global");
+		expect(settings.getProjectModelRole("default")).toBe("anthropic/project");
+		expect(Object.hasOwn(settings.getModelRoles(), "default")).toBe(false);
+
+		// Omitted and empty entries must not rebuild the map without tombstones.
+		settings.overrideModelRoles({ slow: undefined, plan: "" });
+		expect(settings.getModelRole("default")).toBeUndefined();
+		expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+		expect(settings.getModelRole("smol")).toBe("anthropic/smol-runtime");
+
+		settings.overrideModelRoles({ advisor: "anthropic/advisor" });
+		expect(settings.getModelRole("default")).toBeUndefined();
+		expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+		expect(settings.getModelRole("advisor")).toBe("anthropic/advisor");
+		expect(settings.getModelRole("smol")).toBe("anthropic/smol-runtime");
+
+		settings.setModelRole("smol", "anthropic/smol-next");
+		expect(settings.getModelRole("smol")).toBe("anthropic/smol-next");
+		expect(settings.getModelRole("default")).toBeUndefined();
+		expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+
+		settings.setProjectModelRole("advisor", "anthropic/advisor-project");
+		expect(settings.getModelRole("advisor")).toBe("anthropic/advisor-project");
+		expect(settings.getModelRole("default")).toBeUndefined();
+		expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+
+		settings.clearProjectModelRole("advisor");
+		expect(settings.getModelRole("default")).toBeUndefined();
+		expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+		expect(settings.getModelRole("smol")).toBe("anthropic/smol-next");
+
+		// Same-role replacement still overwrites the tombstone.
+		settings.setModelRole("default", "anthropic/replaced");
+		expect(settings.getModelRole("default")).toBe("anthropic/replaced");
+		expect(settings.getModelRoleProvenance("default")).toBe("runtime");
+	});
+
+	it("scoped getModelRoles keeps persisted roles a runtime tombstone masks", () => {
+		const settings = Settings.isolated();
+		settings.setModelRole("reviewer", "anthropic/global-reviewer");
+		settings.setModelRole("smol", "anthropic/smol-global");
+		settings.setProjectModelRole("reviewer", "anthropic/project-reviewer");
+		settings.setProjectModelRole("notes", "anthropic/project-notes");
+		settings.overrideModelRoles({ reviewer: null, notes: null });
+
+		expect(settings.getModelRole("reviewer")).toBeUndefined();
+		expect(settings.getModelRole("notes")).toBeUndefined();
+		expect(settings.getModelRoles()).toEqual({ smol: "anthropic/smol-global" });
+		expect(settings.getModelRoles("global")).toEqual({
+			reviewer: "anthropic/global-reviewer",
+			smol: "anthropic/smol-global",
+		});
+		expect(settings.getModelRoles("project")).toEqual({
+			reviewer: "anthropic/project-reviewer",
+			notes: "anthropic/project-notes",
+		});
+
+		settings.clearProjectModelRole("reviewer", { preserveRuntime: true });
+		expect(settings.getProjectModelRole("reviewer")).toBeUndefined();
+		expect(settings.getModelRoles("project")).toEqual({ notes: "anthropic/project-notes" });
+		expect(settings.getModelRoles("global")).toEqual({
+			reviewer: "anthropic/global-reviewer",
+			smol: "anthropic/smol-global",
+		});
+		expect(settings.getModelRoles()).toEqual({ smol: "anthropic/smol-global" });
+	});
+
+	it("scoped getModelRoles overlays the parent scope like the single-role getters", () => {
+		const parent = Settings.isolated();
+		parent.setModelRole("reviewer", "anthropic/parent-global");
+		parent.setModelRole("smol", "anthropic/parent-smol");
+		parent.setProjectModelRole("reviewer", "anthropic/parent-project");
+		parent.setProjectModelRole("notes", "anthropic/parent-notes");
+
+		const child = parent.overlay();
+		child.setModelRole("reviewer", "anthropic/child-global");
+		child.setModelRole("smol", "");
+		child.setProjectModelRole("notes", "anthropic/child-notes");
+		child.clearProjectModelRole("reviewer");
+
+		expect(child.getGlobalModelRole("reviewer")).toBe("anthropic/child-global");
+		expect(child.getGlobalModelRole("smol")).toBe("anthropic/parent-smol");
+		expect(child.getModelRoles("global")).toEqual({
+			reviewer: "anthropic/child-global",
+			smol: "anthropic/parent-smol",
+		});
+		expect(child.getProjectModelRole("reviewer")).toBe("anthropic/parent-project");
+		expect(child.getProjectModelRole("notes")).toBe("anthropic/child-notes");
+		expect(child.getModelRoles("project")).toEqual({
+			reviewer: "anthropic/parent-project",
+			notes: "anthropic/child-notes",
+		});
+
+		child.overrideModelRoles({ reviewer: null, smol: null, notes: null });
+		expect(child.getModelRoles()).toEqual({});
+		expect(child.getModelRoles("global")).toEqual({
+			reviewer: "anthropic/child-global",
+			smol: "anthropic/parent-smol",
+		});
+		expect(child.getModelRoles("project")).toEqual({
+			reviewer: "anthropic/parent-project",
+			notes: "anthropic/child-notes",
+		});
+	});
+
 	describe("editVariantForModel", () => {
 		it("matches case-insensitively and refreshes when the active project settings change", async () => {
 			const otherProjectDir = tempDir.join("other-project");
@@ -1287,6 +1459,7 @@ describe("Settings", () => {
 				["gemini", "anthropic", "codex", "xai", "exa", "tavily"],
 				"web",
 				prioritized("web", [
+					"google-antigravity/gemini-2.5-flash",
 					"google/gemini-2.5-flash",
 					"anthropic/claude-haiku-4-5",
 					"openai-codex/gpt-6-luna",
@@ -1304,11 +1477,12 @@ describe("Settings", () => {
 			["providers.webSearchGeminiModel", "gemini-custom", {}, {}],
 			chainCase(
 				"providers.imageOrder",
-				["openai", "openai-codex", "xai", "openrouter", "gemini", "deepinfra"],
+				["openai", "openai-codex", "antigravity", "xai", "openrouter", "gemini", "deepinfra"],
 				"image",
 				prioritized("image", [
 					"openai/gpt-image-2",
 					"openai-codex/gpt-image-2",
+					"google-antigravity/gemini-3-pro-image",
 					"xai/grok-imagine-image",
 					"openrouter/google/gemini-nano-banana-3",
 					"google/gemini-nano-banana-3",
@@ -1379,11 +1553,13 @@ describe("Settings", () => {
 
 		it("preserves explicit roles and empty chains while prepending local tiny and memory models", async () => {
 			const chains = { web: [], judge: [] };
+			const cursorMedium = "cursor/grok-4.7-500k:medium";
+			const cursorHigh = "cursor/grok-4.7-500k:high";
 			await writeSettings({
 				modelRoles: {
 					web: "custom/web",
 					judge: "custom/judge",
-					tiny: "custom/tiny,@smol",
+					tiny: `${cursorMedium},${cursorHigh},@smol`,
 					memory: "custom/memory",
 				},
 				retry: { fallbackChains: chains },
@@ -1400,7 +1576,7 @@ describe("Settings", () => {
 			expect(cfgModelRoles.get(settings)).toEqual({
 				web: "custom/web",
 				judge: "custom/judge",
-				tiny: "local/lfm2.5-230m,custom/tiny,@smol",
+				tiny: `local/lfm2.5-230m,${cursorMedium},${cursorHigh},@smol`,
 				memory: "local/lfm2-1.2b,custom/memory",
 			});
 			expect(cfgRetryFallbackChains.get(settings)).toEqual(chains);

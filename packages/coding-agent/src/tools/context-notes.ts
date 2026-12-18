@@ -101,22 +101,29 @@ export class ContextNotesTool implements AgentTool<typeof contextNotesSchema, Co
 		if (navigationRevision === undefined) {
 			throw new ToolError("Saving experimental context notes requires a journal that tracks branch navigation.");
 		}
-		const branchLeafId = manager.getBranch().at(-1)?.id;
+		const branchLeafId = manager.getLeafId?.() ?? manager.getBranch().at(-1)?.id ?? null;
+		// A null leaf may grow from a new root, but must not adopt a pre-existing branch.
+		const previousEntryIds = branchLeafId === null ? new Set(manager.getEntries().map(entry => entry.id)) : undefined;
 		await manager.ensureOnDisk();
 		throwIfAborted(signal);
+		const currentBranch = manager.getBranch();
+		const branchChanged =
+			branchLeafId === null
+				? currentBranch.some(entry => previousEntryIds?.has(entry.id))
+				: !currentBranch.some(entry => entry.id === branchLeafId);
 		// Re-resolving also rejects a disposed session or a journal that changed owner while saving.
 		if (
 			getExperimentalContextSession(this.session) !== manager ||
+			!ownerId ||
 			this.session.getSessionId?.() !== ownerId ||
 			manager.branchNavigationRevision !== navigationRevision ||
-			(branchLeafId !== undefined && !manager.getBranch().some(entry => entry.id === branchLeafId))
+			branchChanged
 		) {
 			throw new ToolError("Experimental context notes were not saved because the session branch changed.");
 		}
 
 		const data: ContextNotesEntry = { version: 1, text: params.text };
-		const entryId = manager.appendCustomEntry(CONTEXT_NOTES_ENTRY_TYPE, data);
-		await manager.flush();
+		const entryId = await manager.appendCustomEntryForSession({ sessionId: ownerId }, CONTEXT_NOTES_ENTRY_TYPE, data);
 		return {
 			content: [{ type: "text", text: "Context notes saved." }],
 			details: { entryId, text: params.text, bytes },

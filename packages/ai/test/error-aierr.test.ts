@@ -44,6 +44,19 @@ describe("AIError.classify", () => {
 	});
 
 	it.each([
+		[
+			"a Fireworks mid-generation NaN",
+			'400 {"error":{"object":"error","type":"invalid_request_error","code":"invalid_request_error","message":"Floating point NaN (not-a-number) is detected in generation. It\'s likely a model issue leading to overflow."}}',
+			true,
+		],
+		["a bare invalid_request_error without the NaN marker", "400 invalid_request_error: bad field", false],
+	] as const)("classifies a 400 with %s with retryable=%j", (_name, message, retryable) => {
+		const id = AIError.classify(new AIError.ProviderHttpError(message, 400));
+		expect(AIError.is(id, Transient)).toBe(retryable);
+		expect(AIError.retriable(id)).toBe(retryable);
+	});
+
+	it.each([
 		["incomplete-stream", true, false],
 		["empty-body", true, false],
 		["empty-output", true, true],
@@ -149,6 +162,22 @@ describe("AIError.finalize", () => {
 		});
 		expect(result.message).toBe("Your organization has disabled this model");
 		expect(result.status).toBe(403);
+	});
+});
+
+describe("credential configuration errors", () => {
+	it("retains recovery for ordinary transient credential configuration failures", async () => {
+		const error = new AIError.ConfigurationError("Credential resolution failed", {
+			cause: new AIError.StreamTimeoutError("Credential broker request timed out"),
+		});
+		const result = await AIError.finalize(error);
+		const id = AIError.classifyMessage({
+			errorId: result.id,
+			errorMessage: result.message,
+			errorStatus: result.status,
+		});
+		expect(AIError.is(id, Timeout)).toBe(true);
+		expect(AIError.retriable(id)).toBe(true);
 	});
 });
 

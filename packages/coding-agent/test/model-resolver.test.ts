@@ -1,12 +1,21 @@
 import { describe, expect, test, vi } from "bun:test";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { type Api, Effort, type Model, type ModelSpec } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
+import { collapseBuiltVariants } from "@oh-my-pi/pi-catalog/compat/collapse";
+import { cursorModelSelections } from "@oh-my-pi/pi-catalog/discovery/cursor-parameters";
+import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
 import type { ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
-import { parseModelString } from "@oh-my-pi/pi-coding-agent/config/model-selector";
+import {
+	type ModelStringParseOptions,
+	parseModelString,
+	parseRoutedModelString,
+	type RoutedModelString,
+} from "@oh-my-pi/pi-coding-agent/config/model-selector";
 import {
 	expandRoleAlias,
 	extractExplicitThinkingSelector,
@@ -24,6 +33,7 @@ import {
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
 	resolveExactModelIdentity,
+	resolveModelFromSettings,
 	resolveModelFromString,
 	resolveModelOverride,
 	resolveModelOverrideWithAuthFallback,
@@ -31,14 +41,18 @@ import {
 	resolveModelScope,
 	resolveRoleChain,
 	resolveSessionModelSelector,
+	resolveStartupDefaultStatus,
 	scopeAllowList,
 	rolePriorityDefaults,
 	resolveProviderModelReference,
+	formatModelString,
 	formatModelStringWithRouting,
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { DEFAULT_MODEL_ROLE_ALIAS, LEGACY_MODEL_ROLE_ALIAS_PREFIX } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { kNoAuth, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { parseArgs } from "../src/cli/args";
+import cursorCatalogFixture from "../../catalog/test/cursor-available-models.fixture.json";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 
@@ -417,6 +431,157 @@ describe("role priorities and chains", () => {
 		]);
 	});
 
+	test("prefers an exact fallback catalog row without changing the primary, alias order, or requested effort", () => {
+		const primary = { ...rc("bifrost", "team-gateway/bifrost/vendor/primary"), reasoning: true };
+		const fallback = {
+			...rc("bifrost", "team-gateway/bifrost/vendor/fallback"),
+			reasoning: true,
+			thinking: { mode: "effort" as const, efforts: [Effort.Low, Effort.High, Effort.XHigh] },
+		};
+		const directPrimary = { ...primary, id: "vendor/primary" };
+		const direct = {
+			...fallback,
+			id: "vendor/fallback",
+			requestModelId: "actual-direct-wire",
+			baseUrl: "https://direct.invalid/v1",
+			headers: { "x-direct-tenant": "fixture" },
+		};
+		const settings = Settings.isolated({
+			modelRoles: {
+				worker: "bifrost/team-gateway/bifrost/vendor/primary:high",
+				tiny: "bifrost/team-gateway/bifrost/vendor/fallback:xhigh",
+			},
+			"retry.fallbackChains": { worker: ["@worker", "@tiny", "bifrost/vendor/fallback:xhigh"] },
+		});
+		const pool = [primary, fallback, directPrimary, direct];
+		const chain = resolveRoleChain("worker", settings, pool);
+		expect(chain.map(candidate => candidate.model)).toEqual([primary, direct]);
+		expect(chain[1]).toMatchObject({ explicit: true, thinkingLevel: Effort.XHigh });
+		expect(chain[1]!.model).toBe(direct);
+		expect(chain[0]!.model).toBe(primary);
+		const next = { ...fallback, id: "team-gateway/bifrost/vendor/next" };
+		const nextDirect = { ...direct, id: "vendor/next" };
+		settings.overrideModelRoles({ tiny: "bifrost/team-gateway/bifrost/vendor/next:xhigh" });
+		expect(
+			resolveRoleChain("worker", settings, [...pool, next, nextDirect]).map(candidate => candidate.model),
+		).toEqual([primary, nextDirect, direct]);
+	});
+
+	test("retains automatic alias explicitness and native judge protocol metadata", () => {
+		const primary = {
+			...rc("bifrost", "team-gateway/bifrost/typesafe/primary"),
+			api: "typesafe" as const,
+			kind: "judge" as const,
+			requestModelId: "team-gateway/bifrost/typesafe/primary",
+			expectedResponseModelId: "primary",
+		};
+		const fallback = { ...primary, id: "team-gateway/bifrost/typesafe/fallback" };
+		const direct = {
+			...fallback,
+			id: "typesafe/fallback",
+			requestModelId: "typesafe/fallback",
+			expectedResponseModelId: "fallback",
+			baseUrl: "https://direct.invalid/typesafe",
+		};
+		const settings = Settings.isolated({
+			modelRoles: {
+				judge: "bifrost/team-gateway/bifrost/typesafe/primary",
+				tiny: "bifrost/team-gateway/bifrost/typesafe/fallback",
+				default: "bifrost/team-gateway/bifrost/typesafe/primary",
+			},
+		});
+		const chain = resolveRoleChain("judge", settings, [primary, fallback, direct]);
+		expect(chain.map(candidate => [candidate.model, candidate.explicit])).toEqual([
+			[primary, true],
+			[direct, false],
+		]);
+		expect(chain[1]!.model).toBe(direct);
+	});
+
+	test("keeps original fallbacks when counterpart protocol, kind, capability, effort, or enabled scope is incompatible", () => {
+		const primary = rc("bifrost", "vendor/primary");
+		const fallback = {
+			...rc("bifrost", "team-gateway/bifrost/vendor/fallback"),
+			reasoning: true,
+			thinking: { mode: "effort" as const, efforts: [Effort.Low, Effort.XHigh] },
+		};
+		const direct = { ...fallback, id: "vendor/fallback" };
+		const settings = Settings.isolated({
+			modelRoles: { worker: "bifrost/vendor/primary" },
+			"retry.fallbackChains": { worker: ["bifrost/team-gateway/bifrost/vendor/fallback:xhigh"] },
+		});
+		for (const counterpart of [
+			undefined,
+			{ ...direct, api: "anthropic-messages" as const },
+			{ ...direct, kind: "image" as const },
+			{ ...direct, supportsTools: false },
+			{ ...direct, thinking: { mode: "effort" as const, efforts: [Effort.Low] } },
+		]) {
+			expect(
+				resolveRoleChain("worker", settings, [primary, fallback, ...(counterpart ? [counterpart] : [])])[1]?.model,
+			).toBe(fallback);
+		}
+		const scoped = Settings.isolated({
+			modelRoles: { worker: "bifrost/vendor/primary" },
+			"retry.fallbackChains": { worker: ["bifrost/team-gateway/bifrost/vendor/fallback:xhigh"] },
+			enabledModels: ["bifrost/vendor/primary", "bifrost/team-gateway/bifrost/vendor/fallback"],
+		});
+		expect(resolveRoleChain("worker", scoped, [primary, fallback, direct])[1]?.model).toBe(fallback);
+		const wrapper = { ...fallback, id: "team-gateway/cursor/vendor/fallback" };
+		settings.overrideModelRoles({ worker: "bifrost/team-gateway/cursor/vendor/fallback" });
+		expect(resolveRoleChain("worker", settings, [wrapper, direct])[0]?.model).toBe(wrapper);
+		const imageSettings = Settings.isolated({
+			modelRoles: { image: "bifrost/team-gateway/bifrost/vendor/image" },
+			"retry.fallbackChains": { image: [] },
+		});
+		const image = { ...fallback, id: "team-gateway/bifrost/vendor/image", kind: "image" as const };
+		expect(
+			resolveRoleChain("image", imageSettings, [image, { ...image, id: "vendor/image" }]).map(
+				candidate => candidate.model,
+			),
+		).toEqual([image]);
+	});
+
+	test("preserves thinking-off and its canonical required-effort clamp when preferring a transport", () => {
+		const primary = rc("bifrost", "vendor/primary");
+		const gateway = {
+			...rc("bifrost", "team-gateway/bifrost/vendor/fallback"),
+			reasoning: true,
+			thinking: { mode: "effort" as const, efforts: [Effort.Low, Effort.High] },
+		};
+		const direct = {
+			...gateway,
+			id: "vendor/fallback",
+			thinking: { mode: "effort" as const, efforts: [Effort.Low] },
+		};
+		const settings = Settings.isolated({
+			modelRoles: { worker: "bifrost/vendor/primary" },
+			"retry.fallbackChains": { worker: ["bifrost/team-gateway/bifrost/vendor/fallback:off"] },
+		});
+		const off = resolveRoleChain("worker", settings, [primary, gateway, direct])[1];
+		expect(off?.model).toBe(direct);
+		expect(off?.thinkingLevel).toBe(ThinkingLevel.Off);
+		const requiredGateway = { ...gateway, thinking: { ...gateway.thinking, requiresEffort: true } };
+		const requiredDirect = { ...direct, thinking: { ...direct.thinking, requiresEffort: true } };
+		expect(resolveRoleChain("worker", settings, [primary, requiredGateway, direct])[1]?.model).toBe(requiredGateway);
+		expect(resolveRoleChain("worker", settings, [primary, requiredGateway, requiredDirect])[1]?.model).toBe(
+			requiredDirect,
+		);
+		const differentClamp = {
+			...requiredDirect,
+			thinking: { ...requiredDirect.thinking, efforts: [Effort.High] },
+		};
+		expect(resolveRoleChain("worker", settings, [primary, requiredGateway, differentClamp])[1]?.model).toBe(
+			requiredGateway,
+		);
+	});
+
+	test("ignores configured kind roles during default chat-model resolution", () => {
+		const chat = rc("anthropic", "chat-model");
+		const settings = roles({ image: "openai/gpt-image-2" });
+		expect(resolveModelFromSettings({ settings, availableModels: [chat, rc("openai", "gpt-image-2")] })).toBe(chat);
+	});
+
 	test("judge defaults follow the @tiny/@smol/@default roles instead of matching Vertex `@default` ids", () => {
 		const models = [rc("google-vertex", "claude-opus-4-8@default"), rc("local", "qwen-small"), rc("local", "big")];
 		const settings = roles({ tiny: "local/qwen-small", default: "local/big" });
@@ -476,6 +641,35 @@ describe("resolveModelRoleValue", () => {
 			thinkingLevel,
 			explicitThinkingLevel: thinkingLevel !== undefined,
 			warning: undefined,
+		});
+	});
+});
+
+describe("resolveStartupDefaultStatus", () => {
+	const registry = { getAvailable: () => allModels, isUsingSubscription: () => true };
+	// Prepaint reads persisted roles only, not runtime overrides.
+	function persistedDefault(value: string): Settings {
+		const settings = Settings.isolated();
+		settings.setModelRole("default", value);
+		return settings;
+	}
+
+	test("primaryOnly skips a default that resolved through a fallback pattern", () => {
+		// Before extensions register their providers, an extension-backed first pattern misses.
+		const settings = persistedDefault("my-ext/custom-model,anthropic/claude-sonnet-4-5");
+
+		expect(resolveStartupDefaultStatus(settings, registry)?.model.id).toBe("claude-sonnet-4-5");
+		expect(resolveStartupDefaultStatus(settings, registry, { primaryOnly: true })).toBeUndefined();
+	});
+
+	test("primaryOnly keeps a default resolved by its first pattern", () => {
+		const settings = persistedDefault("anthropic/claude-sonnet-4-5:low,openai/gpt-4o");
+
+		expect(resolveStartupDefaultStatus(settings, registry, { primaryOnly: true })).toMatchObject({
+			model: { provider: "anthropic", id: "claude-sonnet-4-5" },
+			thinkingLevel: Effort.Low,
+			autoThinking: false,
+			usingSubscription: true,
 		});
 	});
 });
@@ -559,6 +753,109 @@ describe("resolveAgentModelPatterns", () => {
 		expect(resolveAgentModelPatterns({ agentModel, settings, activeModelPattern })).toEqual(expected);
 	});
 
+	test("requested default aliases inherit the live parent instead of the configured default", () => {
+		const settings = Settings.isolated({
+			modelRoles: { default: "openai/gpt-4o", definition: "anthropic/claude-sonnet-4-5" },
+		});
+		for (const requestModel of ["@default", "*", "pi/default", "default"]) {
+			expect(
+				resolveAgentModelSelection({
+					requestModel,
+					settingsOverride: "@definition",
+					agentModel: "@definition",
+					settings,
+					activeModelPattern: "zai/glm-5.2:high",
+				}),
+			).toEqual({ patterns: ["zai/glm-5.2:high"], role: undefined });
+		}
+		expect(resolveAgentModelPatterns({ requestModel: "@default", settings })).toEqual(["openai/gpt-4o"]);
+		expect(
+			resolveAgentModelPatterns({ requestModel: "@definition", settings, activeModelPattern: "zai/glm-5.2" }),
+		).toEqual(["anthropic/claude-sonnet-4-5"]);
+	});
+
+	test("default:high and suffixed default aliases inherit the active model at the requested level", () => {
+		const settings = Settings.isolated({ modelRoles: { default: "openai/gpt-4o" } });
+		for (const requestModel of ["@default:high", "*:high", "pi/default:high", "default:high"]) {
+			expect(resolveAgentModelSelection({ requestModel, settings, activeModelPattern: "zai/glm-5.2:low" })).toEqual({
+				patterns: ["zai/glm-5.2:high"],
+				role: undefined,
+			});
+		}
+		expect(
+			resolveAgentModelPatterns({ requestModel: "@default", settings, activeModelPattern: "zai/glm-5.2" }),
+		).toEqual(["zai/glm-5.2"]);
+		expect(resolveAgentModelPatterns({ requestModel: "*:xhigh", settings })).toEqual(["openai/gpt-4o:xhigh"]);
+		expect(
+			resolveAgentModelPatterns({ agentModel: "@default:high", settings, activeModelPattern: "zai/glm-5.2" }),
+		).toEqual(["zai/glm-5.2:high"]);
+	});
+
+	test("inherited thinking preserves literal suffix model IDs when a base model also exists", () => {
+		for (const suffix of ["auto", "max"]) {
+			const base = { ...mockModels[0]!, provider: "example", id: "runtime" };
+			const literal = { ...base, id: `runtime:${suffix}` };
+			const modelRegistry = { getAvailable: () => [base, literal] };
+			const selection = resolveAgentModelSelection({
+				requestModel: "@default:high",
+				activeModelPattern: `example/runtime:${suffix}`,
+				modelRegistry,
+			});
+			const result = resolveModelOverride(selection.patterns, modelRegistry);
+			expect(result.model).toBe(literal);
+			expect(result.thinkingLevel).toBe(Effort.High);
+			expect(result.explicitThinkingLevel).toBe(true);
+		}
+	});
+
+	test("comma and array inheritance keep request order and retain explicit inherited effort", () => {
+		const settings = Settings.isolated({ modelRoles: { default: "openai/gpt-4o", smol: "openai/gpt-4o" } });
+		const selection = resolveAgentModelSelection({
+			requestModel: "@default:high,@smol",
+			settingsOverride: "openai/gpt-4o",
+			agentModel: "openai/gpt-4o",
+			settings,
+			activeModelPattern: "anthropic/claude-sonnet-4-5:low",
+		});
+		expect(resolveModelOverride(selection.patterns, { getAvailable: () => mockModels }, settings)).toMatchObject({
+			model: mockModels[0],
+			thinkingLevel: Effort.High,
+		});
+		expect(selection.role).toBeUndefined();
+		const earlierRole = resolveAgentModelSelection({
+			requestModel: ["@smol", "@default:high"],
+			settings,
+			activeModelPattern: "anthropic/claude-sonnet-4-5",
+		});
+		expect(resolveModelOverride(earlierRole.patterns, { getAvailable: () => mockModels }, settings).model).toBe(
+			mockModels[1],
+		);
+		expect(earlierRole.role).toBe("smol");
+		expect(
+			resolveModelOverride(earlierRole.patterns, { getAvailable: () => [mockModels[0]!] }, settings).thinkingLevel,
+		).toBe(Effort.High);
+	});
+
+	test("suffixed task aliases use configured models or inherit the live parent when unset", () => {
+		for (const configured of [false, true]) {
+			const settings = Settings.isolated({
+				modelRoles: configured ? { task: "anthropic/claude-sonnet-4-5:low" } : { default: "openai/gpt-4o" },
+			});
+			for (const agentModel of ["@task:high", "pi/task:high"]) {
+				const selection = resolveAgentModelSelection({
+					agentModel,
+					settings,
+					activeModelPattern: "anthropic/claude-sonnet-4-5:low",
+				});
+				expect(selection.role).toBe(configured ? "task" : undefined);
+				const result = resolveModelOverride(selection.patterns, { getAvailable: () => mockModels }, settings);
+				expect(result.model).toBe(mockModels[0]);
+				expect(result.thinkingLevel).toBe(Effort.High);
+				expect(result.explicitThinkingLevel).toBe(true);
+			}
+		}
+	});
+
 	test("unconfigured roles keep their built-in chains through default fallbacks and alias cycles", () => {
 		const builtin = (agentModel: string) => resolveAgentModelPatterns({ agentModel, settings: Settings.isolated() });
 		const patterns = (agentModel: string, modelRoles: Roles) =>
@@ -631,6 +928,62 @@ describe("resolveModelOverride", () => {
 		expect(exact("openrouter/z-ai/no-such-model:nitro").model).toBeUndefined();
 	});
 
+	test("exactOnly binds a bare canonical id through a policy route", () => {
+		const gatewayModel = (provider: string, id: string) =>
+			buildModel({
+				id,
+				name: id,
+				api: "openai-completions",
+				provider,
+				baseUrl: "https://gateway.invalid/v1",
+				reasoning: true,
+				input: ["text"],
+				cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			});
+		const gatewaySwe = gatewayModel("bifrost", "team-gateway/devin/swe-2-1");
+		const gatewayOpus = gatewayModel("bifrost", "team-gateway/anthropic/claude-opus-5-5");
+		const directOpus = gatewayModel("bifrost", "anthropic/claude-opus-5-5");
+		const registry = {
+			getAvailable: () => [gatewaySwe, gatewayOpus, directOpus],
+			getAll: () => [gatewaySwe, gatewayOpus, directOpus],
+		} as Parameters<typeof resolveModelOverride>[1];
+		const settings = Settings.isolated({ "modelPolicy.routes": { worker1: "bifrost/team-gateway/" } });
+
+		// A model that exists only under the route resolves from its canonical id.
+		const swe = resolveModelOverride(["devin/swe-2-1"], registry, settings, { exactOnly: true });
+		expect(swe.model && formatModelString(swe.model)).toBe("bifrost/team-gateway/devin/swe-2-1");
+
+		// A canonical id present both routed and on a sibling route binds to the policy route.
+		const opus = resolveModelOverride(["anthropic/claude-opus-5-5"], registry, settings, { exactOnly: true });
+		expect(opus.model && formatModelString(opus.model)).toBe("bifrost/team-gateway/anthropic/claude-opus-5-5");
+
+		// A thinking suffix survives the route bind exactly as the full-route form.
+		const bareMax = resolveModelOverride(["devin/swe-2-1:max"], registry, settings, { exactOnly: true });
+		const fullMax = resolveModelOverride(["bifrost/team-gateway/devin/swe-2-1:max"], registry, settings, {
+			exactOnly: true,
+		});
+		expect(bareMax.model && formatModelString(bareMax.model)).toBe("bifrost/team-gateway/devin/swe-2-1");
+		expect(bareMax.explicitThinkingLevel).toBe(true);
+		expect(bareMax.thinkingLevel).toBe(fullMax.thinkingLevel);
+
+		// A selector already naming the route is never double-prefixed.
+		const alreadyRouted = resolveModelOverride(["bifrost/team-gateway/devin/swe-2-1"], registry, settings, {
+			exactOnly: true,
+		});
+		expect(alreadyRouted.model && formatModelString(alreadyRouted.model)).toBe("bifrost/team-gateway/devin/swe-2-1");
+
+		// An unknown id stays unresolved, and with no routes configured nothing changes.
+		expect(
+			resolveModelOverride(["devin/no-such-model"], registry, settings, { exactOnly: true }).model,
+		).toBeUndefined();
+		expect(
+			resolveModelOverride(["devin/swe-2-1"], registry, Settings.isolated({}), { exactOnly: true }).model,
+		).toBeUndefined();
+		expect(resolveModelOverride(["devin/swe-2-1"], registry, undefined, { exactOnly: true }).model).toBeUndefined();
+	});
+
 	test.each<[string, string, Level]>([
 		["sonnet:off", SONNET, "off"],
 		[`${QWEN}:high`, QWEN, Effort.High],
@@ -638,6 +991,44 @@ describe("resolveModelOverride", () => {
 		const result = resolveModelOverride([pattern], registry);
 		expect(route(result.model)).toBe(expected);
 		expect(result).toMatchObject({ thinkingLevel, explicitThinkingLevel: true });
+	});
+});
+
+describe("resolveModelOverrideWithAuthFallback exact candidates", () => {
+	test.each([
+		{
+			name: "a later credentialed exact model",
+			candidate: "openai/gpt-4o:high",
+			credentialed: true,
+			selectsLater: true,
+		},
+		{ name: "a fuzzy near miss", candidate: "openai/gpt-4", credentialed: true, selectsLater: false },
+		{
+			name: "a later model without credentials",
+			candidate: "openai/gpt-4o:high",
+			credentialed: false,
+			selectsLater: false,
+		},
+	])("walks $name without falling back to the parent", async ({ candidate, credentialed, selectsLater }) => {
+		const [primary, later] = mockModels;
+		const parent = { ...primary, id: "parent" };
+		const getApiKey = vi.fn(async (model: Model, _sessionId?: string) =>
+			model === parent || (model === later && credentialed) ? "test-key" : undefined,
+		);
+		const resolved = await resolveModelOverrideWithAuthFallback(
+			["anthropic/claude-sonnet-4-5", candidate],
+			"anthropic/parent",
+			{ getAvailable: () => [primary, later, parent], getApiKey },
+			undefined,
+			"spawn-id",
+			{ exactOnly: true },
+		);
+		expect(resolved.model).toBe(selectsLater ? later : primary);
+		expect(resolved.authFallbackUsed).toBe(false);
+		expect(resolved.thinkingLevel).toBe(selectsLater ? Effort.High : undefined);
+		expect(getApiKey.mock.calls.every(([model, sessionId]) => model !== parent && sessionId === "spawn-id")).toBe(
+			true,
+		);
 	});
 });
 
@@ -727,6 +1118,68 @@ describe("resolveModelOverrideWithAuthFallback", () => {
 		);
 		expect(result.model).toBe(parent);
 	});
+
+	describe("requested candidate authentication order", () => {
+		for (const parentPattern of [PARENT, undefined]) {
+			test(`uses a later authenticated candidate with parent ${parentPattern ?? "omitted"}`, async () => {
+				const authed = registry({ deepseek: KEY }, [parent, task, shared]);
+				const resolved = await resolveModelOverrideWithAuthFallback(
+					["opencode-zen/qwen3.6-plus-free", "deepseek/shared-id:high"],
+					parentPattern,
+					authed,
+				);
+				expect(resolved.model?.id).toBe("shared-id");
+				expect(resolved.authFallbackUsed).toBe(false);
+				expect(resolved.explicitThinkingLevel).toBe(true);
+			});
+		}
+
+		test("exhausts candidates inside a configured role before using the parent", async () => {
+			const settings = Settings.isolated({
+				modelRoles: { qa: "opencode-zen/qwen3.6-plus-free,deepseek/shared-id" },
+			});
+			const authed = registry({ deepseek: KEY }, [parent, task, shared]);
+			const resolved = await resolveModelOverrideWithAuthFallback(
+				["@qa"],
+				"deepseek/deepseek-v4-pro",
+				authed,
+				settings,
+			);
+			expect(resolved.model?.id).toBe("shared-id");
+			expect(resolved.authFallbackUsed).toBe(false);
+		});
+
+		test("accepts a keyless parent after unqualified requested credentials fail", async () => {
+			const local = { ...parent, provider: "ollama", id: "local-model" };
+			const keyless: Pick<ModelRegistry, "getAvailable" | "getApiKey"> = {
+				getAvailable: () => [task, local],
+				getApiKey: async (model: Model<Api>) => (model.provider === "ollama" ? kNoAuth : undefined),
+			};
+			const resolved = await resolveModelOverrideWithAuthFallback(
+				["qwen3.6-plus-free"],
+				"ollama/local-model",
+				keyless,
+			);
+			expect(resolved.model?.id).toBe("local-model");
+			expect(resolved.authFallbackUsed).toBe(true);
+		});
+
+		test("accepts a keyless parent after provider-qualified configured credentials fail", async () => {
+			const local = { ...parent, provider: "ollama", id: "local-model" };
+			const keyless: Pick<ModelRegistry, "getAvailable" | "getApiKey"> = {
+				getAvailable: () => [task, local],
+				getApiKey: async (model: Model<Api>) => (model.provider === "ollama" ? kNoAuth : undefined),
+			};
+			const resolved = await resolveModelOverrideWithAuthFallback(
+				["opencode-zen/qwen3.6-plus-free"],
+				"ollama/local-model",
+				keyless,
+			);
+			expect(resolved.model?.provider).toBe("ollama");
+			expect(resolved.model?.id).toBe("local-model");
+			expect(resolved.authFallbackUsed).toBe(true);
+		});
+	});
 });
 
 describe("resolveExactModelIdentity", () => {
@@ -752,8 +1205,11 @@ describe("resolveSessionModelSelector", () => {
 				hasConfiguredAuth: () => authenticated,
 			} as unknown as ModelRegistry,
 			selector,
+			settings,
 		);
 	const CEREBRAS = { openRouterRouting: { only: ["cerebras"] } };
+	// Fork signature: the restore filters by the session's provider and enabledModels scope.
+	const settings = Settings.isolated();
 
 	test.each<[string, string, Level]>([
 		["openrouter/z-ai/glm-4.7", "openrouter/z-ai/glm-4.7", undefined],
@@ -787,7 +1243,7 @@ describe("resolveSessionModelSelector", () => {
 				"openrouter/qwen/qwen3-coder@cerebras:exacto",
 				registry.getProviderModels("openrouter"),
 			);
-			const restored = resolveSessionModelSelector(registry, `${route(selected.model)}:high`);
+			const restored = resolveSessionModelSelector(registry, `${route(selected.model)}:high`, settings);
 			expect(restored?.model.id).toBe(QWEN_ID);
 			expect(restored?.model.compat).toMatchObject(CEREBRAS);
 			expect(restored?.thinkingLevel).toBe(Effort.High);
@@ -940,6 +1396,38 @@ describe("resolveCliModel", () => {
 			availableModels: [authenticated],
 		});
 		expect(result).toMatchObject({ model: authenticated, error: undefined });
+	});
+
+	test("resolves @best through configured best, then slow, then review, keeping effort suffixes", () => {
+		const registry = { getAll: () => allModels, getAvailable: () => allModels };
+		const slowOnly = Settings.isolated({ modelRoles: { slow: "anthropic/claude-sonnet-4-5" } });
+		const viaSlow = resolveCliModel({ cliModel: "@BEST:high", modelRegistry: registry, settings: slowOnly });
+		expect(viaSlow.error).toBeUndefined();
+		expect(viaSlow.model?.id).toBe("claude-sonnet-4-5");
+		expect(viaSlow.thinkingLevel).toBe(Effort.High);
+		expect(viaSlow.configuredRole).toBe("slow");
+		expect(resolveModelRoleValue("@best", allModels, { settings: slowOnly }).model?.id).toBe("claude-sonnet-4-5");
+
+		const reviewOnly = Settings.isolated({ modelRoles: { review: "openai/gpt-4o" } });
+		expect(resolveCliModel({ cliModel: "@best", modelRegistry: registry, settings: reviewOnly }).model?.id).toBe(
+			"gpt-4o",
+		);
+
+		const configuredBest = Settings.isolated({
+			modelRoles: { best: "anthropic/claude-sonnet-4-5:low", slow: "openai/gpt-4o" },
+		});
+		const preferred = resolveCliModel({ cliModel: "@best", modelRegistry: registry, settings: configuredBest });
+		expect(preferred.model?.id).toBe("claude-sonnet-4-5");
+		expect(preferred.thinkingLevel).toBe(Effort.Low);
+		expect(resolveExplicitModelRole("@best:high", configuredBest)).toBe("best");
+
+		const unconfigured = resolveCliModel({
+			cliModel: "@best",
+			modelRegistry: registry,
+			settings: Settings.isolated({}),
+		});
+		expect(unconfigured.model).toBeUndefined();
+		expect(unconfigured.error).toBeDefined();
 	});
 
 	test("prefers decomposed provider+id over a flat id match when ambiguous", () => {
@@ -1178,6 +1666,47 @@ describe("parseModelString", () => {
 		],
 	])("%s with options %j", (selector, options, expected) => {
 		expect(parseModelString(selector, options)).toEqual(expected);
+	});
+
+	test.each(["high", "off"])("keeps a catalog-proven literal :%s separate from effort", suffix => {
+		const literal = { ...maxSuffixModels[0], id: `coding-router:${suffix}` };
+		const catalog = [maxSuffixModels[0], literal];
+		const isLiteralModelId = (provider: string | undefined, id: string) =>
+			catalog.some(model => (provider === undefined || model.provider === provider) && model.id === id);
+		const selector = `${literal.provider}/${literal.id}`;
+		expect(parseModelString(selector, { isLiteralModelId })).toEqual({
+			provider: literal.provider,
+			id: literal.id,
+		});
+		expect(extractExplicitThinkingSelector(selector, undefined, { isLiteralModelId })).toBeUndefined();
+		expect(extractExplicitThinkingSelector(literal.id, undefined, { isLiteralModelId })).toBeUndefined();
+		const resolved = resolveModelOverride([selector], { getAvailable: () => catalog, getAll: () => catalog });
+		expect(resolved.model?.id).toBe(literal.id);
+		expect(resolved.explicitThinkingLevel).toBe(false);
+	});
+});
+
+describe("parseRoutedModelString", () => {
+	const VERTEX = "google-vertex/claude-opus-4-8@default";
+	const glm = { provider: "openrouter", id: "z-ai/glm-4.7", thinkingLevel: Effort.High, upstream: "cerebras" };
+	// The /models Roles rows and the fallback notices both parse with it: a proven literal id keeps its
+	// `@`, and only an unproven one routes, with the effort on either side of the slug.
+	test.each<[string, ModelStringParseOptions | undefined, RoutedModelString | undefined]>([
+		[
+			`${VERTEX}:high`,
+			{ isLiteralModelId: literalIds(VERTEX) },
+			{ provider: "google-vertex", id: "claude-opus-4-8@default", thinkingLevel: Effort.High, upstream: undefined },
+		],
+		[
+			`${VERTEX}:high`,
+			undefined,
+			{ provider: "google-vertex", id: "claude-opus-4-8", thinkingLevel: Effort.High, upstream: "default" },
+		],
+		[`${GLM_CEREBRAS}:high`, undefined, glm],
+		["openrouter/z-ai/glm-4.7:high@cerebras", undefined, glm],
+		["claude-opus-4-8", undefined, undefined],
+	])("%s with options %j", (selector, options, expected) => {
+		expect(parseRoutedModelString(selector, options)).toEqual(expected);
 	});
 });
 
@@ -1468,9 +1997,10 @@ describe("filterAvailableModelsByEnabledPatterns", () => {
 });
 
 describe("effort-tier variant aliases", () => {
-	const google = { api: "google-generative-ai" } as const;
+	// Fork: the retired-tier alias table is the google-antigravity variant family.
+	const google = { api: "google-gemini-cli" } as const;
 	const variantModels = [
-		mk("google", "gemini-3.5-flash", {
+		mk("google-antigravity", "gemini-3.5-flash", {
 			...google,
 			requestModelId: "gemini-3.5-flash-extra-low",
 			...think("google-level", MIN_HIGH, {
@@ -1485,16 +2015,16 @@ describe("effort-tier variant aliases", () => {
 			}),
 		}),
 		// Live legacy model whose id is also a recycled alias of the family: exact matches keep winning.
-		mk("google", "gemini-3-flash", { ...google, ...think("google-level", MIN_HIGH) }),
+		mk("google-antigravity", "gemini-3-flash", { ...google, ...think("google-level", MIN_HIGH) }),
 		// Auto-derived pair target on a provider without a hand table.
 		mk("venice", "kimi-k2", { api: "openai-completions", ...think("budget", MIN_HIGH) }),
 	];
 
 	test.each<[string, Level]>([
 		// Retired tier ids keep their routed effort; the default wire id shared by several levels sets none.
-		["google/gemini-3.5-flash-low", Effort.High],
-		["google/gemini-3.5-flash-extra-low", undefined],
-		["google/gemini-3.5-flash-low:high", Effort.High],
+		["google-antigravity/gemini-3.5-flash-low", Effort.High],
+		["google-antigravity/gemini-3.5-flash-extra-low", undefined],
+		["google-antigravity/gemini-3.5-flash-low:high", Effort.High],
 	])("%s resolves to the collapsed family", (pattern, thinkingLevel) => {
 		expect(parseModelPattern(pattern, variantModels)).toMatchObject({
 			model: { id: "gemini-3.5-flash" },
@@ -1503,8 +2033,14 @@ describe("effort-tier variant aliases", () => {
 		});
 	});
 
+	test("bare retired tier ids resolve through the alias table", () => {
+		const result = parseModelPattern("gemini-3.5-flash-extra-low", variantModels);
+		expect(result.model?.id).toBe("gemini-3.5-flash");
+		expect(result.model?.provider).toBe("google-antigravity");
+	});
+
 	test("live models beat recycled aliases and consumed X-thinking twins resolve via the grammar fallback", () => {
-		expect(parseModelPattern("google/gemini-3-flash", variantModels).model?.id).toBe("gemini-3-flash");
+		expect(parseModelPattern("google-antigravity/gemini-3-flash", variantModels).model?.id).toBe("gemini-3-flash");
 		expect(parseModelPattern("venice/kimi-k2-thinking", variantModels).model?.id).toBe("kimi-k2");
 		expect(parseModelPattern("kimi-k2-thinking", variantModels).model?.id).toBe("kimi-k2");
 	});
@@ -1574,5 +2110,90 @@ describe("Devin selector parity", () => {
 		expect(resolveProviderModelReference("openai", "claude-mythos-9-high", devinModels)).toBeUndefined();
 		const withRaw = [...devinModels, devin("claude-mythos-9-high")];
 		expect(resolveProviderModelReference("devin", "claude-mythos-9-high", withRaw)?.id).toBe("claude-mythos-9-high");
+	});
+});
+
+describe("Cursor parameterized selectors", () => {
+	const models = collapseBuiltVariants(
+		cursorCatalogFixture.models.flatMap(record =>
+			cursorModelSelections(record).map(selection =>
+				buildModel({
+					id: selection.id,
+					name: selection.name ?? selection.id,
+					api: "cursor-agent",
+					provider: "cursor",
+					baseUrl: "https://api2.cursor.sh",
+					reasoning: record.supportsThinking,
+					input: record.supportsImages ? ["text", "image"] : ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: selection.contextWindow ?? 200_000,
+					maxTokens: 64_000,
+					thinking: selection.thinking,
+					cursorRequestedModels: selection.cursorRequestedModels,
+				}),
+			),
+		),
+	);
+
+	test("legacy xhigh selectors retain effort without changing context or fast lane", () => {
+		const selected = parseModelPattern("cursor/grok-4.7-xhigh", models);
+		expect(selected.model?.id).toBe("grok-4.7");
+		expect(selected.thinkingLevel).toBe(Effort.XHigh);
+		expect(selected.model?.contextWindow).toBe(256_000);
+		expect(selected.model?.cursorRequestedModels?.["grok-4.7-xhigh"]?.maxMode).toBe(false);
+		const canonical = parseModelPattern("cursor/grok-4.7", models);
+		expect(canonical.thinkingLevel).toBeUndefined();
+		expect(canonical.model?.thinking?.defaultLevel).toBe(Effort.High);
+		const fast = parseModelPattern("cursor/grok-4.7-xhigh-fast", models);
+		expect(fast.model?.id).toBe("grok-4.7-fast");
+		expect(fast.thinkingLevel).toBe(Effort.XHigh);
+		const overridden = parseModelPattern("cursor/grok-4.7-xhigh:low", models);
+		expect(overridden.thinkingLevel).toBe(Effort.Low);
+	});
+
+	test("saved wire-form roles retain their context and explicit effort with friendly catalog rows", async () => {
+		const saved = "cursor/grok-4.7[context=500k,reasoning_effort=high,fast=false]:xhigh";
+		const settings = Settings.isolated();
+		settings.setModelRole("task", saved);
+		const registry = { getAll: () => models, getAvailable: () => models };
+		const resolved = resolveCliModel({ cliModel: "@task", modelRegistry: registry, settings });
+		expect(resolved.model?.id).toBe("grok-4.7-500k");
+		expect(resolved.model?.contextWindow).toBe(500_000);
+		expect(resolved.thinkingLevel).toBe(Effort.XHigh);
+		const scoped = await resolveModelScope([saved], registry);
+		expect(scoped.map(entry => [entry.model.id, entry.thinkingLevel])).toEqual([["grok-4.7-500k", Effort.XHigh]]);
+		expect(settings.getModelRole("task")).toBe(saved);
+	});
+
+	test("CLI and role selectors route friendly context lanes and keep effort separate", async () => {
+		const registry = { getAll: () => models, getAvailable: () => models };
+		const cli = resolveCliModel({ cliModel: "cursor/grok-4.7-xhigh", modelRegistry: registry });
+		expect(cli.thinkingLevel).toBe(Effort.XHigh);
+		const role = resolveModelRoleValue("cursor/grok-4.7-xhigh", models);
+		expect(role.thinkingLevel).toBe(Effort.XHigh);
+		const lane = parseModelPattern("cursor/grok-4.7-500k:medium", models);
+		expect(lane.model?.id).toBe("grok-4.7-500k");
+		expect(lane.model?.contextWindow).toBe(500_000);
+		expect(lane.thinkingLevel).toBe(Effort.Medium);
+		const fastLane = parseModelPattern("cursor/grok-4.7-500k-fast:xhigh", models);
+		expect(fastLane.model?.id).toBe("grok-4.7-500k-fast");
+		expect(fastLane.thinkingLevel).toBe(Effort.XHigh);
+		if (!lane.model || lane.thinkingLevel !== Effort.Medium)
+			throw new Error("Friendly Cursor context selection was lost");
+		expect(lane.model.cursorRequestedModels?.[resolveWireModelId(lane.model, lane.thinkingLevel)]).toEqual({
+			modelId: "grok-4.7",
+			maxMode: true,
+			parameters: [
+				{ id: "context", value: "500k" },
+				{ id: "reasoning_effort", value: "medium" },
+				{ id: "fast", value: "false" },
+			],
+		});
+		const cliScope = parseArgs(["--models", "cursor/grok-4.7-500k:medium,cursor/grok-4.7-xhigh"]);
+		const scoped = await resolveModelScope(cliScope.models ?? [], registry);
+		expect(scoped.map(entry => ({ id: entry.model.id, effort: entry.thinkingLevel }))).toEqual([
+			{ id: "grok-4.7-500k", effort: Effort.Medium },
+			{ id: "grok-4.7", effort: Effort.XHigh },
+		]);
 	});
 });

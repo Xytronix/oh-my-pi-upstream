@@ -31,6 +31,43 @@ describe("OpenAI-compatible discovery", () => {
 	});
 });
 
+describe("gateway discovery correlation", () => {
+	it.each([
+		{ provider: "bifrost", expectedGateway: true },
+		{ provider: "typed-alias", providerType: "bifrost", expectedGateway: true },
+		{ provider: "flagged-alias", gateway: "bifrost" as const, expectedGateway: true },
+		{ provider: "direct", expectedGateway: false },
+	])("keeps $provider discovery route metadata scoped to the configured gateway", async route => {
+		const calls: RequestInit[] = [];
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const models = await fetchOpenAICompatibleModels({
+				...route,
+				api: "openai-completions",
+				baseUrl: "https://configured.test/team/bf/v1",
+				fetch: async (_input, init) => {
+					calls.push(init ?? {});
+					return Response.json({ data: [{ id: "gateway-discovery-fixture" }] });
+				},
+			});
+			expect(models?.[0]?.gateway).toBe(route.expectedGateway ? "bifrost" : undefined);
+		}
+		expect(calls).toHaveLength(2);
+		for (const call of calls) {
+			const headers = new Headers(call.headers);
+			expect(headers.get("x-bf-lh-purpose")).toBe(route.expectedGateway ? "discovery" : null);
+			expect(headers.has("x-request-id")).toBe(route.expectedGateway);
+			expect(headers.has("x-bf-session-id")).toBe(false);
+			expect(headers.has("x-bf-lh-project")).toBe(false);
+			expect(call.redirect).toBe(route.expectedGateway ? "error" : undefined);
+		}
+		if (route.expectedGateway) {
+			expect(new Headers(calls[0].headers).get("x-request-id")).not.toBe(
+				new Headers(calls[1].headers).get("x-request-id"),
+			);
+		}
+	});
+});
+
 describe("discovery extra-CA fallback fetch", () => {
 	const SAMPLE_PEM = "-----BEGIN CERTIFICATE-----\nMIIBkTCCATegAwIBAgIUF/sample=\n-----END CERTIFICATE-----\n";
 	const originalFetch = globalThis.fetch;

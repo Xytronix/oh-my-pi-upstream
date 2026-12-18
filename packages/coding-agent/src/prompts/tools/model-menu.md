@@ -1,0 +1,6 @@
+{% if roles %}Pick by the job{% if policy %} (same names on every machine){% endif %}:
+{% for r in roles sep "\n" %}- `@{{ r.role }}` `{{ r.value }}`{% if r.use %}: {{ r.use }}{% endif %}{% endfor %}
+{% endif %}{% if models %}{% if roles %}Or an{% else %}An{% endif %} exact id{% if policy %} with an allowed level{% endif %}: {% for m in models sep ", " %}`{{ m.id }}`{% if m.efforts %} ({% for e in m.efforts sep "|" %}{{ e }}{% endfor %}){% endif %}{% endfor %}{% if omittedModels %}, and {{ omittedModels }} more{% endif %}.
+{% endif %}{% if policy %}{% if omittedModels %}Any exact model policy id with an allowed level is also accepted.
+{% endif %}{% endif %}{% if parentModel %}Your own current model and the selected bundled/user agent's configured model are also allowed.
+{% endif %}A role takes `:level` from its model's levels. `@upstream` pins an aggregator route; no globs or partial ids. {% if refuses %}Anything else is refused, never substituted.{% else %}Stay inside this menu: anything else is logged as a model policy violation.{% endif %} {% if fallback %}An unavailable pick may move to a fallback inside the policy; the{% else %}The{% endif %} result's `<model>` line says what ran and why.

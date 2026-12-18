@@ -9,35 +9,59 @@
  * revival) and are only removed on explicit release/teardown.
  */
 
-import { logger } from "@oh-my-pi/pi-utils";
+import type { AgentPeerMetadata, FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { logger, withTimeout } from "@oh-my-pi/pi-utils";
+import { findScopedSettings } from "../config/settings";
+import type { Settings } from "../config/settings";
+import type { IrcMessage, IrcSendOptions } from "../irc/bus";
 import type { MCPToolGrant } from "../mcp/manager";
+import type { AgentSession } from "../session/agent-session";
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { AiuTotals } from "../session/aiu-billing";
 import { type ProjectPathMove, remapMovePath } from "../session/move-control";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "../task/task-details";
-import { type AgentMetricsSummary, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
+import {
+	type AgentMetricsSummary,
+	type AgentStatus,
+	type ExternalAgentControls,
+	type ExternalAgentExecution,
+	MAIN_AGENT_ID,
+} from "./agent-hub-types";
 import { noteAgentArrival } from "../ui/tools/agent-identity";
+import { cfgSupervisorMcpUrl } from "../config/fork-settings";
+import { SUPERVISOR_CALLER_TOKEN_HEADER, supervisorCallerToken } from "./supervisor-caller";
 export { MAIN_AGENT_ID };
 export type { AgentStatus, AgentMetricsSummary };
+
+/** External transport always has a finite deadline, including indefinite IRC waits. */
+const DEFAULT_IRC_TIMEOUT_MS = 120_000;
+
+/**
+ * Time a Supervisor prompt call needs beyond its wait_seconds: a Grok webhook
+ * POST alone may take 30 s before the wait starts, plus network.
+ */
+export const SUPERVISOR_PROMPT_MARGIN_MS = 45_000;
 
 /**
  * - `main`/`sub`: the user-facing agent tree (driving agent + task subagents).
  * - `advisor`: a passive review transcript persisted like a subagent for usage
  *   attribution and Agent Hub observability, but never a peer — hidden from
  *   agent-facing rosters (`proc://`, `history://`) and not messageable/revivable.
+ * - `external`: a Supervisor execution or virtual messaging endpoint; never a local session.
  */
-export type AgentKind = "main" | "sub" | "advisor";
+export type AgentKind = "main" | "sub" | "advisor" | "external";
 
 /**
  * Run lifecycle milestones, stamped as they happen and scoped to the CURRENT
  * run: they are cleared when the ref re-enters `running` for a follow-up or
- * wake turn. Launch is the ref's `createdAt`; these are the post-launch
- * boundaries the parent needs to tell a genuinely working agent from one whose
- * accepted result never terminalized.
+ * wake turn. These boundaries let the parent distinguish a genuinely working
+ * agent from one whose accepted result never terminalized.
  */
 export interface AgentRunLifecycle {
+	/** Observed start of the current run, not the age of its registration. */
+	startedAt?: number;
 	/** When the run produced its final response (an accepted terminal `yield`). */
 	responseAt?: number;
 	/** When the run's final result was accepted by its driver. */
@@ -87,12 +111,21 @@ export interface AgentRef {
 	/** Unique per ref object, minted by the owning registry; `register`/`reopen` mint a new one. */
 	readonly generation: number;
 	displayName: string;
+	/** Observed session title, distinct from the launch/display name. */
+	sessionTitle?: string;
+	/** Presentation-only metadata for virtual peers with no execution observation. */
+	peer?: AgentPeerMetadata;
 	kind: AgentKind;
 	parentId?: string;
+	/** Durable ownership of external executions; not a permission grant. */
+	parentSessionId?: string;
+	rootSessionId?: string;
+	execution?: ExternalAgentExecution;
+	external?: ExternalAgentControls;
 	/** Identity of the live spawner, independent of its registry name. */
 	parentSessionKey?: string;
 	status: AgentStatus;
-	/** Null exactly when parked/aborted. */
+	/** Null when parked/aborted or externally hosted. */
 	session: AgentSessionHandle | null;
 	sessionFile: string | null;
 	createdAt: number;
@@ -101,7 +134,9 @@ export interface AgentRef {
 	activity?: string;
 	/** Persisted identity and telemetry restored after the live observer is gone. */
 	history?: AgentHistorySummary;
-	/** Run lifecycle milestones (launch is {@link createdAt}). */
+	/** Supervisor messaging endpoint, independent of local session revival. */
+	deliverExternal?: (message: IrcMessage, options?: IrcSendOptions) => Promise<string | undefined>;
+	/** Current-run timing and result-delivery milestones. */
 	lifecycle?: AgentRunLifecycle;
 	/**
 	 * Driven by an extension that runs it elsewhere (`ctx.startAgent`): it never has a local session, its `status` is
@@ -151,6 +186,14 @@ export function isResumable(ref: AgentRef | undefined): boolean {
 	return (ref?.status === "parked" || ref?.status === "aborted") && ref.sessionFile !== null;
 }
 
+/**
+ * Supervisor jobs of a live session homed on this thread. A session handle for
+ * another thread carries none: Supervisor jobs stay with their top-level session.
+ */
+export function sessionSupervisorJobs(session: AgentSessionHandle | null | undefined): AgentSession["supervisorJobs"] {
+	return session && "supervisorJobs" in session ? (session as AgentSession).supervisorJobs : undefined;
+}
+
 export type RegistryEvent =
 	| { type: "registered"; ref: AgentRef }
 	| { type: "status_changed"; ref: AgentRef }
@@ -163,8 +206,15 @@ export type RegistryListener = (event: RegistryEvent) => void;
 export interface RegisterInput {
 	id: string;
 	displayName: string;
+	sessionTitle?: string;
+	peer?: AgentPeerMetadata;
 	kind: AgentKind;
 	parentId?: string;
+	parentSessionId?: string;
+	rootSessionId?: string;
+	execution?: ExternalAgentExecution;
+	external?: ExternalAgentControls;
+	deliverExternal?: AgentRef["deliverExternal"];
 	/** Live identity of the session that spawned this agent. */
 	parentSessionKey?: string;
 	session: AgentSessionHandle | null;
@@ -184,6 +234,260 @@ export interface RegisterInput {
 	lifecycle?: AgentRunLifecycle;
 	/** See {@link AgentRef.runsElsewhere}. */
 	runsElsewhere?: true;
+}
+/** Supervisor routes minted OMP ids and explicitly namespaced, configured Grok ids. */
+const SUPERVISOR_ID_PATTERN = /^(agt_|sub_)/;
+const GROK_PEER_ID_PATTERN = /^grok-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/** Whether a new execution observation differs beyond its advancing run duration. */
+function executionObservationChanged(
+	previous: ExternalAgentExecution | undefined,
+	next: ExternalAgentExecution,
+): boolean {
+	if (!previous) return true;
+	const keys = new Set([...Object.keys(previous), ...Object.keys(next)] as Array<keyof ExternalAgentExecution>);
+	for (const key of keys) {
+		if (key !== "durationMs" && previous[key] !== next[key]) return true;
+	}
+	return false;
+}
+
+interface SupervisorPromptOutcome {
+	ok: boolean;
+	replyText?: string;
+	error?: string;
+}
+/** Shared transport for lazily addressed peers and owned external executions. */
+interface SupervisorPromptArgs {
+	fetchImpl: FetchImpl;
+	mcpUrl: string;
+	agentId: string;
+	text: string;
+	from: string;
+	fromPeer?: AgentPeerMetadata;
+	/** Runtime-owned sender session id; Supervisor refuses targets resolving to it. */
+	senderSessionId?: string;
+	/** OMP delivery mode; one-shot webhook peers leave it unset. */
+	mode: "steer" | "follow_up" | "aside" | undefined;
+	awaitReply: boolean;
+	timeoutMs?: number;
+	signal?: AbortSignal;
+	/** Sent as the caller token header; never logged. */
+	callerToken?: string;
+}
+
+interface SupervisorToolOutcome {
+	ok: boolean;
+	result?: unknown;
+	error?: string;
+}
+
+function supervisorTimeoutMs(timeoutMs: number | undefined): number {
+	return timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
+		? Math.min(timeoutMs, 2_147_483_647)
+		: DEFAULT_IRC_TIMEOUT_MS;
+}
+
+/**
+ * Matches the error a Supervisor tool returns when a job's capture log is gone, e.g.
+ * `RPC log unavailable: open /home/user/.omp/supervisor/logs/<job>.log: no such file or directory`
+ * from `events` after the log was deleted or the Supervisor moved hosts. The Supervisor sends it as
+ * free text, with no structured code, so this mirrors that message; update it with the message.
+ */
+export const SUPERVISOR_CAPTURE_LOG_GONE_RE = /\bRPC log unavailable\b/i;
+
+/** Shared JSON-RPC transport for Supervisor tools; does not register or resolve peers. */
+export async function callSupervisorTool(
+	fetchImpl: FetchImpl,
+	mcpUrl: string,
+	name: string,
+	args: Record<string, unknown>,
+	options: { timeoutMs?: number; signal?: AbortSignal; callerToken?: string } = {},
+): Promise<SupervisorToolOutcome> {
+	if (options.signal?.aborted) {
+		return {
+			ok: false,
+			error: options.signal.reason instanceof Error ? options.signal.reason.message : "Send aborted",
+		};
+	}
+	const controller = new AbortController();
+	const timeoutMs = supervisorTimeoutMs(options.timeoutMs);
+	try {
+		return await withTimeout(
+			readSupervisorTool(fetchImpl, mcpUrl, name, args, controller.signal, options.callerToken),
+			timeoutMs,
+			`Supervisor ${name} timed out`,
+			options.signal,
+		);
+	} catch (error) {
+		return { ok: false, error: error instanceof Error ? error.message : String(error) };
+	} finally {
+		controller.abort();
+	}
+}
+
+async function readSupervisorTool(
+	fetchImpl: FetchImpl,
+	mcpUrl: string,
+	name: string,
+	args: Record<string, unknown>,
+	signal: AbortSignal,
+	callerToken: string | undefined,
+): Promise<SupervisorToolOutcome> {
+	let res: Response;
+	try {
+		res = await fetchImpl(mcpUrl, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "application/json, text/event-stream",
+				...(callerToken ? { [SUPERVISOR_CALLER_TOKEN_HEADER]: callerToken } : {}),
+			},
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: `omp-hub-${Date.now()}`,
+				method: "tools/call",
+				params: { name, arguments: args },
+			}),
+			signal,
+		});
+	} catch (error) {
+		return { ok: false, error: error instanceof Error ? error.message : String(error) };
+	}
+	let payload: unknown;
+	try {
+		const contentType = res.headers.get("content-type") ?? "";
+		if (!res.ok) {
+			return { ok: false, error: `HTTP ${res.status}` };
+		}
+		if (contentType.includes("text/event-stream")) {
+			const sseText = await res.text();
+			for (const line of sseText.split("\n")) {
+				const trimmed = line.trim();
+				if (!trimmed.startsWith("data:")) continue;
+				const data = trimmed.slice(5).trim();
+				if (!data || data === "[DONE]") continue;
+				try {
+					payload = JSON.parse(data) as unknown;
+				} catch {
+					continue;
+				}
+			}
+		} else {
+			payload = (await res.json()) as unknown;
+		}
+	} catch (error) {
+		return { ok: false, error: error instanceof Error ? error.message : String(error) };
+	}
+	if (!payload || typeof payload !== "object") return { ok: false, error: "empty MCP response" };
+	const rpc = payload as { error?: { message?: unknown }; result?: unknown };
+	if (rpc.error) {
+		return { ok: false, error: typeof rpc.error.message === "string" ? rpc.error.message : "MCP error" };
+	}
+	const result = rpc.result;
+	if (result && typeof result === "object" && "isError" in result && result.isError) {
+		return { ok: false, error: supervisorResultText(result) || `${name} rejected` };
+	}
+	return { ok: true, result };
+}
+
+function supervisorResultText(result: unknown): string {
+	if (!result || typeof result !== "object" || !("content" in result) || !Array.isArray(result.content)) {
+		return "";
+	}
+	return result.content
+		.map(block => (block && typeof block.text === "string" ? block.text : ""))
+		.join("\n")
+		.trim();
+}
+
+export async function callSupervisorPrompt(args: SupervisorPromptArgs): Promise<SupervisorPromptOutcome> {
+	const waitSeconds = args.awaitReply
+		? Math.max(1, Math.min(120, Math.floor(supervisorTimeoutMs(args.timeoutMs) / 1000)))
+		: 0;
+	const outcome = await callSupervisorTool(
+		args.fetchImpl,
+		args.mcpUrl,
+		"prompt",
+		{
+			agent_id: args.agentId,
+			text: args.text,
+			...(args.mode ? { mode: args.mode } : {}),
+			wait_seconds: waitSeconds,
+			wait_for: args.awaitReply ? "ack" : "none",
+			from: args.from,
+			...(args.senderSessionId ? { sender_session_id: args.senderSessionId } : {}),
+			source: { ...args.fromPeer, kind: "agent", from: args.from },
+		},
+		// The client must outlast Supervisor's own wait, or a delivered prompt reads as a failure.
+		{
+			timeoutMs: waitSeconds * 1000 + SUPERVISOR_PROMPT_MARGIN_MS,
+			signal: args.signal,
+			callerToken: args.callerToken,
+		},
+	);
+	if (!outcome.ok) return { ok: false, error: outcome.error };
+	return { ok: true, replyText: supervisorReceiptReply(supervisorResultText(outcome.result)) };
+}
+
+/**
+ * The peer's answer carried in a Supervisor prompt receipt, if any. The receipt
+ * itself (delivery id, status, `delivered`) is not an answer: a peer acks a
+ * message as soon as it is injected with an empty `result`, and replies, if at
+ * all, with its own message.
+ */
+function supervisorReceiptReply(text: string): string | undefined {
+	let receipt: unknown;
+	try {
+		receipt = JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+	if (!receipt || typeof receipt !== "object" || !("result" in receipt)) return undefined;
+	return typeof receipt.result === "string" && receipt.result.trim() ? receipt.result : undefined;
+}
+
+/** Resolve a Supervisor id lazily; no discovery, registration, or network I/O. */
+export function resolveSupervisorPeer(
+	id: string,
+	settings: Settings | undefined,
+	fetchOverride?: FetchImpl,
+): AgentRef | undefined {
+	if (!SUPERVISOR_ID_PATTERN.test(id) && !GROK_PEER_ID_PATTERN.test(id)) return undefined;
+	const url = settings ? cfgSupervisorMcpUrl.get(settings) : undefined;
+	if (typeof url !== "string" || !url.trim()) return undefined;
+	const mcpUrl = url.trim();
+	return {
+		id,
+		// Resolved per lookup and never registered; registry-minted generations start at 1.
+		generation: 0,
+		displayName: id,
+		peer: { route: GROK_PEER_ID_PATTERN.test(id) ? "grok-webhook" : "supervisor" },
+		kind: "external",
+		status: "idle",
+		session: null,
+		sessionFile: null,
+		createdAt: Date.now(),
+		lastActivity: Date.now(),
+		deliverExternal: async (message, options) => {
+			const outcome = await callSupervisorPrompt({
+				fetchImpl: fetchOverride ?? fetch,
+				mcpUrl,
+				callerToken: supervisorCallerToken(settings),
+				agentId: id,
+				text: message.body,
+				from: message.from,
+				fromPeer: message.fromPeer,
+				senderSessionId: options?.senderSessionId,
+				mode: GROK_PEER_ID_PATTERN.test(id) ? undefined : "aside",
+				awaitReply: options?.expectsReply === true,
+				timeoutMs: options?.timeoutMs,
+				signal: options?.signal,
+			});
+			if (!outcome.ok) throw new Error(`supervisor failed — ${outcome.error ?? "unknown error"}`);
+			return outcome.replyText;
+		},
+	};
 }
 
 /** Public surface of the process-global agent registry, implemented locally on main and by a proxy in workers. */
@@ -238,6 +542,17 @@ export interface AgentRegistryApi {
 	isRunning(ref: AgentRef): boolean;
 	/** Mirror a session's run-state notifications into ref `id`; returns the unsubscribe function. */
 	syncSessionStatus(id: string, session: AgentSessionHandle): () => void;
+	/** Apply an authoritative title observation without changing the agent's launch name. */
+	setSessionTitle(id: string, title: string | undefined, expected?: AgentRefExpectation): boolean;
+	/** Reuse the executor's clock when it knows the start of this native run. */
+	markRunStarted(id: string, startedAt: number, expected?: AgentRefExpectation): boolean;
+	/** Keep observed session titles current; returns the unsubscribe function. */
+	syncSessionTitle(id: string, session: AgentSession): () => void;
+	/**
+	 * Update an owned external projection. Main-thread only: Supervisor jobs belong to a
+	 * top-level session, so a worker proxy never projects external executions.
+	 */
+	updateExternal?(id: string, execution: ExternalAgentExecution, status: AgentStatus, expected: AgentRef): boolean;
 	/** Subscribe to registry events; returns the unsubscribe function. */
 	onChange(listener: RegistryListener): () => void;
 }
@@ -268,12 +583,18 @@ export class AgentRegistry implements AgentRegistryApi {
 	/** {@link list}'s snapshot until a ref is added or removed. */
 	#snapshot: readonly AgentRef[] | undefined;
 	readonly #listeners = new Set<RegistryListener>();
+	#externalResolver?: (id: string) => AgentRef | undefined;
 	/** Last generation minted for a ref object of this registry. */
 	#generation = 0;
 	/** Launch reservations: the token of the launch holding each reserved id. */
 	readonly #launches = new Map<string, string>();
 	/** Which of these agents are blocked until others finish. */
 	readonly awaits: AgentAwaitsApi = new AgentAwaits();
+
+	/** Resolve virtual peers on demand without registration events or persistence. */
+	setExternalResolver(resolver: ((id: string) => AgentRef | undefined) | undefined): void {
+		this.#externalResolver = resolver;
+	}
 
 	#matchesExpected(ref: AgentRef, expected?: AgentRefExpectation): boolean {
 		return expected === undefined || ref === expected || ref.session === expected;
@@ -285,13 +606,23 @@ export class AgentRegistry implements AgentRegistryApi {
 	}
 
 	register(input: RegisterInput): AgentRef {
+		if (input.kind === "external" && (input.session !== null || !input.execution)) {
+			throw new Error("External executions require execution metadata and no local session");
+		}
 		const now = Date.now();
 		const ref: AgentRef = {
 			id: input.id,
 			generation: ++this.#generation,
 			displayName: input.displayName,
+			sessionTitle: input.sessionTitle,
+			peer: input.peer,
 			kind: input.kind,
 			parentId: input.parentId,
+			parentSessionId: input.parentSessionId,
+			rootSessionId: input.rootSessionId,
+			execution: input.execution,
+			external: input.external,
+			deliverExternal: input.deliverExternal,
 			parentSessionKey: input.parentSessionKey,
 			status: input.status ?? "running",
 			session: input.session,
@@ -308,7 +639,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		this.#refs.set(ref.id, ref);
 		this.#snapshot = undefined;
 		// Name colours follow arrival order; a re-registered or restored ref keeps its original `createdAt`.
-		if (ref.kind === "sub") noteAgentArrival(this);
+		if (ref.kind === "sub" || ref.kind === "external") noteAgentArrival(this);
 		this.#emit({ type: "registered", ref });
 		return ref;
 	}
@@ -428,6 +759,51 @@ export class AgentRegistry implements AgentRegistryApi {
 		return true;
 	}
 
+	/** Apply an authoritative title observation without changing the agent's launch name. */
+	setSessionTitle(id: string, title: string | undefined, expected?: AgentRefExpectation): boolean {
+		const ref = this.#refs.get(id);
+		if (!ref || !this.#matchesExpected(ref, expected)) return false;
+		const sessionTitle = title?.trim() ? title : undefined;
+		if (ref.sessionTitle === sessionTitle) return true;
+		ref.sessionTitle = sessionTitle;
+		this.#emit({ type: "metadata_changed", ref });
+		return true;
+	}
+
+	/** Reuse the executor's clock when it knows the start of this native run. */
+	markRunStarted(id: string, startedAt: number, expected?: AgentRefExpectation): boolean {
+		const ref = this.#refs.get(id);
+		if (
+			!ref ||
+			ref.kind === "external" ||
+			ref.status !== "running" ||
+			!Number.isFinite(startedAt) ||
+			!this.#matchesExpected(ref, expected)
+		)
+			return false;
+		if (ref.lifecycle?.startedAt === startedAt) return true;
+		ref.lifecycle = { startedAt };
+		this.#emit({ type: "metadata_changed", ref });
+		return true;
+	}
+
+	/** Update an owned external projection without manufacturing a live session. */
+	updateExternal(id: string, execution: ExternalAgentExecution, status: AgentStatus, expected: AgentRef): boolean {
+		const ref = this.#refs.get(id);
+		if (ref !== expected || ref.kind !== "external" || (ref.status === "aborted" && status !== "aborted"))
+			return false;
+		// A running execution's poll is its heartbeat. Once the backend reports it settled,
+		// re-reading the same observation (e.g. while the result drains) is not activity.
+		const active = execution.status === "running" || executionObservationChanged(ref.execution, execution);
+		ref.execution = execution;
+		ref.sessionTitle = execution.sessionTitle;
+		ref.history = { ...ref.history, agent: execution.backend, resolvedModel: execution.model };
+		if (!this.setStatus(id, status, ref)) return false;
+		if (active) ref.lastActivity = Date.now();
+		this.#emit({ type: "metadata_changed", ref });
+		return true;
+	}
+
 	setStatus(id: string, status: AgentStatus, expected?: AgentRefExpectation): boolean {
 		const ref = this.#refs.get(id);
 		if (!ref) return this.#rejectStatusUpdate(id, status, "missing-ref");
@@ -451,7 +827,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			// Milestones are run-scoped. A ref reused by a follow-up or wake
 			// turn must not carry the previous run's response/acceptance into
 			// the new run, or a later yield-less turn would look accepted.
-			ref.lifecycle = undefined;
+			ref.lifecycle = ref.kind === "external" ? undefined : { startedAt: ref.lastActivity };
 		} else if (leftRunning) {
 			ref.lifecycle = { ...ref.lifecycle, terminalAt: ref.lastActivity };
 		}
@@ -538,7 +914,8 @@ export class AgentRegistry implements AgentRegistryApi {
 		// Never attach a late-created session to a hard-killed tombstone. This
 		// closes the race between a parked reviver claiming the ref and finishing
 		// createAgentSession after an explicit kill.
-		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
+		if (!ref || ref.kind === "external" || ref.status === "aborted" || !this.#matchesExpected(ref, expected))
+			return false;
 		ref.session = session;
 		if (isLocalAgentSession(session)) setTranscriptStorage(ref, localTranscriptStorage(session));
 		if (sessionFile !== undefined) {
@@ -572,7 +949,10 @@ export class AgentRegistry implements AgentRegistryApi {
 	}
 
 	get(id: string): AgentRef | undefined {
-		return this.#refs.get(id);
+		return (
+			this.#refs.get(id) ??
+			(this.#externalResolver ? this.#externalResolver(id) : resolveSupervisorPeer(id, findScopedSettings()))
+		);
 	}
 
 	list(): readonly AgentRef[] {
@@ -582,21 +962,47 @@ export class AgentRegistry implements AgentRegistryApi {
 
 	/**
 	 * Returns every alive agent (running | idle) except the caller. Advisor refs
-	 * are observability-only transcripts, never peers, so they are excluded.
+	 * are observability-only transcripts, never peers, so they are excluded, and
+	 * so is an external agent whose execution ended: it takes no more messages.
 	 * Flat namespace: every other agent is visible.
 	 */
 	listVisibleTo(id: string): AgentRef[] {
+		const callerRootSessionId = this.#supervisorRootSessionId(id);
 		return this.list().filter(
-			ref => ref.id !== id && ref.kind !== "advisor" && (ref.status === "running" || ref.status === "idle"),
+			ref =>
+				ref.id !== id &&
+				ref.kind !== "advisor" &&
+				(ref.kind !== "external" ||
+					(ref.rootSessionId !== undefined &&
+						ref.rootSessionId === callerRootSessionId &&
+						(ref.execution?.status === undefined || ref.execution.status === "running"))) &&
+				(ref.status === "running" || ref.status === "idle"),
 		);
 	}
 
 	/**
-	 * Whether a ref's claimed running state is corroborated by its attached live session:
+	 * Supervisor root of `id`: its own session's, else the nearest ancestor's. A subagent homed
+	 * on a worker thread holds no Supervisor jobs of its own, so its ancestors answer for it.
+	 */
+	#supervisorRootSessionId(id: string): string | undefined {
+		const visited = new Set<string>();
+		let ref = this.#refs.get(id);
+		while (ref && !visited.has(ref.id)) {
+			visited.add(ref.id);
+			const jobs = sessionSupervisorJobs(ref.session);
+			if (jobs) return jobs.rootSessionId;
+			ref = ref.parentId ? this.#refs.get(ref.parentId) : undefined;
+		}
+		return undefined;
+	}
+
+	/**
+	 * External running state is backend-reported; native state is corroborated by a live session:
 	 * its run is open, streaming or paused until a job, child or peer message resumes it.
 	 */
 	isRunning(ref: AgentRef): boolean {
 		if (ref.status !== "running") return false;
+		if (ref.kind === "external") return ref.execution !== undefined;
 		// An agent run elsewhere has no local session to corroborate; its extension keeps `status` true.
 		return ref.runsElsewhere === true || ref.session?.runStartedAt !== undefined;
 	}
@@ -605,8 +1011,18 @@ export class AgentRegistry implements AgentRegistryApi {
 	syncSessionStatus(id: string, session: AgentSessionHandle): () => void {
 		const unsubscribe = session.subscribeRunState(status => {
 			this.setStatus(id, status, session);
+			if (status === "running" && this.#refs.get(id)?.lifecycle?.startedAt === undefined) {
+				this.markRunStarted(id, Date.now(), session);
+			}
 		});
 		return unsubscribe;
+	}
+
+	/** Keep observed session titles current without conflating them with launch names. */
+	syncSessionTitle(id: string, session: AgentSession): () => void {
+		const sync = () => this.setSessionTitle(id, session.sessionManager.getSessionName(), session);
+		sync();
+		return session.sessionManager.onSessionNameChanged(sync);
 	}
 
 	onChange(listener: RegistryListener): () => void {

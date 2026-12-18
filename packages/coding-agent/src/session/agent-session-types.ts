@@ -11,12 +11,15 @@ import type {
 	AssistantMessage,
 	AudioContent,
 	Context,
+	Effort,
 	ImageContent,
+	InferenceSessionContext,
 	Message,
 	MessageAttribution,
 	Model,
 	OAuthAccountSummary,
 	ServiceTierByFamily,
+	ServiceTierFamily,
 	SimpleStreamOptions,
 	ToolChoice,
 } from "@oh-my-pi/pi-ai";
@@ -45,6 +48,7 @@ import type { ContextUsage } from "../extensibility/extensions/types";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
+import type { SupervisorJobs } from "../registry/supervisor-jobs";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { SessionSecrets } from "../secrets/session-secrets";
 import type { ImageDescriptions } from "../utils/image-vision-fallback";
@@ -57,7 +61,12 @@ import type { ToolSession } from "../tools";
 import type { ToolCommandState } from "../tools/tool-commands";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { PersistentThinking } from "./persistent-thinking";
-import type { SettingsGatedToolDelta, SkillVisibilitySnapshot, SystemPromptRebuilder } from "./session-tools";
+import type {
+	EvalBridgeSnapshot,
+	SettingsGatedToolDelta,
+	SkillVisibilitySnapshot,
+	SystemPromptRebuilder,
+} from "./session-tools";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
 import type { SessionManager } from "./session-manager";
@@ -201,6 +210,8 @@ export interface InitialRetryFallbackState {
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
 	/** Prevent cooldown restoration when startup selected this fallback from live usage health. */
 	pinned?: boolean;
+	/** Why the configured primary could not be used, e.g. `Model "x/y" not found`. */
+	reason?: string;
 }
 
 /** Dependencies and initial state used to construct an AgentSession. */
@@ -246,16 +257,34 @@ export interface AgentSessionConfig {
 	scopedModelsFromSettings?: boolean;
 	/** Initial session thinking selector. */
 	thinkingLevel?: ConfiguredThinkingLevel;
-	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); every later change, including retry-fallback recovery, is re-clamped to it. */
+	/** Hard ceiling on the session's thinking effort for SDK callers (one level, or one per model); every later change, including retry-fallback recovery, is re-clamped to it. */
 	thinkingLevelCeiling?: ThinkingLevelCeiling;
-	/** Validate a candidate for a model change against the session's dispatch restrictions. */
-	assertDispatchModel?: (model: Model) => void;
+	/** Exact spawn effort to preserve across startup, model switches, and retry fallback. */
+	requiredThinkingLevel?: Effort;
 	/**
 	 * Disable retry fallback, context promotion and usage-aware fallback: the turn retries on, or fails
 	 * with, its own model instead. Startup model selection, and the return to the primary after a
 	 * startup fallback, are not affected.
 	 */
 	disableModelFallback?: boolean;
+	/** Never promote to a larger-context model; implied by {@link disableModelFallback}. */
+	disableContextPromotion?: boolean;
+	/**
+	 * Chain key every fallback walk consults first, ahead of model-keyed and wildcard chains
+	 * that cover the current model. Per-call `model` subagents pin their `subagent:<id>` chain.
+	 */
+	pinnedRetryFallbackRole?: string;
+	/**
+	 * The main-loop dispatch check (throws to refuse a model). Model changes are validated against it,
+	 * and retry-fallback walks skip a candidate it refuses rather than switching onto a model the next
+	 * request would reject.
+	 */
+	assertDispatchModel?: (model: Model) => void;
+	/**
+	 * Hold automatic model switches (retry fallbacks, the Fireworks Fast degrade, context promotion)
+	 * to the `enabledModels` scope. Subagent sessions set it.
+	 */
+	modelFallbackScopedToEnabledModels?: boolean;
 	/** Retry chain ownership when startup selected one of its fallback entries. */
 	initialRetryFallback?: InitialRetryFallbackState;
 	/** Skip retry.fallbackChains validation at construction; the host calls `validateRetryFallbackChains()` later. */
@@ -279,6 +308,13 @@ export interface AgentSessionConfig {
 	planYolo?: PlanYolo;
 	/** Initial per-family service tiers for the live session. */
 	serviceTierByFamily?: ServiceTierByFamily;
+	/**
+	 * Main-session tier policy: `/new` starts the fresh transcript on the default role's
+	 * `modelRoleFast` preference, as launch does. Off for internal sessions.
+	 */
+	seedRoleFast?: boolean;
+	/** Families whose tier an explicit option pins (`--service-tier`: OpenAI); `/new` leaves their tier alone. */
+	explicitServiceTierFamilies?: readonly ServiceTierFamily[];
 	/** Prompt templates for expansion. */
 	promptTemplates?: PromptTemplate[];
 	/** File-based slash commands for expansion. */
@@ -332,11 +368,9 @@ export interface AgentSessionConfig {
 	/** Model registry for API key resolution and model discovery. */
 	modelRegistry: ModelRegistry;
 	/**
-	 * Whether `switchSession` may open a session whose saved models cannot be
-	 * restored, keeping the current model and warning, instead of throwing
-	 * `Could not restore model <provider/id>`. `retry.modelFallback: false`
-	 * still forbids it. `createAgentSession` sets this from `hasUI` and its
-	 * `allowSessionModelFallback` option. Default: false.
+	 * Explicitly permit `switchSession` to keep the current model and warn when
+	 * a saved identity is unavailable, instead of throwing. Requires
+	 * `retry.modelFallback`; the SDK also requires `hasUI`. Default: false.
 	 */
 	allowSessionModelFallback?: boolean;
 	/**
@@ -348,6 +382,12 @@ export interface AgentSessionConfig {
 	interactivePrompts?: boolean;
 	/** Whether the startup model may be replaced by refreshed same-selector registry metadata. */
 	rebindModelAfterDiscovery?: boolean;
+	/**
+	 * The startup model substitutes for a configured default role the pre-discovery
+	 * catalog could not resolve. With {@link rebindModelAfterDiscovery}, the session
+	 * switches to that role's model once the initial discovery resolves it.
+	 */
+	rebindDefaultRoleAfterDiscovery?: boolean;
 	/** Tool registry for LSP and settings. */
 	toolRegistry?: Map<string, AgentTool>;
 	/** Creates tools registered only while vibe mode is active. */
@@ -391,6 +431,8 @@ export interface AgentSessionConfig {
 	 * see images.
 	 */
 	imageDescriptions?: ImageDescriptions;
+	/** `snapcompact.frameJudge` answers of {@link transformProviderContext}, for the `/context` savings estimate. */
+	snapcompactFrameRelevance?: ReadonlyMap<string, number>;
 	/** Stream wrapper for side-channel requests. */
 	sideStreamFn?: StreamFn;
 	/** Stream wrapper for advisor requests. */
@@ -417,6 +459,8 @@ export interface AgentSessionConfig {
 	toolCommands?: ToolCommandState;
 	/** Names pinned top-level during runtime repartitioning. */
 	presentationPinnedToolNames?: ReadonlySet<string>;
+	/** Parent's frozen eval advertisement and discovery policy for a presentation-preserving fork. */
+	evalBridgeSnapshot?: EvalBridgeSnapshot;
 	/** Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`); read at every apply. */
 	bindsMcpToEval?: () => boolean;
 	/** MCP tools of the initial slate presented as eval namespace methods. */
@@ -437,10 +481,14 @@ export interface AgentSessionConfig {
 	ownedAsyncJobManager?: AsyncJobManager;
 	/** Async job manager visible to this session. */
 	asyncJobManager?: AsyncJobManagerApi;
+	/** Root-owned Supervisor observer inherited by in-process native children. */
+	supervisorJobs?: SupervisorJobs;
 	/** Registry identity used for IRC routing. */
 	agentId?: string;
 	/** Whether this is a top-level or subagent session. */
 	agentKind?: "main" | "sub";
+	/** Conversation attribution, independent of provider session and cache affinity. */
+	getInferenceSessionContext?: () => Promise<InferenceSessionContext>;
 	/** Registry whose awaits table records this agent blocked on the user while a dialog waits for their answer. */
 	agentRegistry?: AgentRegistryApi;
 	/** Provider-facing session ID override. */
@@ -530,10 +578,14 @@ export interface PromptOptions {
 	images?: ImageContent[];
 	/** Audio recording attachments. */
 	audios?: AudioContent[];
+	/** Correlates a durably staged input; never included in model messages. */
+	queuedInputId?: string;
 	/** Queue behavior while streaming. `"aside"` is non-interrupting — it does not steer/follow-up
 	 *  an in-flight tool batch, injecting at the next step boundary instead (see
 	 *  AgentSession.sendUserMessage's `deliverAs: "aside"`). */
 	streamingBehavior?: "steer" | "followUp" | "aside";
+	/** Enqueue model-bound input even while idle; local command handlers still run to completion. */
+	queueOnly?: boolean;
 	/** Optional tool choice override for the next LLM call. */
 	toolChoice?: ToolChoice;
 	/** Send as a developer/system message instead of user. */
@@ -542,6 +594,12 @@ export interface PromptOptions {
 	userInitiated?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/**
+	 * The text is what a human typed: the interactive, RPC, ACP or print prompt, including queued input.
+	 * Only such a prompt claims a stream-rule suspension `/ttsr once` armed; never set it for text an
+	 * extension, agent, command template or file produced.
+	 */
+	humanTyped?: boolean;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */
@@ -575,6 +633,11 @@ export interface PromptOptions {
 	 * prompt before anything is sent.
 	 */
 	followUps?: readonly PromptFollowUp[];
+	/**
+	 * Durably staged queued-input ids for {@link followUps}, by index. Each follow-up is
+	 * queued under its receipt, and one handed back keeps its recoverable record.
+	 */
+	followUpQueuedInputIds?: readonly string[];
 }
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
@@ -614,8 +677,11 @@ export interface FollowUpOptions {
 	expandPromptTemplates?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	queuedInputId?: string;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** See {@link PromptOptions.humanTyped}. */
+	humanTyped?: boolean;
 }
 
 /** Options for AgentSession.steer(). */
@@ -626,8 +692,11 @@ export interface SteerOptions {
 	audios?: AudioContent[];
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	queuedInputId?: string;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** See {@link PromptOptions.humanTyped}. */
+	humanTyped?: boolean;
 }
 
 /** Options for AgentSession.sendUserMessage(). */
@@ -749,6 +818,38 @@ export interface QueueSnapshot {
 /** A queued message the dequeue key took back, tagged with the queue it left so the editor can restore its delivery. */
 export type DequeuedMessage = RestoredQueuedMessage & { queue: "steering" | "followUp" };
 
+/** An interrupted human submission, offered for confirmation rather than automatic replay. */
+export interface PendingInputRecovery {
+	id: string;
+	order: number;
+	mode: "steer" | "followUp";
+	state: "pending" | "in-flight";
+	source: "queue" | "compaction";
+	/** Raw host command processing is still required; prepared groups never re-expand it. */
+	requiresDispatch: boolean;
+	text: string;
+	rawText: string;
+	submittedAt: number;
+	images?: ImageContent[];
+	/** Structured form of `rawText` (chips, atoms), restored to the editor with it; absent on older journals. */
+	richText?: readonly RichTextPart[];
+}
+
+export interface StagePendingInputOptions {
+	source?: PendingInputRecovery["source"];
+	rawText?: string;
+	/** Structured form of `rawText`; see {@link PendingInputRecovery.richText}. */
+	richText?: readonly RichTextPart[];
+	submittedAt?: number;
+}
+
+export interface ConfirmPendingInputsOptions {
+	/** Host dispatcher for unprepared raw input, including local slash and skill commands. */
+	dispatch?: (input: PendingInputRecovery) => Promise<void>;
+	/** Host admission ticket, checked before claims and after asynchronous preparation. */
+	isCurrent?: () => boolean;
+}
+
 /** Options for the same ephemeral side turn used by /btw. */
 export interface EphemeralTurnOptions {
 	promptText: string;
@@ -758,6 +859,8 @@ export interface EphemeralTurnOptions {
 	history?: readonly Message[];
 	/** Opaque provider-lineage key for a series of related side turns. Rotate it after cancellation or failure before retrying. */
 	conversationKey?: string;
+	/** Purpose of an auxiliary model request, independent of provider lineage. */
+	requestPurpose?: string;
 	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). Tool calls are never executed, even when this option is omitted. */
 	tools?: false;
 	/** Optional positive safe-integer output-token cap. Transports that omit or overwrite caller output limits reject this option before inference. On budget-thinking models a cap disables optional thinking (models that require it reject the cap). */

@@ -230,6 +230,61 @@ describe("shouldUseAnthropicNativeCompaction", () => {
 	});
 });
 
+describe("native compaction requester correlation", () => {
+	test.each([false, true])("forwards context and preserves actual usage IDs (gateway: %s)", async gateway => {
+		const model = makeModel(gateway ? { gateway: "bifrost" } : {});
+		const inferenceSession = { id: "real-requester", parentId: "parent", projectId: "project", agent: "worker" };
+		const gatewayRequestId = gateway ? "native-final-attempt" : undefined;
+		const gatewayRequestIds = gateway ? ["native-first-attempt", "native-final-attempt"] : undefined;
+		const usage = { ...createAssistantMessage([]).usage, input: 30, output: 7, totalTokens: 37 };
+		const response = assistantMessage(model, {
+			providerPayload: {
+				type: "anthropicCompaction",
+				provider: model.provider,
+				content: NATIVE_SUMMARY,
+				signature: "native-signature",
+			},
+			stopDetails: { type: "compaction" },
+			usage,
+			gatewayRequestId,
+			gatewayRequestIds,
+		});
+		const { calls, completeImpl } = lane(model, () => response);
+		const onUsage = vi.fn();
+		const result = await requestAnthropicNativeCompaction(
+			model,
+			"test-key",
+			{
+				context: { messages: [{ role: "user", content: "history", timestamp: 1 }] },
+				instructions: "compact",
+				maxTokens: 4096,
+			},
+			undefined,
+			{
+				completeImpl,
+				telemetry: undefined,
+				sessionId: "provider-session:spec",
+				inferenceSession,
+				requestPurpose: "compaction",
+				onUsage,
+			},
+		);
+
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.options.sessionId).toBe("provider-session:spec");
+		expect(calls[0]?.options.inferenceSession).toBe(inferenceSession);
+		expect(calls[0]?.options.requestPurpose).toBe("compaction");
+		expect(result.gatewayRequestId).toBe(gatewayRequestId);
+		expect(result.gatewayRequestIds).toEqual(gatewayRequestIds);
+		expect(result.usage.input).toBe(30);
+		expect(result.usage.output).toBe(7);
+		expect(result.usage.gatewayRequestId).toBe(gatewayRequestId);
+		expect(result.usage.gatewayRequestIds).toEqual(gatewayRequestIds);
+		expect(onUsage).toHaveBeenCalledTimes(1);
+		expect(onUsage.mock.calls[0]?.[0]).toBe(response);
+	});
+});
+
 describe("compact() Anthropic native lane", () => {
 	test("compacts a custom-api model through its own api", async () => {
 		const model = makeGatewayModel();
@@ -267,17 +322,33 @@ describe("compact() Anthropic native lane", () => {
 			},
 		];
 
+		const inferenceSession = {
+			id: "real-native-requester",
+			parentId: "parent",
+			projectId: "project",
+			agent: "worker",
+		};
+		const onUsage = vi.fn();
 		const result = await compact(preparation, model, "sk-ant-test", "keep the codeword", undefined, {
 			completeImpl,
 			remoteSystemPrompt: ["You are the live agent."],
 			tools,
 			extraContext: ["Branch: main"],
+			sessionId: "native-provider-session:spec",
+			inferenceSession,
+			requestPurpose: "compaction",
+			onUsage,
 			loadExtraContext: async () => ["Fresh memory"],
 		});
 
 		expect(completeSimple).not.toHaveBeenCalled();
 		expect(calls).toHaveLength(1);
 		const [{ ctx, options }] = calls;
+		expect(options.sessionId).toBe("native-provider-session:spec");
+		expect(options.inferenceSession).toBe(inferenceSession);
+		expect(options.requestPurpose).toBe("compaction");
+		expect(onUsage).toHaveBeenCalledTimes(1);
+		expect(onUsage.mock.calls[0]?.[0].usage.input).toBe(64);
 		// The tail is omitted, but live controls remain unchanged.
 		expect(ctx.systemPrompt).toEqual(["You are the live agent."]);
 		expect(ctx.tools).toBe(tools);

@@ -178,6 +178,7 @@ export function createModelJobWidgetAuthor(options: ModelJobWidgetAuthorOptions)
 				maxTokens: MAX_SPEC_TOKENS,
 				toolChoice: { type: "tool", name: RESPOND_TOOL },
 				oneshotKind: "job_widget",
+				requestPurpose: "job-widget",
 			},
 			signal,
 		);

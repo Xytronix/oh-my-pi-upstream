@@ -26,6 +26,11 @@
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AuthAccountPolicyConfig } from "./auth-broker/discover";
+import type { ApiKeyResolver } from "./auth-retry";
+import * as AIError from "./error";
+import { isOAuthOnlyProvider } from "./registry";
+import type { Provider } from "./types";
+import { brandOAuthCredentialResolver } from "./auth/oauth-resolver";
 import { SessionAffinity, type SessionRestrictions } from "./auth/affinity";
 import { BlockStoreHealth, CredentialBlocks } from "./auth/blocks";
 import { KeyCascade, KeyOverrides } from "./auth/cascade";
@@ -34,6 +39,7 @@ import { OAuthAccounts } from "./auth/oauth";
 import { AccountPolicies } from "./auth/policy";
 import { CredentialPool } from "./auth/pool";
 import { OAuthRefresher } from "./auth/refresh";
+import { ProviderCooldowns } from "./auth/provider-cooldown";
 import { ResetCredits } from "./auth/resets";
 import { RateLimits } from "./auth/rotation";
 import { CredentialSelector } from "./auth/select";
@@ -49,6 +55,7 @@ import type {
 	HealthApi,
 	KeysApi,
 	LimitsApi,
+	ModelUsageHealthOptions,
 	OAuthApi,
 	ResetsApi,
 	SessionsApi,
@@ -69,6 +76,11 @@ export {
 	resolveCredentialIdentityKey,
 	SqliteAuthCredentialStore,
 } from "./auth/sqlite-credential-store";
+export {
+	brandOAuthCredentialResolver,
+	isOAuthCredentialResolver,
+	seedOAuthCredentialResolver,
+} from "./auth/oauth-resolver";
 export * from "./auth/store";
 export * from "./auth/types";
 
@@ -189,7 +201,7 @@ export class AuthStorage {
 
 	/**
 	 * Apply new account routing policy (live `auth.accountPolicies` /
-	 * `retry.usageReservePct` change). Throws a configuration error, leaving the
+	 * `retry.usageReservePct` / `auth.paidOverage` change). Throws a configuration error, leaving the
 	 * active policy untouched, when a policy is malformed, a selector matches
 	 * several stored OAuth accounts, or two policies claim the same account; a
 	 * policy naming an absent account stays inactive and logs a warning.
@@ -215,6 +227,30 @@ export class AuthStorage {
 	static async create(dbPath: string, options: AuthStorageOptions = {}): Promise<AuthStorage> {
 		const store = await SqliteAuthCredentialStore.open(dbPath);
 		return new AuthStorage(store, options);
+	}
+
+	/**
+	 * Read known quota state for one model without network I/O, key commands,
+	 * or credential rotation.
+	 */
+	isModelUsageDepleted(provider: Provider, options?: Pick<ModelUsageHealthOptions, "modelId" | "baseUrl">): boolean {
+		return this.health.depleted(provider, options);
+	}
+
+	/**
+	 * Mint the OAuth-only credential resolver for `provider`: a normal key
+	 * resolver branded so the stream layer can prove the bearer came from
+	 * stored OAuth rather than an env/config key (fork OAuth-only enforcement).
+	 */
+	createOAuthApiKeyResolver(
+		provider: string,
+		sessionId?: string,
+		options?: { baseUrl?: string; modelId?: string },
+	): ApiKeyResolver {
+		if (!isOAuthOnlyProvider(provider)) {
+			throw new AIError.ConfigurationError(`Provider is not OAuth-only: ${provider}`);
+		}
+		return brandOAuthCredentialResolver(this.keys.resolver(provider, { sessionId, ...options }), provider);
 	}
 
 	/**
@@ -255,7 +291,11 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 	constructor(store: AuthCredentialStore, options: AuthStorageOptions) {
 		this.#options = options;
 		this.#overrides = new KeyOverrides(options.configValueResolver);
-		this.#policies = new AccountPolicies(options.accountPolicies ?? [], options.defaultReservePct);
+		this.#policies = new AccountPolicies(
+			options.accountPolicies ?? [],
+			options.defaultReservePct,
+			options.paidOverage,
+		);
 		this.#modules = this.#compose(store, options.sourceLabel);
 		if (options.onCredentialDisabled) this.#modules.pool.onDisabled(options.onCredentialDisabled);
 		// Lent logins change without any store write; re-read the pool so selection and listeners see them.
@@ -298,7 +338,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 		const pool = this.#modules.pool;
 		const stored = new Map<string, AuthCredential[]>();
 		for (const provider of pool.providers()) stored.set(provider, pool.credentials(provider));
-		this.#policies.replace(config.accountPolicies, config.defaultReservePct, stored);
+		this.#policies.replace(config.accountPolicies, config.defaultReservePct, config.paidOverage, stored);
 	}
 
 	async replaceStore(store: AuthCredentialStore, options: { sourceLabel?: string } = {}): Promise<void> {
@@ -347,11 +387,13 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			overrideMints: options.refreshOAuthCredentialMints,
 		});
 		const affinity = new SessionAffinity(store, pool, overrides, this.#restrictions);
+		const cooldowns = new ProviderCooldowns(store);
 		const usage = new UsageService({
 			store,
 			pool,
 			overrides,
 			refresher,
+			cooldowns,
 			cache: usageCache,
 			blocks,
 			affinity,
@@ -377,11 +419,12 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			refresher,
 			strategies,
 		});
-		const limits = new RateLimits({ store, pool, overrides, blocks, affinity, usage, strategies });
+		const limits = new RateLimits({ store, pool, overrides, blocks, affinity, usage, strategies, cooldowns });
 		const keys = new KeyCascade({
 			pool,
 			overrides,
 			selector,
+			cooldowns,
 			blocks,
 			affinity,
 			rotate: (provider, sessionId, rotateOptions) => limits.rotate(provider, sessionId, rotateOptions),
@@ -390,7 +433,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			},
 			sourceLabel,
 		});
-		const oauth = new OAuthAccounts({ pool, blocks, overrides, policies, selector, affinity, refresher });
+		const oauth = new OAuthAccounts({ pool, blocks, overrides, policies, selector, cooldowns, affinity, refresher });
 
 		return {
 			pool,
@@ -407,6 +450,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 				blocks,
 				affinity,
 				usage,
+				cache: usageCache,
 				refresher,
 				overrides,
 				strategies,

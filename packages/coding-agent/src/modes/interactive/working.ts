@@ -6,7 +6,7 @@
  */
 import { adjustHsv } from "@oh-my-pi/pi-utils";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import type { StatusHudModel, WorkingAccent, WorkingSpec } from "../../ui/dock";
+import type { RetryAction, StatusHudModel, WorkingAccent, WorkingSpec } from "../../ui/dock";
 import { sessionAccentHex } from "../../ui/status/accent";
 import type { WorkingKind } from "../types";
 
@@ -29,6 +29,8 @@ export interface WorkingHost {
 	/** Whether the idle row should offer a retry (the last turn died on a tool call). */
 	retryHintWanted(): boolean;
 	retryKey(): string;
+	/** What the hint's key does: `resume` for a detached worker, else `retry`. */
+	retryAction(): RetryAction;
 }
 
 /** See the module docs. */
@@ -110,9 +112,12 @@ export class WorkingRows {
 	syncRetryHint(): void {
 		if (this.#kind !== undefined) return;
 		const status = this.#host.status;
-		const showing = status.row.peek()?.kind === "retry";
+		const current = status.row.peek();
+		const showing = current?.kind === "retry";
 		const wanted = this.#host.retryHintWanted();
-		if (wanted && !showing) status.row.set({ kind: "retry", retryKey: this.#host.retryKey() });
+		const action = wanted ? this.#host.retryAction() : undefined;
+		if (wanted && (!showing || current.action !== action))
+			status.row.set({ kind: "retry", retryKey: this.#host.retryKey(), action });
 		else if (!wanted && showing) status.row.set(undefined);
 	}
 

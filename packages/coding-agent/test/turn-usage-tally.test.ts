@@ -5,6 +5,39 @@ import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/tra
 import { TurnUsageTally } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
+function request(stopReason: AssistantMessage["stopReason"], input: number, cost: number): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-test",
+		stopReason,
+		usage: {
+			input,
+			output: 10,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: input + 10,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost },
+		},
+		timestamp: 1,
+	} as AssistantMessage;
+}
+
+describe("TurnUsageTally", () => {
+	it("keeps a rewound request in the turn: no summary on it, its usage counted at the turn's end", () => {
+		const tally = new TurnUsageTally();
+		expect(tally.add(request("toolUse", 100, 0.01))).toBeUndefined();
+		// A stream rule aborted and rewound this request; the run goes on.
+		expect(tally.add(request("aborted", 200, 0.02), { ended: false })).toBeUndefined();
+		const summary = tally.add(request("stop", 300, 0.03));
+		expect(summary?.input).toBe(600);
+		expect(summary?.output).toBe(30);
+		expect(summary?.cost).toBeCloseTo(0.06);
+	});
+});
+
 const AT = 1_000_000;
 
 function reply(completedAt: number, usage: Partial<AssistantMessage["usage"]> = {}): AssistantMessage {

@@ -1,8 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
+import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import { type Api, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { factoryDroidRegistry } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import { buildFactoryDroidModel } from "@oh-my-pi/pi-catalog/discovery";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -172,6 +174,50 @@ describe("imageGenTool catalog routing", () => {
 		expect(requests.map(req => req.url)).toEqual(["https://openrouter.example/v1/images"]);
 	});
 
+	it("exposes a per-request provider selector", () => {
+		const schema = JSON.stringify(imageGenTool.parameters.toJsonSchema());
+		expect(schema).toContain('"model"');
+		expect(schema).toContain('"provider"');
+	});
+
+	it.each([true, false])("forwards child requester context and retains gateway IDs (images=%s)", async hasImages => {
+		const model: Model<Api> = {
+			...catalogModel("deepinfra", "correlated-image", "openai-images"),
+			gateway: "bifrost",
+		};
+		const { ctx, run, requests } = imageClient({ models: [model], settings: imageRole(model) }, () =>
+			hasImages ? imageResponse() : Response.json({ data: [] }),
+		);
+		ctx.getInferenceSessionContext = async () => ({
+			id: "image-child",
+			parentId: "image-parent",
+			projectId: "image-project",
+			agent: "ImageWorker",
+			purpose: "subagent",
+		});
+
+		// An empty generation is an error; the request still carried the requester context.
+		const result = hasImages ? await run() : undefined;
+		if (!hasImages) await expect(run()).rejects.toThrow("returned no image");
+
+		expect(requests).toHaveLength(1);
+		const headers = requests[0]!.headers;
+		expect(headers.get("x-bf-session-id")).toBe("image-child");
+		expect(headers.get("x-bf-lh-parent-session")).toBe("image-parent");
+		expect(headers.get("x-bf-lh-project")).toBe("image-project");
+		expect(headers.get("x-bf-lh-agent")).toBe("ImageWorker");
+		expect(headers.get("x-bf-lh-purpose")).toBe("subagent");
+		const gatewayRequestId = headers.get("x-request-id");
+		expect(gatewayRequestId).toMatch(/^[0-9a-f-]{36}$/);
+		if (result) {
+			expect(result.details).toMatchObject({
+				gatewayRequestId,
+				gatewayRequestIds: [gatewayRequestId],
+				imageCount: 1,
+			});
+		}
+	});
+
 	it("tries the session model's image swap before the default chain", async () => {
 		const openai = catalogModel("openai", "gpt-image-2", "openai-responses");
 		const { run, requests } = imageClient({ models: [openai, xai, active], activeModel: active });
@@ -269,6 +315,121 @@ describe("imageGenTool catalog routing", () => {
 		expect(requests[0]?.url).toBe("https://google.example/v1/models/gemini-selected-image:generateContent");
 	});
 
+	describe("thinking effort", () => {
+		const effortModel = (): Model<Api> =>
+			buildModel({
+				id: "Opera/gemini-nano-banana-2.1",
+				name: "nano banana",
+				api: "openai-images",
+				provider: "bifrost",
+				baseUrl: "https://bifrost.example/v1",
+				kind: "image",
+				gateway: "bifrost",
+				reasoning: true,
+				thinking: {
+					mode: "effort",
+					efforts: [Effort.Minimal, Effort.Medium, Effort.High],
+					defaultLevel: Effort.Medium,
+				},
+				input: ["text", "image"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: null,
+				maxTokens: null,
+			});
+
+		async function run(params: Partial<ImageGenParams>, role: string) {
+			const { run, requests } = imageClient({
+				models: [effortModel()],
+				settings: Settings.isolated({ modelRoles: { image: role } }),
+			});
+			await run(params);
+			expect(requests).toHaveLength(1);
+			return requests[0]!;
+		}
+
+		it("sends the role chain candidate's thinking level", async () => {
+			const request = await run({ subject: "a banana" }, "bifrost/Opera/gemini-nano-banana-2.1:high");
+			expect(request.body.extra_params).toEqual({ reasoning_effort: "high" });
+			expect(request.headers.get("x-bf-passthrough-extra-params")).toBe("true");
+		});
+
+		it("sends the level of a request model override", async () => {
+			const request = await run(
+				{ subject: "a banana", model: "bifrost/Opera/gemini-nano-banana-2.1:minimal" },
+				"bifrost/Opera/gemini-nano-banana-2.1",
+			);
+			expect(request.body.extra_params).toEqual({ reasoning_effort: "minimal" });
+		});
+
+		it("sends no effort without a configured level", async () => {
+			const request = await run({ subject: "a banana" }, "bifrost/Opera/gemini-nano-banana-2.1");
+			expect(request.body).not.toHaveProperty("extra_params");
+			expect(request.headers.has("x-bf-passthrough-extra-params")).toBe(false);
+		});
+	});
+
+	describe("Gemini thinking level", () => {
+		const geminiModel = (id = "gemini-3.1-flash-image"): Model<Api> =>
+			buildModel({
+				id,
+				name: id,
+				api: "google-generative-ai",
+				provider: "google",
+				baseUrl: "https://google.example/v1beta",
+				kind: "image",
+				reasoning: true,
+				thinking: { mode: "google-level", efforts: [Effort.Minimal, Effort.High], defaultLevel: Effort.Minimal },
+				input: ["text", "image"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 65_536,
+				maxTokens: 32_768,
+			});
+
+		function geminiImageResponse(): Response {
+			return new Response(
+				JSON.stringify({
+					candidates: [{ content: { parts: [{ inlineData: { data: PNG_DATA, mimeType: "image/png" } }] } }],
+				}),
+				{ status: 200 },
+			);
+		}
+
+		it("clamps a level off the model's ladder like chat", async () => {
+			const configs: unknown[] = [];
+			const ctx = createContext({
+				models: [geminiModel()],
+				settings: Settings.isolated({ modelRoles: { image: "google/gemini-3.1-flash-image:xhigh" } }),
+				fetch: async (_input, init) => {
+					configs.push(JSON.parse(String(init?.body)).generationConfig.thinkingConfig);
+					return geminiImageResponse();
+				},
+			});
+			await generate(ctx, { subject: "a banana" });
+			expect(configs).toEqual([{ thinkingLevel: "HIGH" }]);
+		});
+
+		it("sends each fallback candidate its own thinking level", async () => {
+			const configs: unknown[] = [];
+			const ctx = createContext({
+				models: [geminiModel(), geminiModel("gemini-3.1-flash-lite-image")],
+				settings: Settings.isolated({
+					modelRoles: { image: "google/gemini-3.1-flash-image:high" },
+					"retry.fallbackChains": { image: ["google/gemini-3.1-flash-lite-image:minimal"] },
+				}),
+				fetch: async (_input, init) => {
+					configs.push(JSON.parse(String(init?.body)).generationConfig.thinkingConfig);
+					if (configs.length === 1) {
+						return new Response(JSON.stringify({ error: { message: "overloaded" } }), { status: 503 });
+					}
+					return geminiImageResponse();
+				},
+			});
+			const result = await generate(ctx, { subject: "a banana" });
+			expect(result.details?.model).toBe("gemini-3.1-flash-lite-image");
+			expect(configs).toEqual([{ thinkingLevel: "HIGH" }, { thinkingLevel: "MINIMAL" }]);
+		});
+	});
+
 	it.each([
 		{ label: "explicit Factory role", explicit: true, alternate: false, id: "gpt-image-2.5-sunburst" },
 		{ label: "Factory login alone", explicit: false, alternate: false, id: "gpt-image-2.6-sunburst" },
@@ -288,6 +449,39 @@ describe("imageGenTool catalog routing", () => {
 		expect(requests.map(req => [req.url, req.body.model])).toEqual([
 			[alternate ? xaiGenerate : "https://api.factory.ai/api/llm/o/v1/images/generations", id],
 		]);
+	});
+
+	it("falls back to the selected Antigravity id when discovery advertises no image model", async () => {
+		// Antigravity is paused in its auth rules; its image transport stays for when it is turned back on.
+		vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
+		const model = catalogModel("google-antigravity", "gemini-selected-image", "google-gemini-cli");
+		const requestBodies: Array<Record<string, unknown>> = [];
+		const fetchMock: FetchImpl = async (input, init) => {
+			const url = input.toString();
+			if (url.endsWith("/v1internal:fetchAvailableModels")) {
+				return new Response(JSON.stringify({ imageGenerationModelIds: [] }), { status: 200 });
+			}
+			requestBodies.push(JSON.parse(String(init?.body)));
+			return new Response(
+				`data: ${JSON.stringify({ response: { candidates: [{ content: { role: "model", parts: [{ inlineData: { data: PNG_DATA, mimeType: "image/png" } }] } }] } })}\n\n`,
+				{ status: 200, headers: { "content-type": "text/event-stream" } },
+			);
+		};
+		const credentials = JSON.stringify({ token: "antigravity-token", projectId: "catalog-project" });
+		// Antigravity image requests leave through the helper, which the test preload hands to the global fetch.
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as typeof fetch);
+		const settings = Settings.isolated({ modelRoles: { image: "google-antigravity/gemini-selected-image" } });
+		const ctx = createContext({
+			models: [model],
+			settings,
+			fetch: fetchMock,
+			credentials: { "google-antigravity": credentials },
+		});
+
+		const result = await generate(ctx, { subject: "fallback id" });
+
+		expect(requestBodies[0]).toMatchObject({ model: "gemini-selected-image", project: "catalog-project" });
+		expect(result.details?.model).toBe("gemini-selected-image");
 	});
 
 	it("routes OpenAI hosted images through the active same-provider carrier", async () => {

@@ -282,6 +282,7 @@ Every target: `pi_natives.<platform>-<arch>.node`. musl addons reuse the gnu fil
    - every platform looks for one `pi_natives.<tag>.node` file.
 3. **Validate availability**: that file must exist in `packages/natives/native`.
 4. **Validate release and generate frames + manifest**: the addon must contain the current version stamp or legacy version sentinel. Compress it into an in-memory `native/<addon>.node.zst` zstd frame (level 19) and build an in-memory `native/embedded-addon.js` replacement with platform tag, package version, and one `file` entry (filename, decompressed size, content hash, frame path).
+   The addon must also declare the fork capability manifest (`EXPECTED_NATIVE_CAPABILITIES` in `native/capability-manifest.js`); embedding a manifest-less addon (the upstream npm prebuilt) fails unless `PI_NATIVES_ALLOW_UPSTREAM=1`, which downgrades the failure to a warning.
 5. **Runtime extraction ready** for compiled mode.
 
 The frames are a pure function of the addon bytes: no container, file names, or timestamps. A release whose addon only changes its version stamp therefore embeds nearly identical bytes, so consecutive binaries differ only where the addon did. Do not reintroduce tar/gzip or per-build metadata into the embedded data.

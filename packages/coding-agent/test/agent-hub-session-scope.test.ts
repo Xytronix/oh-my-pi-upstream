@@ -133,11 +133,8 @@ it("keeps the host's full roster for a collab guest", async () => {
 });
 
 it("keeps running, idle and aborted refs when a fork copied their nested and direct transcripts", async () => {
-	expectRoster(
-		await renderHub({ old: "copied" }),
-		["OldRunning", "OldIdle", "OldAborted", "OldParked"],
-		["OldNested"],
-	);
+	// The default By parent (tree) view nests rows and does not name a parent outside the session scope.
+	expectRoster(await renderHub({ old: "copied" }), ["OldRunning", "OldIdle", "OldAborted"], ["OldNested"]);
 });
 
 it("hides running, idle and aborted refs whose id merely collides with the current session's transcripts", async () => {

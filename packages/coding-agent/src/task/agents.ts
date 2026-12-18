@@ -17,6 +17,14 @@ import { AUTO_THINKING } from "../thinking/levels";
 import type { AgentSource } from "./task-details";
 import type { AgentDefinition } from "./types";
 
+export function hasTrustedAgentRouting(agent: Pick<AgentDefinition, "source">): boolean {
+	return agent.source === "bundled" || agent.source === "user";
+}
+
+export function getAgentModelConfig(agent: AgentDefinition): Pick<AgentDefinition, "model" | "prewalk" | "advisor"> {
+	return hasTrustedAgentRouting(agent) ? { model: agent.model, prewalk: agent.prewalk, advisor: agent.advisor } : {};
+}
+
 interface AgentFrontmatter {
 	name: string;
 	description: string;

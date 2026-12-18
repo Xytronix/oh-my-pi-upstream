@@ -611,6 +611,7 @@ async function pumpAttempt(
 ): Promise<LoopCut | undefined> {
 	const thinkingDetector = new ThinkingLoopDetector(config.semantic);
 	const textDetector = new ThinkingLoopDetector(config.semantic);
+	const argumentDetector = new ToolArgumentRepetitionDetector();
 	// A continuation is already the reminder: tripping again would only restart a long reasoning pass.
 	const headerDetector = config.headerRunaway && !prior ? new GeminiHeaderRunDetector() : undefined;
 	let thinkingArmed = true;
@@ -694,8 +695,17 @@ async function pumpAttempt(
 				detail = textDetector.push(event.delta);
 				inThinking = false;
 			}
-		} else if (event.type === "toolcall_start" || event.type === "toolcall_delta") {
+		} else if (event.type === "toolcall_start") {
 			textArmed = false;
+			argumentDetector.reset();
+		} else if (event.type === "toolcall_delta") {
+			textArmed = false;
+			const argumentDetail = argumentDetector.push(event.delta);
+			if (argumentDetail) {
+				// A degenerate argument stream has no prose worth carrying into the continuation.
+				const notice = prompt.render(continuationPrompt, { progress: false });
+				return { detail: argumentDetail, progress: "", inThinking: false, notice, snapshot, firstDeltaAt };
+			}
 		} else if (event.type === "done") {
 			if (thinkingArmed) {
 				detail = thinkingDetector.flush();
@@ -951,6 +961,60 @@ function detectExactSuffixCycle(text: string): [unit: string, count: number, run
 		}
 		if (/^[\p{N}\s]*$/u.test(unit)) continue;
 		if (len * count >= EXACT_PUNCTUATION_MIN_REPEATED_CHARS) return [unit, count, len + z[len]];
+	}
+	return null;
+}
+
+/** Rolling window over streamed tool-call arguments; long enough to see a cycle, short enough to stay cheap. */
+const ARGUMENT_TAIL_LIMIT = 4096;
+
+/**
+ * Degeneration inside a tool call's arguments, which the prose detectors above
+ * never see: they disarm the moment a tool call starts, and their exact-cycle
+ * check requires a letter, so a model that falls into emitting `}""}]}`
+ * forever streams until it hits its output-token limit. The truncated call then
+ * lands as a real edit. Symbol-only cycles therefore count here, with a higher
+ * repeat bar and a distinct-character floor so indentation, rules (`-----`) and
+ * table borders cannot trip it.
+ */
+export class ToolArgumentRepetitionDetector {
+	#tail = "";
+
+	/** Start a fresh tool call; cycles never span two calls. */
+	reset(): void {
+		this.#tail = "";
+	}
+
+	/** Returns a describable detail once the argument stream is provably degenerate. */
+	push(delta: string): string | null {
+		if (!delta) return null;
+		this.#tail = (this.#tail + delta).slice(-ARGUMENT_TAIL_LIMIT);
+		const cycle = detectArgumentCycle(this.#tail);
+		if (!cycle) return null;
+		const [unit, count] = cycle;
+		return `tool arguments repeated ${JSON.stringify(unit.slice(0, 24))} ${count}x`;
+	}
+}
+
+function detectArgumentCycle(text: string): [unit: string, count: number] | null {
+	const maxUnit = Math.min(EXACT_MAX_UNIT, Math.floor(text.length / 3));
+	for (let len = 2; len <= maxUnit; len++) {
+		const unit = text.slice(-len);
+		let count = 1;
+		for (let offset = 2; offset * len <= text.length; offset++) {
+			if (text.slice(-offset * len, -(offset - 1) * len) !== unit) break;
+			count = offset;
+		}
+		if (count < 4) continue;
+		const hasWord = /\p{L}|\p{N}/u.test(unit);
+		if (hasWord) {
+			if (count >= 4 && len * count >= 160) return [unit, count];
+			continue;
+		}
+		// Symbol-only run: demand more evidence, and enough variety that a run of
+		// spaces, dashes or pipes cannot qualify.
+		if (new Set(unit.replace(/\s/gu, "")).size < 3) continue;
+		if (count >= 8 && len * count >= 120) return [unit, count];
 	}
 	return null;
 }

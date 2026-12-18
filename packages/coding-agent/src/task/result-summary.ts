@@ -10,6 +10,7 @@ import taskSummaryTemplate from "../prompts/tools/task-summary.md" with { type: 
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { ASYNC_INLINE_RESULT_MAX_CHARS } from "../session/async-job-delivery";
 import { escapeHarnessTags } from "../session/harness-tags";
+import { formatModelReportLine } from "../session/model-report";
 import { formatBytes, formatDuration } from "@oh-my-pi/pi-utils";
 import type { SingleResult } from "./task-details";
 
@@ -75,6 +76,7 @@ export function formatTaskResultSummary(
 		prompt.render(taskSummaryTemplate, {
 			agentName: result.agent,
 			id: result.id,
+			suggestedProfile: result.suggestedProfile,
 			status,
 			model: result.resolvedModel,
 			fallback: result.resolvedModelIsFallback === true,
@@ -91,6 +93,10 @@ export function formatTaskResultSummary(
 					}
 				: undefined,
 			mergeSummary: options.mergeSummary === undefined ? "" : escapeHarnessTags(options.mergeSummary),
+			modelLine: result.modelReport ? formatModelReportLine(result.modelReport) : undefined,
+			workerResult: result.workerResult
+				? { mode: result.workerResult.mode, status: result.workerResult.report.status }
+				: undefined,
 			handedOffJobs: result.handedOffJobs?.map(job => ({
 				...job,
 				label: escapeHarnessTags(job.label),

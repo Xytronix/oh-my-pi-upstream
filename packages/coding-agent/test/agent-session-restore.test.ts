@@ -311,8 +311,9 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(executed).toEqual(["again"]);
 		const batchText = asyncResultText(batch.session);
 		expect(batchText).toContain("outcome is unknown");
-		expect(batchText).toContain(`── Job bg_1 (${manager.getJob("bg_1")?.label}) ──`);
-		expect(batchText).toContain("── Job bg_2 (sleep 60) ──");
+		// The fork heads each job with its label, status and job id instead of upstream's `── Job … ──` rule.
+		expect(batchText).toContain(`Background job ${manager.getJob("bg_1")?.label} — failed\nJob: bg_1`);
+		expect(batchText).toContain("Background job sleep 60 — failed\nJob: bg_2");
 		expect(batchText).not.toContain("EOF_SENTINEL");
 	});
 

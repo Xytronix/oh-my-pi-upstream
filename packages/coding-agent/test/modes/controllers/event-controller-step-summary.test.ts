@@ -80,6 +80,7 @@ function createContext(overrides: ContextOverrides = {}) {
 			modelRegistry: registry,
 			sessionId: "s",
 			prepareSimpleStreamOptions: options => options,
+			getInferenceSessionContext: async () => ({ id: "s" }),
 			...overrides.session,
 		},
 	});

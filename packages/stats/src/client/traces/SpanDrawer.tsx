@@ -9,6 +9,7 @@ import { Check, Copy, X } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { getSessionEntryDetail } from "../api";
 import { formatDurationMs, formatInteger } from "../data/formatters";
+import { sumUsagePromptTokens, TOTAL_PROMPT_TITLE } from "../data/view-models";
 import type { TraceSpan, TraceTrack } from "../types";
 import { Badge, Drawer, type DrawerProps, ErrorState, JsonBlock, KeyValues, Skeleton } from "../ui";
 
@@ -166,17 +167,36 @@ export function SpanDrawer({
 			{ key: "ttft", label: "TTFT", value: <span className="num">{formatDurationMs(span.ttft ?? null)}</span> },
 			{ key: "model", label: "Model", value: <span className="mono">{msg?.model ?? span.model ?? "-"}</span> },
 		);
-		if (usage)
-			metrics.push({
-				key: "split",
-				label: "Input / output / cached",
-				value: (
-					<span className="num">
-						{formatInteger(usage.input ?? 0)} / {formatInteger(usage.output ?? 0)} /{" "}
-						{formatInteger(usage.cacheRead ?? 0)}
-					</span>
-				),
-			});
+		if (usage) {
+			const prompt = {
+				input: usage.input ?? 0,
+				cacheRead: usage.cacheRead ?? 0,
+				cacheWrite: usage.cacheWrite ?? 0,
+			};
+			metrics.push(
+				{
+					key: "prompt",
+					label: <span title={TOTAL_PROMPT_TITLE}>Total prompt</span>,
+					value: <span className="num">{formatInteger(sumUsagePromptTokens(prompt))}</span>,
+				},
+				{
+					key: "input",
+					label: "Uncached input",
+					value: <span className="num">{formatInteger(prompt.input)}</span>,
+				},
+				{
+					key: "cacheRead",
+					label: "Cache read",
+					value: <span className="num">{formatInteger(prompt.cacheRead)}</span>,
+				},
+				{
+					key: "cacheWrite",
+					label: "Cache write",
+					value: <span className="num">{formatInteger(prompt.cacheWrite)}</span>,
+				},
+				{ key: "output", label: "Output", value: <span className="num">{formatInteger(usage.output ?? 0)}</span> },
+			);
+		}
 		if (msg?.provider)
 			metrics.push({ key: "provider", label: "Provider", value: <span className="mono">{msg.provider}</span> });
 		if (msg?.stopReason)

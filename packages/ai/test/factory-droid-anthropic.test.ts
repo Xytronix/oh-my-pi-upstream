@@ -76,6 +76,94 @@ describe("Factory Droid anthropic wire (Claude)", () => {
 		expect(betas(request)).not.toContain("interleaved-thinking");
 	});
 
+	it("preserves in-bounds image bytes after shared Anthropic image preparation", async () => {
+		const image = {
+			type: "image" as const,
+			mimeType: "image/png",
+			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+		};
+		const context: Context = {
+			messages: [{ role: "user", content: [{ type: "text", text: "Read this image." }, image], timestamp: 1 }],
+		};
+		const snapshot = JSON.stringify(context);
+		const captured: CapturedRequest[] = [];
+		const result = await streamFactoryDroid(factoryModel("claude-sonnet-4-5-20250929"), context, {
+			apiKey: WORKOS_TOKEN,
+			fetch: captureFetch(captured, anthropicChunks("OK")),
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		const messages = captured[0].body.messages as Array<{ content: string | Array<Record<string, unknown>> }>;
+		const blocks = messages.flatMap(message => (typeof message.content === "string" ? [] : message.content));
+		expect(blocks.filter(block => block.type === "image")).toMatchObject([
+			{ type: "image", source: { type: "base64", media_type: image.mimeType, data: image.data } },
+		]);
+		expect(JSON.stringify(context)).toBe(snapshot);
+	});
+
+	it.each([
+		["streamFactoryDroid", streamFactoryDroid],
+		["streamSimple", streamSimple],
+	] as const)("omits refusal fallbacks through %s when server-side fallback is disabled", async (_name, send) => {
+		const captured: CapturedRequest[] = [];
+		const options = {
+			apiKey: WORKOS_TOKEN,
+			disableServerSideFallback: true,
+			fetch: captureFetch(captured, anthropicChunksFrom("claude-fable-5", "OK")),
+		};
+		const result = await send(
+			factoryModel("claude-fable-5", ["anthropic"]),
+			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			options,
+		).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(captured).toHaveLength(1);
+		expect(captured[0]!.body.fallbacks).toBeUndefined();
+		expect(captured[0]!.headers["anthropic-beta"] ?? "").not.toContain("server-side-fallback-2026-06-01");
+		expect(captured[0]!.headers["anthropic-beta"] ?? "").not.toContain("fallback-credit-2026-06-01");
+	});
+
+	it("rejects another served model even when the diagnostic observer throws", async () => {
+		const observed: string[] = [];
+		const stream = streamFactoryDroid(
+			factoryModel("claude-fable-5"),
+			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			{
+				apiKey: WORKOS_TOKEN,
+				disableServerSideFallback: true,
+				fetch: captureFetch([], anthropicChunksFrom("claude-opus-5", "Wrong model")),
+				onSseEvent: () => {
+					observed.push("raw");
+					throw new Error("Diagnostic observer failure");
+				},
+			},
+		);
+
+		expect(await eventTypes(stream)).toEqual(["error"]);
+		const result = await stream.result();
+		expect(observed.length).toBeGreaterThan(0);
+		expect(result.stopReason).toBe("error");
+		expect(result.content).toEqual([]);
+		expect(result.errorMessage).toContain("request on claude-fable-5");
+		expect(result.errorMessage).toContain("served by claude-opus-5");
+	});
+
+	it("accepts the registry baseVariant behind a Factory request-id alias", async () => {
+		const model = factoryModel("claude-opus-5-5-fast");
+		const result = await streamFactoryDroid(
+			{ ...model, id: "private-fast", requestModelId: model.id },
+			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			{
+				apiKey: WORKOS_TOKEN,
+				disableServerSideFallback: true,
+				fetch: captureFetch([], anthropicChunksFrom("claude-opus-5-5", "OK")),
+			},
+		).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toMatchObject([{ type: "text", text: "OK" }]);
+	});
+
 	it.each<{
 		name: string;
 		id: string;
@@ -151,12 +239,20 @@ describe("Factory Droid anthropic wire (Claude)", () => {
 		expect((await stream.result()).errorMessage).toContain("fallback handoff");
 	});
 
-	it("accepts Factory's wire aliases: hyphenated dots in any case, and the registry baseVariant", async () => {
-		const dotted = await perCallStream("claude-fable-5.1", anthropicChunksFrom("CLAUDE-FABLE-5-1", "OK")).result();
-		expect(dotted.stopReason).toBe("stop");
-		const baseId = factoryRegistryModel("claude-opus-5-fast").policy.entitlement.baseVariant;
-		const fast = await perCallStream("claude-opus-5-fast", anthropicChunksFrom(baseId!.toUpperCase(), "OK")).result();
-		expect(fast.stopReason).toBe("stop");
+	it.each([
+		["claude-fable-5.1", "claude-fable-5-1"],
+		["claude-fable-5.1", "CLAUDE-FABLE-5-1"],
+		["claude-opus-5-5-fast", "claude-opus-5-5"],
+		["claude-opus-5-fast", "claude-opus-5"],
+		["claude-opus-5-fast", "CLAUDE-OPUS-5"],
+		["claude-opus-4-8-fast", "claude-opus-4-8"],
+	])("accepts equivalent Factory wire id %s served as %s", async (requested, served) => {
+		if (requested.endsWith("-fast")) {
+			expect(factoryRegistryModel(requested).policy.entitlement.baseVariant).toBe(served.toLowerCase());
+		}
+		const result = await perCallStream(requested, anthropicChunksFrom(served, "OK")).result();
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toMatchObject([{ type: "text", text: "OK" }]);
 	});
 
 	it("withholds a discovered refusal fallback from another organization's credential", async () => {
@@ -210,6 +306,25 @@ describe("Factory Droid anthropic wire (Claude)", () => {
 			expect(betas(request)).not.toContain("extended-cache-ttl-2025-04-11");
 		},
 	);
+
+	it("preserves the caller identity in the system channel", async () => {
+		const captured: CapturedRequest[] = [];
+		await streamFactoryDroid(
+			factoryModel("claude-opus-4-6"),
+			{
+				systemPrompt: ["You are omp's trusted coding assistant.", "# Engineering\nCorrectness first."],
+				messages: [{ role: "user", content: "hello", timestamp: 1 }],
+			},
+			{ apiKey: WORKOS_TOKEN, fetch: captureFetch(captured, anthropicChunks("OK")) },
+		).result();
+
+		const system = captured[0]!.body.system as Array<{ text: string }>;
+		expect(system.map(block => block.text)).toEqual([
+			"You are Droid, an AI software engineering agent built by Factory.",
+			"You are omp's trusted coding assistant.",
+			"# Engineering\nCorrectness first.",
+		]);
+	});
 
 	it.each([
 		["required", () => ({ type: "any" })],

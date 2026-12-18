@@ -1,0 +1,33 @@
+/* Persistent reminder that the gateway page is an observation view, not usage totals. */
+.gateway-notice {
+	display: flex;
+	align-items: flex-start;
+	gap: 10px;
+	padding: 12px 14px;
+	border-radius: var(--r-card);
+	border: 1px solid var(--accent-line);
+	background: var(--accent-soft);
+	color: var(--ink-2);
+	font-size: 13px;
+	line-height: 1.5;
+}
+
+.gateway-notice svg {
+	flex: none;
+	margin-top: 2px;
+	color: var(--accent);
+}
+
+.gateway-notice p {
+	margin: 0;
+	max-width: 110ch;
+}
+
+.gateway-notice strong {
+	color: var(--ink-1);
+	font-weight: 600;
+}
+
+.gateway-share {
+	padding: 2px 16px 12px;
+}

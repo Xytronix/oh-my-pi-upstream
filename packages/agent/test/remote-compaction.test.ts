@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { ServerWebSocket } from "bun";
 import { ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
+	type CompactionDetails,
+	type CompactionModelUsage,
 	type CompactionPreparation,
 	compact,
 	createCustomMessage,
@@ -1134,6 +1136,130 @@ describe("remote compaction input forwarding", () => {
 	});
 });
 
+describe("compaction gateway request correlation", () => {
+	const inferenceSession = {
+		id: "real-requester",
+		parentId: "real-parent",
+		projectId: "request-project",
+		agent: "request-worker",
+		purpose: "subagent",
+	};
+	const routes = [
+		{ route: "Bifrost provider", overrides: { provider: "bifrost" }, labeled: true },
+		{ route: "Bifrost backend", overrides: { provider: "custom", providerType: "bifrost" }, labeled: true },
+		{ route: "configured gateway", overrides: { provider: "custom", gateway: "bifrost" as const }, labeled: true },
+		{ route: "direct provider", overrides: { provider: "openai" }, labeled: false },
+		{
+			route: "foreign origin",
+			overrides: { provider: "custom", gateway: "bifrost" as const },
+			labeled: false,
+			origin: "https://elsewhere.example",
+		},
+	];
+
+	for (const transport of ["v1", "v2", "generic", "chat"] as const) {
+		test.each(routes)(`${transport} labels only gateway attempts on the configured origin ($route)`, async route => {
+			const origin = route.origin ?? "https://gateway.example";
+			const model = makeOpenAiModel({
+				...route.overrides,
+				baseUrl: "https://gateway.example/v1",
+				headers: {
+					"User-Agent": "existing-compaction-client",
+					"x-session-affinity": "existing-provider-affinity",
+					"x-opencode-session": "existing-cache-affinity",
+				},
+				remoteCompaction: {
+					enabled: true,
+					endpoint: `${origin}/v1/responses/compact`,
+					v2StreamingEnabled: true,
+					v2Endpoint: `${origin}/v1/responses`,
+				},
+			});
+			const requestOptions = {
+				sessionId: "provider-session:spec",
+				promptCacheKey: "provider-cache-key",
+				inferenceSession,
+				requestPurpose: "compaction",
+			};
+			let sent: Headers | undefined;
+			const compactionItem = { type: "compaction", encrypted_content: "enc-correlation" };
+			const usage = { input_tokens: 17, output_tokens: 4, total_tokens: 21 };
+			const fetchMock: FetchImpl = async (_input, init) => {
+				sent = new Headers(init?.headers);
+				if (transport === "v2") {
+					return sseResponse([
+						{ type: "response.output_item.done", output_index: 0, item: compactionItem },
+						{ type: "response.completed", response: { usage } },
+					]);
+				}
+				const body =
+					transport === "v1"
+						? { output: [compactionItem], usage }
+						: transport === "chat"
+							? {
+									choices: [{ message: { content: "remote summary" } }],
+									usage: { prompt_tokens: 17, completion_tokens: 4, total_tokens: 21 },
+								}
+							: { summary: "remote summary", usage };
+				return new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+			};
+			const result =
+				transport === "v1"
+					? await requestOpenAiRemoteCompaction(model, "test-key", [], "instructions", undefined, {
+							...requestOptions,
+							fetch: fetchMock,
+						})
+					: transport === "v2"
+						? await requestCompactionV2Streaming(
+								model,
+								"test-key",
+								buildCompactionV2Request(
+									model,
+									turnBody(model, [], "instructions", requestOptions),
+									requestOptions,
+								),
+								undefined,
+								{ fetch: fetchMock },
+							)
+						: await requestRemoteCompaction(
+								`${origin}/${transport === "chat" ? "v1/chat/completions" : "summarize"}`,
+								{ systemPrompt: "instructions", prompt: "history" },
+								undefined,
+								{ ...requestOptions, fetch: fetchMock, model, apiKey: "test-key" },
+							);
+
+			if (!sent) throw new Error("expected a compaction HTTP attempt");
+			const requestId = sent.get("x-request-id");
+			if (route.labeled) {
+				expect(requestId).toMatch(/^[0-9a-f-]{36}$/);
+				expect(sent.get("x-bf-session-id")).toBe(inferenceSession.id);
+				expect(sent.get("x-bf-lh-parent-session")).toBe(inferenceSession.parentId);
+				expect(sent.get("x-bf-lh-project")).toBe(inferenceSession.projectId);
+				expect(sent.get("x-bf-lh-agent")).toBe(inferenceSession.agent);
+				expect(sent.get("x-bf-lh-purpose")).toBe("compaction");
+				expect(sent.get("x-bf-lh-host")).toBeTruthy();
+				expect(sent.get("x-bf-lh-omp-version")).toBeTruthy();
+			} else {
+				expect(requestId).toBeNull();
+				expect([...sent.keys()].some(name => name.startsWith("x-bf-"))).toBe(false);
+			}
+			if (transport !== "generic") {
+				expect(sent.get("user-agent")).toBe("existing-compaction-client");
+				expect(sent.get("x-session-affinity")).toBe("existing-provider-affinity");
+				expect(sent.get("x-opencode-session")).toBe("existing-cache-affinity");
+			}
+			if (transport === "v1" || transport === "v2") {
+				expect(sent.get("x-opencode-session-id")).toBe("provider-session:spec");
+			}
+			expect(result.gatewayRequestId).toBe(requestId ?? undefined);
+			expect(result.gatewayRequestIds).toEqual(requestId ? [requestId] : undefined);
+			expect(result.usage).toBeDefined();
+			expect(result.usage?.gatewayRequestId).toBe(result.gatewayRequestId);
+			expect(result.usage?.gatewayRequestIds).toEqual(result.gatewayRequestIds);
+		});
+	}
+});
+
 describe("requestCompactionV2Streaming", () => {
 	test.each([
 		{ id: "gpt-6.2-sol", baseUrl: "https://responses.example/v1", inline: true },
@@ -1268,14 +1394,22 @@ describe("requestCompactionV2Streaming", () => {
 
 		const [{ url, headers, body }] = requests;
 		expect(url).toBe("https://compact.example/v1/responses");
-		expect(headerValues(headers, "session-id", "x-client-request-id", "session_id", "x-codex-beta-features")).toEqual(
-			{
-				"session-id": "session-1",
-				"x-client-request-id": "session-1",
-				session_id: null,
-				"x-codex-beta-features": null,
-			},
-		);
+		expect(
+			headerValues(
+				headers,
+				"x-opencode-session-id",
+				"x-session-affinity",
+				"x-client-request-id",
+				"session_id",
+				"x-codex-beta-features",
+			),
+		).toEqual({
+			"x-opencode-session-id": "session-1",
+			"x-session-affinity": "session-1",
+			"x-client-request-id": null,
+			session_id: null,
+			"x-codex-beta-features": null,
+		});
 		expect(body).toMatchObject({ model: "gpt-5-compact", prompt_cache_key: "cache-1" });
 		expect(body.input?.at(-1)).toEqual({ type: "compaction_trigger" });
 		expect(result).toMatchObject({
@@ -1425,6 +1559,47 @@ describe("requestCompactionV2Streaming", () => {
 		});
 	});
 
+	test("labels each transient V2 retry as a fresh gateway attempt", async () => {
+		const model = v2Model({
+			provider: "custom-gateway",
+			gateway: "bifrost",
+			baseUrl: "https://compact.example/v1",
+			headers: { "x-request-id": "configured-id-must-not-be-reused" },
+		});
+		const options = {
+			sessionId: "provider-session:spec",
+			inferenceSession: { id: "real-requester", parentId: "parent", purpose: "subagent" },
+		};
+		const request = buildCompactionV2Request(model, turnBody(model, [userInput()], "instructions", options), options);
+		const { fetch, requests } = recordFetch((_url, attempt) =>
+			attempt === 1
+				? new Response("try again", { status: 500, statusText: "Internal Server Error" })
+				: compactionSse("enc"),
+		);
+
+		const result = await requestCompactionV2Streaming(model, "test-key", request, undefined, {
+			fetch,
+			retryWait: async () => {},
+		});
+
+		expect(requests).toHaveLength(2);
+		const requestIds = requests.map(({ headers }) => headers.get("x-request-id")!);
+		expect(new Set(requestIds).size).toBe(2);
+		expect(requestIds).not.toContain("configured-id-must-not-be-reused");
+		for (const { headers } of requests) {
+			expect(headerValues(headers, "x-bf-session-id", "x-bf-lh-purpose", "x-opencode-session-id")).toEqual({
+				"x-bf-session-id": "real-requester",
+				"x-bf-lh-purpose": "compaction",
+				"x-opencode-session-id": "provider-session:spec",
+			});
+		}
+		expect(result).toMatchObject({
+			gatewayRequestId: requestIds.at(-1),
+			gatewayRequestIds: requestIds,
+			usage: { gatewayRequestIds: requestIds },
+		});
+	});
+
 	test.each([
 		[
 			"preserves auth_unavailable from a V2 HTTP failure",
@@ -1523,6 +1698,37 @@ describe("Responses Lite remote compaction", () => {
 		});
 		return metadata;
 	}
+
+	test("native Codex V2 carries gateway context without changing provider affinity", async () => {
+		const model = makeCodexLiteModel({ gateway: "bifrost" });
+		const options = {
+			sessionId: "codex-provider-session:spec",
+			inferenceSession: {
+				id: "real-codex-requester",
+				parentId: "real-parent",
+				projectId: "project",
+				agent: "worker",
+			},
+		};
+		const request = buildCompactionV2Request(model, turnBody(model, [], "instructions", options), options);
+		let sent: Headers | undefined;
+		const result = await requestCompactionV2Streaming(model, CODEX_RESIDENCY_TOKEN, request, undefined, {
+			fetch: async (_input, init) => {
+				sent = new Headers(init?.headers);
+				return sseResponse(compactionEvents("enc-gateway", undefined, "response.done"));
+			},
+			providerSessionState: new Map<string, ProviderSessionState>(),
+			codexCompaction: TEST_CODEX_COMPACTION,
+		});
+
+		expect(sent?.get("x-bf-session-id")).toBe("real-codex-requester");
+		expect(sent?.get("x-bf-lh-purpose")).toBe("compaction");
+		expect(sent?.get("x-opencode-session-id")).toBe("codex-provider-session:spec");
+		expect(sent?.get("x-session-affinity")).toBe("codex-provider-session:spec");
+		expect(sent?.get("x-opencode-session")).toBe("codex-provider-session:spec");
+		expect(result.gatewayRequestId).toBe(sent!.get("x-request-id")!);
+		expect(result.gatewayRequestIds).toEqual([result.gatewayRequestId!]);
+	});
 
 	/** Runs a primary streamed turn, as the session does before compacting. */
 	function startTurn(model: Model, options: SimpleStreamOptions) {
@@ -2151,6 +2357,80 @@ function compactedBranch(summary: string, preserveData: CompactionPreparation["p
 }
 
 describe("compact() remote compaction", () => {
+	for (const reportsUsage of [false, true]) {
+		test.each(["v1", "v2", "generic"] as const)(
+			`persists remote gateway IDs and journals only reported usage (usage: ${reportsUsage}, %s)`,
+			async transport => {
+				const preparation = makePreparation();
+				preparation.settings = {
+					...preparation.settings,
+					remoteStreamingV2Enabled: transport === "v2",
+					remoteEndpoint: transport === "generic" ? "https://gateway.example/summarize" : undefined,
+				};
+				const model = makeOpenAiModel({
+					provider: "custom-gateway",
+					gateway: "bifrost",
+					baseUrl: "https://gateway.example/v1",
+					remoteCompaction: { enabled: transport !== "generic", v2StreamingEnabled: transport === "v2" },
+				});
+				const requestIds: string[] = [];
+				const usages: CompactionModelUsage[] = [];
+				const result = await compact(preparation, model, "test-key", undefined, undefined, {
+					sessionId: "provider-session:spec",
+					inferenceSession: { id: "real-requester", parentId: "parent", projectId: "project", agent: "worker" },
+					requestPurpose: "compaction",
+					onUsage: response => usages.push(response),
+					fetch: async (_input, init) => {
+						const headers = new Headers(init?.headers);
+						const id = headers.get("x-request-id");
+						if (!id) throw new Error("expected gateway request ID");
+						requestIds.push(id);
+						expect(headers.get("x-bf-session-id")).toBe("real-requester");
+						expect(headers.get("x-bf-lh-purpose")).toBe("compaction");
+						const usage = reportsUsage
+							? {
+									input_tokens: 17,
+									output_tokens: 4,
+									total_tokens: 21,
+									input_tokens_details: { cached_tokens: 5 },
+								}
+							: undefined;
+						const item = { type: "compaction", encrypted_content: "enc-usage" };
+						if (transport === "v2") {
+							return sseResponse([
+								{ type: "response.output_item.done", output_index: 0, item },
+								{ type: "response.completed", response: { usage } },
+							]);
+						}
+						return new Response(
+							JSON.stringify(
+								transport === "v1" ? { output: [item], usage } : { summary: "remote summary", usage },
+							),
+							{ headers: { "content-type": "application/json" } },
+						);
+					},
+				});
+
+				expect(requestIds).toHaveLength(transport === "generic" ? 2 : 1);
+				const details = result.details as CompactionDetails;
+				expect(details.gatewayRequestId).toBe(requestIds.at(-1));
+				expect(details.gatewayRequestIds).toEqual(requestIds);
+				expect(usages).toHaveLength(reportsUsage ? requestIds.length : 0);
+				for (const response of usages) {
+					expect(response.api).toBe(model.api);
+					expect(response.provider).toBe(model.provider);
+					expect(response.model).toBe(model.id);
+					expect(response.usage.input).toBe(12);
+					expect(response.usage.cacheRead).toBe(5);
+					expect(response.usage.output).toBe(4);
+					expect(response.usage.totalTokens).toBe(21);
+					expect(requestIds).toContain(response.gatewayRequestId!);
+					expect(response.gatewayRequestIds).toEqual([response.gatewayRequestId!]);
+				}
+			},
+		);
+	}
+
 	test("V1 compact drops mixed-provider Anthropic state and keeps unrelated preserve data", async () => {
 		const compactionItem = { type: "compaction", encrypted_content: "enc-current-v1" };
 		const preparation = makePreparation({

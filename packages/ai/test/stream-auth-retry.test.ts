@@ -48,6 +48,29 @@ const usageLimitError = () =>
 	httpError("You have hit your ChatGPT usage limit (pro plan). Try again in ~158 min.", 429);
 const tokenRefresh = (message: string) => new OAuthError(message, { kind: "token-refresh", provider: "openai-codex" });
 
+const GOOGLE_CAPACITY_EXHAUSTED_MESSAGE = `Cloud Code Assist API error (429): ${JSON.stringify({
+	error: {
+		code: 429,
+		message: "You have exhausted your capacity on this model. Resets in 0s.",
+		status: "RESOURCE_EXHAUSTED",
+		details: [
+			{
+				"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+				reason: "RATE_LIMIT_EXCEEDED",
+				domain: "cloudcode-pa.googleapis.com",
+				metadata: {
+					model: "gemini-3.7-flash-medium",
+					quotaResetDelay: "835.150299ms",
+				},
+			},
+			{
+				"@type": "type.googleapis.com/google.rpc.RetryInfo",
+				retryDelay: "0.835150299s",
+			},
+		],
+	},
+})}`;
+
 /**
  * One provider attempt: `"ok"` streams a success, an Error fails the stream,
  * an AssistantMessage is emitted as `start` + `error`, a function drives it.
@@ -316,13 +339,14 @@ describe("streamSimple resolver auth retry", () => {
 		});
 	});
 
-	const CYBER =
-		"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)";
+	// Account-scoped access recovery: no prompt verdict, only the account's missing cyber access.
+	const CYBER_ACCESS =
+		"Codex error event: This account requires Trusted Access for Cyber to use this model. (code=cyber_policy)";
 	it.each([
 		["usage failures", errorMessage("You have hit your ChatGPT usage limit (pro plan). Try again later.", 429)],
 		[
-			"Codex cyber-policy denials",
-			errorMessage(CYBER, undefined, classify(new Error(CYBER), "openai-codex-responses")),
+			"Codex cyber-access denials",
+			errorMessage(CYBER_ACCESS, undefined, classify(new Error(CYBER_ACCESS), "openai-codex-responses")),
 		],
 	])("rotates through every distinct sibling on replay-safe %s", async (_, failure) => {
 		const pool = ["credential-A", "credential-B", "credential-C", "credential-D"];
@@ -333,6 +357,41 @@ describe("streamSimple resolver auth retry", () => {
 		expect(keysOf(attempts)).toEqual(pool);
 		expect(contexts.map(ctx => ctx.lastChance)).toEqual([false, true, true, true]);
 		expect(eventTypes).toEqual(OK_EVENTS);
+	});
+
+	const PROMPT_POLICY_FAILURES = [
+		"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
+		"Codex error event: Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt. (code=invalid_prompt)",
+		"Codex error event: Request blocked. (code=invalid_request_error)",
+	];
+	it.each(PROMPT_POLICY_FAILURES.flatMap(text => [502, 403].map((status): [number, string] => [status, text])))(
+		"never refreshes or rotates an explicit prompt-policy refusal (HTTP %p): %s",
+		async (status, text) => {
+			const failure = errorMessage(text, status, classify(httpError(text, status)));
+			const attempts = provider(key => (key === "credential-B" ? "ok" : failure));
+			const { result, contexts } = await run(resolver("credential-A", "credential-B"));
+			expect(keysOf(attempts)).toEqual(["credential-A"]);
+			expect(contexts.map(ctx => ctx.lastChance)).toEqual([false]);
+			expect(result?.stopReason).toBe("error");
+			expect(result?.errorMessage).toBe(text);
+		},
+	);
+
+	it("never rotates a thrown gateway 403 carrying a prompt-policy refusal", async () => {
+		const text = `403 ${PROMPT_POLICY_FAILURES[1]}`;
+		const attempts = provider(key => (key === "credential-B" ? "ok" : new ProviderHttpError(text, 403)));
+		const { thrown, contexts } = await run(resolver("credential-A", "credential-B"));
+		expect(keysOf(attempts)).toEqual(["credential-A"]);
+		expect(contexts.map(ctx => ctx.lastChance)).toEqual([false]);
+		expect(thrown).toBeInstanceOf(ProviderHttpError);
+	});
+
+	it("still rotates a 403 whose bare `Request blocked.` carries no Codex envelope", async () => {
+		const failure = errorMessage("403 Request blocked.", 403);
+		const attempts = provider(key => (key === "credential-B" ? "ok" : failure));
+		const { result } = await run(resolver("credential-A", "credential-B"));
+		expect(result?.content).toEqual([{ type: "text", text: "ok" }]);
+		expect(keysOf(attempts)).toEqual(["credential-A", "credential-B"]);
 	});
 
 	it.each([true, false])("hands rotation the failed turn's model scope (scoped: %p)", async scoped => {
@@ -374,7 +433,8 @@ describe("streamSimple resolver auth retry", () => {
 	});
 
 	// The provider's own retry/backoff layer owns these; the auth loop must not refresh or burn a sibling.
-	it.each(["Google API error (429): Too many requests", "Please retry in 5s", "Service overloaded 529"])(
+	// "Service overloaded 529" is not here: the fork rotates on model-capacity refusals (below).
+	it.each(["Cloud Code Assist API error (429): Too many requests", "Please retry in 5s"])(
 		"does not rotate or refresh on the informative transient 429 body %p",
 		async body => {
 			const attempts = provider(() => errorMessage(body, 429));
@@ -386,6 +446,41 @@ describe("streamSimple resolver auth retry", () => {
 			expect(result?.errorMessage).toContain(body);
 		},
 	);
+
+	// Bare gRPC resource_exhausted is also how Cursor reports an account whose plan lost
+	// named-model access: account-bound, so a sibling can serve the request. "Service
+	// overloaded 529" is provider-side, but the sibling's rate pool usually survives a
+	// model-wide blip; rotating is the faster recovery either way.
+	it.each([
+		["Connect error resource_exhausted: Error", undefined],
+		["resource exhausted", undefined],
+		["Service overloaded 529", undefined],
+		// Short Google account capacity exhaustion.
+		[GOOGLE_CAPACITY_EXHAUSTED_MESSAGE, 429],
+	] as const)("rotates directly before emitting content for the capacity refusal %p", async (body, status) => {
+		const attempts = provider(key => (key === "credential-B" ? "ok" : errorMessage(body, status)));
+		const { result, eventTypes, contexts } = await run(resolver("credential-A", "credential-A", "credential-B"));
+		expect(result?.content).toEqual([{ type: "text", text: "ok" }]);
+		expect(keysOf(attempts)).toEqual(["credential-A", "credential-B"]);
+		expect(eventTypes).toEqual(OK_EVENTS);
+		// Capacity refusals skip the refresh-same step and rotate directly.
+		expect(contexts.slice(1).map(ctx => ctx.lastChance)).toEqual([true]);
+		expect((contexts[1]?.error as Error).message).toContain(body);
+	});
+
+	// The plan gate binds Cursor's account to the requested model: every gateway key fails alike.
+	it.each([
+		'Connect error resource_exhausted: Error [details: {"error":"ERROR_RATE_LIMITED_CHANGEABLE","details":{"title":"Model unavailable on Start","detail":"Switch to an included model to continue."}}]',
+		'Connect error resource_exhausted: Error [details: aiserver.v1.ErrorDetails: {"error":"ERROR_RATE_LIMITED_CHANGEABLE","details":{"title":"Named models unavailable","detail":"Free plans can only use Auto. Switch to Auto or upgrade plans to continue.","isRetryable":false}}]',
+	])("keeps the gateway credential when it relays a Cursor plan refusal %#", async refusal => {
+		const attempts = provider(key => (key === "gateway-key-B" ? "ok" : errorMessage(refusal)));
+		const target = { ...model, provider: "bifrost", id: "cursor/cursor-grok-4.6" };
+		const { result, eventTypes, contexts } = await run(resolver("gateway-key-A", "gateway-key-B"), target);
+		expect(contexts).toHaveLength(1);
+		expect(keysOf(attempts)).toEqual(["gateway-key-A"]);
+		expect(eventTypes).toEqual(["start", "error"]);
+		expect(result?.errorMessage).toBe(refusal);
+	});
 
 	it("surfaces the original error when the resolver declines every retry", async () => {
 		const original = usageLimitError();

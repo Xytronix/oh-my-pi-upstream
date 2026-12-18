@@ -25,9 +25,20 @@ export interface RpcGoalCommand {
 	token_budget?: number;
 }
 
+/** Public goal state excludes the journal's pending-input activation binding. */
+export type RpcGoalState = Pick<GoalModeState, "enabled" | "mode" | "reason" | "goal">;
+
+/** Project every goal state at the RPC boundary without changing the runtime state. */
+export function toRpcGoalState(state: GoalModeState | undefined): RpcGoalState | undefined {
+	if (!state) return undefined;
+	const projected: RpcGoalState = { enabled: state.enabled, mode: state.mode, goal: state.goal };
+	if (state.reason !== undefined) projected.reason = state.reason;
+	return projected;
+}
+
 export interface RpcGoalResult {
 	goal: Goal | null;
-	state: GoalModeState | null;
+	state: RpcGoalState | null;
 }
 
 export type RpcGoalSession = Pick<
@@ -124,7 +135,7 @@ export class RpcGoalController {
 	}
 
 	get #state(): RpcGoalResult {
-		const state = this.#session.getGoalModeState();
+		const state = toRpcGoalState(this.#session.getGoalModeState());
 		return { goal: state?.goal ?? null, state: state ?? null };
 	}
 
@@ -264,7 +275,7 @@ export class RpcGoalController {
 		const current = this.#session.getGoalModeState();
 		if (current?.enabled) return this.#state;
 		if (current?.goal.status !== "paused") throw new Error("No paused goal to resume.");
-		await this.#enter(() => this.#session.goalRuntime.resumeGoal());
+		await this.#enter(() => this.#session.goalRuntime.resumeGoal({ userInitiated: true }));
 		return this.#state;
 	}
 
@@ -360,7 +371,13 @@ export class RpcGoalController {
 			runtime.clearAccounting();
 			return;
 		}
-		this.#session.setGoalModeState({ enabled: context.mode === "goal", mode: "active", goal });
+		this.#session.setGoalModeState({
+			enabled: context.mode === "goal",
+			mode: "active",
+			goal,
+			pendingInputId:
+				typeof context.modeData?.pendingInputId === "string" ? context.modeData.pendingInputId : undefined,
+		});
 		const restored = await runtime.onThreadResumed({ preserveActiveGoal: options?.preserveActiveGoal });
 		if (!restored?.goal) return;
 		const enabledTools = this.#session.getEnabledToolNames();

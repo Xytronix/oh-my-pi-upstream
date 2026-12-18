@@ -8,9 +8,8 @@ import { mockDiscovery, taskSession } from "../helpers/Ucodingagen10";
 // Contract: the task tool's wire shape is flat `{ name?, agent?, task, isolated? }`
 // (batch: `{ context, tasks[] }` of the same items). `agent` defaults to the
 // schema's spawn-policy default, and unknown keys sent by stale callers (`role`,
-// `description`) are stripped by the schema's `+: "delete"` — never rejected. `model`
-// is declared only while a caller may send it; an undeclared one on a batch item is
-// kept so preflight refuses it instead of the child silently running on its own model.
+// `description`) are rejected before any dispatch. `model` is always declared,
+// so a disabled per-call model reaches preflight and is rejected.
 
 describe("oneLineLabel", () => {
 	it("collapses control and zero-width characters that \\s alone misses", () => {
@@ -45,20 +44,22 @@ function parsedItems(parsed: unknown): Array<Record<string, unknown>> {
 }
 
 describe("task wire schema", () => {
-	it("defaults the flat agent while preserving allowed fields and stripping stale keys", () => {
+	it("defaults the flat agent while preserving allowed fields and rejecting stale keys", () => {
 		const payload = { name: "AuthLoader", task: "map auth", solutionSpace: "c" };
 		const stale = { role: "specialist", description: "stale label" };
-		expect(taskSchema({ ...payload, ...stale })).toEqual({ ...payload, agent: "task" });
-		expect(taskSchema({ ...payload, ...stale, agent: "scout" })).toEqual({ ...payload, agent: "scout" });
+		expect(taskSchema(payload)).toEqual({ ...payload, agent: "task" });
+		expect(taskSchema({ ...payload, agent: "scout" })).toEqual({ ...payload, agent: "scout" });
+		expect(taskSchema({ ...payload, ...stale }) instanceof type.errors).toBe(true);
 	});
 
-	it("rejects model arrays for the per-call model field", () => {
-		const schema = getTaskSchema({
-			isolationEnabled: false,
-			batchEnabled: false,
-			effortEnabled: true,
-			perCallModel: true,
-		});
+	it("keeps a per-call model on the flat shape so preflight decides it", () => {
+		const parsed = taskSchema({ agent: "task", task: "x", solutionSpace: "c", model: "openai/gpt-5.4:high" });
+		expect(parsed instanceof type.errors).toBe(false);
+		expect(parsed).toHaveProperty("model", "openai/gpt-5.4:high");
+	});
+
+	it("rejects model arrays when per-call selection is off", () => {
+		const schema = getTaskSchema({ isolationEnabled: false, batchEnabled: false, effortEnabled: true });
 		expect(schema({ task: "x", solutionSpace: "c", model: ["openai/gpt-5.4"] }) instanceof type.errors).toBe(true);
 	});
 
@@ -67,22 +68,33 @@ describe("task wire schema", () => {
 		["isolated fast path", { isolationEnabled: true, batchEnabled: true }],
 		["custom default agent", { isolationEnabled: false, batchEnabled: true, defaultAgent: "scout" }],
 		["isolated custom default agent", { isolationEnabled: true, batchEnabled: true, defaultAgent: "scout" }],
-	] as const)("deletes stale keys from batch items but keeps model (%s)", (_path, options) => {
+	] as const)("rejects stale batch keys but keeps model for preflight (%s)", (_path, options) => {
 		const batch = getTaskSchema(options);
 		const task = { name: "DbMigrator", task: "x", solutionSpace: "c", model: "p/m" };
+		expect(batch({ context: "ctx", tasks: [{ ...task, role: "stale" }] }) instanceof type.errors).toBe(true);
 		const items = parsedItems(
 			batch({
 				context: "ctx",
-				tasks: [
-					{ ...task, role: "stale" },
-					{ agent: "reviewer", task: "y", solutionSpace: "c" },
-				],
+				tasks: [task, { agent: "reviewer", task: "y", solutionSpace: "c" }],
 			}),
 		);
 		expect(items).toEqual([
 			{ ...task, agent: "defaultAgent" in options ? options.defaultAgent : "task" },
 			{ agent: "reviewer", task: "y", solutionSpace: "c" },
 		]);
+	});
+
+	it("keeps an ordered per-call selector list only while enabled", () => {
+		const params = { task: "x", solutionSpace: "c", model: ["@investigation", "p/m"] };
+		const enabled = getTaskSchema({ isolationEnabled: false, batchEnabled: false, perCallModel: true })(params);
+		expect(enabled instanceof type.errors).toBe(false);
+		expect(enabled).toMatchObject({ model: params.model });
+		expect(getTaskSchema({ isolationEnabled: false, batchEnabled: false })(params) instanceof type.errors).toBe(true);
+	});
+
+	it("rejects per-spawn effort even when the legacy setting is enabled", () => {
+		const schema = getTaskSchema({ isolationEnabled: false, batchEnabled: false, effortEnabled: true });
+		expect(schema({ task: "x", solutionSpace: "c", effort: "high" }) instanceof type.errors).toBe(true);
 	});
 
 	it("rejects a batch-level specialist instead of silently spawning the default agent", () => {
@@ -109,9 +121,9 @@ describe("task wire schema", () => {
 	});
 });
 
-// Contract: `agent` and `name` shape the spawned subagent's identity and the
-// task text is the work being authorized, so an approval-gated session must
-// surface them before the user authorizes the spawn.
+// Contract: `agent`, `name`, and a per-call `model` shape the spawned subagent's
+// identity and the task text is the work being authorized, so an approval-gated
+// session must surface them before the user authorizes the spawn.
 describe("task approval details surface the dispatch", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -155,6 +167,17 @@ describe("task approval details surface the dispatch", () => {
 		});
 		expect(lines).toContain("Task 1 model: mock/target:high");
 		expect(lines).toContain("Task 3 model: mock/other");
+	});
+
+	it("preserves ordered per-call candidates and roles in flat and batch approvals", async () => {
+		const tool = await makeTool();
+		const model = ["@review:high", "mock/target"];
+		expect(tool.formatApprovalDetails({ task: "review the patch", model })).toContain(
+			'Model: ["@review:high","mock/target"]',
+		);
+		expect(tool.formatApprovalDetails({ tasks: [{ task: "review the patch", model }] })).toContain(
+			'Task 1 model: ["@review:high","mock/target"]',
+		);
 	});
 
 	it("summarizes a homogeneous batch whose agents use the session default", async () => {

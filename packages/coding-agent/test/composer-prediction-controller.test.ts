@@ -160,6 +160,10 @@ function harness(options: HarnessOptions = {}) {
 		assistantMessage.usage.input = 10;
 		assistantMessage.usage.output = 5;
 		assistantMessage.usage.totalTokens = 15;
+		Object.assign(assistantMessage, {
+			gatewayRequestId: "prediction-final",
+			gatewayRequestIds: ["prediction-first", "prediction-final"],
+		});
 		turn.options.onUsage?.(assistantMessage);
 		turn.resolve({ replyText, assistantMessage });
 		await turn.promise;
@@ -258,6 +262,7 @@ describe("ComposerPredictionController", () => {
 
 			expect(turns).toHaveLength(1);
 			expect(turns[0]!.options.maxTokens).toBe(cap);
+			expect(turns[0]!.options.requestPurpose).toBe("composer-prediction");
 		},
 	);
 
@@ -306,6 +311,8 @@ describe("ComposerPredictionController", () => {
 				purpose: "composer-prediction",
 				parentId: firstLeafId,
 				usage: expect.objectContaining({ input: 10, output: 5 }),
+				gatewayRequestId: "prediction-final",
+				gatewayRequestIds: ["prediction-first", "prediction-final"],
 				// Kept for `omp stats`, marked so a resume does not revive it.
 				completion: { reply: "too late", offered: false },
 			}),

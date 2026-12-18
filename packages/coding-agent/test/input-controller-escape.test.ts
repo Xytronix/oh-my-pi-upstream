@@ -21,7 +21,11 @@ function setup(options: InputContextOptions = {}) {
 		...t,
 		controller,
 		onInput,
-		esc: () => controller.handleInterrupt(),
+		/** Esc, settled: the interrupt awaits durable pending-input cancellation before aborting. */
+		esc: async () => {
+			controller.handleInterrupt();
+			await controller.waitForSubmissionDispatches();
+		},
 		submit: (text: string) => submitDraft(t.editor, text),
 	};
 }
@@ -42,12 +46,20 @@ describe("InputController escape behavior", () => {
 		await t.submit("hello");
 
 		expect(t.fn.startPendingSubmission).toHaveBeenCalledWith(
-			{ text: "hello", richText: ["hello"], images: undefined, imageLinks: undefined, streamingBehavior: "steer" },
+			{
+				text: "hello",
+				images: undefined,
+				imageLinks: undefined,
+				streamingBehavior: "steer",
+				humanTyped: true,
+				queuedInputId: undefined,
+				richText: ["hello"],
+			},
 			{ clearEditor: false },
 		);
 		expect(t.onInput).toHaveBeenCalledWith(t.fn.startPendingSubmission.mock.results[0]?.value);
 
-		t.esc();
+		await t.esc();
 		expect(t.fn.cancelPendingSubmission).toHaveBeenCalledTimes(1);
 		expect(t.session.clearQueue).not.toHaveBeenCalled();
 		expect(t.session.abort).not.toHaveBeenCalled();
@@ -182,6 +194,26 @@ describe("InputController escape behavior", () => {
 				["Situation report. Focus:", undefined, "/sitrep"],
 			]);
 			expect(t.queued()).toEqual([]);
+			// The Ctrl+Enter answer retires the durable input staged for it.
+			expect(t.session.completePendingInput).toHaveBeenCalledWith("queued-input-id");
+		});
+
+		it("completes an admitted side command without clearing a newer draft", async () => {
+			const t = withCommands([sitrep], { session: { isStreaming: true } });
+			t.editor.setText("/sitrep the migration");
+			expect(await t.editor.onBeforeSubmit?.("/sitrep the migration")).toBe(true);
+			t.editor.setText("newer draft");
+			await t.submit("/sitrep the migration");
+
+			expect(t.fn.handleBtwCommand).toHaveBeenCalledWith(
+				"Situation report. Focus: the migration",
+				undefined,
+				"/sitrep the migration",
+			);
+			expect(t.editor.expandedText()).toBe("newer draft");
+			expect(t.session.markPendingInputInFlight).toHaveBeenCalledWith("queued-input-id");
+			expect(t.session.completePendingInput).toHaveBeenCalledWith("queued-input-id");
+			expect(t.session.releasePendingInput).not.toHaveBeenCalled();
 		});
 
 		it("still queues Ctrl+Enter non-side and builtin-named commands during compaction", async () => {
@@ -228,9 +260,9 @@ describe("InputController escape behavior", () => {
 		});
 	});
 
-	it("aborts the turn on Esc, backgrounding running tools only when a message was queued", () => {
+	it("aborts the turn on Esc, backgrounding running tools only when a message was queued", async () => {
 		const idle = setup({ ctx: { working: "turn" } });
-		idle.esc();
+		await idle.esc();
 		expect(idle.fn.cancelPendingSubmission).toHaveBeenCalledTimes(1);
 		expect(idle.session.clearQueue).toHaveBeenCalledTimes(1);
 		// A user-facing reason makes the aborted turn read as a deliberate interrupt.
@@ -238,28 +270,28 @@ describe("InputController escape behavior", () => {
 
 		const queued = setup({ ctx: { working: "turn" } });
 		queued.session.clearQueue.mockReturnValue({ steering: [{ text: "use tabs instead" }], followUp: [] });
-		queued.esc();
+		await queued.esc();
 		expect(queued.editor.expandedText()).toContain("use tabs instead");
 		expect(queued.session.abort).toHaveBeenCalledWith({ ...INTERRUPT, detachTools: true });
 	});
 
-	it("pauses the loop on Esc, aborting only a streaming iteration", () => {
+	it("pauses the loop on Esc, aborting only a streaming iteration", async () => {
 		for (const streaming of [true, false]) {
 			const t = setup({ ctx: { loopModeEnabled: true, pauseLoop: vi.fn() }, session: { isStreaming: streaming } });
-			t.esc();
+			await t.esc();
 			expect(t.ctx.pauseLoop).toHaveBeenCalledTimes(1);
 			expect(t.fn.cancelPendingSubmission).toHaveBeenCalledTimes(1);
-			if (streaming) expect(t.session.abort).toHaveBeenCalledWith(INTERRUPT);
+			if (streaming) expect(t.session.abort).toHaveBeenCalledWith({ ...INTERRUPT, detachTools: false });
 			else expect(t.session.abort).not.toHaveBeenCalled();
 		}
 	});
 
-	it("hands a queued compaction back when Esc cancels a loop iteration still in setup", () => {
+	it("hands a queued compaction back when Esc cancels a loop iteration still in setup", async () => {
 		// Prompt setup: the session counts as streaming, but no agent turn (and so no agent_end) exists yet.
 		const t = setup({ ctx: { loopModeEnabled: true, pauseLoop: vi.fn() }, session: { isStreaming: true } });
 		t.ctx.yieldCompaction = { text: "/compact", sessionId: "session", leafId: null };
-		t.ctx.compactionQueuedMessages.push({ text: "held behind it", mode: "followUp" });
-		t.esc();
+		t.ctx.compactionQueuedMessages.push({ queuedInputId: "held-input", text: "held behind it", mode: "followUp" });
+		await t.esc();
 
 		expect(t.ctx.yieldCompaction).toBeUndefined();
 		expect(t.ctx.compactionQueuedMessages).toEqual([]);
@@ -271,36 +303,36 @@ describe("InputController escape behavior", () => {
 		["background compaction", { isBackgroundCompacting: true }, "abortCompaction"],
 		["bash", { isBashRunning: true }, "abortBash"],
 		["python", { isEvalRunning: true }, "abortEval"],
-	] as const)("aborts %s before an overlapping stream", (_name, state, abort) => {
+	] as const)("aborts %s before an overlapping stream", async (_name, state, abort) => {
 		const t = setup({ session: { isStreaming: true, ...state } });
-		t.esc();
+		await t.esc();
 		expect(t.session[abort]).toHaveBeenCalledTimes(1);
 		expect(t.session.abort).not.toHaveBeenCalled();
 		expect(t.ctx.showTreeSelector).not.toHaveBeenCalled();
 	});
 
-	it("keeps every overlapping /mcp test cancellable and consumes ownership on dispatch", () => {
+	it("keeps every overlapping /mcp test cancellable and consumes ownership on dispatch", async () => {
 		const t = setup({ session: { isStreaming: true } });
 		const handlers = [vi.fn(), vi.fn()];
 		for (const handler of handlers) t.ctx.mcpTestEscapeHandlers.add(handler);
-		t.esc();
+		await t.esc();
 		for (const handler of handlers) expect(handler).toHaveBeenCalledTimes(1);
 		expect(t.session.abort).not.toHaveBeenCalled();
 		// One press consumes the ownership: the next Esc reaches the stream abort.
 		expect(t.ctx.mcpTestEscapeHandlers.size).toBe(0);
 
-		t.esc();
+		await t.esc();
 		for (const handler of handlers) expect(handler).toHaveBeenCalledTimes(1);
-		expect(t.session.abort).toHaveBeenCalledWith(INTERRUPT);
+		expect(t.session.abort).toHaveBeenCalledWith({ ...INTERRUPT, detachTools: false });
 	});
 
-	it("dismisses an active /btw panel before the stream, pending submission, bash, loop and maintenance", () => {
+	it("dismisses an active /btw panel before the stream, pending submission, bash, loop and maintenance", async () => {
 		const t = setup({
 			ctx: { working: "turn", loopModeEnabled: true },
 			session: { isStreaming: true, isBashRunning: true, isCompacting: true },
 		});
 		t.fn.hasActiveBtw.mockReturnValue(true);
-		t.esc();
+		await t.esc();
 
 		expect(t.fn.handleBtwEscape).toHaveBeenCalledTimes(1);
 		expect(t.fn.cancelPendingSubmission).not.toHaveBeenCalled();
@@ -311,31 +343,31 @@ describe("InputController escape behavior", () => {
 
 	it("aborts a streaming turn on the first Esc, including one just submitted", async () => {
 		const streaming = setup({ session: { isStreaming: true } });
-		streaming.esc();
+		await streaming.esc();
 
 		const submitted = setup();
 		await submitted.submit("fix issue #4921");
 		submitted.session.isStreaming = true;
 		Object.assign(submitted.ctx, { working: undefined });
-		submitted.esc();
+		await submitted.esc();
 		expect(submitted.fn.cancelPendingSubmission).not.toHaveBeenCalled();
 
 		for (const t of [streaming, submitted]) {
 			expect(t.session.abort).toHaveBeenCalledTimes(1);
-			expect(t.session.abort).toHaveBeenCalledWith(INTERRUPT);
+			expect(t.session.abort).toHaveBeenCalledWith({ ...INTERRUPT, detachTools: false });
 			expect(t.ctx.showStatus).not.toHaveBeenCalledWith("Press Esc again within 2s to cancel streaming.");
 		}
 	});
 
-	it("returns a focused subagent view to main on Esc without aborting it or its maintenance (#2819)", () => {
+	it("returns a focused subagent view to main on Esc without aborting it or its maintenance (#2819)", async () => {
 		const t = setup({ ctx: { focusedAgentId: "Worker" }, session: { isCompacting: true, isRetrying: true } });
-		t.esc();
+		await t.esc();
 		expect(t.ctx.unfocusSession).toHaveBeenCalledTimes(1);
 		for (const abort of ["abort", "abortCompaction", "abortRetry"] as const)
 			expect(t.session[abort]).not.toHaveBeenCalled();
 	});
 
-	it("aborts main-view maintenance on Esc, logging abort failures while treating it as handled", () => {
+	it("aborts main-view maintenance on Esc, logging abort failures while treating it as handled", async () => {
 		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
 		const t = setup({ session: { isCompacting: true, isRetrying: true } });
 		t.session.abortCompaction.mockImplementation(() => {
@@ -344,7 +376,7 @@ describe("InputController escape behavior", () => {
 		t.session.abortRetry.mockImplementation(() => {
 			throw new Error("retry boom");
 		});
-		t.esc();
+		await t.esc();
 
 		expect(t.ctx.unfocusSession).not.toHaveBeenCalled();
 		expect(t.session.abortCompaction).toHaveBeenCalledTimes(1);
@@ -358,40 +390,40 @@ describe("InputController escape behavior", () => {
 		[undefined, "showUserMessageSelector"],
 		["none", undefined],
 		["tree", "showTreeSelector"],
-	] as const)("double-Esc with action %p opens %p without replaying scrollback", (action, selector) => {
+	] as const)("double-Esc with action %p opens %p without replaying scrollback", async (action, selector) => {
 		if (action) cfgDoubleEscapeAction.override(Settings.instance, action);
 		const t = setup();
-		t.esc();
-		t.esc();
+		await t.esc();
+		await t.esc();
 		for (const name of ["showUserMessageSelector", "showTreeSelector"] as const)
 			expect(t.fn[name]).toHaveBeenCalledTimes(name === selector ? 1 : 0);
 		// Replaying history rewrites the whole transcript and wedges double-Esc on long sessions.
 		expect(t.fn.shell.host.replayHistory).not.toHaveBeenCalled();
 	});
 
-	it("ends a wait on background jobs on the first Esc instead of arming the rewind selector", () => {
+	it("ends a wait on background jobs on the first Esc instead of arming the rewind selector", async () => {
 		const t = setup();
 		const { isAwaitingAsyncWork, stopAwaitingAsyncWork } = t.fn.eventController;
 		isAwaitingAsyncWork.mockReturnValue(true);
-		t.esc();
+		await t.esc();
 		expect(stopAwaitingAsyncWork).toHaveBeenCalledTimes(1);
 
 		// The wait is over: Esc goes back to its idle meaning, a fresh double-Esc.
 		isAwaitingAsyncWork.mockReturnValue(false);
-		t.esc();
+		await t.esc();
 		expect(t.ctx.showUserMessageSelector).not.toHaveBeenCalled();
-		t.esc();
+		await t.esc();
 		expect(t.ctx.showUserMessageSelector).toHaveBeenCalledTimes(1);
 		expect(stopAwaitingAsyncWork).toHaveBeenCalledTimes(1);
 	});
 
-	it("cancels a pending prompt or a running `!` command before ending a background-job wait", () => {
+	it("cancels a pending prompt or a running `!` command before ending a background-job wait", async () => {
 		const pending = setup({ ctx: { working: "turn" } });
 		pending.fn.cancelPendingSubmission.mockReturnValue(true);
 		const bash = setup({ ctx: { working: "turn" }, session: { isBashRunning: true } });
 		for (const t of [pending, bash]) {
 			t.fn.eventController.isAwaitingAsyncWork.mockReturnValue(true);
-			t.esc();
+			await t.esc();
 			expect(t.fn.eventController.stopAwaitingAsyncWork).not.toHaveBeenCalled();
 			expect(t.session.abort).not.toHaveBeenCalled();
 		}
@@ -399,41 +431,41 @@ describe("InputController escape behavior", () => {
 		expect(bash.session.abortBash).toHaveBeenCalledTimes(1);
 	});
 
-	it("preserves typed text on Esc and does not count the next Esc toward a double-Esc", () => {
+	it("preserves typed text on Esc and does not count the next Esc toward a double-Esc", async () => {
 		const t = setup();
-		t.esc(); // empty editor: arms double-Esc timer
+		await t.esc(); // empty editor: arms double-Esc timer
 		t.editor.setText("draft message");
-		t.esc(); // preserves text, must also reset the timer
+		await t.esc(); // preserves text, must also reset the timer
 		expect(t.editor.expandedText()).toBe("draft message");
 		t.editor.setText("");
-		t.esc(); // empty again: should only re-arm, not trigger
+		await t.esc(); // empty again: should only re-arm, not trigger
 
 		expect(t.ctx.showTreeSelector).not.toHaveBeenCalled();
 		expect(t.ctx.showUserMessageSelector).not.toHaveBeenCalled();
 		expect(t.session.abort).not.toHaveBeenCalled();
 	});
 
-	it("silences TTS before aborting an overlapping loop turn (#6118) or arming double-Esc (#4521)", () => {
+	it("silences TTS before aborting an overlapping loop turn (#6118) or arming double-Esc (#4521)", async () => {
 		const clear = vi.spyOn(vocalizer, "clear").mockImplementation(() => {});
 		const isSpeaking = vi.spyOn(vocalizer, "isSpeaking").mockReturnValue(true);
 		const loop = setup({ ctx: { loopModeEnabled: true, pauseLoop: vi.fn() }, session: { isStreaming: true } });
-		loop.esc();
+		await loop.esc();
 		expect(loop.ctx.pauseLoop).not.toHaveBeenCalled();
 		expect(loop.session.abort).not.toHaveBeenCalled();
 
 		const idle = setup();
-		idle.esc();
+		await idle.esc();
 		expect(clear).toHaveBeenCalledTimes(2);
 		// A second Esc after silence must NOT fire the double-Esc gesture — the first consumed the arm.
 		isSpeaking.mockReturnValue(false);
-		idle.esc();
+		await idle.esc();
 		expect(idle.ctx.showTreeSelector).not.toHaveBeenCalled();
 		expect(idle.ctx.showUserMessageSelector).not.toHaveBeenCalled();
 	});
 });
 
 describe("InputController Ctrl+C behavior", () => {
-	it("sync-flushes the session JSONL on the first (editor clear) and second (shutdown) Ctrl+C", () => {
+	it("sync-flushes the session JSONL on the first (editor clear) and second (shutdown) Ctrl+C", async () => {
 		const t = setup();
 		t.controller.handleCtrlC();
 		expect(t.ctx.clearEditor).toHaveBeenCalledTimes(1);
@@ -452,7 +484,7 @@ describe("InputController double-tap ← gesture", () => {
 		// A "click to move cursor" burst delivers every arrow in one stdin read, at one timestamp.
 		["a terminal-synthesized burst", [1_000, 1_000, 1_000, 1_000, 1_000, 1_000], 0],
 		["taps closer than the human-plausible minimum gap", [1_000, 1_010], 0],
-	] as const)("opens the Agent Hub %s: %p", (_name, times, opened) => {
+	] as const)("opens the Agent Hub %s: %p", async (_name, times, opened) => {
 		const now = vi.spyOn(Date, "now");
 		const t = setup({ ctx: { lastLeftTapTime: 0 } });
 		for (const time of times) {
@@ -462,7 +494,7 @@ describe("InputController double-tap ← gesture", () => {
 		expect(t.ctx.showAgentHub).toHaveBeenCalledTimes(opened);
 	});
 
-	it("returns a focused subagent view to the main session on a deliberate double-tap", () => {
+	it("returns a focused subagent view to the main session on a deliberate double-tap", async () => {
 		const now = vi.spyOn(Date, "now");
 		const t = setup({ ctx: { lastLeftTapTime: 0, focusedAgentId: "Agent1" } });
 		now.mockReturnValue(1_000);
@@ -473,4 +505,33 @@ describe("InputController double-tap ← gesture", () => {
 		expect(t.ctx.showAgentHub).not.toHaveBeenCalled();
 		expect(t.ctx.focusParentSession).not.toHaveBeenCalled();
 	});
+});
+
+it("Esc durably cancels compaction input before aborting and restores attachments without replay", async () => {
+	const t = setup({ session: { isCompacting: true } });
+	const image = pngImage("aW1hZ2U=");
+	t.ctx.compactionQueuedMessages = [
+		{
+			queuedInputId: "esc-durable-id",
+			text: "normalized",
+			rawText: 'edit this <IMG id="1" path="/tmp/original.png"/>',
+			mode: "followUp",
+			images: [image],
+			imageLinks: ["/tmp/original.png"],
+		},
+	];
+	const cancelled = Promise.withResolvers<void>();
+	t.session.cancelPendingInputs.mockImplementation(() => cancelled.promise);
+	t.controller.handleInterrupt();
+	expect(t.session.cancelPendingInputs).toHaveBeenCalledTimes(1);
+	expect(t.ctx.compactionQueuedMessages).toHaveLength(1);
+	expect(t.session.abortCompaction).not.toHaveBeenCalled();
+	cancelled.resolve();
+	await t.controller.waitForSubmissionDispatches();
+	expect(t.ctx.compactionQueuedMessages).toEqual([]);
+	expect(t.editor.expandedText()).toBe('edit this <IMG id="1" path="/tmp/original.png"/>');
+	expect(t.editor.pendingImages).toEqual([image]);
+	expect(t.editor.pendingImageLinks).toEqual(["/tmp/original.png"]);
+	expect(t.session.abortCompaction).toHaveBeenCalledTimes(1);
+	expect(t.session.prompt).not.toHaveBeenCalled();
 });

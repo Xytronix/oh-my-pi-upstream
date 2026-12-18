@@ -15,7 +15,8 @@
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { mapEffortToAnthropicAdaptiveEffort, requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
-import { $flag, fetchWithRetry, logger, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
+import { $flag, fetchWithRetry, logger } from "@oh-my-pi/pi-utils";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
@@ -63,6 +64,7 @@ import type { MessageCreateParams, MessageCreateParamsStreaming, RawMessageStrea
 import { parseAnthropicInputTransformations, THINKING_BINDING_CONTROLS_BETA } from "./anthropic-wire";
 import { fitBedrockAnthropicPayload } from "./bedrock-anthropic";
 import { isBedrockRequestMetadataValue } from "./bedrock-request-metadata";
+import { applyInferenceHeaders } from "./inference-headers";
 import { transformMessages } from "./transform-messages";
 import { flattenFallbackMediaBlocks } from "./vision-guard";
 import { failStream, finishStream } from "./assistant-stream";
@@ -244,7 +246,7 @@ async function sendBedrockRequest(
 	// SigV4 never signs `user-agent` (UNSIGNABLE in aws-sigv4.ts), so this default
 	// cannot break the signature. Without it Bun's fetch sends `Bun/<version>`,
 	// and that is what CloudTrail records for every request.
-	callerHeaders["user-agent"] ??= USER_AGENT;
+	callerHeaders["user-agent"] ??= CLIENT_IDENTITY;
 	// Content-type and accept stay last: the eventstream framing is not the caller's to change.
 	const headers: Record<string, string> = {
 		...callerHeaders,
@@ -265,6 +267,14 @@ async function sendBedrockRequest(
 		);
 		if (requestMetadata) headers["x-amzn-bedrock-request-metadata"] = JSON.stringify(requestMetadata);
 	}
+	// Add chat identity before signing so SigV4 covers the headers sent.
+	applyInferenceHeaders(headers, {
+		provider: model.provider,
+		baseUrl: model.baseUrl,
+		protocol: "bedrock",
+		sessionId: options.sessionId,
+		inferenceSession: options.inferenceSession,
+	});
 	const body = new TextEncoder().encode(JSON.stringify(input));
 	const bearerToken = resolveBearerToken(options);
 	let requestHeaders: Record<string, string>;
@@ -914,7 +924,12 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 			const base = resolveBedrockBaseUrl(model, region);
 			const bearerToken = resolveBearerToken(options);
 
-			const cacheRetention = resolveCacheRetention(options.cacheRetention);
+			// Prefer 1h retention where supported: one pricier write beats a cold
+			// rewrite after idle. Other models retain 5m caching (no ttl).
+			const cacheRetention = resolveCacheRetention(
+				options.cacheRetention,
+				model.compat.supportsLongPromptCacheRetention ? "long" : "short",
+			);
 			const promptCachePolicy = resolvePromptCachePolicy(model, cacheRetention);
 			const convertedMessages = convertMessages(context, model, promptCachePolicy);
 			const toolPlan = planToolConfig(context.tools, options.toolChoice, convertedMessages);
@@ -1112,12 +1127,23 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 						if (output.stopReason === "error") {
 							// A guardrail block ends the turn with `guardrail_intervened` and often no
 							// content — surface it explicitly so it never reads as an empty completion.
+							// Fork: also attach a short stable classification. The agent loop
+							// persists error text into history (reread every turn, inherited
+							// by advisor deltas/compaction, fanned per tool call); the full
+							// diagnostics stay on errorMessage for display while downstream
+							// persisted surfaces prefer the stub (cursor precedent).
 							output.errorMessage =
 								ev.stopReason === "guardrail_intervened"
 									? `Response blocked by Amazon Bedrock guardrail (stop reason: ${ev.stopReason}).`
 									: ev.stopReason === "content_filtered"
 										? `Response filtered by Amazon Bedrock content filters (stop reason: ${ev.stopReason}).`
 										: `Generation failed with stop reason: ${ev.stopReason ?? "unknown"}`;
+							output.errorClassificationMessage =
+								ev.stopReason === "guardrail_intervened"
+									? "Bedrock guardrail intervened."
+									: ev.stopReason === "content_filtered"
+										? "Bedrock content filters intervened."
+										: undefined;
 						}
 						break;
 					}

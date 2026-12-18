@@ -7,15 +7,19 @@ import {
 	type Questions,
 	tokenUsage,
 } from "@oh-my-pi/pi-ai";
-import type { ChainJudge, JudgeKind } from "@oh-my-pi/pi-coding-agent/judgment";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import type { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 
-/** Present `judge` as the judge-role chain's only candidate, of `kind`. */
-export function judgeChain(judge: Judge, kind: JudgeKind = "native"): Pick<ChainJudge, "withCandidate"> {
-	return { withCandidate: (run, _options) => run(judge, kind) };
+/** The model the fixture chain reports for its candidate; the relevance filter never reads it. */
+const CANDIDATE_MODEL = createMockModel({ id: "memory-relevance-fixture" }).model;
+
+/** Present `judge` as the judge-role chain's only native candidate. */
+export function judgeChain(judge: Judge): Pick<ChainJudge, "withSystemOneCandidate"> {
+	return { withSystemOneCandidate: run => run(judge, "native", CANDIDATE_MODEL) };
 }
 
 /** A memory-relevance judge that records how many memories each request asked about. */
-export interface MemoryRelevanceJudgeFixture extends Judge, Pick<ChainJudge, "withCandidate"> {
+export interface MemoryRelevanceJudgeFixture extends Judge, Pick<ChainJudge, "withSystemOneCandidate"> {
 	readonly requests: number[];
 }
 
@@ -48,11 +52,10 @@ function candidateText(state: JudgmentState, key: string): string {
 
 /**
  * Control relevance decisions while lifecycle tests exercise real memory stores and session journals.
- * Usable as the chain itself (reporting a `kind` candidate) or, through `judge`, inside a wrapping judge.
+ * Usable as the chain itself or, through `judge`, inside a wrapping judge.
  */
 export function memoryRelevanceJudge(
 	decide: (preview: string) => "relevant" | "irrelevant" | "uncertain" = () => "relevant",
-	kind: JudgeKind = "native",
 ): MemoryRelevanceJudgeFixture {
 	const requests: number[] = [];
 	const judge: Judge = {
@@ -70,5 +73,5 @@ export function memoryRelevanceJudge(
 			return { api: "test", provider: "test", model: "test", usage: tokenUsage(0, 0), answers };
 		},
 	};
-	return { ...judge, requests, ...judgeChain(judge, kind) };
+	return { ...judge, requests, ...judgeChain(judge) };
 }

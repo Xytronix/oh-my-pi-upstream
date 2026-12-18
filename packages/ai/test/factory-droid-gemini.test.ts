@@ -73,7 +73,38 @@ const responsesOf = (contents: Contents) =>
 const modelTurn = (contents: Contents) => contents.find(entry => entry.role === "model");
 
 describe("Factory Droid gemini wire — history replay", () => {
-	it.each(["google-generative-ai", "google-vertex"] as const)(
+	it("preserves user, developer and tool-result image bytes through the native Factory wire", async () => {
+		const image = {
+			type: "image" as const,
+			mimeType: "image/png",
+			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+		};
+		const context: Context = {
+			messages: [
+				{ role: "user", content: [{ type: "text", text: "Read this image." }, image], timestamp: 1 },
+				{ role: "developer", content: [{ type: "text", text: "Compare this image." }, image], timestamp: 2 },
+				assistantMessage([{ type: "toolCall", id: "call-image", name: "Read", arguments: { path: "image.png" } }], {
+					stopReason: "toolUse",
+				}),
+				{
+					...toolResult("call-image", "Image attached."),
+					content: [{ type: "text", text: "Image attached." }, image],
+				},
+			],
+		};
+		const snapshot = JSON.stringify(context);
+		const { result, contents } = await run(context);
+		expect(result.stopReason).toBe("stop");
+		const parts = contents.flatMap(content => content.parts);
+		const inlineData = { mimeType: image.mimeType, data: image.data };
+		expect(parts.filter(part => part.inlineData !== undefined)).toEqual([{ inlineData }, { inlineData }]);
+		expect(parts.find(part => part.functionResponse !== undefined)).toMatchObject({
+			functionResponse: { response: { result: "Image attached." }, parts: [{ inlineData }] },
+		});
+		expect(JSON.stringify(context)).toBe(snapshot);
+	});
+
+	it.each(["google-generative-ai", "google-vertex", "google-gemini-cli"] as const)(
 		"drops unsigned thinking and preserves signed %s history",
 		async api => {
 			const { result, captured, contents } = await run({
@@ -109,8 +140,8 @@ describe("Factory Droid gemini wire — history replay", () => {
 			messages: [
 				user("hi"),
 				assistantMessage([{ type: "text", text: "other Gemini", textSignature: "other-model-sig" }], {
-					provider: "google-vertex",
-					api: "google-vertex",
+					provider: "google-antigravity",
+					api: "google-gemini-cli",
 					model: "gemini-3.8-flash",
 				}),
 				user("next", 2),
@@ -192,7 +223,7 @@ describe("Factory Droid gemini wire — history replay", () => {
 	});
 
 	it("keeps the newest signature of a multiply signed thinking block and replays its text exactly", async () => {
-		// Live Factory thought parts arrive unsigned; Gemini validates only function-call signatures.
+		// Live Factory and Antigravity thought parts arrive unsigned; Gemini validates only function-call signatures.
 		const { result } = await run("hi", [
 			chunk([
 				{ thought: true, text: "```thinking\n", thoughtSignature: "sig-1" },

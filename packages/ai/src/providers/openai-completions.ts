@@ -1074,6 +1074,7 @@ const streamOpenAICompletionsOnce = (
 				options?.initiatorOverride,
 				promptCacheSessionId,
 				options?.sessionId,
+				options?.inferenceSession,
 				// The family affinity key rides only an explicit prompt-cache
 				// identity; the sessionId-derived cache-id fallback never does.
 				options?.promptCacheKey ? promptCacheSessionId : undefined,
@@ -2223,6 +2224,7 @@ function createRequestSetup(
 	initiatorOverride?: MessageAttribution,
 	promptCacheSessionId?: string,
 	sessionId?: string,
+	inferenceSession?: StreamOptions["inferenceSession"],
 	promptCacheAffinityKey?: string,
 	affinitySessionId?: string,
 ): OpenAIRequestSetup & { baseUrl: string } {
@@ -2234,6 +2236,7 @@ function createRequestSetup(
 		initiatorOverride,
 		promptCacheSessionId,
 		sessionId,
+		inferenceSession,
 		promptCacheAffinityKey,
 		affinitySessionId,
 		messages: context.messages,
@@ -2578,9 +2581,7 @@ function buildParams(
 		hasTools: Array.isArray(params.tools) && params.tools.length > 0,
 	});
 	dropOpenRouterKimiForcedToolReasoning(params, model, finalPolicy);
-
 	applyOpenAIGatewayRouting(params, compat, cacheRetention !== "none");
-
 	applyOpenAIExtraBody(params, compat.extraBody, {
 		dropThinkingWhenReasoningEffort: compat.dropThinkingWhenReasoningEffort,
 	});

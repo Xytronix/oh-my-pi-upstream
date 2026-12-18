@@ -4,24 +4,38 @@ provider "typesafe" {
 	default-model "jev-1.14.0"
 	env "TYPESAFE_API_KEY"
 
-	// `GET /v1/models` lists only the aliases: `jev-latest` is the newest stable
-	// release (jev-1.14.0 since 2026-10-22) and `jev-preview` the newest of any
-	// kind. The pinned default judge is authored here so it resolves without
-	// discovery.
+	// https://docs.typesafe.ai/models (retrieved 2026-10-28): $42/Btok =
+	// $0.042/M input; output is free. `GET /v1/models` lists only the aliases:
+	// `jev-latest` is the newest stable release (jev-1.14.0 since 2026-10-22) and
+	// `jev-preview` the newest of any kind. The pinned default judge is authored
+	// here so it resolves without discovery.
 	seed api="typesafe" base-url="https://api.typesafe.ai" bundle="always" {
-		model "jev-1.14.0" name="TypeSafe Jev 1.14" {
+		model "jev-latest" name="TypeSafe Jev (stable)" {
 			reasoning #false
-			input "text"
+			input "text" "image"
 			cost input=0.042 output=0 cache-read=0 cache-write=0
-			limits
+			limits context=64000
 			supports-tools #false
 		}
-		model "jev-latest" name="TypeSafe jev" {
+		model "jev-preview" name="TypeSafe Jev (preview)" {
 			reasoning #false
-			input "text"
-			// Jev bills input only; matches the OpenRouter route seed.
+			input "text" "image"
 			cost input=0.042 output=0 cache-read=0 cache-write=0
-			limits
+			limits context=64000
+			supports-tools #false
+		}
+		model "jev-1.13.0" name="TypeSafe Jev 1.13" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.042 output=0 cache-read=0 cache-write=0
+			limits context=64000
+			supports-tools #false
+		}
+		model "jev-1.14.0" name="TypeSafe Jev 1.14" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.042 output=0 cache-read=0 cache-write=0
+			limits context=64000
 			supports-tools #false
 		}
 	}

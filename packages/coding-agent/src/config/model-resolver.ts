@@ -1,3 +1,5 @@
+import type { ModelSelectionTier } from "./model-selector";
+export type { ModelSelectionTier } from "./model-selector";
 import {
 	MAX_THINKING_SUFFIX_OPTIONS,
 	parseThinkingSuffix,
@@ -34,11 +36,15 @@ import { cascadeRulesRevision, catalogAxisProviders } from "@oh-my-pi/pi-catalog
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { collapseVariantId, stripThinkingVariantSuffix } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { normalizeModelPatternList } from "./model-patterns";
 import { modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
+import { getSelectableEfforts, minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
+	getBundledModel,
 	getBundledModelSlice,
 	getUpstreamPin,
+	isGeneratedProvider,
 	modelsAreEqual,
 	routedModelsAreEqual,
 } from "@oh-my-pi/pi-catalog/models";
@@ -50,12 +56,16 @@ import {
 	AUTO_THINKING,
 	automaticThinkingLevel,
 	concreteThinkingLevel,
+	newSessionThinkingLevel,
 	parseConfiguredThinkingLevel,
+	resolveConfiguredThinkingLevel,
 	resolveThinkingLevelForModel,
+	toReasoningEffort,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAuthenticated, kNoAuth, type ModelRegistry } from "./model-registry";
 import {
+	CHAT_MODEL_ROLE_IDS,
 	DEFAULT_MODEL_ROLE_ALIAS,
 	formatModelRoleAlias,
 	LEGACY_MODEL_ROLE_ALIAS_PREFIX,
@@ -63,10 +73,11 @@ import {
 	MODEL_ROLE_IDS,
 	type ModelRole,
 } from "./model-roles";
+import { loadModelPolicy } from "./model-policy";
 import type { Settings } from "./settings";
 
 import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder } from "./model-settings";
-import { cfgRetryFallbackChains } from "../session/settings";
+import { cfgDefaultThinkingLevel, cfgRetryFallbackChains } from "../session/settings";
 
 /**
  * Pick the first auto-selectable provider-default model in availability order.
@@ -134,6 +145,16 @@ export interface ScopedModel {
 }
 
 function matchingGlobModels(pattern: string, availableModels: readonly Model<Api>[]): Model<Api>[] {
+	// Saved wire selectors are literal identities, not glob character classes.
+	if (pattern.includes("[")) {
+		const lower = pattern.toLowerCase();
+		const exact = availableModels.filter(
+			model => model.id.toLowerCase() === lower || `${model.provider}/${model.id}`.toLowerCase() === lower,
+		);
+		if (exact.length > 0) return exact;
+		const routed = matchCursorRouteKey(pattern, availableModels);
+		if (routed) return [routed];
+	}
 	const glob = new Bun.Glob(pattern.toLowerCase());
 	return availableModels.filter(model => {
 		const fullId = `${model.provider}/${model.id}`;
@@ -664,7 +685,7 @@ export interface ModelMatchPreferences {
 	isKnownProvider?: (provider: string) => boolean;
 }
 
-export type ModelLookupRegistry = Pick<ModelRegistry, "getAvailable">;
+export type ModelLookupRegistry = Pick<ModelRegistry, "getAvailable"> & Partial<Pick<ModelRegistry, "getAll">>;
 type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> &
 	Partial<Pick<ModelRegistry, "hasProvider" | "getProviderModels">>;
 
@@ -1054,7 +1075,7 @@ export interface ParsedModelResult {
 }
 
 function parseExactModelMatch(pattern: string, model: Model<Api>): ParsedModelResult {
-	const thinkingLevel = inferWireRouteThinkingLevel(pattern, model);
+	const thinkingLevel = variantAliasEffort(pattern, model) ?? inferWireRouteThinkingLevel(pattern, model);
 	return { model, thinkingLevel, warning: undefined, explicitThinkingLevel: thinkingLevel !== undefined };
 }
 /*
@@ -1072,11 +1093,38 @@ function parseExactModelMatch(pattern: string, model: Model<Api>): ParsedModelRe
  */
 
 /**
+ * Effort encoded by a collapsed raw Cursor sibling (`grok-4.7-xhigh` → xhigh).
+ * Other providers' routing ids are wire tiers, not selector intent. Canonical
+ * ids and a wire id shared by two efforts return undefined.
+ * Does not parse `:level`; that suffix remains the config grammar.
+ */
+export function variantAliasEffort(pattern: string, model: Model<Api>): ConfiguredThinkingLevel | undefined {
+	if (model.api !== "cursor-agent") return undefined;
+	const trimmed = pattern.trim();
+	const slash = trimmed.indexOf("/");
+	const rawId = (slash === -1 ? trimmed : trimmed.slice(slash + 1)).trim().toLowerCase();
+	if (!rawId || (rawId === model.id.toLowerCase() && model.cursorRequestedModels === undefined)) return undefined;
+	if (slash !== -1 && trimmed.slice(0, slash).trim().toLowerCase() !== model.provider.toLowerCase()) return undefined;
+	const routing = model.thinking?.effortRouting;
+	if (!routing) return undefined;
+	let found: ConfiguredThinkingLevel | undefined;
+	for (const key of Object.keys(routing) as (keyof typeof routing)[]) {
+		const source = routing[key];
+		if (typeof source !== "string" || source.toLowerCase() !== rawId) continue;
+		if (found !== undefined && found !== key) return undefined;
+		found = key;
+	}
+	return found;
+}
+
+/**
  * Parse a pattern to extract model and thinking level.
  * Handles models with colons in their IDs (e.g., OpenRouter's :exacto suffix).
  *
+ * Algorithm:
  * 1. Try to match the full pattern as a model
- * 2. If it names a collapsed wire route, preserve that route's thinking level
+ * 2. If found, keep an effort encoded by a collapsed sibling alias, or the thinking
+ *    level of a collapsed wire route; otherwise no thinking level
  * 3. If not found and it has colons, split on the last colon:
  *    - If the suffix is a valid thinking level, use it and recurse on the prefix
  *    - If the suffix is invalid, warn and recurse on the prefix
@@ -1099,9 +1147,21 @@ function parseModelPatternInPool(
 	context: ModelPreferenceContext,
 	options?: { allowInvalidThinkingSelectorFallback?: boolean },
 ): ParsedModelResult {
-	// A literal model ID takes precedence over a thinking suffix.
+	// Exact identity wins before interpreting an apparent thinking suffix.
 	const exactMatch = matchExactModel(pattern, availableModels, context);
 	if (exactMatch) return parseExactModelMatch(pattern, exactMatch);
+	// Persisted roles may name an exact Cursor wire route. Resolve that route
+	// to its friendly catalog row without changing the stored setting or tuple.
+	const routeMatch = matchCursorRouteKey(pattern, availableModels);
+	if (routeMatch) {
+		const routeEffort = variantAliasEffort(pattern, routeMatch);
+		return {
+			model: routeMatch,
+			thinkingLevel: routeEffort,
+			warning: undefined,
+			explicitThinkingLevel: routeEffort !== undefined,
+		};
+	}
 	const fallbackMatch = exactMatch === null ? undefined : matchPartialModel(pattern, availableModels, context);
 
 	// Prefer a fuzzy match whose actual id ends in the suffix, preserving
@@ -1167,6 +1227,24 @@ function parseModelPatternInPool(
 		};
 	}
 	return result;
+}
+
+function matchCursorRouteKey(pattern: string, availableModels: readonly Model<Api>[]): Model<Api> | undefined {
+	if (!pattern.includes("[")) return undefined;
+	const trimmed = pattern.trim();
+	const slash = trimmed.indexOf("/");
+	const provider = slash === -1 ? undefined : trimmed.slice(0, slash).trim().toLowerCase();
+	const rawId = (slash === -1 ? trimmed : trimmed.slice(slash + 1)).trim().toLowerCase();
+	for (const model of availableModels) {
+		if (model.api !== "cursor-agent" || (provider !== undefined && model.provider.toLowerCase() !== provider))
+			continue;
+		const routes = model.cursorRequestedModels;
+		if (!routes) continue;
+		for (const key in routes) {
+			if (Object.hasOwn(routes, key) && key.toLowerCase() === rawId) return model;
+		}
+	}
+	return undefined;
 }
 
 /** Upstream rank of an allow-listed route: the requested pin, then the unpinned model, then other pins. */
@@ -1269,21 +1347,28 @@ function modelRoleAliasPrefixLength(value: string): number | undefined {
 	return MODEL_ROLE_ALIAS_PREFIXES.find(prefix => value.startsWith(prefix))?.length;
 }
 
+/** Quality-first selector role; without its own configuration it borrows the next configured quality role. */
+export const BEST_MODEL_ROLE = "best";
+const BEST_MODEL_ROLE_ORDER = [BEST_MODEL_ROLE, "slow", "review"] as const;
+
+/**
+ * The configured role `@best` selects: `best` itself, then `slow`, then
+ * `review`, so CLI, session, commit and task selection share one
+ * quality-first order. `undefined` when none of them is configured.
+ */
+export function resolveBestModelRole(settings?: ModelRoleLookup): string | undefined {
+	return BEST_MODEL_ROLE_ORDER.find(role => settings?.getModelRole(role));
+}
+
 function getModelRoleAlias(value: string, settings?: ModelRoleLookup): string | undefined {
 	const normalized = value.trim();
 	const prefixLength = modelRoleAliasPrefixLength(normalized);
 	if (prefixLength === undefined) return undefined;
 
 	const candidate = normalized === DEFAULT_MODEL_ROLE_ALIAS ? DEFAULT_MODEL_ROLE : normalized.slice(prefixLength);
+	if (candidate.toLowerCase() === BEST_MODEL_ROLE) return resolveBestModelRole(settings);
 	if (isModelRole(candidate) || settings?.getModelRole(candidate) !== undefined) return candidate;
 	return undefined;
-}
-
-/** Normalize comma-separated or array model selectors into an ordered pattern list. */
-export function normalizeModelPatternList(value: string | string[] | undefined): string[] {
-	if (!value) return [];
-	const patterns = Array.isArray(value) ? value.flatMap(pattern => pattern.split(",")) : value.split(",");
-	return patterns.map(pattern => pattern.trim()).filter(Boolean);
 }
 
 /**
@@ -1308,15 +1393,40 @@ export function resolveExplicitModelRole(
 	return undefined;
 }
 
-function isSessionInheritedAgentPattern(value: string): boolean {
-	return (
-		value === DEFAULT_MODEL_ROLE ||
-		value === formatModelRoleAlias(DEFAULT_MODEL_ROLE) ||
-		value === DEFAULT_MODEL_ROLE_ALIAS ||
-		value === `${LEGACY_MODEL_ROLE_ALIAS_PREFIX}${DEFAULT_MODEL_ROLE}` ||
-		value === formatModelRoleAlias("task") ||
-		value === `${LEGACY_MODEL_ROLE_ALIAS_PREFIX}task`
+/** Split a role selector without interpreting a provider/model's colon as an alias. */
+export function splitRoleAliasThinkingSuffix(value: string): { base: string; level?: ConfiguredThinkingLevel } {
+	return splitThinkingSuffix(
+		value,
+		modelRoleAliasPrefixLength(value) ?? LEGACY_MODEL_ROLE_ALIAS_PREFIX.length,
+		MAX_THINKING_SUFFIX_OPTIONS,
 	);
+}
+
+interface SessionModelInheritance {
+	level?: ConfiguredThinkingLevel;
+}
+
+/** `@default` selects the live parent, not the configured default-role primary. */
+function matchSessionInheritedPattern(
+	value: string,
+	options?: { includeTaskAlias?: boolean },
+): SessionModelInheritance | undefined {
+	const { base, level } = splitRoleAliasThinkingSuffix(value);
+	if (
+		base === DEFAULT_MODEL_ROLE ||
+		base === formatModelRoleAlias(DEFAULT_MODEL_ROLE) ||
+		base === DEFAULT_MODEL_ROLE_ALIAS ||
+		base === `${LEGACY_MODEL_ROLE_ALIAS_PREFIX}${DEFAULT_MODEL_ROLE}` ||
+		(options?.includeTaskAlias === true &&
+			(base === formatModelRoleAlias("task") || base === `${LEGACY_MODEL_ROLE_ALIAS_PREFIX}task`))
+	) {
+		return { level };
+	}
+	return undefined;
+}
+
+export function modelSelectionInheritsSessionModel(value: string | string[] | undefined): boolean {
+	return normalizeModelPatternList(value).some(pattern => matchSessionInheritedPattern(pattern) !== undefined);
 }
 
 function shouldInheritDefaultBeforePriority(role: ModelRole): boolean {
@@ -1375,11 +1485,7 @@ function resolveNestedRolePatterns(
 ): string[] {
 	const resolved: string[] = [];
 	for (const pattern of normalizeModelPatternList(value)) {
-		const { base: aliasCandidate, level: thinkingLevel } = splitThinkingSuffix(
-			pattern,
-			modelRoleAliasPrefixLength(pattern) ?? LEGACY_MODEL_ROLE_ALIAS_PREFIX.length,
-			MAX_THINKING_SUFFIX_OPTIONS,
-		);
+		const { base: aliasCandidate, level: thinkingLevel } = splitRoleAliasThinkingSuffix(pattern);
 		const aliasRole = getModelRoleAlias(aliasCandidate, settings);
 		if (!aliasRole) {
 			resolved.push(pattern);
@@ -1419,11 +1525,7 @@ function resolveConfiguredRolePattern(
 	const normalized = value.trim();
 	if (!normalized) return undefined;
 
-	const { base: aliasCandidate, level: thinkingLevel } = splitThinkingSuffix(
-		normalized,
-		modelRoleAliasPrefixLength(normalized) ?? LEGACY_MODEL_ROLE_ALIAS_PREFIX.length,
-		MAX_THINKING_SUFFIX_OPTIONS,
-	);
+	const { base: aliasCandidate, level: thinkingLevel } = splitRoleAliasThinkingSuffix(normalized);
 	const role = getModelRoleAlias(aliasCandidate, settings);
 	if (!role) return [normalized];
 	if (visited.has(role)) return undefined;
@@ -1483,14 +1585,26 @@ export function resolveConfiguredModelPatterns(
 		return resolved ?? [];
 	});
 }
+
 export interface AgentModelPatternResolutionOptions {
 	/** Highest-priority request selector, when supplied by a caller. */
 	requestModel?: string | string[];
 	settingsOverride?: string | string[];
 	agentModel?: string | string[];
+	/** Policy-selected fallback consulted only when every existing source falls through. */
+	routedModel?: string | string[];
 	settings?: Settings;
 	activeModelPattern?: string;
 	fallbackModelPattern?: string;
+	/** Authoritative literal identities when inheriting a live model selector. */
+	modelRegistry?: ModelLookupRegistry;
+}
+
+/** Host-owned provenance for one expanded request candidate; never an authorization grant. */
+export interface AgentModelPatternSource {
+	pattern: string;
+	role?: string;
+	inheritsLiveThinkingLevel?: boolean;
 }
 
 /**
@@ -1498,8 +1612,12 @@ export interface AgentModelPatternResolutionOptions {
  * expansion into model patterns, tried in order. No `source` means the session fallback.
  */
 export interface EffectiveAgentModelSelection {
+	tier: ModelSelectionTier;
 	source?: string | string[];
 	patterns: string[];
+	patternSources?: AgentModelPatternSource[];
+	/** Set when every pattern is the parent's live selector, so its `:level` is inherited rather than requested. */
+	inheritsLiveThinkingLevel?: true;
 }
 
 /**
@@ -1511,35 +1629,103 @@ export interface EffectiveAgentModelSelection {
 export function resolveEffectiveAgentModelSelection(
 	options: AgentModelPatternResolutionOptions,
 ): EffectiveAgentModelSelection {
-	const { requestModel, settingsOverride, agentModel, settings, activeModelPattern, fallbackModelPattern } = options;
+	const {
+		requestModel,
+		settingsOverride,
+		agentModel,
+		routedModel,
+		settings,
+		activeModelPattern,
+		fallbackModelPattern,
+	} = options;
+	const inheritSessionModel = (requested?: SessionModelInheritance): EffectiveAgentModelSelection => {
+		const active = activeModelPattern?.trim();
+		const fallback = active || fallbackModelPattern?.trim() || settings?.getModelRole("default")?.trim() || "";
+		const patterns = resolveConfiguredModelPatterns(fallback, settings);
+		const level = requested?.level;
+		const catalog = level ? (options.modelRegistry?.getAll?.() ?? options.modelRegistry?.getAvailable()) : undefined;
+		const tier = active || fallbackModelPattern?.trim() ? "inherit-parent" : "role-default";
+		const inheritedPatterns = level
+			? patterns.map(pattern => {
+					const slash = pattern.indexOf("/");
+					const provider = slash > 0 ? pattern.slice(0, slash) : undefined;
+					const id = slash > 0 ? pattern.slice(slash + 1) : pattern;
+					const literal = catalog
+						? catalog.some(model => model.id === id && (provider === undefined || model.provider === provider))
+						: provider !== undefined && isGeneratedProvider(provider) && Boolean(getBundledModel(provider, id));
+					const base = literal ? pattern : splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).base;
+					return `${base}:${level}`;
+				})
+			: patterns;
+		return {
+			tier,
+			patterns: inheritedPatterns,
+			patternSources: inheritedPatterns.map(pattern => ({
+				pattern,
+				inheritsLiveThinkingLevel: Boolean(active && !level),
+			})),
+			...(active && !level ? { inheritsLiveThinkingLevel: true as const } : {}),
+		};
+	};
 
-	const requestPatterns = resolveConfiguredModelPatterns(requestModel, settings);
-	if (requestPatterns.length > 0) {
-		return { source: requestModel, patterns: requestPatterns };
+	let requestSource = requestModel;
+	let requestedInheritance = false;
+	let everyRequestPatternInheritsLiveLevel = true;
+	const patternSources: AgentModelPatternSource[] = [];
+	const requestPatterns = normalizeModelPatternList(requestModel).flatMap((pattern, index, patterns) => {
+		const inheritance = matchSessionInheritedPattern(pattern);
+		if (!inheritance) {
+			everyRequestPatternInheritsLiveLevel = false;
+			const resolved = resolveConfiguredModelPatterns(pattern, settings);
+			const role = resolveExplicitModelRole(pattern, settings);
+			patternSources.push(...resolved.map(pattern => ({ pattern, role })));
+			return resolved;
+		}
+		if (!requestedInheritance) requestSource = index === 0 ? undefined : patterns.slice(0, index);
+		requestedInheritance = true;
+		const inherited = inheritSessionModel(inheritance);
+		if (!inherited.inheritsLiveThinkingLevel) everyRequestPatternInheritsLiveLevel = false;
+		patternSources.push(
+			...inherited.patterns.map(pattern => ({
+				pattern,
+				role: "default",
+				inheritsLiveThinkingLevel: inherited.inheritsLiveThinkingLevel,
+			})),
+		);
+		return inherited.patterns;
+	});
+	if (requestPatterns.length > 0 || requestedInheritance) {
+		return {
+			tier: requestedInheritance && requestSource === undefined ? "request-default-inherit" : "request-explicit",
+			source: requestSource,
+			patterns: requestPatterns,
+			patternSources,
+			...(requestedInheritance && everyRequestPatternInheritsLiveLevel
+				? { inheritsLiveThinkingLevel: true as const }
+				: {}),
+		};
 	}
 
 	const overridePatterns = resolveConfiguredModelPatterns(settingsOverride, settings);
 	if (overridePatterns.length > 0) {
-		return { source: settingsOverride, patterns: overridePatterns };
+		return { tier: "agent-override", source: settingsOverride, patterns: overridePatterns };
 	}
 
 	const normalizedAgentPatterns = normalizeModelPatternList(agentModel);
 	const configuredAgentPatterns = resolveConfiguredModelPatterns(agentModel, settings);
 	const singleAgentPattern = normalizedAgentPatterns.length === 1 ? normalizedAgentPatterns[0] : undefined;
-	const agentInheritsSessionModel = singleAgentPattern ? isSessionInheritedAgentPattern(singleAgentPattern) : false;
+	const agentInheritance = singleAgentPattern
+		? matchSessionInheritedPattern(singleAgentPattern, { includeTaskAlias: true })
+		: undefined;
 	if (configuredAgentPatterns.length > 0) {
-		if (
-			singleAgentPattern === formatModelRoleAlias("task") ||
-			singleAgentPattern === `${LEGACY_MODEL_ROLE_ALIAS_PREFIX}task`
-		) {
-			return { source: agentModel, patterns: configuredAgentPatterns };
+		if (!agentInheritance || resolveExplicitModelRole(singleAgentPattern, settings) === "task") {
+			return { tier: "agent-frontmatter", source: agentModel, patterns: configuredAgentPatterns };
 		}
-		if (!agentInheritsSessionModel) return { source: agentModel, patterns: configuredAgentPatterns };
 	}
 
-	const fallback =
-		activeModelPattern?.trim() || fallbackModelPattern?.trim() || settings?.getModelRole("default")?.trim() || "";
-	return { patterns: resolveConfiguredModelPatterns(fallback, settings) };
+	const routedPatterns = resolveConfiguredModelPatterns(routedModel, settings);
+	if (routedPatterns.length > 0) return { tier: "routed", source: routedModel, patterns: routedPatterns };
+	return inheritSessionModel(agentInheritance);
 }
 
 /** Effective agent model patterns paired with the pre-expansion role alias behind them. */
@@ -1708,7 +1894,12 @@ export function resolveImplicitDefaultRole(
 export function resolveModelRoleValue(
 	roleValue: string | undefined,
 	availableModels: Model<Api>[],
-	options?: { settings?: Settings; roleLookup?: ModelRoleLookup; matchPreferences?: ModelMatchPreferences },
+	options?: {
+		settings?: Settings;
+		roleLookup?: ModelRoleLookup;
+		matchPreferences?: ModelMatchPreferences;
+		allowInvalidThinkingSelectorFallback?: boolean;
+	},
 ): ResolvedModelRoleValue {
 	if (!roleValue) {
 		return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning: undefined };
@@ -1731,7 +1922,7 @@ export function resolveModelRoleValue(
 	// rebuilding it per pattern inside parseModelPattern.
 	const preferenceContext = buildPreferenceContext(availableModels, matchPreferences);
 	for (const [patternIndex, effectivePattern] of effectivePatterns.entries()) {
-		const resolved = matchPatternWithContext(effectivePattern, availableModels, preferenceContext);
+		const resolved = matchPatternWithContext(effectivePattern, availableModels, preferenceContext, options);
 		if (resolved.model) {
 			return toResolvedRoleValue(resolved.model, resolved, patternIndex);
 		}
@@ -1743,15 +1934,48 @@ export function resolveModelRoleValue(
 	return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning };
 }
 
+/**
+ * Status-bar inputs of a fresh session on the persisted default role. Prepaint runs only for
+ * launches without model flags, so `--model`/`--smol` overrides and session-only switches stay
+ * out. `primaryOnly` rejects a model matched by a fallback pattern rather than the role's first.
+ */
+export function resolveStartupDefaultStatus(
+	settings: Settings,
+	registry: Pick<ModelRegistry, "getAvailable" | "isUsingSubscription">,
+	options?: { primaryOnly?: boolean },
+) {
+	const roles: ModelRoleLookup = {
+		getModelRole: role => settings.getProjectModelRole(role) ?? settings.getGlobalModelRole(role),
+	};
+	const defaultRole = resolveModelRoleValue(roles.getModelRole("default"), registry.getAvailable(), {
+		settings,
+		roleLookup: roles,
+	});
+	const model = defaultRole.model;
+	if (!model || (options?.primaryOnly && defaultRole.matchedPatternIndex !== 0)) return undefined;
+	const thinking = newSessionThinkingLevel(
+		model,
+		defaultRole.explicitThinkingLevel ? defaultRole.thinkingLevel : undefined,
+		parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings)),
+	);
+	return {
+		model,
+		thinkingLevel: resolveConfiguredThinkingLevel(model, thinking),
+		autoThinking: thinking === AUTO_THINKING,
+		usingSubscription: registry.isUsingSubscription(model),
+	};
+}
+
 interface ExplicitThinkingSelectorOptions {
 	/** Exact ID lookup; an undefined provider checks unqualified IDs across the caller's model set. */
 	isLiteralModelId?: (provider: string | undefined, id: string) => boolean;
 }
 
 function isLiteralModelSelector(value: string, options?: ExplicitThinkingSelectorOptions): boolean {
-	const parsed = parseModelString(value);
-	if (parsed) return options?.isLiteralModelId?.(parsed.provider, parsed.id) === true;
-	return options?.isLiteralModelId?.(undefined, value) === true;
+	const slash = value.indexOf("/");
+	return slash > 0
+		? options?.isLiteralModelId?.(value.slice(0, slash), value.slice(slash + 1)) === true
+		: options?.isLiteralModelId?.(undefined, value) === true;
 }
 
 export function extractExplicitThinkingSelector(
@@ -1767,6 +1991,8 @@ export function extractExplicitThinkingSelector(
 	let current = normalized;
 	while (!visited.has(current)) {
 		visited.add(current);
+		if (modelRoleAliasPrefixLength(current) === undefined && isLiteralModelSelector(current, options))
+			return undefined;
 		const rolePrefixLength = modelRoleAliasPrefixLength(current) ?? 0;
 		const strictSelector = splitThinkingSuffix(current, rolePrefixLength).level;
 		if (strictSelector) {
@@ -1809,6 +2035,76 @@ export function resolveModelFromString(
 	return parseModelPattern(value, available, matchPreferences).model;
 }
 
+/**
+ * Resolve a model from configured roles, honoring order and overrides.
+ */
+export function resolveModelFromSettings(options: {
+	settings: Settings;
+	availableModels: Model<Api>[];
+	matchPreferences?: ModelMatchPreferences;
+	roleOrder?: readonly ModelRole[];
+}): Model<Api> | undefined {
+	const { settings, availableModels, matchPreferences, roleOrder } = options;
+	const roles = roleOrder ?? CHAT_MODEL_ROLE_IDS;
+	let sawConfiguredProviderQualifiedRole = false;
+	for (const role of roles) {
+		const configured = settings.getModelRole(role);
+		if (!configured) continue;
+		const expanded = expandRoleAlias(configured, settings).trim();
+		if (expanded.includes("/")) {
+			sawConfiguredProviderQualifiedRole = true;
+		}
+		const resolved = resolveModelFromString(expanded, availableModels, matchPreferences);
+		if (resolved) return resolved;
+	}
+	return sawConfiguredProviderQualifiedRole ? undefined : availableModels[0];
+}
+
+/**
+ * Prefer only an exact discovered direct Bifrost counterpart of a fallback.
+ * The caller supplies its authorized, available pool; catalog presence alone
+ * is never permission. Return the counterpart itself, preserving its transport.
+ */
+export function preferDirectBifrostFallback(
+	model: Model<Api>,
+	authorizedAvailable: readonly Model<Api>[],
+	thinkingLevel?: ConfiguredThinkingLevel,
+): Model<Api> {
+	const prefix = "team-gateway/bifrost/";
+	if (model.provider !== "bifrost" || !model.id.startsWith(prefix)) return model;
+	const id = model.id.slice(prefix.length);
+	if (!id.includes("/") || id.startsWith("team-gateway/")) return model;
+	const direct = authorizedAvailable.find(candidate => candidate.provider === "bifrost" && candidate.id === id);
+	if (
+		!direct ||
+		direct.api !== model.api ||
+		(direct.kind ?? "chat") !== (model.kind ?? "chat") ||
+		direct.reasoning !== model.reasoning ||
+		(model.supportsTools !== false && direct.supportsTools === false) ||
+		model.input.some(input => !direct.input.includes(input))
+	) {
+		return model;
+	}
+	const level = concreteThinkingLevel(thinkingLevel);
+	if (level === ThinkingLevel.Off) {
+		const originalRequired = model.thinking?.requiresEffort ? minimumSupportedEffort(model) : undefined;
+		const directRequired = direct.thinking?.requiresEffort ? minimumSupportedEffort(direct) : undefined;
+		return originalRequired === directRequired ? direct : model;
+	}
+	const selectable = getSelectableEfforts(direct);
+	const effort = toReasoningEffort(level);
+	const originalEfforts = getSelectableEfforts(model);
+	if (
+		effort !== undefined
+			? !selectable.includes(effort)
+			: originalEfforts.some(level => !selectable.includes(level)) ||
+				(thinkingLevel === AUTO_THINKING && selectable.some(level => !originalEfforts.includes(level)))
+	) {
+		return model;
+	}
+	return direct;
+}
+
 /** A resolved role-chain attempt and whether configuration explicitly admitted it. */
 export interface RoleChainCandidate {
 	model: Model<Api>;
@@ -1832,10 +2128,17 @@ export function resolveRoleChain(role: string, settings: Settings, pool: Model<A
 	];
 	const candidates: RoleChainCandidate[] = [];
 	const candidateByRoute = new Map<string, RoleChainCandidate>();
+	let primaryIdentity: string | undefined;
+	const disabled = disabledProviderIds(settings);
+	const authorizedAvailable = filterAvailableModelsByEnabledPatterns(
+		pool.filter(model => !disabled.has(model.provider)),
+		cfgEnabledModels.get(settings),
+		settings,
+	);
 	// First explicitly configured provider-qualified selector that resolved to
 	// nothing; the next candidate carries it so callers can say what replaced it.
 	let unresolvedExplicit: string | undefined;
-	for (const { selector, explicit } of selectors) {
+	for (const [index, { selector, explicit }] of selectors.entries()) {
 		const resolved = resolveModelRoleValue(selector, pool, { settings });
 		// An explicit value that resolved nothing, or a list that matched on a later
 		// entry, skipped expanded patterns (role aliases included): record the first
@@ -1847,19 +2150,78 @@ export function resolveRoleChain(role: string, settings: Settings, pool: Model<A
 			if (qualifiedMiss) unresolvedExplicit ??= qualifiedMiss;
 		}
 		if (!resolved.model) continue;
-		const key = formatModelStringWithRouting(resolved.model);
+		const originalIdentity = formatModelStringWithRouting(resolved.model);
+		if (index === 0) primaryIdentity = originalIdentity;
+		else if (originalIdentity === primaryIdentity) {
+			const primary = candidateByRoute.get(originalIdentity);
+			if (explicit && primary) primary.explicit = true;
+			continue;
+		}
+		const model =
+			index === 0
+				? resolved.model
+				: preferDirectBifrostFallback(resolved.model, authorizedAvailable, resolved.thinkingLevel);
+		const key = formatModelStringWithRouting(model);
 		const existing = candidateByRoute.get(key);
 		if (existing) {
 			if (explicit) existing.explicit = true;
 			continue;
 		}
-		const candidate: RoleChainCandidate = { model: resolved.model, explicit };
+		const candidate: RoleChainCandidate = { model, explicit };
 		if (resolved.thinkingLevel !== undefined) candidate.thinkingLevel = resolved.thinkingLevel;
 		if (unresolvedExplicit !== undefined && candidates.length === 0) candidate.replaces = unresolvedExplicit;
 		candidateByRoute.set(key, candidate);
 		candidates.push(candidate);
 	}
 	return candidates;
+}
+
+function explicitOverrideProvider(
+	pattern: string,
+	catalog: readonly Model<Api>[],
+	settings?: Settings,
+): string | undefined {
+	const slash = pattern.indexOf("/");
+	if (slash <= 0) return undefined;
+	const provider = pattern.slice(0, slash).trim().toLowerCase();
+	return provider in DEFAULT_MODEL_PER_PROVIDER ||
+		catalog.some(model => model.provider.toLowerCase() === provider) ||
+		[...disabledProviderIds(settings)].some(disabled => disabled.toLowerCase() === provider)
+		? provider
+		: undefined;
+}
+
+export interface ResolvedModelOverride {
+	model?: Model<Api>;
+	thinkingLevel?: ConfiguredThinkingLevel;
+	explicitThinkingLevel: boolean;
+	warning?: string;
+	/** Expanded selector that actually matched, for host-owned candidate provenance. */
+	matchedPattern?: string;
+}
+
+/** Recover the selected request's semantic role after auth checks or canonical retry rotation. */
+export function resolveAgentModelPatternSource(
+	sources: readonly AgentModelPatternSource[] | undefined,
+	selected: ResolvedModelOverride,
+	modelRegistry: ModelLookupRegistry,
+	settings?: Settings,
+): AgentModelPatternSource | undefined {
+	if (!sources?.length || !selected.model) return undefined;
+	const exact = sources.find(source => source.pattern === selected.matchedPattern);
+	if (exact) return exact;
+	const model = selected.model;
+	const lookup = { getAvailable: () => [model], getAll: () => modelRegistry.getAll?.() ?? [model] };
+	return sources.find(source => {
+		const resolved = resolveModelOverride([source.pattern], lookup, settings, {
+			allowInvalidThinkingSelectorFallback: false,
+		});
+		return (
+			resolved.model !== undefined &&
+			resolved.explicitThinkingLevel === selected.explicitThinkingLevel &&
+			resolved.thinkingLevel === selected.thinkingLevel
+		);
+	});
 }
 
 /**
@@ -1874,8 +2236,8 @@ export function resolveModelOverride(
 	modelPatterns: string[],
 	modelRegistry: ModelLookupRegistry,
 	settings?: Settings,
-	options?: { exactOnly?: boolean },
-): { model?: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel; explicitThinkingLevel: boolean; warning?: string } {
+	options?: { allowInvalidThinkingSelectorFallback?: boolean; exactOnly?: boolean },
+): ResolvedModelOverride {
 	if (modelPatterns.length === 0) return { explicitThinkingLevel: false };
 	const availableModels = modelRegistry.getAvailable();
 	if (options?.exactOnly) {
@@ -1896,33 +2258,74 @@ export function resolveModelOverride(
 				explicitThinkingLevel: true,
 			};
 		};
+		// A bare `provider/id` selector is a canonical id: on a gateway host the catalog stores it
+		// under a policy route prefix (`bifrost/team-gateway/`), so the flat equality above can never bind
+		// it. Try each declared route as an exact lookup, mirroring CLI resolution, before the
+		// selector is reported unresolvable. A selector already naming a route skips that prefix.
+		const routes = settings ? loadModelPolicy(settings).routes : [];
+		const exactRouted = (selector: string) => {
+			if (routes.length === 0) return undefined;
+			const { base: routedBase, level: routedLevel } = splitThinkingSuffix(
+				selector,
+				-1,
+				MAX_THINKING_SUFFIX_OPTIONS,
+			);
+			for (const route of routes) {
+				if (selector.startsWith(route) || (routedLevel && routedBase.startsWith(route))) continue;
+				const resolved = exact(`${route}${selector}`) ?? (routedLevel ? exact(`${route}${routedBase}`) : undefined);
+				if (resolved) {
+					return routedLevel && !resolved.explicitThinkingLevel
+						? {
+								model: resolved.model,
+								thinkingLevel:
+									routedLevel === AUTO_THINKING
+										? AUTO_THINKING
+										: (resolveThinkingLevelForModel(resolved.model, routedLevel) ?? routedLevel),
+								explicitThinkingLevel: true,
+							}
+						: resolved;
+				}
+			}
+			return undefined;
+		};
 		for (const pattern of modelPatterns) {
 			const selector = pattern.trim();
-			const direct = exact(selector);
-			if (direct) return direct;
+			const direct = exact(selector) ?? exactRouted(selector);
+			if (direct) return { ...direct, matchedPattern: pattern };
 			// The pin is part of the selection: it rides the resolved model to dispatch.
 			const routing = splitUpstreamRouting(selector);
-			const routed = routing ? exact(routing.base) : undefined;
+			const routed = routing ? (exact(routing.base) ?? exactRouted(routing.base)) : undefined;
 			if (routing && routed && supportsUpstreamRouting(routed.model)) {
-				return { ...routed, model: applyUpstreamRouting(routed.model, routing.upstream) };
+				return { ...routed, model: applyUpstreamRouting(routed.model, routing.upstream), matchedPattern: pattern };
 			}
 		}
 		return { explicitThinkingLevel: false };
 	}
+	const catalog = modelRegistry.getAll?.() ?? availableModels;
 	const matchPreferences = getModelMatchPreferences(settings);
 	let warning: string | undefined;
-	for (const pattern of modelPatterns) {
+	for (const pattern of resolveConfiguredModelPatterns(modelPatterns, settings)) {
+		const provider = explicitOverrideProvider(pattern, catalog, settings);
+		const modelPath = pattern.slice(pattern.indexOf("/") + 1);
+		const namespace = modelPath.slice(0, modelPath.lastIndexOf("/") + 1).toLowerCase();
+		const candidates =
+			provider === undefined
+				? availableModels
+				: availableModels.filter(
+						model => model.provider.toLowerCase() === provider && model.id.toLowerCase().startsWith(namespace),
+					);
 		const {
 			model,
 			thinkingLevel,
 			explicitThinkingLevel,
 			warning: patternWarning,
-		} = resolveModelRoleValue(pattern, availableModels, {
+		} = resolveModelRoleValue(pattern, candidates, {
+			...options,
 			settings,
 			matchPreferences,
 		});
 		if (model) {
-			return { model, thinkingLevel, explicitThinkingLevel, warning: patternWarning };
+			return { model, thinkingLevel, explicitThinkingLevel, warning: patternWarning, matchedPattern: pattern };
 		}
 		if (!warning && patternWarning) warning = patternWarning;
 	}
@@ -1941,11 +2344,53 @@ export function disabledProviderIds(settings?: Settings): ReadonlySet<string> {
 	return new Set(settings ? cfgDisabledProviders.get(settings) : undefined);
 }
 
+function sessionGatewayModelId(provider: string, id: string): string | undefined {
+	if (provider.toLowerCase() === "bifrost" && /^(?:bifrost\/)*team-gateway(?:\/|$)/i.test(id)) return undefined;
+	return `team-gateway/${provider}/${id}`;
+}
+
+/**
+ * `bifrost/team-gateway/bifrost/<p>/<m>` loops back through Bifrost, which blocks that route.
+ * Its upstream identity `<p>/<m>` restores through the same envelope the direct-route
+ * fallback uses, `bifrost/team-gateway/<p>/<m>`. Returns that upstream id, or undefined.
+ */
+function bifrostLoopUpstreamId(provider: string, id: string): string | undefined {
+	if (provider.toLowerCase() !== "bifrost") return undefined;
+	const upstream = /^team-gateway\/bifrost\/(.+\/.+)$/i.exec(id)?.[1];
+	return upstream && !/^team-gateway(?:\/|$)/i.test(upstream) ? upstream : undefined;
+}
+
+function findSessionModel(
+	modelRegistry: Pick<ModelRegistry, "find">,
+	provider: string,
+	id: string,
+): Model<Api> | undefined {
+	const model = modelRegistry.find(provider, id);
+	// Gateway envelopes preserve a saved upstream identity, not a variant alias.
+	if (
+		model &&
+		provider.toLowerCase() === "bifrost" &&
+		/^(?:bifrost\/)*team-gateway(?:\/|$)/i.test(id) &&
+		(model.provider !== provider || model.id !== id)
+	)
+		return undefined;
+	return model;
+}
+
 function parseSessionModelSelector(modelRegistry: Pick<ModelRegistry, "find">, selector: string) {
 	return parseModelString(selector, {
 		...MAX_THINKING_SUFFIX_OPTIONS,
-		isLiteralModelId: (provider, id) => modelRegistry.find(provider, id) !== undefined,
+		isLiteralModelId: (provider, id) => {
+			if (findSessionModel(modelRegistry, provider, id)) return true;
+			const gatewayId = sessionGatewayModelId(provider, id);
+			return gatewayId !== undefined && findSessionModel(modelRegistry, "bifrost", gatewayId) !== undefined;
+		},
 	});
+}
+
+export interface RestoredSessionModel {
+	model: Model<Api>;
+	thinkingLevel?: ConfiguredThinkingLevel;
 }
 
 /**
@@ -1959,7 +2404,7 @@ function parseSessionModelSelector(modelRegistry: Pick<ModelRegistry, "find">, s
 export function resolveRoutedModelSelector(
 	modelRegistry: Pick<ModelRegistry, "find">,
 	selector: string,
-): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
+): RestoredSessionModel | undefined {
 	const parsed = parseSessionModelSelector(modelRegistry, selector);
 	if (!parsed) return undefined;
 	const literal = modelRegistry.find(parsed.provider, parsed.id);
@@ -1985,11 +2430,12 @@ export function resolveRoutedModelSelector(
 }
 
 /**
- * Resolve a saved session model selector (`provider/id`, optionally with an
- * upstream route and thinking suffix) to a registered chat-transport model
- * (`chat` or `tiny`) whose provider is enabled and has credentials configured.
- * Startup resume and runtime session switches share this lookup, so both restore
- * the same models.
+ * Restore a saved identity (`provider/id`, optionally with an upstream route and
+ * thinking suffix) to a registered chat-transport model (`chat` or `tiny`)
+ * without fuzzy matching or a different role's model. When a host permits only
+ * gateway access, an exact OMP gateway envelope keeps the original provider/model
+ * and effort without requiring upstream credentials. Startup resume and runtime
+ * session switches share this lookup, so both restore the same models.
  *
  * Uses the side-effect-free `hasConfiguredAuth` probe: it refreshes no OAuth
  * tokens and runs no `!command` keys, which would stall a restore on the network.
@@ -1997,14 +2443,67 @@ export function resolveRoutedModelSelector(
 export function resolveSessionModelSelector(
 	modelRegistry: ModelRegistry,
 	selector: string,
-): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
-	const resolved = resolveRoutedModelSelector(modelRegistry, selector);
-	if (!resolved) return undefined;
+	settings: Settings,
+	legacyModelSelector?: string,
+): RestoredSessionModel | undefined {
+	const parsed = parseSessionModelSelector(modelRegistry, selector);
+	if (!parsed) return undefined;
+	const patterns = cfgEnabledModels.get(settings) ?? [];
+	const disabledProviders = disabledProviderIds(settings);
+	const loopUpstream = bifrostLoopUpstreamId(parsed.provider, parsed.id);
+	// A saved `x@host` restores the routed model when no literal `x@host` is registered.
+	// Only a pinned selector takes that path: an unpinned one stays an exact lookup, so a
+	// gateway envelope never restores through another id's variant alias.
+	const routed =
+		loopUpstream || !splitUpstreamRouting(selector) ? undefined : resolveRoutedModelSelector(modelRegistry, selector);
+	const direct = loopUpstream
+		? findSessionModel(modelRegistry, "bifrost", loopUpstream)
+		: (findSessionModel(modelRegistry, parsed.provider, parsed.id) ?? routed?.model);
+	const gatewayId = loopUpstream ? `team-gateway/${loopUpstream}` : sessionGatewayModelId(parsed.provider, parsed.id);
+	const gateway = gatewayId === undefined ? undefined : findSessionModel(modelRegistry, "bifrost", gatewayId);
 	// A runner kind such as web/exa (`search`, api `web-search`) has no chat transport:
 	// mapOptionsForApi throws on its api at the session's next turn.
-	const kind = modelKind(resolved.model);
-	if (kind !== "chat" && kind !== "tiny") return undefined;
-	return modelRegistry.hasConfiguredAuth(resolved.model) ? resolved : undefined;
+	const chatTransport = (model: Model<Api>): boolean => {
+		const kind = modelKind(model);
+		return kind === "chat" || kind === "tiny";
+	};
+	const authenticated = (model: Model<Api> | undefined): model is Model<Api> =>
+		model !== undefined &&
+		chatTransport(model) &&
+		!disabledProviders.has(model.provider) &&
+		modelRegistry.hasConfiguredAuth(model);
+	let scopedModels: readonly Model<Api>[] | undefined;
+	if (patterns.length > 0) {
+		const catalog = modelRegistry.getAll().filter(authenticated);
+		for (const candidate of [direct, gateway]) {
+			if (authenticated(candidate) && !catalog.some(model => modelsAreEqual(model, candidate)))
+				catalog.push(candidate);
+		}
+		scopedModels = filterAvailableModelsByEnabledPatterns(catalog, patterns, settings);
+	}
+	const allowed = (model: Model<Api> | undefined): model is Model<Api> =>
+		authenticated(model) &&
+		(scopedModels === undefined || scopedModels.some(candidate => modelsAreEqual(model, candidate)));
+	const model = allowed(direct) ? direct : allowed(gateway) ? gateway : undefined;
+	if (!model) return undefined;
+	const restoredSelector = model === direct ? selector : `bifrost/${gatewayId}`;
+	const selectorLevel = routed && direct === routed.model ? routed.thinkingLevel : parsed.thinkingLevel;
+	let thinkingLevel =
+		selectorLevel ??
+		(direct ? variantAliasEffort(selector, direct) : undefined) ??
+		variantAliasEffort(restoredSelector, model);
+	if (thinkingLevel === undefined && legacyModelSelector !== undefined) {
+		const initial = resolveSessionModelSelector(modelRegistry, legacyModelSelector, settings);
+		if (initial && modelsAreEqual(initial.model, model)) thinkingLevel = initial.thinkingLevel;
+	}
+	return { model, thinkingLevel };
+}
+
+/** A saved concrete effort must not silently become another tier on resume. */
+export function assertRestoredSessionEffort(model: Model, level: ConfiguredThinkingLevel | undefined): void {
+	if (level === AUTO_THINKING || level === undefined || level === ThinkingLevel.Inherit) return;
+	if (resolveThinkingLevelForModel(model, level) !== level)
+		throw new Error(`Could not restore effort ${level} for model ${model.provider}/${model.id}`);
 }
 
 /**
@@ -2022,6 +2521,14 @@ export function sessionModelDiscoveryProviders(
 		const parsed = parseSessionModelSelector(modelRegistry, selector);
 		const provider = parsed && modelRegistry.getDiscoveryProviderId(parsed.provider);
 		if (provider && !disabledProviders.has(provider)) providers.add(provider);
+		if (
+			parsed &&
+			sessionGatewayModelId(parsed.provider, parsed.id) !== undefined &&
+			!disabledProviders.has("bifrost")
+		) {
+			const gateway = modelRegistry.getDiscoveryProviderId("bifrost");
+			if (gateway) providers.add(gateway);
+		}
 	}
 	return providers;
 }
@@ -2030,15 +2537,13 @@ export function sessionModelDiscoveryProviders(
  * Resolve a list of override patterns to the first matching model, with an
  * auth-aware fallback to the parent session's active model.
  *
- * Providers disabled through settings are removed before matching so ordered
- * overrides skip them and an all-disabled list resolves to no model.
+ * Disabled providers and models outside the active enabledModels scope are
+ * removed before matching, including when considering the parent fallback.
  *
- * If the resolved subagent model has no working credentials (provider has no
- * usable auth), and the parent's active model resolves with working auth,
- * use the parent's model instead. This prevents subagent dispatch from
- * silently routing to a provider the user can't actually call (e.g.
- * `modelRoles.task` pointing at an unqualified id whose only available
- * provider variant has no configured credentials — see #985).
+ * If a subagent model has no working credentials and the parent's active
+ * model resolves with working auth, use the parent's model instead. Callers
+ * with an explicit per-call model omit parentActiveModelPattern to disable
+ * this fallback; ordinary agent overrides/frontmatter retain it. See #985.
  *
  * `sessionId` is forwarded to `getApiKey` so that session-sticky OAuth
  * credentials resolve correctly during the pre-flight auth check. Without it,
@@ -2054,6 +2559,10 @@ export function sessionModelDiscoveryProviders(
  * If neither the subagent nor the parent has working auth, returns the
  * primary resolution unchanged so the existing error path still surfaces
  * a meaningful failure downstream.
+ *
+ * `exactOnly` lists (per-call `model` candidates) walk their own candidates
+ * for working credentials even without a parent pattern, matching each one
+ * exactly; they never fall back to a model outside the list.
  */
 export async function resolveModelOverrideWithAuthFallback(
 	modelPatterns: string[],
@@ -2062,31 +2571,43 @@ export async function resolveModelOverrideWithAuthFallback(
 	settings?: Settings,
 	sessionId?: string,
 	options?: { exactOnly?: boolean; allowedProvider?: string | null },
-): Promise<{
-	model?: Model<Api>;
-	thinkingLevel?: ConfiguredThinkingLevel;
-	explicitThinkingLevel: boolean;
-	authFallbackUsed: boolean;
-	warning?: string;
-}> {
+): Promise<ResolvedModelOverride & { authFallbackUsed: boolean }> {
+	// Exact per-call candidates have already been expanded and approved by the host.
+	// Implicit selectors retain role expansion before checking credentials.
+	const patterns = options?.exactOnly ? modelPatterns : resolveConfiguredModelPatterns(modelPatterns, settings);
+	if (patterns.length === 0) return { explicitThinkingLevel: false, authFallbackUsed: false };
 	const disabledProviders = disabledProviderIds(settings);
+	const enabledPatterns = settings ? cfgEnabledModels.get(settings) : [];
 	let lookupRegistry: ModelLookupRegistry = modelRegistry;
-	if (disabledProviders.size > 0 || options?.allowedProvider !== undefined) {
-		const enabledModels = modelRegistry
-			.getAvailable()
-			.filter(
-				model =>
-					!disabledProviders.has(model.provider) &&
-					(options?.allowedProvider === undefined || model.provider === options.allowedProvider),
-			);
-		lookupRegistry = { getAvailable: () => enabledModels };
+	let inEnabledScope: ((model: Model<Api>) => boolean) | undefined;
+	if (disabledProviders.size > 0 || options?.allowedProvider !== undefined || enabledPatterns.length > 0) {
+		const enabledModels = filterAvailableModelsByEnabledPatterns(
+			modelRegistry.getAvailable().filter(model => !disabledProviders.has(model.provider)),
+			enabledPatterns,
+			settings,
+		);
+		let lookupModels = enabledModels;
+		if (options?.allowedProvider !== undefined) {
+			lookupModels = enabledModels.filter(model => model.provider === options.allowedProvider);
+			// Keep the scope's allow-list marker so pinned routes are not re-pinned by the lookup.
+			if (isAllowList(enabledModels)) markAllowList(lookupModels);
+		}
+		lookupRegistry = { getAvailable: () => lookupModels, getAll: modelRegistry.getAll?.bind(modelRegistry) };
+		inEnabledScope = enabledPatterns.length > 0 ? model => scopeAdmits(lookupModels, model) : undefined;
 	}
-	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
+	const resolution = options?.exactOnly ? { exactOnly: true } : undefined;
+	const primary = resolveModelOverride(patterns, lookupRegistry, settings, resolution);
+	// An exact-only lookup re-applies the selector's `@upstream` pin, which can leave a pinned scope route.
+	if (primary.model && inEnabledScope && !inEnabledScope(primary.model)) {
+		return { explicitThinkingLevel: false, authFallbackUsed: false };
+	}
 	if (!primary.model && options?.allowedProvider !== undefined && parentActiveModelPattern && !options.exactOnly) {
 		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 		if (fallback.model) return { ...fallback, authFallbackUsed: true };
 	}
-	if (!primary.model || !parentActiveModelPattern) {
+	// With no alternative, implicit selectors use normal child-session auth.
+	// Exact per-call selectors still check their own credentials.
+	if (!primary.model || (!parentActiveModelPattern && !options?.exactOnly && patterns.length === 1)) {
 		return { ...primary, authFallbackUsed: false };
 	}
 
@@ -2096,14 +2617,19 @@ export async function resolveModelOverrideWithAuthFallback(
 	}
 	// The ordered override list is the caller's own fallback chain: an
 	// authenticated later entry beats the parent's model.
-	for (const pattern of resolveConfiguredModelPatterns(modelPatterns, settings)) {
-		const candidate = resolveModelOverride([pattern], lookupRegistry, settings);
-		if (!candidate.model || modelsAreEqual(candidate.model, primary.model)) continue;
-		const candidateKey = await modelRegistry.getApiKey(candidate.model, sessionId);
-		if (candidateKey === kNoAuth || isAuthenticated(candidateKey)) {
+	const attempted = new Set([formatModelStringWithRouting(primary.model)]);
+	for (const pattern of patterns) {
+		const candidate = resolveModelOverride([pattern], lookupRegistry, settings, resolution);
+		if (!candidate.model) continue;
+		const identity = formatModelStringWithRouting(candidate.model);
+		if (attempted.has(identity)) continue;
+		attempted.add(identity);
+		const key = await modelRegistry.getApiKey(candidate.model, sessionId);
+		if (key === kNoAuth || isAuthenticated(key)) {
 			return { ...candidate, authFallbackUsed: false };
 		}
 	}
+	if (options?.exactOnly || !parentActiveModelPattern) return { ...primary, authFallbackUsed: false };
 
 	const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 	if (!fallback.model) {
@@ -2113,7 +2639,7 @@ export async function resolveModelOverrideWithAuthFallback(
 		return { ...primary, authFallbackUsed: false };
 	}
 	const fallbackKey = await modelRegistry.getApiKey(fallback.model, sessionId);
-	if (!isAuthenticated(fallbackKey)) {
+	if (fallbackKey !== kNoAuth && !isAuthenticated(fallbackKey)) {
 		return { ...primary, authFallbackUsed: false };
 	}
 
@@ -2360,6 +2886,30 @@ export function filterAvailableModelsByEnabledPatterns(
 	}
 
 	return markAllowList(includeSyntheticAllowedModels(available, allowedModels));
+}
+
+/**
+ * Membership test for the active `enabledModels` scope resolved over `models()`, or `undefined` when
+ * no scope is configured; `models` is read only when a scope exists. A scope entry pinned to one
+ * upstream admits only that route; an unpinned entry admits the model on any route.
+ */
+export function enabledModelScope(
+	settings: Settings,
+	models: () => Model<Api>[],
+): ((model: Model<Api>) => boolean) | undefined {
+	const patterns = cfgEnabledModels.get(settings);
+	if (patterns.length === 0) return undefined;
+	const scoped = filterAvailableModelsByEnabledPatterns(models(), patterns, settings);
+	return model => scopeAdmits(scoped, model);
+}
+
+/** A pinned scope entry admits only its upstream; an unpinned entry admits the model on any route. */
+function scopeAdmits(scoped: readonly Model<Api>[], model: Model<Api>): boolean {
+	return scoped.some(entry => {
+		if (!modelsAreEqual(entry, model)) return false;
+		const pin = getUpstreamPin(entry);
+		return pin === undefined || pin === getUpstreamPin(model);
+	});
 }
 function findExactCliModel(
 	selector: string,
@@ -2770,6 +3320,39 @@ function resolveCliModelInScope(
 	}
 
 	const trimmedModel = cliModel.trim();
+	// A bare `provider/id` selector is a canonical id: the policy's routes decide which gateway
+	// prefix it binds to (`bifrost/team-gateway/`), before the flat lookup can land on an incidental
+	// bare-id hit on another route (`bifrost/anthropic/...`). Routes are host-neutral, so this runs
+	// with or without enforcement; it never applies to `@role` or `--provider` selectors, and a
+	// selector already naming a route skips that route's prefix.
+	if (!provider && modelRoleAliasPrefixLength(trimmedModel) === undefined && settings) {
+		const { base: routedBase, level: routedLevel } = splitThinkingSuffix(
+			trimmedModel,
+			-1,
+			MAX_THINKING_SUFFIX_OPTIONS,
+		);
+		for (const route of loadModelPolicy(settings).routes) {
+			if (trimmedModel.startsWith(route) || (routedLevel && routedBase.startsWith(route))) continue;
+			const exact =
+				findExactCliModel(`${route}${trimmedModel}`, allModels, availableModels, preferences, {
+					catalogFallback: false,
+				}) ??
+				(routedLevel
+					? findExactCliModel(`${route}${routedBase}`, allModels, availableModels, preferences, {
+							catalogFallback: false,
+						})
+					: undefined);
+			if (exact) {
+				return {
+					model: exact,
+					selector: formatModelString(exact),
+					warning: undefined,
+					thinkingLevel: routedLevel ?? variantAliasEffort(trimmedModel, exact),
+					error: undefined,
+				};
+			}
+		}
+	}
 	if (!provider) {
 		const exact = findExactCliModel(trimmedModel, allModels, availableModels, preferences, {
 			catalogFallback: false,
@@ -2779,7 +3362,7 @@ function resolveCliModelInScope(
 				model: exact,
 				selector: formatModelString(exact),
 				warning: undefined,
-				thinkingLevel: undefined,
+				thinkingLevel: variantAliasEffort(trimmedModel, exact),
 				error: undefined,
 			};
 		}
@@ -2886,7 +3469,7 @@ function resolveCliModelInScope(
 				model: exactProviderMatch,
 				selector: formatModelString(exactProviderMatch),
 				warning: undefined,
-				thinkingLevel: undefined,
+				thinkingLevel: variantAliasEffort(trimmedModel, exactProviderMatch),
 				error: undefined,
 			};
 		}

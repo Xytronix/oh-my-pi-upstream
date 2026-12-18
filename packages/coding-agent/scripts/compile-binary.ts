@@ -1,7 +1,8 @@
 import * as path from "node:path";
 // Deep import: the pi-utils barrel loads the host native addon, which is
 // absent on cross-compiling release runners.
-import { APP_NAME, USER_AGENT, VERSION } from "@oh-my-pi/pi-utils/dirs";
+import { APP_NAME, PACKAGE_VERSION } from "@oh-my-pi/pi-utils/dirs";
+import { resolveBuildVersion } from "@oh-my-pi/pi-utils/version";
 import { embeddedAddonFiles, type NativeEmbedTarget } from "../../natives/scripts/embed-native";
 import { author } from "../package.json" with { type: "json" };
 import { buildDocsIndexPayload } from "./generate-docs-index";
@@ -39,6 +40,7 @@ export interface CodingAgentCompileOptions {
 	/** Disable Bun's built-in Darwin signing before the caller re-signs. */
 	readonly skipBuiltinCodesign?: boolean;
 }
+const buildVersion = resolveBuildVersion(Bun.env.OMP_BUILD_VERSION, PACKAGE_VERSION);
 
 /** omp's Windows executable identity, stamped over Bun's. */
 const OMP_WINDOWS_BRANDING: WindowsBranding = {
@@ -46,7 +48,8 @@ const OMP_WINDOWS_BRANDING: WindowsBranding = {
 	icon: path.join(import.meta.dir, "..", "assets", "omp.ico"),
 	title: APP_NAME,
 	publisher: author.name,
-	version: VERSION,
+	// PE resources require four numeric fields, not a prerelease suffix.
+	version: buildVersion.replace(/-xy\.(\d+)$/, ".$1").split("-")[0]!,
 	description: `${APP_NAME} coding agent`,
 	copyright: `Copyright (c) ${author.name}`,
 };
@@ -72,6 +75,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			},
 			define: {
 				"process.env.PI_COMPILED": JSON.stringify("true"),
+				__OMP_BUILD_VERSION__: JSON.stringify(buildVersion),
 				"process.env.PI_DOCS_EMBED": JSON.stringify((await buildDocsIndexPayload()).payload),
 			},
 			// Precompiled bytecode skips parsing the ~20 MB bundle at boot:
@@ -93,12 +97,10 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			compile: {
 				// Bun's process-wide fetch User-Agent default. Any explicit
 				// provider fingerprint (Anthropic/Codex OAuth) still wins.
-				execArgv: [`--user-agent=${USER_AGENT}`],
-				...(options.executablePath
-					? { executablePath: options.executablePath }
-					: options.target
-						? { target: options.target }
-						: {}),
+				execArgv: [`--user-agent=${APP_NAME}/${buildVersion}`],
+				// A custom runtime template replaces the target's download, not its bundle target.
+				...(options.target ? { target: options.target } : {}),
+				...(options.executablePath ? { executablePath: options.executablePath } : {}),
 				outfile: options.outfile,
 				autoloadBunfig: false,
 				autoloadDotenv: false,
@@ -108,7 +110,9 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			throw: false,
 		});
 		if (!output.success) {
-			throw new Error(`Coding-agent binary bundle failed:\n${output.logs.map(log => log.message).join("\n")}`);
+			throw new Error(
+				`Coding-agent binary bundle failed:\n${output.logs.map(log => `${log.position?.file}:${log.position?.line}:${log.position?.column}: ${log.message}`).join("\n")}`,
+			);
 		}
 		if (options.target ? options.target.startsWith("bun-windows") : process.platform === "win32") {
 			await brandWindowsExecutable(output.outputs[0].path, OMP_WINDOWS_BRANDING);

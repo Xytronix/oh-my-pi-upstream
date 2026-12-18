@@ -1,14 +1,25 @@
 import "./costs.css";
 import { useMemo, useState } from "react";
-import { getCostDashboardStats } from "../api";
+import { getCostDashboardStats, getUnpricedModels } from "../api";
 import { Chart, type ChartSeries, Legend, ShareBar, useHiddenSeries } from "../charts";
 import { buildModelColorLookup, modelKey, OTHER_COLOR, SERIES_COLORS } from "../data/colors";
-import { formatCost, formatEstimatedCost, formatInteger, formatPercent } from "../data/formatters";
+import {
+	formatCompact,
+	formatCost,
+	formatEstimatedCost,
+	formatInteger,
+	formatPercent,
+	formatRelativeTime,
+	formatTimestamp,
+} from "../data/formatters";
+import { PROVENANCES, provenanceTitle, summarizeUnpricedReasons } from "../data/pricing";
 import { useQuery } from "../data/query";
 import { bucketAxis, rangeMeta } from "../data/range";
+import { formatRoute, type RouteSelection } from "../data/routes";
 import { densify, pivotSeries } from "../data/series";
+import type { SourceSelection } from "../data/sources";
 import { buildCostSummary, type CostComponents, type CostModelRow, type CostSummaryView } from "../data/view-models";
-import type { CostDashboardStats, TimeRange } from "../types";
+import type { CostDashboardStats, TimeRange, UnpricedModelStats } from "../types";
 import {
 	Card,
 	ChartSkeleton,
@@ -17,6 +28,7 @@ import {
 	LabelCell,
 	MeterCell,
 	PageHeader,
+	ProvenanceBadge,
 	QueryView,
 	Segmented,
 	Skeleton,
@@ -30,6 +42,8 @@ import {
 export interface CostsRouteProps {
 	active: boolean;
 	range: TimeRange;
+	sources: SourceSelection;
+	route: RouteSelection;
 }
 
 type SplitMode = "model" | "component";
@@ -46,7 +60,7 @@ const MODEL_LIMIT = 6;
 const DAY_MS = 86_400_000;
 
 const COMPONENTS = [
-	{ key: "costInput", label: "Input", color: "#5b8cff" },
+	{ key: "costInput", label: "Uncached input", color: "#5b8cff" },
 	{ key: "costOutput", label: "Output", color: "var(--chart-secondary)" },
 	{ key: "costCacheRead", label: "Cache read", color: "var(--chart-primary)" },
 	{ key: "costCacheWrite", label: "Cache write", color: "#f5b54a" },
@@ -60,8 +74,17 @@ const LOCAL_DAY_LONG = new Intl.DateTimeFormat(undefined, {
 	year: "numeric",
 });
 
-export function CostsRoute({ active, range }: CostsRouteProps) {
-	const query = useQuery(["costs", range], ({ signal }) => getCostDashboardStats(range, signal), { enabled: active });
+export function CostsRoute({ active, range, sources, route }: CostsRouteProps) {
+	const query = useQuery(
+		["costs", range, sources, route],
+		({ signal }) => getCostDashboardStats(range, sources, route, signal),
+		{ enabled: active },
+	);
+	const unpriced = useQuery(
+		["unpriced-models", range, sources, route],
+		({ signal }) => getUnpricedModels(range, sources, route, signal),
+		{ enabled: active },
+	);
 	const meta = rangeMeta(range);
 	const [split, setSplit] = useState<SplitMode>("model");
 	const [hidden, toggleSeries] = useHiddenSeries();
@@ -75,7 +98,7 @@ export function CostsRoute({ active, range }: CostsRouteProps) {
 		<div className="page">
 			<PageHeader
 				title="Costs"
-				description={`What ${meta.windowLabel} of usage would cost at public API rates. Subscription usage without a public price is counted as unpriced, not free.`}
+				description={`What ${meta.windowLabel} of usage${route === null ? "" : ` via ${formatRoute(route)}`} would cost at public API rates. Usage without a recorded or catalog price is counted as unpriced, not free.`}
 			/>
 
 			<QueryView
@@ -156,7 +179,7 @@ export function CostsRoute({ active, range }: CostsRouteProps) {
 			<Card
 				index={3}
 				title="By model"
-				description="Estimate per model with its input, output and cache split"
+				description="Estimate per model with its uncached input, output and cache split"
 				stale={query.stale}
 				flush
 			>
@@ -174,9 +197,112 @@ export function CostsRoute({ active, range }: CostsRouteProps) {
 					}
 				</QueryView>
 			</Card>
+
+			<Card
+				index={4}
+				title="Unpriced"
+				description="Remaining requests with no recorded or catalog price, by canonical model, upstream provider, route and reason. Their cost is unknown, not $0, and is excluded from every estimate."
+				actions={
+					<span className="row costs-provenance-legend" style={{ gap: 4 }}>
+						{PROVENANCES.map(provenance => (
+							<ProvenanceBadge key={provenance} provenance={provenance} />
+						))}
+					</span>
+				}
+				flush
+				stale={unpriced.stale}
+			>
+				<QueryView
+					query={unpriced}
+					skeleton={<TableSkeleton rows={6} />}
+					isEmpty={rows => rows.length === 0}
+					empty={<EmptyState title="Every request in this range is priced" />}
+				>
+					{rows => <UnpricedModels rows={rows} />}
+				</QueryView>
+			</Card>
 		</div>
 	);
 }
+
+function UnpricedModels({ rows }: { rows: readonly UnpricedModelStats[] }) {
+	const reasons = useMemo(() => summarizeUnpricedReasons(rows), [rows]);
+	return (
+		<>
+			<div className="costs-reasons">
+				{reasons.map(entry => (
+					<span key={entry.reason} className="costs-reason" title={`${formatInteger(entry.models)} model rows`}>
+						<span>{entry.reason}</span>
+						<span className="num dim">{formatInteger(entry.requests)}</span>
+					</span>
+				))}
+			</div>
+			<Table
+				rows={rows}
+				rowKey={row => `${row.provider}\u0000${row.model}\u0000${row.route}\u0000${row.reason ?? ""}`}
+				columns={UNPRICED_COLUMNS}
+				initialSort={{ key: "requests", dir: "desc" }}
+				limit={15}
+				dense
+			/>
+		</>
+	);
+}
+
+const UNPRICED_COLUMNS: readonly Column<UnpricedModelStats>[] = [
+	{
+		key: "model",
+		header: "Model",
+		sort: row => row.model,
+		render: row => <LabelCell primary={<span className="mono">{row.model}</span>} secondary={row.provider} />,
+	},
+	{
+		key: "route",
+		header: "Route",
+		sort: row => row.route,
+		render: row => <span className="mono muted">{formatRoute(row.route)}</span>,
+	},
+	{
+		key: "reason",
+		header: "Reason",
+		title: "Why the pricer refused to price these requests",
+		sort: row => row.reason ?? "",
+		render: row => (
+			<span
+				className="muted truncate"
+				title={provenanceTitle("unpriced", row.reason)}
+				style={{ display: "block", maxWidth: 320 }}
+			>
+				{row.reason ?? "No reason recorded"}
+			</span>
+		),
+	},
+	{
+		key: "requests",
+		header: "Requests",
+		align: "right",
+		sort: row => row.requests,
+		render: row => <span className="num">{formatInteger(row.requests)}</span>,
+	},
+	{
+		key: "tokens",
+		header: "Tokens",
+		align: "right",
+		sort: row => row.totalTokens,
+		render: row => <span className="num">{formatCompact(row.totalTokens)}</span>,
+	},
+	{
+		key: "last",
+		header: "Last seen",
+		align: "right",
+		sort: row => row.lastTimestamp,
+		render: row => (
+			<span className="muted" title={formatTimestamp(row.lastTimestamp)}>
+				{formatRelativeTime(row.lastTimestamp)}
+			</span>
+		),
+	},
+];
 
 interface CostsView {
 	summary: CostSummaryView;
@@ -369,7 +495,7 @@ function buildCostColumns(view: CostsView): Column<CostModelRow>[] {
 		{
 			key: "split",
 			header: "Split",
-			title: "Input · output · cache read · cache write",
+			title: "Uncached input · output · cache read · cache write",
 			width: 150,
 			render: row =>
 				row.cost > 0 ? (

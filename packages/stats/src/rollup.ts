@@ -28,6 +28,7 @@
 import type { Database } from "bun:sqlite";
 import { currentDb, unpricedRequestSql } from "./db";
 import { isDecisionModelApi, sideChannelCategory } from "./side-channels";
+import { hasStatsFilter, sourcePredicate } from "./sources/filter";
 import type {
 	AgentType,
 	AgentTypeStats,
@@ -55,9 +56,18 @@ const DAY_MS = 24 * HOUR_MS;
 
 /**
  * Bump when the rollup schema or fact definitions change: the tables are then
- * dropped and every hour is rebuilt from the raw tables.
+ * dropped and every hour is rebuilt from the raw tables. Version 3 adds the
+ * canonical `route` dimension and rebuilds rows keyed by pre-canonical identity;
+ * version 4 adds the `purpose` and `api` side-channel dimensions; fork-5 adds
+ * the `aiu_nano` credit sum.
+ *
+ * The value is fork-distinct on purpose: upstream counts its own versions, and
+ * a bump to the same number on both sides merges without a conflict (upstream's
+ * "4" for `aiu_nano` met this fork's "4" for `purpose`/`api`, so databases at
+ * the fork's 4 kept a table without `aiu_nano`). Keep the `fork-` prefix so an
+ * upstream bump always conflicts here.
  */
-const ROLLUP_VERSION = "4";
+const ROLLUP_VERSION = "fork-5";
 const ROLLUP_VERSION_KEY = "rollup_version";
 /** Bump when the dirty-marking triggers change; they are then recreated in place. */
 const TRIGGER_VERSION = "4";
@@ -89,7 +99,7 @@ const REFRESH_MAX_BATCH = 64;
  * the api is a native judgment api are decided in TypeScript at read time, so
  * re-cutting either needs no rebuild.
  */
-const MESSAGE_DIMENSION_COLUMNS = ["model", "provider", "folder", "agent_type", "purpose", "api"] as const;
+const MESSAGE_DIMENSION_COLUMNS = ["model", "provider", "route", "folder", "agent_type", "purpose", "api"] as const;
 const MESSAGE_DIMENSIONS = MESSAGE_DIMENSION_COLUMNS.join(", ");
 
 /** The message dimensions as columns of `messages` qualified by `p`. */
@@ -134,6 +144,7 @@ const MESSAGE_ROLLUP_COLUMNS = `bucket, ${MESSAGE_DIMENSIONS}, requests, failed,
 	cache_read_tokens, cache_write_tokens, total_tokens, premium_requests, aiu_nano, cost_total, cost_input, cost_output,
 	cost_cache_read, cost_cache_write, unpriced, cached_prompt_cost, no_cache_input_cost, duration_sum, duration_n,
 	ttft_sum, ttft_n, tps_sum, tps_n, first_ts, last_ts`;
+const MESSAGE_ROLLUP_COLUMN_NAMES = MESSAGE_ROLLUP_COLUMNS.split(",").map(name => name.trim());
 
 /**
  * Additive per-bucket facts over `tool_calls t LEFT JOIN messages m`. Provider
@@ -211,18 +222,45 @@ const EXACT_DIRTY_SESSIONS = 512;
 // Schema
 // ---------------------------------------------------------------------------
 
+function readMeta(database: Database, key: string): string | undefined {
+	return (database.query("SELECT value FROM meta WHERE key = ?").get(key) as { value: string } | undefined)?.value;
+}
+
+/**
+ * Whether `message_rollup` carries this build's version and every column this
+ * build writes. The column check catches a version that matches while the table
+ * does not, as after a merge that took another line's bump to the same number.
+ */
+function messageRollupIsCurrent(database: Database): boolean {
+	if (readMeta(database, ROLLUP_VERSION_KEY) !== ROLLUP_VERSION) return false;
+	const present = new Set(
+		(database.query("SELECT name FROM pragma_table_info('message_rollup')").all() as { name: string }[]).map(
+			column => column.name,
+		),
+	);
+	return MESSAGE_ROLLUP_COLUMN_NAMES.every(name => present.has(name));
+}
+
+/**
+ * Whether `message_rollup` was built under this build's fact definitions and
+ * dirty-marking triggers. A database last opened by a build with another
+ * version (or none, before the rollup existed) keeps its old rows until a
+ * writable open runs {@link ensureRollupSchema}.
+ */
+function rollupIsCurrent(database: Database): boolean {
+	return messageRollupIsCurrent(database) && readMeta(database, TRIGGER_VERSION_KEY) === TRIGGER_VERSION;
+}
+
 /**
  * Create (or rebuild after a version bump) the rollup tables and the triggers
  * that mark hours dirty. Called from `initDb` after the raw tables exist.
  */
 export function ensureRollupSchema(database: Database): void {
-	const readMeta = (key: string) =>
-		(database.query("SELECT value FROM meta WHERE key = ?").get(key) as { value: string } | undefined)?.value;
-	const fresh = readMeta(ROLLUP_VERSION_KEY) !== ROLLUP_VERSION;
-	const toolAgentFresh = fresh || readMeta(TOOL_AGENT_VERSION_KEY) !== TOOL_AGENT_VERSION;
+	const fresh = !messageRollupIsCurrent(database);
+	const toolAgentFresh = fresh || readMeta(database, TOOL_AGENT_VERSION_KEY) !== TOOL_AGENT_VERSION;
 	// Steady state touches no schema: DDL on every open would contend with
 	// other omp processes writing the same database.
-	if (!fresh && !toolAgentFresh && readMeta(TRIGGER_VERSION_KEY) === TRIGGER_VERSION) return;
+	if (!fresh && !toolAgentFresh && readMeta(database, TRIGGER_VERSION_KEY) === TRIGGER_VERSION) return;
 	database
 		.transaction(() => {
 			if (fresh) {
@@ -241,6 +279,7 @@ export function ensureRollupSchema(database: Database): void {
 				bucket INTEGER NOT NULL,
 				model TEXT NOT NULL,
 				provider TEXT NOT NULL,
+				route TEXT,
 				folder TEXT NOT NULL,
 				agent_type TEXT NOT NULL,
 				purpose TEXT,
@@ -502,7 +541,7 @@ export interface RangeWindow {
 
 interface Source {
 	sql: string;
-	params: number[];
+	params: (number | string)[];
 }
 
 function dirtyIsSmall(database: Database): boolean {
@@ -520,6 +559,16 @@ function dirtyIsSmall(database: Database): boolean {
  */
 function messageSource(database: Database, cutoff: number | null, fine: boolean): Source {
 	const groupRaw = `GROUP BY 1, ${MESSAGE_DIMENSIONS}`;
+	// Rollups carry no source dimension, so source- or route-filtered reads
+	// aggregate the raw rows through one shared predicate.
+	if (hasStatsFilter()) {
+		const predicate = sourcePredicate();
+		return {
+			sql: `SELECT ${messageFacts(fine ? "(timestamp / 300000) * 300000" : hourOf("timestamp"), "")}
+				FROM messages WHERE ${predicate.sql}${cutoff === null ? "" : " AND timestamp >= ?"} ${groupRaw}`,
+			params: [...predicate.params, ...(cutoff === null ? [] : [cutoff])],
+		};
+	}
 	if (fine) {
 		return {
 			sql: `SELECT ${messageFacts("(timestamp / 300000) * 300000", "")} FROM messages WHERE timestamp >= ? ${groupRaw}`,
@@ -557,6 +606,15 @@ function messageSource(database: Database, cutoff: number | null, fine: boolean)
 /** Tool facts covering `[cutoff, now]`; same union shape as {@link messageSource}. */
 function toolSource(database: Database, cutoff: number | null, fine: boolean): Source {
 	const groupRaw = "GROUP BY 1, t.tool_name, t.model, t.provider";
+	if (hasStatsFilter()) {
+		const predicate = sourcePredicate("COALESCE(m.source, 'omp')", "m.route");
+		return {
+			sql: `SELECT ${toolFacts(fine ? "(t.timestamp / 300000) * 300000" : hourOf("t.timestamp"))}
+				FROM tool_calls t ${TOOL_JOIN}
+				WHERE ${predicate.sql}${cutoff === null ? "" : " AND t.timestamp >= ?"} ${groupRaw}`,
+			params: [...predicate.params, ...(cutoff === null ? [] : [cutoff])],
+		};
+	}
 	if (fine) {
 		return {
 			sql: `SELECT ${toolFacts("(t.timestamp / 300000) * 300000")} FROM tool_calls t ${TOOL_JOIN}
@@ -729,13 +787,22 @@ export function getOverallStats(cutoff: number | null = null): AggregatedStats {
 	return toAggregatedStats(queryMessages<AggregateRow>({ cutoff }, AGGREGATE_COLUMNS)[0]);
 }
 
-/** Aggregates per (model, provider), busiest first. */
+/**
+ * Aggregates per canonical (model, provider), busiest first. Route stays its
+ * own dimension: one model served over several routes is a single row whose
+ * totals sum every route, listing the routes it spans.
+ */
 export function getStatsByModel(cutoff: number | null = null): ModelStats[] {
-	return queryMessages<AggregateRow & { model: string; provider: string }>(
+	return queryMessages<AggregateRow & { model: string; provider: string; routes: string | null }>(
 		{ cutoff },
-		`f.model AS model, f.provider AS provider, ${AGGREGATE_COLUMNS}`,
+		`f.model AS model, f.provider AS provider, GROUP_CONCAT(DISTINCT f.route) AS routes, ${AGGREGATE_COLUMNS}`,
 		"GROUP BY f.model, f.provider ORDER BY requests DESC",
-	).map(row => ({ model: row.model, provider: row.provider, ...toAggregatedStats(row) }));
+	).map(row => ({
+		model: row.model,
+		provider: row.provider,
+		routes: row.routes === null ? [] : row.routes.split(",").sort(),
+		...toAggregatedStats(row),
+	}));
 }
 
 /** Aggregates per project folder, busiest first; at most `limit` folders. */
@@ -981,24 +1048,12 @@ export function getProviderHourlyBurn(cutoff: number | null = null): ProviderHou
 }
 
 /**
- * Whether the stored rollup was built under this build's {@link ROLLUP_VERSION}.
- * Only {@link ensureRollupSchema} rebuilds an older one, so a connection that
- * skips it (the read-only `/usage` paint) must not trust the rollup otherwise.
- */
-function rollupIsCurrent(database: Database): boolean {
-	const row = database
-		.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?")
-		.get(ROLLUP_VERSION_KEY);
-	return row?.value === ROLLUP_VERSION;
-}
-
-/**
  * Per-local-day request/token/cost totals since `cutoff`, oldest first, read
  * from the hourly rollup. Returns null when the local UTC offset is not a whole
  * hour (now or at `cutoff`), since hourly buckets then straddle local midnight,
- * when the stored rollup is missing or was built under another version, or
- * while the dirty backlog is too large for exact reads; callers then aggregate
- * the raw rows instead.
+ * when the rollup predates this build's versions (a read-only connection never
+ * rebuilds it), or while the dirty backlog is too large for exact reads;
+ * callers then aggregate the raw rows instead.
  */
 export function getDailyActivityFromRollup(
 	cutoff: number,
@@ -1065,6 +1120,15 @@ export interface SessionRollupRow {
 export function getSessionRollups(): SessionRollupRow[] {
 	const database = currentDb();
 	if (!database) return [];
+	if (hasStatsFilter()) {
+		const predicate = sourcePredicate("m.source", "m.route");
+		return database
+			.query(`SELECT session_file AS sessionFile, requests, started_at AS startedAt, ended_at AS endedAt,
+				total_tokens AS totalTokens, cost_total AS costTotal, unpriced AS unpricedRequests, models,
+				tool_calls AS toolCalls
+				FROM (SELECT ${sessionFacts("m.")} FROM messages m WHERE ${predicate.sql} GROUP BY m.session_file)`)
+			.all(...predicate.params) as SessionRollupRow[];
+	}
 	const { n } = database
 		.query(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM session_dirty LIMIT ${EXACT_DIRTY_SESSIONS + 1})`)
 		.get() as { n: number };

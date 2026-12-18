@@ -31,7 +31,7 @@ describe("AgentRegistry final-result acceptance", () => {
 
 		// The next turn starts: run-scoped milestones rotate away and nothing is reported stale.
 		registry.setStatus("PolicyCommand", "running", ref);
-		expect(registry.get("PolicyCommand")?.lifecycle).toBeUndefined();
+		expect(registry.get("PolicyCommand")?.lifecycle).toEqual({ startedAt: ref.lastActivity });
 		expect(registry.staleAcceptedRuns()).toEqual([]);
 
 		expect(registry.markResultAccepted("PolicyCommand", ref, ref.createdAt + 2)).toBe(true);
@@ -63,11 +63,58 @@ describe("AgentRegistry final-result acceptance", () => {
 		expect(registry.staleAcceptedRuns()).toEqual([]);
 	});
 
+	it("terminalizes an accepted run paused on background work once its run ends", () => {
+		// The follow-up / wake-turn path: the result is accepted while the session's run is still
+		// open (paused on an owned job), so acceptance must not settle the ref; the run's own end,
+		// mirrored through syncSessionStatus, is what leaves `running`.
+		let runStartedAt: number | undefined = 1;
+		const listeners = new Set<(state: "running" | "idle") => void>();
+		const session = {
+			get runStartedAt(): number | undefined {
+				return runStartedAt;
+			},
+			subscribeRunState(listener: (state: "running" | "idle") => void) {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			},
+		} as unknown as AgentSession;
+		const ref = registerRunning(session);
+		const unsubscribe = registry.syncSessionStatus(ref.id, session);
+
+		expect(registry.markResultAccepted(ref.id, session, ref.createdAt)).toBe(true);
+		expect(registry.get(ref.id)?.status).toBe("running");
+		expect(registry.staleAcceptedRuns()).toEqual([]);
+
+		// The background job settles without waking a turn: the session closes its run.
+		runStartedAt = undefined;
+		for (const listener of listeners) listener("idle");
+
+		const settled = registry.get(ref.id);
+		expect(settled?.status).toBe("idle");
+		expect(settled?.lifecycle?.acceptedAt).toBeNumber();
+		expect(settled?.lifecycle?.terminalAt).toBeNumber();
+		expect(registry.staleAcceptedRuns()).toEqual([]);
+		unsubscribe();
+	});
+
 	it("ignores acceptance from a session the ref no longer owns", () => {
 		const ref = registerRunning(settledSession());
 
 		expect(registry.markResultAccepted("PolicyCommand", settledSession(), ref.createdAt)).toBe(false);
 		expect(registry.get("PolicyCommand")?.lifecycle?.acceptedAt).toBeUndefined();
 		expect(registry.get("PolicyCommand")?.status).toBe("running");
+	});
+
+	it("rotates current-run milestones only when the executor observes a new run clock", () => {
+		const ref = registerRunning({ runStartedAt: Date.now() } as unknown as AgentSession);
+		const startedAt = ref.createdAt;
+		registry.markRunStarted(ref.id, startedAt, ref);
+		registry.markResultAccepted(ref.id, ref, startedAt + 1);
+		expect(ref.lifecycle?.acceptedAt).toBeNumber();
+		registry.markRunStarted(ref.id, startedAt, ref);
+		expect(ref.lifecycle?.acceptedAt).toBeNumber();
+		registry.markRunStarted(ref.id, startedAt + 1000, ref);
+		expect(ref.lifecycle).toEqual({ startedAt: startedAt + 1000 });
+		expect(registry.staleAcceptedRuns()).toEqual([]);
 	});
 });

@@ -1,4 +1,5 @@
 class "stepfun" {
+	logo "stepfun"
 	bounded "step"
 
 	family "step" glob="*step*"

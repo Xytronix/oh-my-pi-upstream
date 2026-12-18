@@ -13,9 +13,13 @@ describe("Cerebras provider discovery", () => {
 		]);
 		const models = await discoverById(cerebrasModelManagerOptions({ apiKey: "cerebras-test-key", fetch }));
 
-		expect(calls).toMatchObject([
-			{ url: "https://api.cerebras.ai/v1/models", authorization: "Bearer cerebras-test-key" },
-		]);
+		// Fork discovery may also issue a models.dev gap-fill fetch.
+		expect(calls).toContainEqual(
+			expect.objectContaining({
+				url: "https://api.cerebras.ai/v1/models",
+				authorization: "Bearer cerebras-test-key",
+			}),
+		);
 		expect(Object.fromEntries(models)).toMatchObject({
 			"gemma-4-31b": { provider: "cerebras", api: "openai-completions", input: ["text", "image"] },
 			"llama3.1-8b": { input: ["text"] },

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { ToolCall } from "@oh-my-pi/pi-ai/types";
+import type { Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { type ValidateToolArgumentsOptions, validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 
 type Props = Record<string, unknown>;
@@ -632,27 +632,90 @@ describe("null and empty-string handling", () => {
 		expect(run(noteTagsSchema, { note: null, tags: null })).toEqual({ note: null, tags: [] });
 	});
 
-	it("keeps unknown root keys a closed schema would drop only when keepUnknownRootKeys is set", () => {
+	it("keeps unknown keys a closed schema would drop only when keepUnknownKeys is set", () => {
 		// Regression (#16317): a lenient tool (yield) lost root fields the model sent beside
 		// `data` because the unrecognized-key repair deleted them and validation then passed.
 		const schema = closed({ count: num, nested: closed({ inner: str }, []) }, []);
 		const args = { count: "3", nested: { inner: "v", stray: 1 }, findings: ["a", "b"] };
 		expect(run(schema, args)).toEqual({ count: 3, nested: { inner: "v" } });
-		// Root extra survives; nested extras and type repairs still apply.
-		expect(run(schema, args, { keepUnknownRootKeys: true })).toEqual({
+		// Unknown fields survive at every depth while declared fields still receive type repairs.
+		expect(run(schema, args, { keepUnknownKeys: true })).toEqual({
 			count: 3,
-			nested: { inner: "v" },
+			nested: { inner: "v", stray: 1 },
 			findings: ["a", "b"],
 		});
 
 		// Names that shadow Object.prototype come back as own fields, never as a prototype swap.
-		const special = JSON.parse('{"count":1,"constructor":"c","__proto__":{"polluted":true}}');
-		const kept = run(schema, special, { keepUnknownRootKeys: true }) as Props;
+		const special = JSON.parse(
+			'{"count":1,"nested":{"inner":"v","constructor":"n","__proto__":{"nestedPolluted":true}},"constructor":"c","__proto__":{"polluted":true}}',
+		);
+		const kept = run(schema, special, { keepUnknownKeys: true }) as Props;
 		expect(Object.getOwnPropertyDescriptor(kept, "constructor")?.value).toBe("c");
 		expect(Object.hasOwn(kept, "__proto__")).toBe(true);
 		expect(Object.getPrototypeOf(kept)).toBe(Object.prototype);
 		expect("polluted" in kept).toBe(false);
+		const nested = kept.nested as Props;
+		expect(Object.getOwnPropertyDescriptor(nested, "constructor")?.value).toBe("n");
+		expect(Object.hasOwn(nested, "__proto__")).toBe(true);
+		expect(Object.getPrototypeOf(nested)).toBe(Object.prototype);
+		expect("nestedPolluted" in nested).toBe(false);
 	});
+});
+
+describe("unknown-key retention", () => {
+	it.each(["arktype", "json"])(
+		"keeps unknown batch-item keys through %s repair without changing strict schemas",
+		kind => {
+			const parameters = type({
+				count: "number",
+				tasks: type({ task: "string", "optional?": "string", "+": "reject" }).array(),
+				"+": "reject",
+			});
+			const tool: Tool = {
+				name: "batch",
+				description: "",
+				parameters: kind === "arktype" ? parameters : parameters.toJsonSchema(),
+			};
+			const arguments_ = {
+				count: "3",
+				tasks: [
+					{
+						task: "Inspect",
+						optional: null,
+						sourceSession: "saved-session",
+						nullExtra: null,
+						nullStringExtra: "null",
+						undefinedExtra: undefined,
+						"escaped/~key": { pin: "must survive" },
+					},
+				],
+			};
+			const call: ToolCall = { type: "toolCall", id: "batch-call", name: "batch", arguments: arguments_ };
+			expect(parameters({ count: 3, tasks: arguments_.tasks }) instanceof type.errors).toBe(true);
+			expect(validateToolArguments(tool, call)).toEqual({ count: 3, tasks: [{ task: "Inspect" }] });
+			const kept = validateToolArguments(tool, call, { keepUnknownKeys: true }) as {
+				count: number;
+				tasks: Record<string, unknown>[];
+			};
+			expect(kept).toEqual({
+				count: 3,
+				tasks: [
+					{
+						task: "Inspect",
+						sourceSession: "saved-session",
+						nullExtra: null,
+						nullStringExtra: "null",
+						undefinedExtra: undefined,
+						"escaped/~key": { pin: "must survive" },
+					},
+				],
+			});
+			expect(Object.hasOwn(kept.tasks[0]!, "undefinedExtra")).toBe(true);
+			expect(arguments_.count).toBe("3");
+			expect(arguments_.tasks[0]!.sourceSession).toBe("saved-session");
+			expect(arguments_.tasks[0]!.optional).toBeNull();
+		},
+	);
 });
 
 describe("string|array union (regression: #1788)", () => {

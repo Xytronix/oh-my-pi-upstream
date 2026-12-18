@@ -89,6 +89,7 @@ export function fakePrintSession(overrides: Record<string, unknown> = {}, reply?
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForIdle: async () => {},
 		waitForAdvisorCatchup: async () => true,
+		getModelReport: () => ({ switches: [] }),
 		dispose: async () => {},
 		...overrides,
 	} as unknown as AgentSession;

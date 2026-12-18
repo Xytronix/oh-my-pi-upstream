@@ -25,11 +25,21 @@ import {
 	type TanResultDetails,
 } from "../../session/messages";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "../../session/compaction/labels";
+import {
+	agentInputIsProtocol,
+	agentInputLabel,
+	agentInputPreview,
+	isAgentInputMessage,
+	systemMessageEnvelope,
+} from "../../session/transcript/internal-message";
 import type { LateDiagnosticsFile } from "../../session/transcript/late-diagnostics-message";
 import {
 	ASYNC_NOTIFY_MESSAGE_TYPE,
 	type AsyncNotifyDetails,
 	type CustomMessage,
+	PROCESS_WATCH_MESSAGE_TYPE,
+	type ProcessWatchNotice,
+	STOP_SCREEN_CUSTOM_TYPE,
 } from "../../session/transcript/messages";
 import { imageContent, textContent } from "../../session/transcript/transcript-entry";
 import { extensionTheme, isCompactOutput, renderExtension } from "../../ui/extensions/render-output";
@@ -43,20 +53,27 @@ import {
 	LaunchCompletion,
 	type LaunchCompletionDetails,
 	ParentIrcMessage,
+	ProcessWatch,
 } from "../../ui/transcript/messages/async-cards";
 import { FileMentions } from "../../ui/transcript/messages/file-mention";
 import { CustomMessageBlock, type FrameRenderer, HookMessageBlock } from "../../ui/transcript/messages/frame";
 import { LateDiagnostics } from "../../ui/transcript/messages/late-diagnostics";
 import { IdleCompactionMarker } from "../../ui/transcript/messages/markers";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
-import { TangentDispatch, TangentResult } from "../../ui/transcript/messages/notices";
+import {
+	TangentDispatch,
+	TangentResult,
+	WORKER_RETRY_MESSAGE_TYPE,
+	WorkerRetryNotice,
+} from "../../ui/transcript/messages/notices";
 import { SkillMessage } from "../../ui/transcript/messages/skill-message";
 import {
 	BranchSummaryBlock,
 	CompactionSummaryBlock,
 	HandoffSummaryBlock,
 } from "../../ui/transcript/messages/summaries";
-import { type SentPrompt, UserMessage } from "../../ui/transcript/messages/user-message";
+import { type SentPrompt, SyntheticMessage, UserMessage } from "../../ui/transcript/messages/user-message";
+import { SUPERVISOR_RESULT_MESSAGE_TYPE, SupervisorResult } from "../../ui/transcript/messages/result-card";
 import { FleetReceipt, FleetSent } from "../../ui/fleet/thread";
 import type { TangentView } from "../../ui/fleet/tangent";
 import {
@@ -170,6 +187,7 @@ function customFace(
 					{...(fold ?? { expanded: env.expanded })}
 					visible={env.activityVisible}
 					{...(frameRenderer ? { renderer: frameRenderer } : {})}
+					{...(env.fleet ? { receipted: (id: string) => env.fleet!.receipted(id) } : {})}
 				/>
 			),
 			matches: () => env.renderer(customType) === renderer,
@@ -200,6 +218,10 @@ function customFace(
 		const details = (message as CustomMessage<AsyncNotifyDetails>).details;
 		return { face: () => <AsyncNotify details={details} visible={env.activityVisible} />, presented: message };
 	}
+	if (customType === PROCESS_WATCH_MESSAGE_TYPE) {
+		const details = (message as CustomMessage<ProcessWatchNotice>).details;
+		return { face: () => <ProcessWatch details={details} visible={env.activityVisible} />, presented: message };
+	}
 	if (customType === COLLAB_PROMPT_MESSAGE_TYPE) {
 		const prompt = message as CustomMessage<{ from?: string }>;
 		return { face: () => <CollabPrompt message={prompt} /> };
@@ -227,14 +249,17 @@ function customFace(
 			face: () => <IrcMessageBlock message={message} expanded={env.expanded} visible={env.activityVisible} />,
 		};
 	}
-	if (customType === "advisor") {
+	if (customType === "advisor" || customType === STOP_SCREEN_CUSTOM_TYPE) {
 		const details = (message as CustomMessage<AdvisorMessageDetails>).details;
+		// A premature-stop screen reuses the advisor card under its own title.
+		const title = customType === "advisor" ? undefined : "Progress";
 		return {
 			face: fold => (
 				<AdvisorMessage
 					details={details}
 					{...(fold ?? { expanded: env.expanded })}
 					collapsedLines={env.advisorCollapsedLines}
+					{...(title ? { title } : {})}
 				/>
 			),
 			presented: message,
@@ -252,18 +277,56 @@ function customFace(
 		const details = (message as CustomMessage<Partial<TanResultDetails>>).details;
 		return { face: () => <TangentResult details={details} tangents={env.tangents} /> };
 	}
+	if (customType === WORKER_RETRY_MESSAGE_TYPE && !env.renderer(customType)) {
+		return {
+			face: fold => <WorkerRetryNotice message={message} {...(fold ?? { expanded: env.expanded })} />,
+			presented: message,
+		};
+	}
+	if (customType === SUPERVISOR_RESULT_MESSAGE_TYPE && !env.renderer(customType)) {
+		return { face: fold => <SupervisorResult message={message} {...(fold ?? { expanded: env.expanded })} /> };
+	}
 	if (customType === "handoff") {
 		return { face: () => <HandoffSummaryBlock content={message.content} expanded={env.expanded} /> };
 	}
 	if (customType === FLEET_RECEIPT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Receipt>).details;
-		return details?.kind === "agent" ? { face: () => <FleetReceipt details={details} /> } : undefined;
+		if (details?.kind !== "agent") return undefined;
+		const fleet = env.fleet;
+		fleet?.noteReceipt(details.ref);
+		return {
+			face: fold => (
+				<FleetReceipt
+					details={details}
+					opens={fleet ? () => fleet.opens(details.ref) : false}
+					{...(fold ?? { expanded: env.expanded })}
+				/>
+			),
+		};
 	}
 	if (customType === FLEET_SENT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<FleetSentDetails>).details;
 		return details ? { face: () => <FleetSent details={details} />, compact: () => true } : undefined;
 	}
 	const renderer = env.renderer(customType);
+	// A trusted `<system-reminder>` / `<system-notice>` wrapper is host traffic, not a framed extension message:
+	// a collapsed card with the wrapped body as its preview and the raw message behind the fold.
+	const envelope = renderer ? undefined : systemMessageEnvelope(message);
+	if (envelope && typeof message.content === "string") {
+		const raw = message.content;
+		const label = `${envelope.label}${currentTheme().symbols.symbol("sep.dot")}${customType}`;
+		return {
+			face: () => (
+				<SyntheticMessage
+					richText={[raw]}
+					label={label}
+					{...(envelope.body ? { preview: envelope.body } : {})}
+					raw
+					expanded={env.expanded}
+				/>
+			),
+		};
+	}
 	const output = signal<unknown>(undefined);
 	const frameRenderer = renderer ? extensionFace(message, renderer, env, output) : undefined;
 	const compact = () => isCompactOutput(output());
@@ -322,6 +385,25 @@ function promptFace(
 			face: () => <ParentIrcMessage parentIrc={parentIrc} timestamp={message.timestamp} expanded={env.expanded} />,
 		};
 	}
+	// Host-attributed traffic is not an editable human prompt: a collapsed card, its body behind the fold
+	// (protocol verbatim, an agent's prose as Markdown).
+	const text = textContent(message.content);
+	if (text && isAgentInputMessage(message)) {
+		const symbols = currentTheme().symbols;
+		const label = agentInputLabel(message, { back: symbols.symbol("nav.back"), dot: symbols.symbol("sep.dot") });
+		const preview = agentInputPreview(message);
+		return {
+			face: () => (
+				<SyntheticMessage
+					richText={[text]}
+					label={label}
+					{...(preview ? { preview } : {})}
+					raw={agentInputIsProtocol(message)}
+					expanded={env.expanded}
+				/>
+			),
+		};
+	}
 	const images = imageContent(message.content);
 	let skillPaths: Map<string, string | undefined> | undefined;
 	const richText =
@@ -342,7 +424,7 @@ function promptFace(
 					block.type === "audio" ? [block.sourcePath ? env.audioFile(block.sourcePath) : undefined] : [],
 				);
 	const reaction = signal<string | undefined>(undefined);
-	const synthetic = message.synthetic ?? false;
+	const synthetic = message.synthetic === true;
 	const liveSteered = message.liveSteered === true;
 	return {
 		face: () => (

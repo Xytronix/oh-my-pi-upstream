@@ -1,0 +1,46 @@
+// Public reference rows under Bifrost's custom provider id, not a chat provider.
+// No discovery/manager is enrolled here; configured routes own authentication.
+provider "Voyage AI" {
+	default-model "voyage-4-large"
+	automatic-default #false
+	skip-cross-provider-reference-fills #true
+
+	seed api="openai-embeddings" base-url="https://api.voyageai.com/v1" bundle="always" {
+		// https://docs.voyageai.com/docs/pricing (retrieved 2026-10-28):
+		// $0.12/M document/query tokens, before free allocations or batch discounts.
+		// Embeddings generate no billable output text; cache tariffs are unpublished.
+		model "voyage-4-large" name="Voyage 4 Large" {
+			reasoning #false
+			input "text"
+			supports-tools #false
+			cost input=0.12 output=0 cache-read=#null cache-write=#null
+			limits
+		}
+		// https://docs.voyageai.com/docs/pricing (retrieved 2026-10-28):
+		// $0.12/M document/query tokens, not text-generation output tokens.
+		model "voyage-code-4" name="Voyage Code 4" {
+			reasoning #false
+			input "text"
+			supports-tools #false
+			cost input=0.12 output=0 cache-read=#null cache-write=#null
+			limits
+		}
+		// https://docs.voyageai.com/docs/pricing (retrieved 2026-10-28):
+		// $0.05/M processed tokens: query tokens * document count + document tokens.
+		// Not a per-request fee; reranking generates no billable output text.
+		model "rerank-2.5" name="Rerank 2.5" api="openrouter-rerank" {
+			reasoning #false
+			input "text"
+			supports-tools #false
+			cost input=0.05 output=0 cache-read=#null cache-write=#null
+			limits
+		}
+	}
+
+	models "voyage-4-large" "voyage-code-4" {
+		kind "embedding"
+	}
+	models "rerank-2.5" {
+		kind "rerank"
+	}
+}

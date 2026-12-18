@@ -42,6 +42,7 @@ import droidIdentity from "./factory-droid/droid-identity.md" with { type: "text
 import { streamFactoryDroidGemini } from "./factory-droid/gemini";
 import { encodeFactoryDroidCompletionsToolName } from "./factory-droid/tool-names";
 import { streamAnthropic, streamOpenAICompletions, streamOpenAIResponses } from "./register-builtins";
+import { setHeader } from "./inference-headers";
 
 /**
  * Factory Droid subscription provider — sidecar-free transport over Factory's
@@ -65,8 +66,7 @@ import { streamAnthropic, streamOpenAICompletions, streamOpenAIResponses } from 
  *   `x-assistant-message-id` used for usage attribution. No
  *   SDK telemetry (`X-Stainless-*`), `x-api-key` or Claude Code app headers.
  * - System identity: one Droid identity sentence precedes the caller's system
- *   prompt without changing its contents. A historical plugin-without-prefix
- *   403 is not evidence that the same gate remains active today.
+ *   prompt without rewriting it.
  * - `x-api-provider` selects the upstream router from the model's registry
  *   rotation list (first entry pinned); the registry is KDL
  *   (`rules/providers/factory-droid.kdl`, read through `compat/factory-droid`).
@@ -83,10 +83,10 @@ const DROID_SYSTEM_PREFIX = droidIdentity.trim();
 const FACTORY_DROID_COMPLETIONS_TEMPERATURE = 1;
 
 export interface FactoryDroidOptions extends StreamOptions {
-	/** Per-call workers only: send no refusal fallbacks or fallback-credit beta, and fail a response served by another model. */
-	disableServerSideFallback?: boolean;
 	reasoning?: Effort;
 	disableReasoning?: boolean;
+	/** Omit refusal fallbacks and reject responses served by another model before forwarding their content. */
+	disableServerSideFallback?: boolean;
 	toolChoice?: ToolChoice;
 	serviceTier?: ServiceTier;
 	/** OMP-native "omit thinking summaries" (anthropic adaptive display). */
@@ -151,7 +151,12 @@ function scopeToAccount(
 		model.baseUrl === factoryDroidWireBaseUrl(wire, "eu");
 	const baseUrl = defaultEndpoint ? factoryDroidWireBaseUrl(wire, identity.region) : model.baseUrl;
 	if (!registry) {
-		return { model, upstream: requireUpstream(defaultUpstream(model, registry)), orgId: identity.orgId, baseUrl };
+		return {
+			model,
+			upstream: requireUpstream(defaultUpstream(model, registry)),
+			orgId: identity.orgId,
+			baseUrl,
+		};
 	}
 
 	const inferenceRegion = resolveFactoryDroidInferenceRegion(identity);
@@ -164,11 +169,11 @@ function scopeToAccount(
 		// No authoritative count exists for this exact request: prior-turn usage
 		// cannot prove the appended history fits, and tokenization belongs to the
 		// caller's context-management layer.
-		throw new AIError.ConfigurationError(
+		const message =
 			`Factory Droid ${model.id} now has a ${limits.contextWindow}-token context window in ${inferenceRegion}, ` +
-				`smaller than the selected model's ${model.contextWindow}. Rediscover and select the regional model ` +
-				"so context management can check or compact the history before retrying.",
-		);
+			`smaller than the selected model's ${model.contextWindow}. Rediscover and select the regional model ` +
+			"so context management can check or compact the history before retrying.";
+		throw new AIError.ConfigurationError(message);
 	}
 	// Only native limits change: custom endpoints, policy overrides, routing
 	// constraints and credit metadata remain caller-owned.
@@ -358,6 +363,7 @@ type ForwardedOptions = Pick<
 	| "credentialId"
 	| "cacheRetention"
 	| "providerSessionState"
+	| "inferenceSession"
 	| "onPayload"
 	| "onResponse"
 	| "onSseEvent"
@@ -446,7 +452,11 @@ function streamMessagesWire(a: Attempt, inner: Model<"anthropic-messages">): Ass
 					if (type === "message_start") {
 						const served = parsed.message?.model;
 						if (typeof served === "string" && served.trim()) {
-							a.modelSwitchReason ??= servedByAnotherModel(a.model.id, served.trim(), a.baseVariant);
+							a.modelSwitchReason ??= servedByAnotherModel(
+								a.model.requestModelId ?? a.model.id,
+								served.trim(),
+								a.baseVariant,
+							);
 						}
 					} else if (type === "content_block_start" && parsed.content_block?.type === "fallback") {
 						a.modelSwitchReason ??= "it carries a fallback handoff block";
@@ -762,6 +772,8 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 					credentialId: options?.credentialId,
 					cacheRetention: options?.cacheRetention,
 					providerSessionState: options?.providerSessionState,
+					inferenceSession:
+						options?.inferenceSession ?? (options?.sessionId ? { id: options.sessionId } : undefined),
 					onPayload: options?.onPayload,
 					onResponse: options?.onResponse,
 					onSseEvent: options?.onSseEvent,
@@ -793,13 +805,29 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 					},
 				},
 			};
+			if (options?.headers) {
+				for (const name in options.headers) setHeader(attempt.forwarded.headers, name, options.headers[name]);
+			}
 
 			for await (const event of streamWire(wire, attempt)) {
-				// Set by the raw-frame observer of a per-call request, which aborts the attempt before content.
-				if (attempt.modelSwitchReason !== undefined) {
-					throw new Error(
-						`Factory did not keep this per-call request on ${model.id}: ${attempt.modelSwitchReason}.`,
-					);
+				if (options?.disableServerSideFallback && wire === "anthropic-messages") {
+					const switchReason =
+						attempt.modelSwitchReason ??
+						(event.type === "done"
+							? ((event.message.model === model.id
+									? undefined
+									: servedByAnotherModel(
+											model.requestModelId ?? model.id,
+											event.message.model,
+											attempt.baseVariant,
+										)) ??
+								(event.message.content.some(block => block.type === "fallback")
+									? "it carries a fallback handoff block"
+									: undefined))
+							: undefined);
+					if (switchReason !== undefined) {
+						throw new Error(`Factory did not keep this per-call request on ${model.id}: ${switchReason}.`);
+					}
 				}
 				if (event.type === "error") {
 					const regionMessage = asRegionUnavailableError(model, event.error.errorMessage);
@@ -811,10 +839,22 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 				stream.push(event);
 			}
 		} catch (error) {
-			const message = createProviderErrorMessage(model, error);
+			const result = await AIError.finalize(error, {
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				signal: options?.signal,
+			});
+			const message = {
+				...createProviderErrorMessage(model, error),
+				stopReason: result.stopReason,
+				errorStatus: result.status,
+				errorId: result.id,
+				errorMessage: result.message,
+			};
 			const regionMessage = asRegionUnavailableError(model, message.errorMessage);
 			if (regionMessage != null) message.errorMessage = regionMessage;
-			stream.push({ type: "error", reason: "error", error: message });
+			stream.push({ type: "error", reason: message.stopReason, error: message });
 			stream.end();
 		}
 	})();
