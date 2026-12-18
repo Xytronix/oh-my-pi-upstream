@@ -67,7 +67,6 @@ export default class AuthBroker extends Command {
 		"# Remote login over SSH tunnel\n  omp auth-broker login anthropic --via=user@broker",
 		"# Log out of a provider (interactive without provider arg)\n  omp auth-broker logout anthropic",
 		"# Import a CLIProxyAPI auth dump\n  omp auth-broker import ~/.cliproxy/auth",
-		"# Force-refresh a provider's stored OAuth credentials (e.g. providers the\n# sweep leaves alone such as google-antigravity)\n  omp auth-broker refresh google-antigravity",
 		"# Import a single CLIProxyAPI JSON, overriding the provider mapping\n  omp auth-broker import ~/.cliproxy/auth/claude-foo.json --provider anthropic",
 		"# Preview a migration from local store + env vars to the configured broker\n  omp auth-broker migrate --from-local --include-env --dry-run",
 		"# Apply the migration\n  omp auth-broker migrate --from-local --include-env",

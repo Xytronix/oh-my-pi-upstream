@@ -23,7 +23,6 @@ import * as aiStream from "@oh-my-pi/pi-ai/stream";
 import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
 import { kCursorExecResolved, kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -51,7 +50,6 @@ const GPT5 = "openai/gpt-5";
 const GPT55 = "openai/gpt-5.5";
 const CODEX = "openai-codex/gpt-5.6-sol";
 const GEMINI = "google/gemini-3.7-flash";
-const ANTIGRAVITY = "google-antigravity/gemini-3.7-flash";
 const GO_FLASH = "opencode-go/deepseek-v4-flash";
 const GO_PRO = "opencode-go/deepseek-v4-pro";
 const DAY = 24 * 3_600_000;
@@ -659,38 +657,18 @@ describe("AgentSession retry delay cap", () => {
 		expect(session.isRetrying).toBe(false);
 	});
 
-	const QUOTA_PROVIDERS = [
+	it.each([
+		{ name: "waits for an in-cap reset", maxDelayMs: 3_000_000, outcome: "wait" },
+		{ name: "reports the actual over-cap reset and configured cap", maxDelayMs: 1_500_000, outcome: "fail" },
+		{ name: "waits for an over-cap reset when opted in", maxDelayMs: 1_500_000, outcome: "opt-in" },
 		{
-			label: "Gemini quota",
-			model: GEMINI,
-			errorPrefix: "Google API error (429)",
-			domain: "generativelanguage.googleapis.com",
+			name: "tries the usage-limit model fallback before failing an over-cap reset",
+			maxDelayMs: 1_500_000,
+			outcome: "fallback",
 		},
-		{
-			label: "Antigravity",
-			model: ANTIGRAVITY,
-			errorPrefix: "Cloud Code Assist API error (429)",
-			domain: "cloudcode-pa.googleapis.com",
-		},
-	];
-	it.each(
-		QUOTA_PROVIDERS.flatMap(provider =>
-			[
-				{ name: "waits for an in-cap reset", maxDelayMs: 3_000_000, outcome: "wait" },
-				{ name: "reports the actual over-cap reset and configured cap", maxDelayMs: 1_500_000, outcome: "fail" },
-				{ name: "waits for an over-cap reset when opted in", maxDelayMs: 1_500_000, outcome: "opt-in" },
-				{
-					name: "tries the usage-limit model fallback before failing an over-cap reset",
-					maxDelayMs: 1_500_000,
-					outcome: "fallback",
-				},
-			].map(row => ({ ...provider, ...row })),
-		),
-	)("$label $name", async ({ model, errorPrefix, domain, maxDelayMs, outcome }) => {
-		// Antigravity is paused in its auth rules; its retry handling stays for when it is turned back on.
-		if (model === ANTIGRAVITY) vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
+	])("Gemini quota $name", async ({ maxDelayMs, outcome }) => {
 		authStorage.keys.setRuntime("openai", "openai-test-key");
-		const quotaError = `${errorPrefix}: ${JSON.stringify({
+		const quotaError = `Google API error (429): ${JSON.stringify({
 			error: {
 				code: 429,
 				status: "RESOURCE_EXHAUSTED",
@@ -699,14 +677,14 @@ describe("AgentSession retry delay cap", () => {
 					{
 						"@type": "type.googleapis.com/google.rpc.ErrorInfo",
 						reason: "RATE_LIMIT_EXCEEDED",
-						domain,
+						domain: "generativelanguage.googleapis.com",
 						metadata: { quotaResetDelay: "30m" },
 					},
 				],
 			},
 		})}`;
 		const { session, requested, times, events } = await run({
-			model,
+			model: GEMINI,
 			replies: [{ throw: quotaError }, { content: ["Recovered"] }],
 			settings: {
 				"retry.maxDelayMs": maxDelayMs,
@@ -714,12 +692,12 @@ describe("AgentSession retry delay cap", () => {
 				"retry.waitForUsageReset": outcome === "opt-in",
 				"retry.modelFallback": outcome === "fallback",
 				"retry.fallbackOn": "usage-limit",
-				"retry.fallbackChains": { [model]: [MINI] },
+				"retry.fallbackChains": { [GEMINI]: [MINI] },
 			},
 		});
 
 		if (outcome === "fail") {
-			expect(requested).toEqual([model]);
+			expect(requested).toEqual([GEMINI]);
 			expect(events("auto_retry_start")).toHaveLength(0);
 			expect(events("auto_retry_end")).toEqual([
 				expect.objectContaining({
@@ -729,7 +707,7 @@ describe("AgentSession retry delay cap", () => {
 			]);
 			return;
 		}
-		expect(requested).toEqual([model, outcome === "fallback" ? MINI : model]);
+		expect(requested).toEqual([GEMINI, outcome === "fallback" ? MINI : GEMINI]);
 		expect(events("auto_retry_start")).toEqual([
 			expect.objectContaining({ delayMs: outcome === "fallback" ? 0 : 1_800_000 }),
 		]);

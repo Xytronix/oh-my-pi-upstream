@@ -32,34 +32,33 @@ function makeSession(testDir: string, textOnlyModel = false): ToolSession {
 	} as unknown as ToolSession;
 }
 
-const geminiOnCca: Model<Api> = buildModel({
+const geminiOnVertex: Model<Api> = buildModel({
 	id: "gemini-3.8-flash",
 	name: "Gemini 3.8 Flash",
-	api: "google-gemini-cli",
-	provider: "google-antigravity",
-	baseUrl: "https://daily-cloudcode-pa.googleapis.com",
+	api: "google-vertex",
+	provider: "google-vertex",
+	baseUrl: "https://aiplatform.googleapis.com",
 	reasoning: true,
 	input: ["text", "image"],
-	videoInput: true,
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 1_000_000,
 	maxTokens: 65_536,
 });
 
-/** A session whose only reachable model is a Gemini SKU on Cloud Code Assist. */
+/** A session whose only reachable model is a Gemini SKU on Vertex. */
 function makeQuestionSession(testDir: string): ToolSession {
 	return {
 		...makeSession(testDir),
 		modelRegistry: {
-			getAvailable: () => [geminiOnCca],
+			getAvailable: () => [geminiOnVertex],
 			getAvailableForProviders: (providers: Set<string>) =>
-				providers.has(geminiOnCca.provider) ? [geminiOnCca] : [],
+				providers.has(geminiOnVertex.provider) ? [geminiOnVertex] : [],
 			resolver: () => async () => "test-key",
 		} as unknown as NonNullable<ToolSession["modelRegistry"]>,
 	} as ToolSession;
 }
 
-/** A `completeSimple` stand-in that runs `onPayload` on a Cloud Code Assist envelope and records what it carried. */
+/** A `completeSimple` stand-in that runs `onPayload` on a generateContent body and records what it carried. */
 function recordingCompletion(answer: string) {
 	const calls: { parts: unknown[]; context: { messages: { content: unknown }[] } }[] = [];
 	const fn = (async (
@@ -67,9 +66,9 @@ function recordingCompletion(answer: string) {
 		context: { messages: { content: unknown }[] },
 		options: Record<string, unknown>,
 	) => {
-		const payload = { request: { contents: [{ role: "user", parts: [{ text: "question" }] as unknown[] }] } };
+		const payload = { contents: [{ role: "user", parts: [{ text: "question" }] as unknown[] }] };
 		await (options.onPayload as ((payload: unknown, model: Model<Api>) => unknown) | undefined)?.(payload, model);
-		calls.push({ parts: payload.request.contents[0]!.parts, context });
+		calls.push({ parts: payload.contents[0]!.parts, context });
 		return {
 			role: "assistant",
 			api: model.api,
@@ -242,7 +241,7 @@ describe("read video target routing", () => {
 		});
 		expect(textOf(result)).toBe("He talks about elephants' trunks.");
 		expect(stub.calls[0]!.parts[0]).toEqual({
-			fileData: { fileUri: "https://www.youtube.com/watch?v=jNQXAC9IVRw" },
+			fileData: { fileUri: "https://www.youtube.com/watch?v=jNQXAC9IVRw", mimeType: "video/mp4" },
 			videoMetadata: { startOffset: "5s" },
 		});
 	});

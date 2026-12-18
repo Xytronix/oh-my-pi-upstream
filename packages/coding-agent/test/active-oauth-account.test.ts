@@ -81,16 +81,6 @@ describe("limitMatchesActiveAccount", () => {
 		expect(limitMatchesActiveAccount(report, makeLimit({ accountId }), member)).toBe(false);
 	});
 
-	test("a shared Google project never stands in for a different email", () => {
-		const projectId = "aicode-consumers";
-		const alice = { email: "alice@example.com", projectId };
-		const antigravityReport = (email: string) =>
-			makeReport({ provider: "google-antigravity", metadata: { email, projectId } });
-		const sharedProjectLimit = makeLimit({ provider: "google-antigravity", projectId });
-		expect(limitMatchesActiveAccount(antigravityReport("bob@example.com"), sharedProjectLimit, alice)).toBe(false);
-		expect(limitMatchesActiveAccount(antigravityReport("alice@example.com"), sharedProjectLimit, alice)).toBe(true);
-	});
-
 	test("a shared email does not mark a different workspace's scoped column active", () => {
 		const identity = { email, accountId: "ws-personal" };
 		expect(matches(identity, { email }, { provider: "openai-codex", accountId: "ws-team" })).toBe(false);
@@ -170,27 +160,5 @@ describe("toLogoutAccounts org scoping", () => {
 		expect(
 			activeIds({ ...alice, orgId: team }, [oauthRow(1, team, "Team", alice), oauthRow(2, team, "Team", bob)]),
 		).toEqual([1]);
-	});
-
-	test("Antigravity accounts on one Google project: only the active email's row is marked active", () => {
-		const row = (id: number, email: string): StoredAuthCredential => ({
-			id,
-			provider: "google-antigravity",
-			credential: {
-				type: "oauth",
-				access: `access-${id}`,
-				refresh: `refresh-${id}`,
-				expires: Date.now() + 60_000,
-				email,
-				projectId: "aicode-consumers",
-			},
-			disabledCause: null,
-		});
-		const accounts = toLogoutAccounts(
-			"google-antigravity",
-			[row(1, "alice@example.com"), row(2, "bob@example.com")],
-			{ activeIdentity: { email: "alice@example.com", projectId: "aicode-consumers" } },
-		);
-		expect(accounts.filter(account => account.active).map(account => account.credentialId)).toEqual([1]);
 	});
 });

@@ -1,12 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { scheduler } from "node:timers/promises";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import { type AuthStorage, type FetchImpl, isUnattributedRejection, type Model } from "@oh-my-pi/pi-ai";
+import { type AuthStorage, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { serializeCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
-import { getAntigravityUserAgent } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { GeminiProvider, searchGemini } from "@oh-my-pi/pi-coding-agent/web/search/providers/gemini";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -35,10 +31,6 @@ const developerResponse = (modelVersion?: string) =>
 		modelVersion,
 	});
 const responseStream = (body: string) => new Response(body, { headers: { "content-type": "text/event-stream" } });
-/** Cloud Code Assist wraps each chunk in `response`. */
-const CLOUD_CODE_RESPONSE = sse({
-	response: { candidates: [{ content: content("Gemini answer") }], modelVersion: "gemini-2.5-flash" },
-});
 
 function geminiDeveloperModel(id: string, provider = "google", baseUrl = devBase): Model<"google-generative-ai"> {
 	return buildModel({
@@ -55,40 +47,7 @@ function geminiDeveloperModel(id: string, provider = "google", baseUrl = devBase
 	});
 }
 
-function geminiOAuthModel(id: string): Model<"google-gemini-cli"> {
-	return buildModel({
-		id,
-		name: id,
-		api: "google-gemini-cli",
-		provider: "google-gemini-cli",
-		baseUrl: "https://cloudcode-pa.googleapis.com",
-		reasoning: false,
-		input: ["text", "image"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 1_000_000,
-		maxTokens: 65_536,
-	});
-}
-
 const developerModel = geminiDeveloperModel("gemini-2.5-flash");
-const oauthModel = geminiOAuthModel("gemini-2.5-flash");
-
-const BARE_429_BODY = JSON.stringify({
-	error: { code: 429, message: "Resource has been exhausted (e.g. check quota).", status: "RESOURCE_EXHAUSTED" },
-});
-const QUOTA_FAILURE_429_BODY = JSON.stringify({
-	error: {
-		code: 429,
-		message: "Resource has been exhausted (e.g. check quota).",
-		status: "RESOURCE_EXHAUSTED",
-		details: [
-			{
-				"@type": "type.googleapis.com/google.rpc.QuotaFailure",
-				violations: [{ quotaMetric: "generate_content_requests", quotaId: "GenerateRequestsPerDayPerProject" }],
-			},
-		],
-	},
-});
 
 type CapturedRequest = {
 	url: string;
@@ -98,29 +57,18 @@ type CapturedRequest = {
 
 describe("searchGemini tools serialization", () => {
 	let capturedRequest: CapturedRequest | null = null;
-	let capturedRequests: CapturedRequest[] = [];
 
-	let oauthAuthStorage: AuthStorage;
 	let apiKeyAuthStorage: AuthStorage;
-	let oauthRegistry: ModelRegistry;
 	let apiKeyRegistry: ModelRegistry;
 
 	beforeEach(() => {
-		oauthAuthStorage = createInMemoryAuthStorage();
-		vi.spyOn(oauthAuthStorage.oauth, "access").mockResolvedValue({
-			accessToken: "test-access-token",
-			projectId: "test-project",
-		});
-		vi.spyOn(oauthAuthStorage.credentials, "hasOAuth").mockReturnValue(true);
 		apiKeyAuthStorage = createInMemoryAuthStorage();
 		apiKeyAuthStorage.keys.setRuntime("google", "test-gemini-api-key");
-		oauthRegistry = new ModelRegistry(oauthAuthStorage);
 		apiKeyRegistry = new ModelRegistry(apiKeyAuthStorage);
 	});
 
-	function mockGeminiFetch(responseText = developerResponse(developerModel.id), status = 200): FetchImpl {
+	function mockGeminiFetch(responseText = developerResponse(developerModel.id)): FetchImpl {
 		capturedRequest = null;
-		capturedRequests = [];
 		return (url, init) => {
 			const headers = new Headers(init?.headers);
 			capturedRequest = {
@@ -128,33 +76,13 @@ describe("searchGemini tools serialization", () => {
 				headers: Object.fromEntries(headers.entries()),
 				body: init?.body ? (JSON.parse(init.body as string) as Record<string, unknown>) : null,
 			};
-			capturedRequests.push(capturedRequest);
-			if (status === 200) return Promise.resolve(responseStream(responseText));
-			return Promise.resolve(
-				new Response(responseText, { status, headers: { "Content-Type": "application/json" } }),
-			);
+			return Promise.resolve(responseStream(responseText));
 		};
-	}
-
-	/** Serves one of `bearers` per pooled account; `limits.rotate` switches to the next until the pool is spent. */
-	function poolAntigravityAccounts(bearers: readonly string[]) {
-		let current = 0;
-		vi.spyOn(oauthAuthStorage.oauth, "access").mockImplementation(async () => ({
-			accessToken: bearers[current],
-			projectId: "test-project",
-		}));
-		return vi.spyOn(oauthAuthStorage.limits, "rotate").mockImplementation(async () => {
-			if (current >= bearers.length - 1) return { switched: false };
-			current += 1;
-			return { switched: true };
-		});
 	}
 
 	afterEach(() => {
 		capturedRequest = null;
-		capturedRequests = [];
 		vi.restoreAllMocks();
-		oauthAuthStorage.close();
 		apiKeyAuthStorage.close();
 	});
 
@@ -291,74 +219,6 @@ describe("searchGemini tools serialization", () => {
 		expect(response.model).toBe("gemini-3.5-flash");
 	});
 
-	it("uses the selected OAuth model in the Cloud Code request body", async () => {
-		const fetchMock = mockGeminiFetch(CLOUD_CODE_RESPONSE);
-		const selectedModel = geminiOAuthModel("gemini-3.5-flash");
-		await searchGemini({
-			...makeParams("oauth configured", selectedModel, oauthRegistry),
-			fetch: fetchMock,
-		});
-
-		expect(capturedRequest?.url).toBe("https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse");
-		expect(capturedRequest?.body).toMatchObject({
-			model: "gemini-3.5-flash",
-		});
-	});
-
-	it("uses the collapsed OAuth model's default wire id", async () => {
-		const fetchMock = mockGeminiFetch(CLOUD_CODE_RESPONSE);
-		const selectedModel = getBundledModel("google-antigravity", "gemini-3.8-flash");
-		await searchGemini({
-			...makeParams("collapsed OAuth model", selectedModel, oauthRegistry),
-			fetch: fetchMock,
-		});
-
-		expect(capturedRequest?.body).toMatchObject({
-			model: "gemini-3.8-flash-low",
-		});
-	});
-
-	it("routes an explicit thinking level to the matching OAuth wire id", async () => {
-		const fetchMock = mockGeminiFetch(CLOUD_CODE_RESPONSE);
-		const selectedModel = getBundledModel("google-antigravity", "gemini-3.8-flash");
-		await searchGemini({
-			...makeParams("collapsed OAuth model", selectedModel, oauthRegistry),
-			thinkingLevel: ThinkingLevel.High,
-			fetch: fetchMock,
-		});
-
-		expect(capturedRequest?.body).toMatchObject({
-			model: "gemini-3.8-flash-high",
-		});
-	});
-
-	it("clamps an unsupported thinking level onto the nearest routed wire id", async () => {
-		const fetchMock = mockGeminiFetch(CLOUD_CODE_RESPONSE);
-		const selectedModel = getBundledModel("google-antigravity", "gemini-3.8-flash");
-		await searchGemini({
-			...makeParams("collapsed OAuth model", selectedModel, oauthRegistry),
-			thinkingLevel: ThinkingLevel.XHigh,
-			fetch: fetchMock,
-		});
-
-		expect(capturedRequest?.body).toMatchObject({
-			model: "gemini-3.8-flash-high",
-		});
-	});
-
-	it("sends default googleSearch tool when no passthrough payloads are provided", async () => {
-		const fetchMock = mockGeminiFetch(CLOUD_CODE_RESPONSE);
-		await searchGemini({ ...makeParams("default tools", oauthModel, oauthRegistry), fetch: fetchMock });
-
-		expect(capturedRequest).not.toBeNull();
-		expect(capturedRequest?.body?.request).toMatchObject({
-			tools: [{ googleSearch: {} }],
-		});
-		expect(capturedRequest?.body).toMatchObject({
-			model: "gemini-2.5-flash",
-		});
-	});
-
 	it.each([
 		{
 			label: "custom Google Search",
@@ -428,91 +288,6 @@ describe("searchGemini tools serialization", () => {
 				fetch: mockGeminiFetch("data: {}\n\n"),
 			}),
 		).rejects.toThrow("Gemini API returned an empty grounded response");
-	});
-
-	it("does not tag Antigravity search requests with the requestType that draws false 429 quota errors", async () => {
-		const saved = process.env.PI_AI_ANTIGRAVITY_SUBCLIENT;
-		const search = async () => {
-			const fetchMock = mockGeminiFetch(CLOUD_CODE_RESPONSE);
-			await searchGemini({
-				...makeParams(
-					"antigravity search",
-					getBundledModel("google-antigravity", "gemini-3.8-flash"),
-					oauthRegistry,
-				),
-				fetch: fetchMock,
-			});
-		};
-		try {
-			// The default agy CLI identity: bare envelope userAgent, no correlation headers.
-			delete process.env.PI_AI_ANTIGRAVITY_SUBCLIENT;
-			await search();
-			expect(capturedRequest?.body?.userAgent).toBe("antigravity");
-			expect(capturedRequest?.body?.requestType).toBeUndefined();
-			expect(capturedRequest?.headers?.["user-agent"]).toBe(getAntigravityUserAgent());
-			expect(capturedRequest?.headers?.["x-cloudaicompanion-trace-id"]).toBeUndefined();
-			expect(capturedRequest?.headers?.["x-aicode-request-id"]).toBeUndefined();
-
-			process.env.PI_AI_ANTIGRAVITY_SUBCLIENT = "hub";
-			await search();
-			expect(capturedRequest?.body?.userAgent).toBe(getAntigravityUserAgent());
-			expect(capturedRequest?.body?.requestType).toBeUndefined();
-			expect(capturedRequest?.headers?.["x-cloudaicompanion-trace-id"]).toMatch(/^[0-9a-f]{32}$/);
-			// `Headers` normalizes names to lowercase in the capture.
-			expect(capturedRequest?.headers?.["x-aicode-request-id"]).toBe(String(capturedRequest?.body?.requestId));
-		} finally {
-			if (saved === undefined) delete process.env.PI_AI_ANTIGRAVITY_SUBCLIENT;
-			else process.env.PI_AI_ANTIGRAVITY_SUBCLIENT = saved;
-		}
-	});
-
-	it("refuses a bare Antigravity 429 on the account that received it", async () => {
-		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		const rotateSpy = poolAntigravityAccounts(["antigravity-a", "antigravity-b", "antigravity-c"]);
-		const fetchMock = mockGeminiFetch(BARE_429_BODY, 429);
-
-		let thrown: unknown;
-		try {
-			await searchGemini({
-				...makeParams("bare 429", getBundledModel("google-antigravity", "gemini-3.8-flash"), oauthRegistry),
-				fetch: fetchMock,
-			});
-		} catch (error) {
-			thrown = error;
-		}
-
-		expect(isUnattributedRejection(thrown)).toBe(true);
-		expect(thrown).toMatchObject({ status: 429 });
-		// One request on one account: no fetch retry, no refresh replay, no sibling rotation.
-		expect(capturedRequests.map(request => request.headers.authorization)).toEqual(["Bearer antigravity-a"]);
-		// Reported once so the rotation layer pauses the provider; never answered with another account.
-		expect(rotateSpy).toHaveBeenCalledTimes(1);
-	});
-
-	it("keeps retrying and rotating an Antigravity 429 that names its quota", async () => {
-		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		poolAntigravityAccounts(["antigravity-a", "antigravity-b", "antigravity-c"]);
-		const fetchMock = mockGeminiFetch(QUOTA_FAILURE_429_BODY, 429);
-
-		let thrown: unknown;
-		try {
-			await searchGemini({
-				...makeParams("quota 429", getBundledModel("google-antigravity", "gemini-3.8-flash"), oauthRegistry),
-				fetch: fetchMock,
-			});
-		} catch (error) {
-			thrown = error;
-		}
-
-		expect(thrown).toBeInstanceOf(Error);
-		expect(isUnattributedRejection(thrown)).toBe(false);
-		const bearers = capturedRequests.map(request => request.headers.authorization);
-		// Every account gets the full fetch retry budget (1 + MAX_RETRIES) before the pool rotates.
-		expect(bearers).toEqual([
-			...Array(4).fill("Bearer antigravity-a"),
-			...Array(4).fill("Bearer antigravity-b"),
-			...Array(4).fill("Bearer antigravity-c"),
-		]);
 	});
 });
 

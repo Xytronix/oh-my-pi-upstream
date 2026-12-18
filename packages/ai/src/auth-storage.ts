@@ -39,7 +39,6 @@ import { OAuthAccounts } from "./auth/oauth";
 import { AccountPolicies } from "./auth/policy";
 import { CredentialPool } from "./auth/pool";
 import { OAuthRefresher } from "./auth/refresh";
-import { ProviderCooldowns } from "./auth/provider-cooldown";
 import { ResetCredits } from "./auth/resets";
 import { RateLimits } from "./auth/rotation";
 import { CredentialSelector } from "./auth/select";
@@ -387,13 +386,11 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			overrideMints: options.refreshOAuthCredentialMints,
 		});
 		const affinity = new SessionAffinity(store, pool, overrides, this.#restrictions);
-		const cooldowns = new ProviderCooldowns(store);
 		const usage = new UsageService({
 			store,
 			pool,
 			overrides,
 			refresher,
-			cooldowns,
 			cache: usageCache,
 			blocks,
 			affinity,
@@ -419,12 +416,11 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			refresher,
 			strategies,
 		});
-		const limits = new RateLimits({ store, pool, overrides, blocks, affinity, usage, strategies, cooldowns });
+		const limits = new RateLimits({ store, pool, overrides, blocks, affinity, usage, strategies });
 		const keys = new KeyCascade({
 			pool,
 			overrides,
 			selector,
-			cooldowns,
 			blocks,
 			affinity,
 			rotate: (provider, sessionId, rotateOptions) => limits.rotate(provider, sessionId, rotateOptions),
@@ -433,7 +429,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			},
 			sourceLabel,
 		});
-		const oauth = new OAuthAccounts({ pool, blocks, overrides, policies, selector, cooldowns, affinity, refresher });
+		const oauth = new OAuthAccounts({ pool, blocks, overrides, policies, selector, affinity, refresher });
 
 		return {
 			pool,

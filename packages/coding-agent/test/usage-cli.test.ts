@@ -231,8 +231,8 @@ describe("buildRedactionMap", () => {
 
 describe("computeProviderWindowStats", () => {
 	const sharedCopy = (counter: string, used: number) =>
-		makeLimit(`google-antigravity:${counter}:default:5h`, used, {
-			provider: "google-antigravity",
+		makeLimit(`google:${counter}:default:5h`, used, {
+			provider: "google",
 			window: "5h",
 			sharedGroup: "third-party:5h",
 		});
@@ -301,14 +301,9 @@ describe("computeProviderWindowStats", () => {
 			["7d → 0.51/1", "7d (Fable) → 1.00/1"],
 		],
 		[
-			// Antigravity reports one third-party pool once per model family: one pool, the worst fraction binding.
+			// One third-party pool reported once per model family stays one pool with the worst fraction.
 			"does not meter routing copies of one shared upstream pool",
-			[
-				makeReport("google-antigravity", "shared@example.test", [
-					sharedCopy("anthropic", 0.4),
-					sharedCopy("openai", 0.7),
-				]),
-			],
+			[makeReport("google", "shared@example.test", [sharedCopy("anthropic", 0.4), sharedCopy("openai", 0.7)])],
 			[["5h", undefined, 1, expect.closeTo(0.7), expect.closeTo(0.3)]],
 		],
 		[
@@ -410,14 +405,6 @@ describe("collectUnreportedAccounts", () => {
 		expect(collectUnreportedAccounts(reports, identities)).toEqual(expected);
 	});
 
-	it("does not let one Antigravity account's report cover a sibling on the same Google project", () => {
-		const project = "aicode-consumers";
-		const alice = account({ provider: "google-antigravity", email: "alice@example.test", projectId: project });
-		const bob: UsageAccountIdentity = { ...alice, email: "bob@example.test" };
-		const aliceReport = makeReport("google-antigravity", { email: alice.email, projectId: project });
-		expect(collectUnreportedAccounts([aliceReport], [alice, bob])).toEqual([bob]);
-	});
-
 	it("keeps a rejected API key visible beside a sibling's usage report", () => {
 		const key: UsageAccountIdentity = { provider: "opencode-go", type: "api_key" };
 		const rejected = { ...key, usageAuthRejected: 401 };
@@ -511,11 +498,11 @@ describe("usage policy diagnostics", () => {
 			"eligible · 2.0% left · Claude 7 Day (Fable) exhausted",
 		],
 		[
-			// Antigravity marks its third-party subpool `shared` with a `sharedGroup`; its Gemini counter stays unmarked.
+			// A third-party subpool is marked `shared` with a `sharedGroup`; the Gemini counter stays unmarked.
 			"keeps every row in the pool when only subpool rows are marked shared",
 			[
-				makeLimit("gemini", 0.95, { provider: "google-antigravity" }),
-				makeLimit("3p", 0.2, { provider: "google-antigravity", sharedGroup: "3p" }),
+				makeLimit("gemini", 0.95, { provider: "google" }),
+				makeLimit("3p", 0.2, { provider: "google", sharedGroup: "3p" }),
 			],
 			10,
 			{},
@@ -603,18 +590,18 @@ describe("formatUsageBreakdown", () => {
 		for (const text of [single, colliding]) expect(text).not.toContain(" · free");
 	});
 
-	it("renders marked Antigravity shared quotas once per account", () => {
+	it("renders marked shared quotas once per account", () => {
 		const windows = [["5h", FIVE_HOURS] as const, ["weekly", SEVEN_DAYS] as const];
 		const report = makeReport(
-			"google-antigravity",
+			"google",
 			"user@example.test",
 			windows.flatMap(([windowId, durationMs]) => {
-				const google = { provider: "google-antigravity", durationMs, windowId };
+				const google = { provider: "google", durationMs, windowId };
 				const shared = { ...google, label: "Claude & GPT (shared)", sharedGroup: `3p-${windowId}` };
 				return [
-					makeLimit(`google-antigravity:google:default:gemini-${windowId}`, 0.25, { ...google, label: "Gemini" }),
+					makeLimit(`google:google:default:gemini-${windowId}`, 0.25, { ...google, label: "Gemini" }),
 					...["anthropic", "openai"].map(counter =>
-						makeLimit(`google-antigravity:${counter}:default:3p-${windowId}`, 0.25, shared),
+						makeLimit(`google:${counter}:default:3p-${windowId}`, 0.25, shared),
 					),
 				];
 			}),
@@ -683,11 +670,11 @@ describe("formatUsageBreakdown", () => {
 	});
 
 	it("keeps one row per tier when a report repeats a meter per tier in the same window", () => {
-		const meter = { label: "Usage", provider: "google-antigravity", window: "5h", windowLabel: "5 hours" } as const;
-		const usage = (tier: string, used: number) => makeLimit(`antigravity:${tier}`, used, { ...meter, tier });
+		const meter = { label: "Usage", provider: "google", window: "5h", windowLabel: "5 hours" } as const;
+		const usage = (tier: string, used: number) => makeLimit(`google:${tier}`, used, { ...meter, tier });
 		const text = breakdown([
-			makeReport("google-antigravity", "both@example.test", [usage("Pro", 0.1), usage("Longer Tier", 0.2)]),
-			makeReport("google-antigravity", "one@example.test", [usage("Longer Tier", 0.3)]),
+			makeReport("google", "both@example.test", [usage("Pro", 0.1), usage("Longer Tier", 0.2)]),
+			makeReport("google", "one@example.test", [usage("Longer Tier", 0.3)]),
 		]);
 		expect(limitRows(text)).toEqual([
 			"● Usage (Pro) (5 hours) 10.0% used",
@@ -796,38 +783,6 @@ describe("formatUsageBreakdown", () => {
 		expect(text.split(providerNote)).toHaveLength(2);
 		expect(text.indexOf(providerNote)).toBeLessThan(text.indexOf("5 Hour"));
 		expect(text.split(limitNote)).toHaveLength(3);
-	});
-
-	it("renders Antigravity weekly windows in the usage breakdown", () => {
-		const now = Date.parse("2026-01-01T00:00:00.000Z");
-		const reports: UsageReport[] = [
-			{
-				provider: "google-antigravity",
-				fetchedAt: now,
-				metadata: { email: "ag@example.test", projectId: "proj-1" },
-				limits: [
-					{
-						id: "google-antigravity:google:default:weekly",
-						label: "Usage (Google)",
-						scope: { provider: "google-antigravity", projectId: "proj-1", windowId: "weekly" },
-						window: {
-							id: "weekly",
-							label: "Weekly",
-							durationMs: SEVEN_DAYS,
-							resetsAt: now + SEVEN_DAYS,
-						},
-						amount: { unit: "percent", usedFraction: 0.6, remainingFraction: 0.4 },
-						status: "ok",
-					},
-				],
-			},
-		];
-
-		const text = stripVTControlCharacters(formatUsageBreakdown(reports, [], now));
-		expect(text).toContain("Google Antigravity");
-		expect(text).toContain("Usage (Google) (Weekly)");
-		expect(text).toContain("60.0% used");
-		expect(text).toContain("0.40× quota left");
 	});
 
 	it("renders Cursor request quotas in the usage breakdown", () => {

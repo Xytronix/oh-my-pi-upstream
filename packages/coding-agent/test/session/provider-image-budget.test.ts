@@ -53,8 +53,6 @@ const ANTHROPIC_MODEL = testModel(
 );
 const ANTHROPIC_PROXY_MODEL = rebase(ANTHROPIC_MODEL, "https://anthropic-proxy.example.com");
 const CODEX_MODEL = getBundledModel("openai-codex", "gpt-6.1-sol");
-const ANTIGRAVITY_CLAUDE_MODEL = getBundledModel("google-antigravity", "claude-sonnet-4-6");
-const ANTIGRAVITY_GEMINI_MODEL = getBundledModel("google-antigravity", "gemini-3.7-flash");
 const XAI_MODEL = getBundledModel("xai", "grok-4.7");
 const XAI_OAUTH_MODEL = getBundledModel("xai-oauth", "grok-4.7");
 const CURSOR_CLAUDE_MODEL = getBundledModel("cursor", "claude-opus-5-high");
@@ -268,8 +266,6 @@ describe("provider context image budgets", () => {
 		["an Anthropic proxy", ANTHROPIC_PROXY_MODEL, 90],
 		["the official Codex backend", CODEX_MODEL, 2000],
 		["a Codex proxy", rebase(CODEX_MODEL, "https://codex-proxy.example/backend-api"), 200],
-		["Claude on Antigravity", ANTIGRAVITY_CLAUDE_MODEL, 20],
-		["Gemini on Antigravity", ANTIGRAVITY_GEMINI_MODEL, 60],
 		["the official Google AI Ultra endpoint", GOOGLE_AI_ULTRA_MODEL, 200],
 		["a Google AI Ultra proxy", rebase(GOOGLE_AI_ULTRA_MODEL, "https://ultra-proxy.example/v1beta"), 5],
 		["Google AI Ultra on another wire", { ...GOOGLE_AI_ULTRA_MODEL, api: "google-generative-ai" }, 5],
@@ -348,9 +344,6 @@ describe("provider context image budgets", () => {
 	});
 
 	it.each([
-		// Claude's upstream message limit on Antigravity; Gemini there took 64 MB.
-		["Claude on Antigravity", ANTIGRAVITY_CLAUDE_MODEL, 30_000_000],
-		["Gemini on Antigravity", ANTIGRAVITY_GEMINI_MODEL, 64_000_000],
 		// api.x.ai rejects a body over 50 MiB.
 		["xAI", XAI_MODEL, 52_428_800],
 		["xAI OAuth", XAI_OAUTH_MODEL, 52_428_800],

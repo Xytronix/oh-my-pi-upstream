@@ -80,7 +80,7 @@ export const SEARCH_PROVIDER_OPTIONS = [
 	{
 		value: "gemini",
 		label: "Gemini",
-		description: "Google Search grounding via Gemini (uses google-gemini-cli or google-antigravity OAuth)",
+		description: "Google Search grounding via Gemini (uses a Gemini API key or Google AI Ultra)",
 	},
 	{
 		value: "anthropic",

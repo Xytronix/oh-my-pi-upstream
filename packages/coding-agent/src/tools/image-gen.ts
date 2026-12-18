@@ -9,7 +9,6 @@ import {
 	type ImageGenerationResult,
 	isImageGenerationApi,
 	type Model,
-	parseAntigravityCredentials,
 } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { ToolError } from "./tool-errors";
@@ -301,10 +300,6 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 				const initialKey = await registry.getApiKey(model, sessionId, { signal: requestSignal });
 				if (!isAuthenticated(initialKey)) {
 					skipped.push(`${label} (credentials unavailable)`);
-					continue;
-				}
-				if (model.api === "google-gemini-cli" && !parseAntigravityCredentials(initialKey)) {
-					skipped.push(`${label} (invalid credentials)`);
 					continue;
 				}
 

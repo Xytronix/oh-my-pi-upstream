@@ -2,8 +2,6 @@ import { expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { bodyFetch } from "./helpers/tai12";
 import { testModel, userMessage } from "./helpers/uai7";
 
@@ -32,26 +30,6 @@ it.each([
 	const { fetch, bodies } = bodyFetch(() => new Response("{}", { status: 400 }));
 	await streamOpenAICompletions(model, context, { apiKey: "k", maxTokens, fetch }).result();
 	expect(bodies[0]?.max_completion_tokens).toBe(64_000);
-});
-
-it("keeps unknown Gemini CLI maxTokens at the finite fallback instead of shrinking to the thinking budget", async () => {
-	const model = testModel({
-		...limits,
-		id: "gemini-2.5-pro",
-		api: "google-gemini-cli",
-		provider: "google-gemini-cli",
-		baseUrl: "https://cloudcode-pa.googleapis.com",
-		reasoning: true,
-	});
-	const { fetch, bodies } = bodyFetch(() => new Response("{}", { status: 400 }));
-	await streamSimple(model, context, {
-		apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
-		reasoning: Effort.Medium,
-		fetch,
-	}).result();
-	expect(bodies[0]?.request).toMatchObject({
-		generationConfig: { maxOutputTokens: 64_000, thinkingConfig: { thinkingBudget: 8192 } },
-	});
 });
 
 it("clamps explicit Responses max tokens when the catalog ceiling is null", async () => {

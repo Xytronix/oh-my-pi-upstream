@@ -1246,12 +1246,6 @@ describe("AgentSession message pipeline", () => {
 			{ api: "openai-completions", provider: "custom", omitMaxOutputTokens: true },
 			capped,
 		],
-		// Antigravity's fixed request profile overwrites the output limit.
-		[
-			"capped Antigravity fixed-profile transport",
-			{ api: "google-gemini-cli", provider: "google-antigravity", id: "claude-sonnet-4-6", compat: undefined },
-			capped,
-		],
 		// Cursor rejects the tool opt-out by api, whatever the provider is named.
 		[
 			"tool-free Cursor",
@@ -1274,16 +1268,6 @@ describe("AgentSession message pipeline", () => {
 	it.each([
 		["Bedrock", budgetThinking(getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-4-6-v1")), true],
 		["Gemini", budgetThinking(getBundledModel("google", "gemini-2.5-pro")), false],
-		[
-			"Antigravity",
-			buildModel({
-				...getBundledModel("google", "gemini-2.5-pro"),
-				api: "google-gemini-cli",
-				provider: "google-antigravity",
-				thinking: { mode: "budget", efforts: [Effort.Medium], requiresEffort: true },
-			}),
-			false,
-		],
 		["Anthropic", budgetThinking(getBundledModel("anthropic", "claude-haiku-4-5-20251001")), true],
 	] as const)("preserves a capped %s side turn", async (_name, model, canDisableThinking) => {
 		const side = recorder();

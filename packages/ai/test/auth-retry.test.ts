@@ -48,8 +48,8 @@ it("provides the initial context to the one-time credential resolver", async () 
 
 describe("isAuthRetryableError", () => {
 	it.each([
-		[new OAuthError("expired", { kind: "token-refresh", provider: "google-antigravity" }), true],
-		[new OAuthError("misconfigured", { kind: "configuration", provider: "google-antigravity" }), false],
+		[new OAuthError("expired", { kind: "token-refresh", provider: "openai-codex" }), true],
+		[new OAuthError("misconfigured", { kind: "configuration", provider: "openai-codex" }), false],
 		[authError(), true],
 		[usageLimitError(), true],
 		[new ProviderHttpError("failure", 429, { code: "insufficient_quota" }), true],

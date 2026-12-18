@@ -5,10 +5,9 @@ import type { Api, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { e2eApiKey, resolveApiKey } from "./oauth";
 
-const [anthropicOAuthToken, githubCopilotToken, antigravityToken, openaiCodexToken] = await Promise.all([
+const [anthropicOAuthToken, githubCopilotToken, openaiCodexToken] = await Promise.all([
 	resolveApiKey("anthropic"),
 	resolveApiKey("github-copilot"),
-	resolveApiKey("google-antigravity"),
 	resolveApiKey("openai-codex"),
 ]);
 
@@ -90,12 +89,6 @@ const cases: { name: string; enabled: unknown; model: () => Model<Api>; apiKey?:
 		apiKey: githubCopilotToken,
 		model: () => getBundledModel("github-copilot", "claude-sonnet-4"),
 	},
-	...(["gemini-3.8-flash", "claude-sonnet-4-5", "gpt-oss-120b-medium"] as const).map(id => ({
-		name: `Google Antigravity ${id}`,
-		enabled: antigravityToken,
-		apiKey: antigravityToken,
-		model: () => getBundledModel("google-antigravity", id),
-	})),
 	{
 		name: "OpenAI Codex gpt-5.2-codex",
 		enabled: openaiCodexToken,

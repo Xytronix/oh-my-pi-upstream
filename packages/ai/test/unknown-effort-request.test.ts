@@ -109,7 +109,7 @@ const server = Bun.serve({
 				candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }],
 				usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
 			};
-			return sse(["request" in body ? { response, responseId: "cca-loopback" } : response]);
+			return sse([response]);
 		}
 		if (path.endsWith("/api/chat")) {
 			return new Response(
@@ -191,12 +191,8 @@ async function capture(api: Api, effort: Effort | undefined, reasoning = false) 
 	const model = unknown(api, { reasoning });
 	const before = captures.length;
 	const snapshot = JSON.stringify(model);
-	const apiKey =
-		api === "google-gemini-cli"
-			? JSON.stringify({ token: "loopback-only", projectId: "loopback-project" })
-			: "loopback-only";
 	const result = await completeSimple(model, context, {
-		apiKey,
+		apiKey: "loopback-only",
 		fetch: api === "google-vertex" ? vertexLoopbackFetch : loopbackFetch,
 		reasoning: effort,
 		maxTokens: 1024,
@@ -333,17 +329,9 @@ describe("explicit unknown efforts reach real provider-native loopback requests"
 		}
 	});
 
-	test("Cloud Code Assist and Vertex native requests retain every selected generic budget", async () => {
+	test("Vertex native requests retain every selected generic budget", async () => {
 		const budgets = [1024, 4096, 8192, 16384, 24575, 32768];
 		for (let index = 0; index < STANDARD_EFFORTS.length; index++) {
-			const cca = await capture("google-gemini-cli", STANDARD_EFFORTS[index]!);
-			expect(cca).toMatchObject({
-				project: "loopback-project",
-				model: "opaque-chat",
-				request: {
-					generationConfig: { thinkingConfig: { thinkingBudget: budgets[index], includeThoughts: true } },
-				},
-			});
 			const vertex = await capture("google-vertex", STANDARD_EFFORTS[index]!);
 			expect(vertex.generationConfig).toMatchObject({
 				thinkingConfig: { thinkingBudget: budgets[index], includeThoughts: true },
@@ -375,7 +363,7 @@ describe("explicit unknown efforts reach real provider-native loopback requests"
 				reasoning: Effort.Max,
 			}),
 		).rejects.toThrow(/Cannot represent unverified thinking effort max.*output cap/);
-		for (const api of ["google-generative-ai", "google-gemini-cli"] as const) {
+		for (const api of ["google-generative-ai"] as const) {
 			await expect(
 				completeSimple(unknown(api), context, {
 					apiKey: "loopback-only",

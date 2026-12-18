@@ -394,7 +394,6 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 		["usage_limit_reached payload", "usage", new Error("usage_limit_reached")],
 		["invalid request", "ignore", statusError("400 invalid_request_error: model unsupported", 400)],
 		["too many requests 429", "ignore", statusError("Google API error (429): Too many requests", 429)],
-		["Cloud Code Assist 429", "ignore", statusError("Cloud Code Assist API error (429): Too many requests", 429)],
 		["retry-hint 429", "ignore", statusError("Please retry in 5s", 429)],
 		["overload 429", "ignore", statusError("Service overloaded 529", 429)],
 	])("rotateSessionCredential(%s) takes the %s path", async (_name, outcome, error) => {

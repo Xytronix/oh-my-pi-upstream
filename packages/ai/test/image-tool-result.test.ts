@@ -5,10 +5,9 @@ import type { Api, Context, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { e2eApiKey, resolveApiKey } from "./oauth";
 
-const [anthropic, copilot, antigravity, codex] = await Promise.all([
+const [anthropic, copilot, codex] = await Promise.all([
 	resolveApiKey("anthropic"),
 	resolveApiKey("github-copilot"),
-	resolveApiKey("google-antigravity"),
 	resolveApiKey("openai-codex"),
 ]);
 const keyCases = [
@@ -23,7 +22,6 @@ const oauthCases = [
 	["anthropic", "claude-sonnet-4-5", anthropic],
 	["github-copilot", "gpt-4o", copilot],
 	["github-copilot", "claude-sonnet-4", copilot],
-	["google-antigravity", "gemini-3.8-flash", antigravity],
 	["openai-codex", "gpt-5.5", codex],
 ] as const;
 

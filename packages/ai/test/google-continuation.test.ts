@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
-import { streamGoogleGeminiCli } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { CONTINUATION_MAX_ATTEMPTS } from "@oh-my-pi/pi-ai/providers/google-shared";
 import type { AssistantMessage, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { bodyFetch, sseResponse } from "./helpers/tai12";
@@ -9,7 +8,7 @@ import { userMessage, testModel } from "./helpers/uai7";
 // Gemini 4 Hydrogen ends each 65,536-token segment of a longer generation with
 // `finishReason: CONTINUATION` and a `continuationToken`; resending the request with the
 // token streams the next segment. Each segment reports only its own usage, and its prompt
-// is the original prompt plus all output so far (as measured live on Antigravity).
+// is the original prompt plus all output so far (as measured live).
 
 const firstSegment = [
 	{
@@ -57,21 +56,6 @@ const genaiModel: Model<"google-generative-ai"> = testModel({
 	contextWindow: 1_048_576,
 	maxTokens: 65_536,
 });
-
-const cliModel: Model<"google-gemini-cli"> = testModel({
-	id: "gemini-4-hydrogen",
-	name: "Gemini 4 Hydrogen (CCA)",
-	api: "google-gemini-cli",
-	provider: "google-gemini-cli",
-	baseUrl: "https://example.com",
-	reasoning: true,
-	contextWindow: 1_048_576,
-	maxTokens: 65_536,
-});
-
-const cliAuth = JSON.stringify({ token: "token", projectId: "proj-123" });
-/** Cloud Code Assist wraps each Gemini chunk in a `response` envelope. */
-const cliSse = (chunks: unknown[]) => sseResponse(chunks.map(response => ({ response })));
 
 const overloaded = () => new Response("overloaded", { status: 503 });
 
@@ -143,53 +127,6 @@ describe("Google output continuation (Gemini API path)", () => {
 		const { fetch, resumeInits } = stalledResumeFetch(sseResponse(firstSegment));
 		const result = await streamGoogle(genaiModel, context, {
 			apiKey: "k",
-			fetch,
-			streamFirstEventTimeoutMs: 50,
-			maxRetryDelayMs: 0,
-		}).result();
-
-		expect(resumeInits).toHaveLength(CONTINUATION_MAX_ATTEMPTS);
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("timed out");
-	});
-});
-
-describe("Google output continuation (Cloud Code Assist path)", () => {
-	it.each([false, true])(
-		"resends the token inside `request` and combines both segments; transient failure: %s",
-		async retry => {
-			const { fetch, bodies } = bodyFetch((_body, attempt) => {
-				if (attempt === 1) return cliSse(firstSegment);
-				if (retry && attempt === 2) return overloaded();
-				return cliSse(secondSegment);
-			});
-			const result = await streamGoogleGeminiCli(cliModel, context, {
-				apiKey: cliAuth,
-				fetch,
-				maxRetryDelayMs: 0,
-			}).result();
-			expectOneGeneration(result);
-			expect(bodies).toHaveLength(retry ? 3 : 2);
-			const first = bodies[0] as { request: Record<string, unknown> };
-			expect(first.request.continuationToken).toBeUndefined();
-			for (const body of bodies.slice(1)) {
-				expect(body).toEqual({ ...first, request: { ...first.request, continuationToken: "tok-1" } });
-			}
-		},
-	);
-
-	it("ends a CONTINUATION without a token as cut short, not as a failure", async () => {
-		const { fetch, bodies } = bodyFetch(() => cliSse([tokenlessContinuation]));
-		const result = await streamGoogleGeminiCli(cliModel, context, { apiKey: cliAuth, fetch }).result();
-
-		expect(bodies).toHaveLength(1);
-		expect(result.stopReason).toBe("length");
-	});
-
-	it("ends with a timeout error when a resume request never returns headers", async () => {
-		const { fetch, resumeInits } = stalledResumeFetch(cliSse(firstSegment));
-		const result = await streamGoogleGeminiCli(cliModel, context, {
-			apiKey: cliAuth,
 			fetch,
 			streamFirstEventTimeoutMs: 50,
 			maxRetryDelayMs: 0,

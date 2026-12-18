@@ -34,7 +34,6 @@ const GLYPHS: Readonly<Record<string, ProviderGlyph>> = {
 	"openai-codex": OPENAI,
 	google: GOOGLE,
 	gemini: GOOGLE,
-	"google-antigravity": GOOGLE,
 	"google-vertex": GOOGLE,
 	xai: XAI,
 	"xai-grok-build": XAI,

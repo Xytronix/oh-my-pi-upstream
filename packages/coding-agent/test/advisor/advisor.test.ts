@@ -1027,7 +1027,7 @@ describe("advisor", () => {
 				host: { includeReasoning: false, getModelIdentity: () => model },
 			});
 			await h.review();
-			model = "google-antigravity/gemini-4-argon";
+			model = "google/gemini-3-pro";
 			await h.review(turn(2));
 			for (const n of [1, 2]) {
 				expect(h.sent(n - 1)).toContain(`observable output ${n}`);

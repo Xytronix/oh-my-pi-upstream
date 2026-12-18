@@ -4,7 +4,7 @@
 // members together, in menu order.
 login-order "google-ai-ultra" "google" "openai-codex" "openai-codex-device" "anthropic" "anthropic-long-lived" \
 	"zai" "zai-coding-plan" "zhipu-coding-plan" "kimi-code-global" "kimi-code" "moonshot" "openrouter" "github-copilot" \
-	"cursor" "devin" "devin-manual" "devin-cli" "devin-windsurf" "devin-windsurf-manual" "antigravity-cli" "google-antigravity" \
+	"cursor" "devin" "devin-manual" "devin-cli" "devin-windsurf" "devin-windsurf-manual" "antigravity-cli" \
 	"xai" "xai-oauth" "xai-grok-build" "kiro" "gitlab-duo" "gitlab-duo-agent" \
 	"alibaba-coding-plan" "alibaba-token-plan" "qwen-portal" "qoder" "aiand" "abliteration" "arkanecloud" "refuseless" "umans" "sakana" \
 	"sambanova" "minimax-code" "minimax-code-cn" "xiaomi" "xiaomi-token-plan-sgp" "xiaomi-token-plan-ams" "xiaomi-token-plan-cn" \

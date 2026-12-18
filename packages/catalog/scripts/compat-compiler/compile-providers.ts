@@ -57,7 +57,6 @@ const KNOWN_APIS = [
 	"anthropic-messages",
 	"bedrock-converse-stream",
 	"google-generative-ai",
-	"google-gemini-cli",
 	"google-vertex",
 	"google-interactions",
 	"kiro-api",

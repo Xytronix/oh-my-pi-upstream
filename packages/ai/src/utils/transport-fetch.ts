@@ -1,4 +1,3 @@
-import { antigravityFetch } from "@oh-my-pi/pi-catalog/wire/antigravity-http";
 import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import {
@@ -73,11 +72,7 @@ export function transportFetch(
 	const base: FetchImpl =
 		previous?.base ??
 		given ??
-		(model.provider === "anthropic" && model.api === "anthropic-messages"
-			? lazyCoworkFetch
-			: model.provider === "google-antigravity"
-				? antigravityFetch
-				: globalThis.fetch);
+		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
 	const proxyUrl = getProxyForProvider(model.provider);
 	const gatewayOptions: GatewayHeaderOptions = { ...model, ...context };
 	const journal: GatewayRequestJournal | undefined = isBifrostGateway(gatewayOptions) ? { requestIds: [] } : undefined;

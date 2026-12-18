@@ -1,7 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
-import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import { type Api, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -449,39 +448,6 @@ describe("imageGenTool catalog routing", () => {
 		expect(requests.map(req => [req.url, req.body.model])).toEqual([
 			[alternate ? xaiGenerate : "https://api.factory.ai/api/llm/o/v1/images/generations", id],
 		]);
-	});
-
-	it("falls back to the selected Antigravity id when discovery advertises no image model", async () => {
-		// Antigravity is paused in its auth rules; its image transport stays for when it is turned back on.
-		vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
-		const model = catalogModel("google-antigravity", "gemini-selected-image", "google-gemini-cli");
-		const requestBodies: Array<Record<string, unknown>> = [];
-		const fetchMock: FetchImpl = async (input, init) => {
-			const url = input.toString();
-			if (url.endsWith("/v1internal:fetchAvailableModels")) {
-				return new Response(JSON.stringify({ imageGenerationModelIds: [] }), { status: 200 });
-			}
-			requestBodies.push(JSON.parse(String(init?.body)));
-			return new Response(
-				`data: ${JSON.stringify({ response: { candidates: [{ content: { role: "model", parts: [{ inlineData: { data: PNG_DATA, mimeType: "image/png" } }] } }] } })}\n\n`,
-				{ status: 200, headers: { "content-type": "text/event-stream" } },
-			);
-		};
-		const credentials = JSON.stringify({ token: "antigravity-token", projectId: "catalog-project" });
-		// Antigravity image requests leave through the helper, which the test preload hands to the global fetch.
-		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as typeof fetch);
-		const settings = Settings.isolated({ modelRoles: { image: "google-antigravity/gemini-selected-image" } });
-		const ctx = createContext({
-			models: [model],
-			settings,
-			fetch: fetchMock,
-			credentials: { "google-antigravity": credentials },
-		});
-
-		const result = await generate(ctx, { subject: "fallback id" });
-
-		expect(requestBodies[0]).toMatchObject({ model: "gemini-selected-image", project: "catalog-project" });
-		expect(result.details?.model).toBe("gemini-selected-image");
 	});
 
 	it("routes OpenAI hosted images through the active same-provider carrier", async () => {

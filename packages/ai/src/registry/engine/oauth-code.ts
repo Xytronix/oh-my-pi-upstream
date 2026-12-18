@@ -9,7 +9,6 @@ import * as AIError from "../../error";
 import type { FetchImpl } from "../../types";
 import { validateApiKeyAgainstModelsEndpoint } from "../api-key-validation";
 import { OAuthCallbackFlow, type OAuthCallbackFlowOptions } from "../oauth/callback-server";
-import { antigravityOAuthFetch } from "../oauth/google-oauth-shared";
 import { generatePKCE } from "../oauth/pkce";
 import type { OAuthController, OAuthCredentials } from "../oauth/types";
 import {
@@ -119,8 +118,6 @@ export class DeclarativeOAuthCodeFlow extends OAuthCallbackFlow {
 	#provider: string;
 	#label: string;
 	#fetch: FetchImpl;
-	/** Transport of the token exchange and userinfo lookup. */
-	#oauthFetch: FetchImpl;
 	#verifier = "";
 	#clientId?: string;
 	#clientSecret?: string;
@@ -138,7 +135,6 @@ export class DeclarativeOAuthCodeFlow extends OAuthCallbackFlow {
 		this.#provider = policy.id;
 		this.#label = policy.name;
 		this.#fetch = ctrl.fetch ?? fetch;
-		this.#oauthFetch = policy.id === "google-antigravity" ? antigravityOAuthFetch : (ctrl.fetch ?? fetch);
 	}
 
 	override generateState(): string {
@@ -226,7 +222,7 @@ export class DeclarativeOAuthCodeFlow extends OAuthCallbackFlow {
 			base: this.#base,
 			auth: this.#auth,
 		};
-		const context = { provider: this.#provider, fetch: this.#oauthFetch, signal };
+		const context = { provider: this.#provider, fetch: this.#fetch, signal };
 		const { body } = await postTokenRequest(
 			rule.token,
 			{

@@ -34,7 +34,7 @@ const SAMPLE_CHAT_MODELS = [
 	"factory-droid/deepseek-v4.1-flash-1017",
 	"factory-droid/gpt-6-luna",
 	"factory-droid/gpt-6-luna-fast",
-	"google-antigravity/gemini-3.8-flash",
+	"google/gemini-3.8-flash",
 	"xai-grok-build/grok-4.7",
 ];
 /** Kept for roles and fallback chains; never a per-call pick. */

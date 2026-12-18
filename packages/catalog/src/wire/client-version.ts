@@ -7,18 +7,17 @@
  * just never in the same shape:
  *
  * - npm dist-tags — OpenCode ({@link resolveNpmClientVersion}); Codex, Claude
- *   Code and Gemini CLI track npm through `client-version-lookup.ts`, which
+ *   Code track npm through `client-version-lookup.ts`, which
  *   reuses {@link selectClientVersion} for its `newest` channel
  * - a channel pointer serving a bare version string — Grok Build
  * - a version embedded in the official install script — Cursor CLI
  *
  * The last two share {@link resolveTextClientVersion}: fetch a small document,
- * pull the version out of it, memoize. Antigravity's update manifest is tracked
- * by `client-version-lookup.ts` too.
+ * pull the version out of it, memoize.
  *
  * "Newest" deliberately means the highest version published under ANY dist-tag,
  * not the `latest` tag: vendors ship new model support on their pre-release
- * trains first (Codex `alpha`, Gemini CLI `nightly`, Claude Code `next`), and
+ * trains first (Codex `alpha`, Claude Code `next`), and
  * `latest` can trail by days. The dist-tags document is a few hundred bytes,
  * unlike the full packument, so this stays cheap enough to do at discovery time.
  *

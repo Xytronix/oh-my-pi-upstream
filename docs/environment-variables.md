@@ -357,29 +357,6 @@ An invalid `KIRO_API_REGION` is an error rather than a silent fallback. `/login 
 
 Grok Build, Qoder and manual Windsurf sign-in require your own authorized OAuth client ID in `PI_AI_GROK_BUILD_CLIENT_ID`, `PI_AI_QODER_CLIENT_ID` and `PI_AI_WINDSURF_MANUAL_CLIENT_ID`, respectively.
 
-### Antigravity compatibility
-
-Use only an OAuth client you are authorized to use. Sign-in and refresh require `PI_AI_ANTIGRAVITY_CLIENT_ID` and `PI_AI_ANTIGRAVITY_CLIENT_SECRET`; no third-party OAuth credentials are bundled for this provider.
-
-| Variable                    | Default / behavior                                                                                                                                |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `PI_AI_ANTIGRAVITY_SUBCLIENT` | `cli` identifies Antigravity requests as the `agy` CLI (`antigravity/cli/<version>`, version from the CLI updater's manifest for the host); any other value or unset identifies as the hub IDE app (`antigravity/hub/<version>`) |
-| `PI_AI_ANTIGRAVITY_VERSION` | Overrides the auto-discovered Antigravity user-agent version (re-checked hourly); when unset and discovery fails, the fallback is `2.34.0` for the hub and `1.5.14` for the CLI |
-| `PI_AI_ANTIGRAVITY_CL`      | Overrides Antigravity user-agent build changelist (`1005016104` for the hub, `1026970498` for the CLI if unset)                                   |
-| `PI_AI_ANTIGRAVITY_AUTH_METHOD` | Appends `; auth_method=<value>` to the Antigravity user agent and sends `authMethod` in `loadCodeAssist`/`onboardUser`; unset sends neither (the OAuth value is unverified) |
-| `PI_AI_ANTIGRAVITY_PURPOSE` | Appends `; purpose=<value>` to the Antigravity user agent; unset sends nothing (value unverified)                                                  |
-| `PI_AI_ANTIGRAVITY_LOAD_MODE` | Sends `mode` (e.g. `FULL_ELIGIBILITY_CHECK`) in Antigravity `loadCodeAssist`; unset omits it                                                    |
-| `PI_AI_ANTIGRAVITY_USER_TIER` | Tier sent as `entitlement.userTier` in Antigravity model discovery when the account's own tier is unknown; falls back to the native `AICODE_USER_TIER` |
-| `PI_AI_ANTIGRAVITY_LOCATION` | Location sent in Antigravity model discovery; falls back to the native `GOOGLE_CLOUD_LOCATION`, then `GOOGLE_CLOUD_REGION`; unset everywhere omits it |
-| `PI_AI_ANTIGRAVITY_CREDIT_TYPES` | Comma-separated `enabledCreditTypes` for Antigravity requests; unset sends `GOOGLE_ONE_AI` only for an account whose reported tier is known and not `free-tier` |
-| `PI_AI_ANTIGRAVITY_SERVICE_TIER` | Full proto path (e.g. `antigravity.<subclient>.env_<env>.tier_paid`) sent as the `X-Goog-Ext-525006001-Bin` header on Antigravity requests; unset sends no header (unverified) |
-| `PI_AI_ANTIGRAVITY_REFRESH` | When google-antigravity tokens are refreshed. `session` (default): behind a request about to use the account, and while an omp session (interactive, print or RPC) has google-antigravity selected or has sent a chat request with it, that session's one account is kept fresh as Google's agy CLI keeps its own: refreshed 5 minutes before Google's expiry and the model list fetched every 6 minutes, until the session ends; other pooled accounts are never refreshed, and nothing is sent while the provider's cooldown latch holds. Processes without a session (auth gateway, auth broker, `omp models`, `omp usage`) send nothing on their own: model discovery, usage probes and the broker sweep never mint a token. `on-use`: only behind a request. `always`: like every other OAuth provider; the broker sweep refreshes before expiry, and discovery and usage probes may refresh. Other values act as `session` |
-| `ANTIGRAVITY_PROJECT_ID`    | Native Antigravity override: replaces the stored Cloud Code Assist project on every request, model discovery, and the usage model-list fallback   |
-| `ANTIGRAVITY_TRAJECTORY_ID` | Native Antigravity override: a UUID used as the trajectory id of every new request identity (it links every account it is used with); other values are ignored |
-| `AICODE_ENDPOINT_URL`       | Native Antigravity override: model-discovery endpoint when discovery is handed no endpoint; a provider `baseUrl` (configured or from the catalog) wins |
-| `PI_AI_ANTIGRAVITY_OS`      | Overrides Antigravity user-agent os_type (unset: the native build for the host OS, `darwin`, `linux` or `windows`; other OSes report `linux`)     |
-| `PI_AI_ANTIGRAVITY_ARCH`    | Overrides Antigravity user-agent arch (unset: that build's arch; hub: `arm64` on macOS, `amd64` on Linux and Windows; CLI: `arm64` on macOS, else the host's `amd64`/`arm64`) |
-
 ### Prompt perturbation
 
 | Variable                  | Default / behavior                                                                                                                                                                     |

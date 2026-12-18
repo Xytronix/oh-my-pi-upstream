@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
-import { streamGoogleGeminiCli } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { streamGoogleVertex } from "@oh-my-pi/pi-ai/providers/google-vertex";
 import type {
 	AssistantMessage,
@@ -9,23 +8,12 @@ import type {
 	ProviderResponseMetadata,
 	StreamOptions,
 } from "@oh-my-pi/pi-ai/types";
-import { geminiModel, testModel, userMessage } from "./helpers/uai7";
+import { geminiModel, userMessage } from "./helpers/uai7";
 
 const context: Context = { messages: [userMessage("hi", 1)] };
 
 const gemini = geminiModel("google-generative-ai");
 const vertex = geminiModel("google-vertex");
-const cli = testModel({
-	id: "gemini-3-flash",
-	name: "Gemini 3 Flash (CLI)",
-	api: "google-gemini-cli",
-	provider: "google-gemini-cli",
-	baseUrl: "https://example.test",
-	maxTokens: 32_000,
-});
-const cliAuth = JSON.stringify({ token: "token", projectId: "proj-123" });
-/** Cloud Code Assist wraps each Gemini chunk in a `response` envelope. */
-const cliEnvelope = (payload: unknown) => ({ response: payload });
 
 function assistantText(message: AssistantMessage): string {
 	return message.content
@@ -35,14 +23,8 @@ function assistantText(message: AssistantMessage): string {
 }
 
 /** The first pull is Bun prefetch; only the read that obtains bytes counts as delivered. */
-function segment(
-	text: string,
-	requestId: string,
-	continuationToken?: string,
-	headerName = "x-goog-request-id",
-	envelope: (payload: unknown) => unknown = payload => payload,
-) {
-	const payload = envelope({
+function segment(text: string, requestId: string, continuationToken?: string, headerName = "x-goog-request-id") {
+	const payload = {
 		candidates: [
 			{
 				content: { role: "model", parts: [{ text }] },
@@ -51,7 +33,7 @@ function segment(
 			},
 		],
 		usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
-	});
+	};
 	let pulls = 0;
 	const body = new ReadableStream<Uint8Array>({
 		pull(controller) {
@@ -235,51 +217,4 @@ describe("direct Google response observers", () => {
 		},
 		60_000,
 	);
-});
-
-describe("Cloud Code Assist response observers", () => {
-	it("tells the Gemini CLI observer about headers before the answer is read, and waits for that observer", async () => {
-		const answer = segment("hello", "cli-1", undefined, undefined, cliEnvelope);
-		const { held, result } = await holdFirstNotification(answer.delivered, onResponse =>
-			streamGoogleGeminiCli(cli, context, {
-				apiKey: cliAuth,
-				fetch: queue([answer.response]),
-				onResponse,
-			}).result(),
-		);
-
-		expect(result.stopReason).toBe("stop");
-		expect(assistantText(result)).toBe("hello");
-		expect(answer.delivered()).toBe(true);
-		expect(held).toMatchObject({
-			modelId: cli.id,
-			provider: "google-gemini-cli",
-			response: { status: 200, requestId: "cli-1", headers: { "x-goog-request-id": "cli-1" } },
-		});
-	});
-
-	it("tells the Gemini CLI observer about a resumed segment and skips a rejected resume", async () => {
-		const first = segment("Hello", "cli-1", "seg-1", undefined, cliEnvelope);
-		const resumed = segment(" world", "cli-2", undefined, "request-id", cliEnvelope);
-		const { seen, onResponse } = recordResponses(requestId => (requestId === "cli-2" ? resumed : first).delivered());
-		const result = await streamGoogleGeminiCli(cli, context, {
-			apiKey: cliAuth,
-			maxRetryDelayMs: 0,
-			onResponse,
-			fetch: queue([
-				first.response,
-				new Response("busy", { status: 503, headers: { "x-goog-request-id": "cli-rejected" } }),
-				resumed.response,
-			]),
-		}).result();
-
-		expect(result.stopReason).toBe("stop");
-		expect(assistantText(result)).toBe("Hello world");
-		expect(first.delivered()).toBe(true);
-		expect(resumed.delivered()).toBe(true);
-		expect(seen).toEqual([
-			{ status: 200, requestId: "cli-1", delivered: false },
-			{ status: 200, requestId: "cli-2", delivered: false },
-		]);
-	});
 });

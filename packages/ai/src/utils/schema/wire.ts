@@ -10,7 +10,7 @@ import type { Type } from "@oh-my-pi/omptype";
 import { isRecord, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import type { Tool, TSchema } from "../../types";
 import { upgradeJsonSchemaTo202012 } from "./draft";
-import { epochNext, once, stamp } from "./stamps";
+import { stamp } from "./stamps";
 
 /**
  * True when `value` is a live ArkType schema instance.
@@ -26,9 +26,8 @@ export function isArkSchema(value: unknown): value is Type {
 	);
 }
 
-function isArkJsonAst(value: unknown, epoch = epochNext()): boolean {
-	if (!value || typeof value !== "object" || !once(value, epoch)) return false;
-	if (Array.isArray(value)) return value.some(item => isArkJsonAst(item, epoch));
+function isArkJsonAst(value: unknown): boolean {
+	if (Array.isArray(value)) return value.some(isArkJsonAst);
 	if (!isRecord(value)) return false;
 	if (typeof value.domain === "string" || Object.hasOwn(value, "unit")) return true;
 	if (value.proto === "Array" && Object.hasOwn(value, "sequence")) return true;
@@ -253,10 +252,9 @@ const SCHEMA_MAP_KEYS = ["properties", "patternProperties", "$defs", "definition
 /** Keys whose values are an array of schemas. */
 const SCHEMA_ARRAY_KEYS = ["anyOf", "oneOf", "allOf", "prefixItems"] as const;
 
-function normalizeArkPropertyComments(node: unknown, epoch = epochNext()): void {
-	if (!node || typeof node !== "object" || !once(node, epoch)) return;
+function normalizeArkPropertyComments(node: unknown): void {
 	if (Array.isArray(node)) {
-		for (const child of node) normalizeArkPropertyComments(child, epoch);
+		for (const child of node) normalizeArkPropertyComments(child);
 		return;
 	}
 	if (!isRecord(node)) return;
@@ -277,24 +275,24 @@ function normalizeArkPropertyComments(node: unknown, epoch = epochNext()): void 
 				delete properties[key];
 				properties[targetKey] = propertySchema;
 			}
-			normalizeArkPropertyComments(propertySchema, epoch);
+			normalizeArkPropertyComments(propertySchema);
 		}
 	}
 
 	for (const key of SCHEMA_VALUE_KEYS) {
-		if (Object.hasOwn(obj, key)) normalizeArkPropertyComments(obj[key], epoch);
+		if (Object.hasOwn(obj, key)) normalizeArkPropertyComments(obj[key]);
 	}
 	for (const mapKey of SCHEMA_MAP_KEYS) {
 		if (mapKey === "properties") continue;
 		const map = obj[mapKey];
 		if (isRecord(map)) {
-			for (const key in map) normalizeArkPropertyComments(map[key], epoch);
+			for (const key in map) normalizeArkPropertyComments(map[key]);
 		}
 	}
 	for (const arrayKey of SCHEMA_ARRAY_KEYS) {
 		const array = obj[arrayKey];
 		if (Array.isArray(array)) {
-			for (const child of array) normalizeArkPropertyComments(child, epoch);
+			for (const child of array) normalizeArkPropertyComments(child);
 		}
 	}
 }
@@ -415,19 +413,17 @@ function collapseConstUnionAnyOf(obj: Record<string, unknown>): void {
 	}
 }
 
-// Preserve graph edges, including cycles, while normalizing each node once.
-// Consumers that need JSON diagnose non-serializable graphs at serialization.
-function walk(node: unknown, epoch = epochNext()): void {
-	if (!node || typeof node !== "object" || !once(node, epoch)) return;
+function walk(node: unknown): void {
 	if (Array.isArray(node)) {
-		for (const child of node) walk(child, epoch);
+		for (const child of node) walk(child);
 		return;
 	}
+	if (!node || typeof node !== "object") return;
 	const obj = node as Record<string, unknown>;
 	rewriteNullableScalarAnyOf(obj);
 	inferBareEnumScalarType(obj);
 	collapseConstUnionAnyOf(obj);
-	for (const k in obj) walk(obj[k], epoch);
+	for (const k in obj) walk(obj[k]);
 }
 
 /**
@@ -438,18 +434,18 @@ function walk(node: unknown, epoch = epochNext()): void {
  *
  * Mutates in place and applies to every tool wire schema.
  */
-export function normalizeEmptySchemas(node: unknown, epoch = epochNext()): void {
-	if (!node || typeof node !== "object" || !once(node, epoch)) return;
+export function normalizeEmptySchemas(node: unknown): void {
 	if (Array.isArray(node)) {
-		for (const child of node) normalizeEmptySchemas(child, epoch);
+		for (const child of node) normalizeEmptySchemas(child);
 		return;
 	}
+	if (!node || typeof node !== "object") return;
 	const obj = node as Record<string, unknown>;
 
 	for (const key of SCHEMA_VALUE_KEYS) {
 		if (!Object.hasOwn(obj, key)) continue;
 		if (isEmptyObject(obj[key])) obj[key] = true;
-		else normalizeEmptySchemas(obj[key], epoch);
+		else normalizeEmptySchemas(obj[key]);
 	}
 	// Recurse only through schema positions: map entries are property names, not keywords,
 	// so a property literally named `properties` must not have its own map rewritten.
@@ -458,7 +454,7 @@ export function normalizeEmptySchemas(node: unknown, epoch = epochNext()): void 
 		if (!isRecord(map)) continue;
 		for (const k in map) {
 			if (isEmptyObject(map[k])) map[k] = true;
-			else normalizeEmptySchemas(map[k], epoch);
+			else normalizeEmptySchemas(map[k]);
 		}
 	}
 	for (const arrKey of SCHEMA_ARRAY_KEYS) {
@@ -466,7 +462,7 @@ export function normalizeEmptySchemas(node: unknown, epoch = epochNext()): void 
 		if (!Array.isArray(arr)) continue;
 		for (let i = 0; i < arr.length; i++) {
 			if (isEmptyObject(arr[i])) arr[i] = true;
-			else normalizeEmptySchemas(arr[i], epoch);
+			else normalizeEmptySchemas(arr[i]);
 		}
 	}
 }
@@ -479,12 +475,12 @@ export function normalizeEmptySchemas(node: unknown, epoch = epochNext()): void 
  * Traverses only schema-valued positions via the shared traversal-key constants
  * so it never descends into `default`/`examples`/`enum`/`const` instance data.
  */
-function closeDeclaredObjects(node: unknown, epoch = epochNext()): void {
-	if (!node || typeof node !== "object" || !once(node, epoch)) return;
+function closeDeclaredObjects(node: unknown): void {
 	if (Array.isArray(node)) {
-		for (const child of node) closeDeclaredObjects(child, epoch);
+		for (const child of node) closeDeclaredObjects(child);
 		return;
 	}
+	if (!node || typeof node !== "object") return;
 	const obj = node as Record<string, unknown>;
 
 	const isObjectType = obj.type === "object" || (Array.isArray(obj.type) && obj.type.includes("object"));
@@ -498,18 +494,17 @@ function closeDeclaredObjects(node: unknown, epoch = epochNext()): void {
 	}
 
 	for (const key of SCHEMA_VALUE_KEYS) {
-		if (Object.hasOwn(obj, key)) closeDeclaredObjects(obj[key], epoch);
+		if (Object.hasOwn(obj, key)) closeDeclaredObjects(obj[key]);
 	}
 	for (const mapKey of SCHEMA_MAP_KEYS) {
 		const map = obj[mapKey];
 		if (map !== null && typeof map === "object" && !Array.isArray(map)) {
-			for (const k in map as Record<string, unknown>)
-				closeDeclaredObjects((map as Record<string, unknown>)[k], epoch);
+			for (const k in map as Record<string, unknown>) closeDeclaredObjects((map as Record<string, unknown>)[k]);
 		}
 	}
 	for (const arrKey of SCHEMA_ARRAY_KEYS) {
 		const arr = obj[arrKey];
-		if (Array.isArray(arr)) for (const child of arr) closeDeclaredObjects(child, epoch);
+		if (Array.isArray(arr)) for (const child of arr) closeDeclaredObjects(child);
 	}
 }
 
@@ -542,12 +537,12 @@ function isUnconstrainedSchema(val: unknown): boolean {
  * unions in Zod / raw-JSON tools. Traverses only schema-valued positions so it never
  * descends into `default`/`examples`/`enum`/`const` instance data.
  */
-function pruneArkUndefinedUnionBranches(node: unknown, epoch = epochNext()): void {
-	if (!node || typeof node !== "object" || !once(node, epoch)) return;
+function pruneArkUndefinedUnionBranches(node: unknown): void {
 	if (Array.isArray(node)) {
-		for (const child of node) pruneArkUndefinedUnionBranches(child, epoch);
+		for (const child of node) pruneArkUndefinedUnionBranches(child);
 		return;
 	}
+	if (!node || typeof node !== "object") return;
 	const obj = node as Record<string, unknown>;
 
 	for (const unionKey of ["anyOf", "oneOf"] as const) {
@@ -567,19 +562,19 @@ function pruneArkUndefinedUnionBranches(node: unknown, epoch = epochNext()): voi
 	}
 
 	for (const key of SCHEMA_VALUE_KEYS) {
-		if (Object.hasOwn(obj, key)) pruneArkUndefinedUnionBranches(obj[key], epoch);
+		if (Object.hasOwn(obj, key)) pruneArkUndefinedUnionBranches(obj[key]);
 	}
 	for (const mapKey of SCHEMA_MAP_KEYS) {
 		const map = obj[mapKey];
 		if (map !== null && typeof map === "object" && !Array.isArray(map)) {
 			for (const key in map as Record<string, unknown>) {
-				pruneArkUndefinedUnionBranches((map as Record<string, unknown>)[key], epoch);
+				pruneArkUndefinedUnionBranches((map as Record<string, unknown>)[key]);
 			}
 		}
 	}
 	for (const arrKey of SCHEMA_ARRAY_KEYS) {
 		const arr = obj[arrKey];
-		if (Array.isArray(arr)) for (const child of arr) pruneArkUndefinedUnionBranches(child, epoch);
+		if (Array.isArray(arr)) for (const child of arr) pruneArkUndefinedUnionBranches(child);
 	}
 }
 
@@ -649,21 +644,20 @@ const STRIP_SCHEMA_MAP_KEYS = ["properties", "patternProperties", "$defs", "defi
  * annotation is dropped), and data-bearing keywords (`default`/`const`/`examples`)
  * are never traversed. Mutates `node` in place — callers pass a clone.
  */
-function stripSchemaDescriptionsInPlace(node: unknown, epoch = epochNext()): void {
-	if (!node || typeof node !== "object" || !once(node, epoch)) return;
+function stripSchemaDescriptionsInPlace(node: unknown): void {
 	if (Array.isArray(node)) {
-		for (const child of node) stripSchemaDescriptionsInPlace(child, epoch);
+		for (const child of node) stripSchemaDescriptionsInPlace(child);
 		return;
 	}
 	if (!isRecord(node)) return;
 	delete node.description;
 	for (const key of STRIP_SCHEMA_VALUE_KEYS) {
-		if (Object.hasOwn(node, key)) stripSchemaDescriptionsInPlace(node[key], epoch);
+		if (Object.hasOwn(node, key)) stripSchemaDescriptionsInPlace(node[key]);
 	}
 	for (const mapKey of STRIP_SCHEMA_MAP_KEYS) {
 		const map = node[mapKey];
 		if (isRecord(map)) {
-			for (const key in map) stripSchemaDescriptionsInPlace(map[key], epoch);
+			for (const key in map) stripSchemaDescriptionsInPlace(map[key]);
 		}
 	}
 }

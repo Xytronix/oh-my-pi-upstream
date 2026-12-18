@@ -45,7 +45,6 @@ export function normalizeManualReasoningModel<TApi extends Api>(
 		}
 		case "anthropic-messages":
 		case "google-generative-ai":
-		case "google-gemini-cli":
 		case "google-vertex":
 		case "ollama-chat":
 			return { ...model, reasoning: true };
