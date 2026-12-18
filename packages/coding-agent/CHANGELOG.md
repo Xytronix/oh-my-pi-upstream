@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `spotlight.ranker: judge` now covers `spotlight` compaction and `omp spot` too: the session's `judge` role ranks them and Stencil gets no credential lookup, access probe or request; `/compact spotlight`, idle and cold-resume compaction offer the method whenever judgments are enabled. `auto` asks Spotlight first and hands a request it cannot answer (no login, refused account, timeout) to the judge
+
 ## [19.8.2] - 2026-12-18
 
 ### Added

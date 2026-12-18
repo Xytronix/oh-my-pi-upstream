@@ -1,0 +1,8 @@
+{
+	"followup": {
+		"instructions": "Does `items.{{key}}` hold earlier context the agent needs to handle the user's followup in `intent`? Apply `criteria.followup`."
+	},
+	"state": {
+		"instructions": "Does `items.{{key}}` hold working state the agent needs to continue this session without re-reading files or redoing work? Apply `criteria.state`."
+	}
+}

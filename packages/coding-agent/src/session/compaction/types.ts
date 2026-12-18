@@ -73,8 +73,8 @@ export interface ParsedCompactArgs {
 /** Runtime session facts that determine whether capability-gated methods (such as Spotlight) can run. */
 export interface CompactionAvailabilityContext {
 	/**
-	 * Whether Spotlight may serve the session: its access is not `unavailable`
-	 * ({@link spotlightSessionAccess}). Omitted defaults to `true` (pure static checks).
+	 * Whether the `spotlight.ranker` ranker may serve the session: its access is not `unavailable`
+	 * ({@link rankerSessionAccess}). Omitted defaults to `true` (pure static checks).
 	 */
 	spotlightAvailable?: boolean;
 }
@@ -128,13 +128,19 @@ export interface ShakeResult {
 	tokensFreed: number;
 	/** Session artifact holding the dropped/compacted originals, when persisted. */
 	artifactId?: string;
-	/** Whether Spotlight relevance scores guided this pass. */
+	/**
+	 * Whether relevance scores guided this pass: Stencil Spotlight's, or the `judge` role's under `spotlight.ranker`
+	 * `judge`/`auto`. False means the algorithmic ranking.
+	 */
 	usedSpotlight?: boolean;
-	/** Total Spotlight ranking latency in ms, when used. */
+	/** Total ranking latency in ms (Spotlight's or the judge's), when used. */
 	spotlightMs?: number;
-	/** Spotlight ranking cost in USD, when used. */
+	/** Ranking cost in USD (Spotlight's or the judge's), when used. */
 	spotlightCostUsd?: number;
-	/** Cause code when Spotlight was requested but could not rank (`no_credential`, `waitlisted`, `forbidden`, `policy`, …). */
+	/**
+	 * Cause code when ranking was requested but could not rank: Spotlight's (`no_credential`, `waitlisted`, `forbidden`,
+	 * `policy`, …) or the judge's (`no_judge`, `timeout`, `refused`, `provider`, `bad_reply`).
+	 */
 	spotlightFallbackCause?: string;
 }
 

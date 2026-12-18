@@ -452,6 +452,48 @@ describe("prefix-aware idle compaction routing", () => {
 		});
 	});
 
+	it("under spotlight.ranker judge, offers Spotlight without a Stencil login and never probes Stencil", async () => {
+		const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60_000;
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		sessionManager.appendMessage({ ...userMessage("old task"), timestamp: tenDaysAgo });
+		sessionManager.appendMessage(assistantMessage("old reply", { timestamp: tenDaysAgo + 1_000 }));
+		const { session } = harness.create({
+			sessionManager,
+			settings: {
+				"spotlight.ranker": "judge",
+				"compaction.idleEnabled": true,
+				"compaction.idleMethodOrder": ["spotlight", "shake"],
+				"compaction.idleThresholdTokens": 1,
+				"compaction.idleTimeoutSeconds": 300,
+			},
+		});
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		delete Bun.env.STENCIL_CLOUD_API_KEY;
+		const probeSpy = vi.spyOn(SpotlightClient.prototype, "probeAccess");
+		const rankSpy = vi.spyOn(SpotlightClient.prototype, "rank");
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+		const shake = vi.spyOn(session, "shake").mockResolvedValue({
+			mode: "elide",
+			toolResultsDropped: 1,
+			blocksDropped: 0,
+			tokensFreed: 100,
+			usedSpotlight: true,
+		});
+		try {
+			expect(session.isSpotlightCompactionAvailable()).toBe(true);
+			expect(session.offersSpotlightCompaction()).toBe(true);
+			expect(session.getPendingColdCompaction()).toMatchObject({ method: "spotlight" });
+			expect(session.spotlightAccessProbe()).toBeUndefined();
+			await session.prompt("continue");
+			expect(shake).toHaveBeenCalledWith("elide", expect.objectContaining({ useSpotlight: true }));
+			expect(probeSpy).not.toHaveBeenCalled();
+			expect(rankSpy).not.toHaveBeenCalled();
+		} finally {
+			probeSpy.mockRestore();
+			rankSpy.mockRestore();
+		}
+	});
+
 	it("runs prefix-free idle compaction on cold resumption (passing followup query) and skips when cache is warm", async () => {
 		const twoHoursAgo = Date.now() - 2 * 60 * 60_000;
 		const sessionManager = SessionManager.inMemory(harness.cwd);

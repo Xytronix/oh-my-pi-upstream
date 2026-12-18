@@ -232,7 +232,11 @@ Manual and automatic shakes append edits to the current branch. Future model req
 
 `/shake thinking` excludes reasoning blocks and hidden notes that quote interrupted reasoning from the model context. It preserves blocks the current provider still replays natively and reports them as kept. Even without a shake, models that reject quoted reasoning do not receive those notes when resuming a session.
 
-### Snapcompact method
+### Spotlight method
+
+`spotlight` (in `compaction.methodOrder` or `compaction.idleMethodOrder`, or `/compact spotlight [focus]`) trims like shake but ranks the candidate turns first against the followup (or the focus text) and the session's working state, and keeps what ranks highest until context fits `compaction.spotlightTargetTokens`. `spotlight.ranker` picks the ranker: `spotlight` (default) asks Stencil Spotlight and needs a Stencil login with Spotlight access; `judge` asks the session's `judge` role and never contacts Stencil; `auto` asks Spotlight and hands a request it cannot answer to the judge. Automatic maintenance and `/compact` offer the method only when that ranker can serve the session: under `judge`, whenever judgments are enabled (`judgment.enabled`, `full-context` privacy). A ranking that fails falls through to the next configured method; `/compact spotlight` reports the cause instead.
+
+
 
 Including `snapcompact` in `compaction.methodOrder` replaces the LLM summarization call with a local, deterministic archival pass (`compact` from `@oh-my-pi/snapcompact`):
 

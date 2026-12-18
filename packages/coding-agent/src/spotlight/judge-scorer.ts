@@ -24,7 +24,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { Settings } from "../config/settings";
 import type { ModelRegistry } from "../config/model-registry";
 import type { ModelUsageLedger } from "../session/model-usage-journal";
-import { journalJudgmentUsage, resolveJudge } from "../judgment";
+import { type ChainJudge, journalJudgmentUsage, resolveJudge } from "../judgment";
 import { sharedJudgmentCache } from "../judgment/cache";
 import type { SessionManager } from "../session/session-manager";
 import type { CostGateApi } from "../session/cost-gate";
@@ -50,6 +50,35 @@ const LINE_CRITERIA = {
  * requests that each resend the whole state.
  */
 export const JUDGE_CHUNK_ITEMS = 32;
+/**
+ * Item characters one judge request carries, besides {@link JUDGE_CHUNK_ITEMS}: 32 ordinary lines never reach it, while
+ * long lines and compaction briefs (up to 3,600 characters each) split on it. At ~4 characters a token it stays far
+ * below a judge's state-token cap and inside a 3 s `judgment.attemptTimeoutMs` (32 questions over 3,600-char briefs
+ * measured 1.0 s, 16 over the same briefs 0.4 s). An item larger than this alone gets a request of its own, never a
+ * truncated text.
+ */
+export const JUDGE_CHUNK_CHARS = 32_000;
+
+/**
+ * `[start, end)` ranges of `items` in order, each at most `maxItems` items and {@link JUDGE_CHUNK_CHARS} characters,
+ * except that an item over the character budget forms a range of its own.
+ */
+export function judgeChunks(items: readonly string[], maxItems: number): [number, number][] {
+	const chunks: [number, number][] = [];
+	let start = 0;
+	let chars = 0;
+	for (let index = 0; index < items.length; index++) {
+		const size = items[index].length;
+		if (index > start && (index - start >= maxItems || chars + size > JUDGE_CHUNK_CHARS)) {
+			chunks.push([start, index]);
+			start = index;
+			chars = 0;
+		}
+		chars += size;
+	}
+	if (start < items.length) chunks.push([start, items.length]);
+	return chunks;
+}
 /**
  * Judge requests this scorer keeps in flight, across every chunk of every stage of one result: `scoreLines` fans one
  * `score` call out per 32 KB chunk, so a per-call cap would multiply.
@@ -114,11 +143,24 @@ export interface JudgeScorerOptions {
 	readonly rerank?: boolean;
 }
 
+/** One judge request of a ranking: a state carrying the keyed items, and one `noul` question per score it asks. */
+export interface JudgeBatch {
+	readonly state: { readonly [key: string]: JsonValue };
+	readonly questions: Record<string, NoulQuestion>;
+}
+
+/** Why a judge ranking failed, as {@link ScorerUsage.failureCauses} counts it, and the error behind it. */
+export interface JudgeRankingFailure {
+	readonly cause: string;
+	readonly error: unknown;
+}
+
 /**
  * A {@link Scorer} over one judge for one tool result: ranks every item's relevance, splits items that would
  * overflow one request into chunks of {@link JUDGE_CHUNK_ITEMS}, and records what it spent and what failed. One
  * scorer serves one result, so its in-flight cap holds across the stages shaping ranks in, and so does its budget
- * unless it reranks for another ranker.
+ * unless it reranks for another ranker. Other rankers (contextual compaction, `omp spot`) send their own batches
+ * through {@link JudgeScorer.judgeBatches} under the same cap, budget and accounting.
  */
 export class JudgeScorer implements Scorer {
 	readonly usage: ScorerUsage = { calls: 0, failures: 0, ms: 0, tokens: 0, costUsd: 0 };
@@ -144,46 +186,46 @@ export class JudgeScorer implements Scorer {
 
 	async score(items: readonly string[], ctx: CallContext, signal?: AbortSignal): Promise<number[] | null> {
 		if (items.length === 0) return [];
-		const judge = this.#judge;
-		if (!judge) {
-			this.#fail("no_judge", undefined);
-			return null;
-		}
 		if (this.#rerank && this.#active === 0) this.#deadline = undefined;
 		this.#active++;
 		try {
-			return await this.#score(judge, items, ctx, signal);
+			const batches = judgeChunks(items, JUDGE_CHUNK_ITEMS).map(([start, end]) =>
+				lineBatch(ctx, items.slice(start, end)),
+			);
+			const answered = await this.judgeBatches(batches, signal);
+			return Array.isArray(answered) ? answered.flat() : null;
 		} finally {
 			this.#active--;
 		}
 	}
 
-	async #score(
-		judge: Pick<Judge, "judge">,
-		items: readonly string[],
-		ctx: CallContext,
-		signal?: AbortSignal,
-	): Promise<number[] | null> {
+	/**
+	 * Asks every batch, at most {@link JUDGE_IN_FLIGHT} at once and within this scorer's budget, and returns each
+	 * batch's `noul` answers in its questions' order; or the first failure, recorded in {@link usage}. Throws only the
+	 * caller's own cancellation.
+	 */
+	async judgeBatches(batches: readonly JudgeBatch[], signal?: AbortSignal): Promise<number[][] | JudgeRankingFailure> {
+		const judge = this.#judge;
+		if (!judge) {
+			const failure = { cause: "no_judge", error: undefined };
+			this.#fail(failure.cause, failure.error);
+			return failure;
+		}
 		const started = performance.now();
 		const budget = this.#budget(signal);
-		const chunks: (readonly string[])[] = [];
-		for (let start = 0; start < items.length; start += JUDGE_CHUNK_ITEMS) {
-			chunks.push(items.slice(start, start + JUDGE_CHUNK_ITEMS));
-		}
-		const scores: number[][] = chunks.map(() => []);
-		let failure: { cause: string; error: unknown } | undefined;
+		const scores: number[][] = batches.map(() => []);
+		let failure: JudgeRankingFailure | undefined;
 		await Promise.all(
-			chunks.map(async (lines, index) => {
+			batches.map(async (batch, index) => {
 				await this.#acquire();
 				try {
 					if (failure) return;
 					this.usage.calls++;
-					const { state, questions } = lineBatch(ctx, lines);
-					const result = await judge.judge({ state, questions }, { signal: budget });
-					scores[index] = lines.map((_, i) => {
-						const answer = result.answers[lineKey(i)];
-						const value = answer.type === "noul" ? answer.noul : Number.NaN;
-						if (!Number.isFinite(value) || value < 0 || value > 1) throw new BadAnswerError(lineKey(i));
+					const result = await judge.judge(batch, { signal: budget });
+					scores[index] = Object.keys(batch.questions).map(key => {
+						const answer = result.answers[key];
+						const value = answer?.type === "noul" ? answer.noul : Number.NaN;
+						if (!Number.isFinite(value) || value < 0 || value > 1) throw new BadAnswerError(key);
 						return value;
 					});
 					this.usage.tokens += result.usage.input;
@@ -201,9 +243,9 @@ export class JudgeScorer implements Scorer {
 			this.#fail(failure.cause, failure.error);
 			// The caller's own cancellation is not a ranking failure: let it end the tool call.
 			if (signal?.aborted) throw failure.error;
-			return null;
+			return failure;
 		}
-		return scores.flat();
+		return scores;
 	}
 
 	/** The result's budget (or the handover's), started on first use and reused by every stage and block it ranks. */
@@ -260,8 +302,8 @@ function causeOf(error: unknown, deadline: AbortSignal, signal?: AbortSignal): s
 }
 
 /**
- * The judge this session ranks with, or undefined when the `judge` role has no native candidate (or the session has
- * no model registry): shaping then falls back to its unranked rules rather than reporting a score-free result.
+ * The judge this session ranks with, or a scorer without one when the session has no model registry: shaping then
+ * falls back to its unranked rules rather than reporting a score-free result.
  */
 export function judgeScorerFor(
 	session: SpotlightScorerSession,
@@ -269,27 +311,31 @@ export function judgeScorerFor(
 	purpose = "spotlight",
 	options: JudgeScorerOptions = {},
 ): JudgeScorer {
+	return new JudgeScorer(sessionJudge(session, purpose), budgetMs, options);
+}
+
+/**
+ * The session's `judge` role chain for `purpose`, billed to and reported for the session; undefined without a model
+ * registry, where a ranking fails as `no_judge`.
+ */
+export function sessionJudge(session: SpotlightScorerSession, purpose: string): ChainJudge | undefined {
 	const registry = session.modelRegistry;
-	if (!registry) return new JudgeScorer(undefined, budgetMs, options);
+	if (!registry) return undefined;
 	// No up-front candidate check: a `judge` role may name a prompted chat model as well as a native judgment API, and
 	// a role emptied by policy is not distinguishable here from one that answers. The chain throws without candidates,
 	// and that failure is classified `no_judge`.
 	const inferenceSession =
 		session.getInferenceSessionContext?.() ?? session.sessionManager?.getInferenceSessionContext?.();
-	return new JudgeScorer(
-		resolveJudge({
-			settings: session.settings,
-			registry,
-			sessionModel: session.getActiveModel?.(),
-			inferenceSession,
-			sessionId: session.getSessionId?.() ?? undefined,
-			purpose,
-			onUsage: journalJudgmentUsage(session.sessionManager),
-			telemetry: session.getTelemetry?.(),
-			costGate: session.costGate,
-			cache: sharedJudgmentCache(),
-		}),
-		budgetMs,
-		options,
-	);
+	return resolveJudge({
+		settings: session.settings,
+		registry,
+		sessionModel: session.getActiveModel?.(),
+		inferenceSession,
+		sessionId: session.getSessionId?.() ?? undefined,
+		purpose,
+		onUsage: journalJudgmentUsage(session.sessionManager),
+		telemetry: session.getTelemetry?.(),
+		costGate: session.costGate,
+		cache: sharedJudgmentCache(),
+	});
 }

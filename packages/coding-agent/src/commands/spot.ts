@@ -1,5 +1,6 @@
 /**
- * Highlight where Stencil Spotlight's attention lands in a file or piped text.
+ * Highlight where the ranker's attention (Stencil Spotlight or the `judge` role, per `spotlight.ranker`) lands in a
+ * file or piped text.
  */
 
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
