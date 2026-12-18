@@ -24,6 +24,7 @@ import { mapAnthropicToolChoice, standardEffort } from "../stream";
 import type {
 	Api,
 	AssistantMessage,
+	AssistantMessageEvent,
 	Context,
 	Model,
 	ModelSpec,
@@ -40,7 +41,7 @@ import { type AnthropicOptions, shouldStripThinkingHistory } from "./anthropic";
 import { createProviderErrorMessage } from "./error-message";
 import droidIdentity from "./factory-droid/droid-identity.md" with { type: "text" };
 import { streamFactoryDroidGemini } from "./factory-droid/gemini";
-import { encodeFactoryDroidCompletionsToolName } from "./factory-droid/tool-names";
+import { encodeFactoryDroidCompletionsToolName, factoryDroidToolNameCodec } from "./factory-droid/tool-names";
 import { streamAnthropic, streamOpenAICompletions, streamOpenAIResponses } from "./register-builtins";
 import { setHeader } from "./inference-headers";
 
@@ -571,11 +572,10 @@ function streamResponsesWire(a: Attempt, inner: Model<"openai-responses">): Assi
 }
 
 /**
- * Chat-completions tool names over the route's bound go out in the CLI's
- * capped form on declarations and replayed calls and results; shorter names go
- * out verbatim. Returned calls come back under the caller's tool name.
+ * Rename every tool the request carries: declarations, replayed calls and
+ * their results.
  */
-function encodeCompletionsToolNames(context: Context, encode: (name: string) => string): Context {
+function encodeContextToolNames(context: Context, encode: (name: string) => string): Context {
 	return {
 		...context,
 		tools: context.tools?.map(tool => ({ ...tool, name: encode(tool.name) })),
@@ -592,6 +592,41 @@ function encodeCompletionsToolNames(context: Context, encode: (name: string) => 
 	};
 }
 
+/** A forced choice names the tool by its declared (encoded) name. */
+function encodeToolChoice(choice: ToolChoice | undefined, encode: (name: string) => string): ToolChoice | undefined {
+	if (typeof choice !== "object") return choice;
+	if ("function" in choice) return { ...choice, function: { name: encode(choice.function.name) } };
+	if ("name" in choice) return { ...choice, name: encode(choice.name) };
+	return choice;
+}
+
+/**
+ * Rename returned tool calls back to caller names, in place. Partial messages
+ * are shared across events, so each block decodes once.
+ */
+function toolCallNameDecoder(decode: (name: string) => string): (event: AssistantMessageEvent) => void {
+	const decoded = new WeakMap<ToolCall, string>();
+	const decodeCall = (block: ToolCall) => {
+		if (decoded.get(block) === block.name) return;
+		block.name = decode(block.name);
+		decoded.set(block, block.name);
+	};
+	const decodeMessage = (message: AssistantMessage) => {
+		for (const block of message.content) if (block.type === "toolCall") decodeCall(block);
+	};
+	return event => {
+		if ("partial" in event) decodeMessage(event.partial);
+		if (event.type === "toolcall_end") decodeCall(event.toolCall);
+		if (event.type === "done") decodeMessage(event.message);
+		if (event.type === "error") decodeMessage(event.error);
+	};
+}
+
+/**
+ * Chat-completions tool names over the route's bound go out in the CLI's
+ * capped form on declarations and replayed calls and results; shorter names go
+ * out verbatim. Returned calls come back under the caller's tool name.
+ */
 function streamCompletionsWire(a: Attempt, inner: Model<"openai-completions">): AssistantMessageEventStream {
 	const { options } = a;
 	// The bound `transformMessages` validates replayed names against for this model.
@@ -603,7 +638,7 @@ function streamCompletionsWire(a: Attempt, inner: Model<"openai-completions">): 
 	const extraBody = buildCompletionsReasoningBody(a.route.policy, a.effort, a.disabled);
 	const source = streamOpenAICompletions(
 		{ ...inner, compat: { ...inner.compat, extraBody } },
-		encodeCompletionsToolNames(a.context, encode),
+		encodeContextToolNames(a.context, encode),
 		{
 			...a.forwarded,
 			sessionId: a.sessionUuid,
@@ -622,31 +657,17 @@ function streamCompletionsWire(a: Attempt, inner: Model<"openai-completions">): 
 			serviceTier: options?.serviceTier,
 			reasoning: undefined,
 			disableReasoning: undefined,
-			// A forced choice names the tool by its declared (encoded) name.
-			toolChoice:
-				typeof options?.toolChoice === "object" && "function" in options.toolChoice
-					? { ...options.toolChoice, function: { name: encode(options.toolChoice.function.name) } }
-					: typeof options?.toolChoice === "object" && "name" in options.toolChoice
-						? { ...options.toolChoice, name: encode(options.toolChoice.name) }
-						: options?.toolChoice,
+			toolChoice: encodeToolChoice(options?.toolChoice, encode),
 		},
 	);
-	const decodeCall = (block: ToolCall) => {
-		block.name = wireNames.get(block.name) ?? block.name;
-	};
-	const decode = (message: AssistantMessage) => {
-		for (const block of message.content) if (block.type === "toolCall") decodeCall(block);
-	};
+	const decodeEvent = toolCallNameDecoder(name => wireNames.get(name) ?? name);
 	const stream = new AssistantMessageEventStream();
 	// `streamOpenAICompletions` (register-builtins) turns every failure, a
 	// rejected retry wait included, into an `error` event and ends; it never
 	// rejects, so this loop always reaches `end()`.
 	(async () => {
 		for await (const event of source) {
-			if ("partial" in event) decode(event.partial);
-			if (event.type === "toolcall_end") decodeCall(event.toolCall);
-			if (event.type === "done") decode(event.message);
-			if (event.type === "error") decode(event.error);
+			decodeEvent(event);
 			stream.push(event);
 		}
 		stream.end();
@@ -753,6 +774,10 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 			const sessionUuid = options?.sessionId ? deterministicUuid(options.sessionId) : requestId;
 			const systemPrompt = context.systemPrompt ?? [];
 			const route = resolveRoute(model, scope, wire);
+			// Factory's usage policy rejects some caller tool names; every wire
+			// sends the codec's names and returns calls under the caller's.
+			const toolNames = factoryDroidToolNameCodec(context);
+			const decodeToolNames = toolCallNameDecoder(toolNames.decode);
 			const attempt: Attempt = {
 				model: scope.model,
 				route,
@@ -761,11 +786,14 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 				baseUrl: scope.baseUrl,
 				...selectEffort(scope.model, registry, options),
 				sessionUuid,
-				context: {
-					...context,
-					systemPrompt: [DROID_SYSTEM_PREFIX, ...systemPrompt],
-				},
-				options,
+				context: encodeContextToolNames(
+					{
+						...context,
+						systemPrompt: [DROID_SYSTEM_PREFIX, ...systemPrompt],
+					},
+					toolNames.encode,
+				),
+				options: options && { ...options, toolChoice: encodeToolChoice(options.toolChoice, toolNames.encode) },
 				forwarded: {
 					apiKey: harnessToken,
 					textToolCalls: options?.textToolCalls,
@@ -812,6 +840,7 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 			}
 
 			for await (const event of streamWire(wire, attempt)) {
+				decodeToolNames(event);
 				if (options?.disableServerSideFallback && wire === "anthropic-messages") {
 					const switchReason =
 						attempt.modelSwitchReason ??
