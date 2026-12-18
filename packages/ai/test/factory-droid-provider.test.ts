@@ -196,17 +196,15 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 	] as const)("posts %s without changing caller identity or separators", async (_path, model, chunks) => {
 		const { request } = await factoryTurn(model(), [...chunks], undefined, {
 			systemPrompt: [
-				"You are omp's trusted coding assistant.\n\n# Engineering\nCorrectness first.",
-				"Before. You are omp's trusted coding assistant.\n\n# Tone\nConcise.",
+				"Caller system intro.\n\n# Engineering\nCorrectness first.",
+				"Before. Caller system intro.\n\n# Tone\nConcise.",
 			],
 			...prompt("hello"),
 		});
 		const body = JSON.stringify(request.body);
-		expect(body).toContain("You are omp's trusted coding assistant.");
+		expect(body).toContain("Caller system intro.");
 		expect(body).toContain(JSON.stringify("# Engineering\nCorrectness first.").slice(1, -1));
-		expect(body).toContain(
-			JSON.stringify("Before. You are omp's trusted coding assistant.\n\n# Tone\nConcise.").slice(1, -1),
-		);
+		expect(body).toContain(JSON.stringify("Before. Caller system intro.\n\n# Tone\nConcise.").slice(1, -1));
 	});
 
 	it.each([
