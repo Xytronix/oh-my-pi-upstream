@@ -314,6 +314,18 @@ Base URL resolution: option `azureBaseUrl` → env `AZURE_OPENAI_BASE_URL` → o
 
 `GOOGLE_CLOUD_ACCESS_TOKEN` (or the compatible `CLOUDSDK_AUTH_ACCESS_TOKEN` fallback) supplies an explicit Google OAuth access token and bypasses ADC token acquisition.
 
+### Stencil Cloud (omp pass)
+
+| Variable                | Default / behavior                                                                                                                                                  |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `STENCIL_API_KEY`       | Stencil credential (a personal `sk-omp-…` key); wins over the `/login stencil` account for the `stencil` model provider, usage, web search, Spotlight and `omp stream` |
+| `STENCIL_CLOUD_URL`     | Stencil Cloud origin (default `https://cloud.stencil.so`; trailing slashes and a trailing `/v1` are dropped). Every Cloud route derives from it: `/v1/models`, inference, `/v1/usage`, `/v1/search`, `/v1/spotlight`, `/v1/systemone` |
+| `STENCIL_SEARCH_URL`    | Full URL of the web search endpoint; wins over `STENCIL_CLOUD_URL` (default `<STENCIL_CLOUD_URL>/v1/search`)                                                         |
+| `STENCIL_SPOTLIGHT_URL` | Full URL of the Spotlight ranking endpoint (`spotlight.url`); wins over `STENCIL_CLOUD_URL` (default `<STENCIL_CLOUD_URL>/v1/spotlight`)                             |
+| `STENCIL_AUTH_URL`      | OIDC issuer of `/login stencil` (default `https://auth.stencil.so`)                                                                                                 |
+
+An endpoint's own variable wins over `STENCIL_CLOUD_URL`, which wins over the production default.
+
 ### Kimi
 
 | Variable               | Default / behavior                                                                                            |
@@ -448,8 +460,8 @@ therefore completes through the paste-code path.
 | `MOONSHOT_SEARCH_BASE_URL` / `KIMI_SEARCH_BASE_URL` | Kimi/Moonshot search endpoint override                                                                                                                         |
 | `KAGI_API_KEY`                                      | Kagi search provider                                                                                                                                           |
 | `JINA_API_KEY`                                      | Jina search provider                                                                                                                                           |
-| `PARALLEL_API_KEY`                                  | Parallel search provider; without a key, uses the keyless public MCP (see below)                                                                               |
-| `STEEL_API_KEY`                                     | Steel URL reader (`POST /v1/scrape`) under `providers.fetch: steel`; reads pages a site refused                                                            |
+| `PARALLEL_API_KEY`                                  | Parallel search provider; without a key, searches through Stencil Cloud with a Stencil credential, else the keyless public MCP (see below)                      |
+| `STEEL_API_KEY`                                     | Steel URL reader (`POST /v1/scrape`) under `providers.fetch: steel`; reads pages a site refused                                                                |
 | `STEEL_BASE_URL`                                    | Self-hosted Steel Browser base URL for the URL reader; no key needed                                                                                           |
 | `OLLAMA_CLOUD_API_KEY`                              | Ollama web search provider                                                                                                                                     |
 | `SEARXNG_ENDPOINT`, `SEARXNG_TOKEN`                 | SearXNG endpoint and optional bearer token; fallbacks for `searxng.endpoint` / `searxng.token`, used when the setting is unset, `null`, or blank               |
@@ -591,7 +603,7 @@ Shell subprocess filtering is separate (`packages/utils/src/env.ts`): it strips 
 | `PI_SPOTLIGHT_HOLDOUT`       | Overrides `spotlight.experiment.holdout`: the share (`0`–`1`) of would-be cuts the Spotlight experiment holds out at random, showing the model the plain output instead; values outside `0`–`1` are ignored ([Spotlight experiment](./settings.md#spotlight-experiment)) |
 | `PI_SPOTLIGHT_SCORE_FREE`    | Overrides `spotlight.experiment.scoreFree`: the share (`0`–`1`) of results not held out that the Spotlight experiment shapes by its no-score rules without calling Spotlight; values outside `0`–`1` are ignored ([Spotlight experiment](./settings.md#spotlight-experiment)) |
 | `PI_SPOTLIGHT_TOOLS`         | Overrides `spotlight.experiment.tools`: comma-separated names of the tools whose results the Spotlight experiment shapes and journals (`*` for every tool); a value naming none is ignored ([Spotlight experiment](./settings.md#spotlight-experiment)) |
-| `STENCIL_SPOTLIGHT_URL`      | Overrides `spotlight.url`, the Spotlight ranking endpoint (default `https://cloud.stencil.so/v1/spotlight`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `STENCIL_SPOTLIGHT_URL`      | Overrides `spotlight.url`, the Spotlight ranking endpoint (default `<STENCIL_CLOUD_URL>/v1/spotlight`, see [Stencil Cloud](#stencil-cloud-omp-pass))                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `OMP_DAEMON_IDLE_GRACE_MS`   | Milliseconds the per-user daemon lingers, once no `omp` client is connected and no unit holds it, before it exits (default `3000`). Every unit that has not stopped holds the daemon, detached ones excepted: a persistent service, and a unit waiting out its own idle timeout after its last client left; text prediction and speech engines stay warm, and keep the daemon running, for up to 15 minutes after their last use. Read by the daemon when an `omp` process launches it, as a JavaScript number (`2.5` reads as `2.5`, `5s` is not a number); zero, negative, and non-numeric values use the default. The daemon starts without the launching project's `.env` values, so set this in the shell environment |
 | `OMP_MODEL_POLICY`           | `enforce` applies the [model policy](./settings.md#model-policy) CLI check to this `omp` process whatever `modelPolicy.cli` says (Supervisor and cron set it); `modelPolicy.mode` still decides refuse (exit `3`) or report. No effect while `modelPolicy.models` is empty |
 
@@ -760,7 +772,7 @@ The desktop protocol handler must route the host to the remote machine, percent-
 | `PUPPETEER_PROXY_IGNORE_CERT_ERRORS`   | Boolean-like flag launches Chromium with certificate errors ignored                      |
 | `CMUX_WORKSPACE_ID`, `CMUX_SURFACE_ID` | Target cmux workspace/surface when the browser opens a split                             |
 | `CMUX_RELAY_ID`, `CMUX_RELAY_TOKEN`    | cmux relay identity/auth fallback                                                        |
-| `STEEL_API_KEY`                        | Steel key for `browser.provider: steel` (a stored credential for `steel` wins)           |
+| `STEEL_API_KEY`                        | Steel key for `browser.provider: steel` (a stored credential for `steel` wins)                                                                                                                                                                                    |
 | `BROWSERBASE_API_KEY`                  | Browserbase key for `browser.provider: browserbase`                                      |
 | `BROWSERBASE_PROJECT_ID`               | Browserbase project for sessions and contexts (optional: inferred from the key)          |
 | `KERNEL_API_KEY`                       | Kernel key for `browser.provider: kernel`                                                |

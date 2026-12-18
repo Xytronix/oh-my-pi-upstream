@@ -350,17 +350,20 @@ function containsNode(root: UiNode, node: UiNode): boolean {
 	return false;
 }
 
+/** Clipboard reads an {@link InputController} pastes from. */
+interface ClipboardReads {
+	readImage: typeof readImageFromClipboard;
+	readText: typeof readTextFromClipboard;
+	readMacFileUrls?: typeof readMacFileUrlsFromClipboard;
+	/** False when the readable clipboard is not the terminal's (SSH); omitted means local. */
+	isTerminalLocal?: typeof isClipboardTerminalLocal;
+}
+
 export class InputController {
 	constructor(
 		private ctx: InteractiveModeContext,
 		/** Injectable clipboard reads so tests can drive paste flows without a real clipboard. */
-		private clipboard: {
-			readImage: typeof readImageFromClipboard;
-			readText: typeof readTextFromClipboard;
-			readMacFileUrls?: typeof readMacFileUrlsFromClipboard;
-			/** False when the readable clipboard is not the terminal's (SSH); omitted means local. */
-			isTerminalLocal?: typeof isClipboardTerminalLocal;
-		} = {
+		private clipboard: ClipboardReads = {
 			readImage: readImageFromClipboard,
 			readText: readTextFromClipboard,
 			readMacFileUrls: readMacFileUrlsFromClipboard,
@@ -1247,9 +1250,9 @@ export class InputController {
 	#replayHeldInput(): void {
 		const composer = this.ctx.composer;
 		while (this.#secretPastes === 0 && this.#imagePastes === 0 && this.#heldInput.length > 0) {
-			const next = this.#heldInput[0]!;
-			// A handover queued before the submission it holds goes first; later input waits for that submission.
-			const aheadOfSubmit = typeof next === "function" && this.#handoverReservations.has(next);
+			// A handover that holds the submission was queued before it, and so was everything ahead of it: that
+			// prefix goes first, as the submission waits for the handover. Later input waits for the submission.
+			const aheadOfSubmit = this.#handoverReservations.size > 0;
 			if (!aheadOfSubmit && composer.waitingForAttachments()) {
 				void composer.whenAttached().then(() => this.#replayHeldInput());
 				return;
@@ -1652,7 +1655,17 @@ export class InputController {
 				showStatus: message => this.ctx.showStatus(message),
 				pasteNative: () => {
 					if (!this.#clipboardIsTerminalLocal()) return false;
-					this.#afterHeldInput(() => void this.handleImagePaste());
+					// Read the clipboard now: a copy made before the queued placement runs must not replace it.
+					const clipboard = this.#snapshotClipboard();
+					// A Send click waits until the read content is placed, not only until the handover runs.
+					const composer = this.ctx.composer;
+					const reserved =
+						this.#composerTakesPaste() && !composer.waitingForAttachments()
+							? composer.reserveAttachments()
+							: undefined;
+					this.#afterHeldInput(
+						() => void this.#trackImagePaste(hold => this.#pasteClipboard(hold, clipboard)).finally(reserved),
+					);
 					return true;
 				},
 			});
@@ -4520,10 +4533,10 @@ export class InputController {
 		return this.clipboard.isTerminalLocal?.() ?? true;
 	}
 
-	async #tryPasteClipboardImage(sink: ImagePasteSink): Promise<boolean> {
+	async #tryPasteClipboardImage(sink: ImagePasteSink, clipboard: ClipboardReads = this.clipboard): Promise<boolean> {
 		if (!this.#clipboardIsTerminalLocal()) return false;
 		try {
-			const image = await this.clipboard.readImage();
+			const image = await clipboard.readImage();
 			if (!image) return false;
 			await sink.attach(
 				{ type: "image", data: image.data.toBase64(), mimeType: image.mimeType },
@@ -4539,7 +4552,11 @@ export class InputController {
 		return this.#pasteImageIntoFocus(sink => this.#pasteImagePath(path, sink));
 	}
 
-	async #pasteImagePaths(paths: readonly string[], sink: ImagePasteSink): Promise<void> {
+	async #pasteImagePaths(
+		paths: readonly string[],
+		sink: ImagePasteSink,
+		clipboard: ClipboardReads = this.clipboard,
+	): Promise<void> {
 		// The fallback for one path (a clipboard image or literal text) must land before the next path.
 		for (const [index, path] of paths.entries()) {
 			if (sink.signal?.aborted) {
@@ -4547,11 +4564,16 @@ export class InputController {
 				sink.pasteText(paths.slice(index).join(" "));
 				return;
 			}
-			await this.#pasteImagePath(path, sink);
+			await this.#pasteImagePath(path, sink, clipboard);
 		}
 	}
 
-	async #pasteImagePath(path: string, sink: ImagePasteSink): Promise<void> {
+	/** `clipboard`: where an unreadable path falls back to the copied image ({@link #snapshotClipboard}). */
+	async #pasteImagePath(
+		path: string,
+		sink: ImagePasteSink,
+		clipboard: ClipboardReads = this.clipboard,
+	): Promise<void> {
 		try {
 			if (isAudioPath(path)) {
 				if (sink.attachAudio) {
@@ -4576,7 +4598,7 @@ export class InputController {
 			if (!image) {
 				// Path resolved but is not a readable image (e.g. a zero-byte or
 				// locked transient screenshot file). Prefer the clipboard bytes.
-				if (await this.#tryPasteClipboardImage(sink)) return;
+				if (await this.#tryPasteClipboardImage(sink, clipboard)) return;
 				sink.pasteText(path);
 				this.ctx.showStatus("Pasted path is not a supported image");
 				return;
@@ -4596,7 +4618,7 @@ export class InputController {
 				// #2375: the bracketed paste forwarded by a local terminal carries a
 				// path on the *local* filesystem. The bytes may still be on the
 				// clipboard (Win+Shift+S), so try those before giving up.
-				if (await this.#tryPasteClipboardImage(sink)) return;
+				if (await this.#tryPasteClipboardImage(sink, clipboard)) return;
 				// Over SSH the clipboard lives on the remote host, so the path is
 				// genuinely unreachable; pasting it as text would look like the
 				// image was attached when nothing was sent. Surface an SSH-aware
@@ -4620,7 +4642,7 @@ export class InputController {
 				);
 				return;
 			}
-			if (await this.#tryPasteClipboardImage(sink)) return;
+			if (await this.#tryPasteClipboardImage(sink, clipboard)) return;
 			sink.pasteText(path);
 			this.ctx.showStatus("Failed to read pasted image path");
 		}
@@ -4634,7 +4656,22 @@ export class InputController {
 		return this.#trackImagePaste(hold => this.#pasteClipboard(hold));
 	}
 
-	async #pasteClipboard(hold: PasteHold): Promise<boolean> {
+	/** The clipboard's contents read now, for a paste placed later ({@link #pasteClipboard}). */
+	#snapshotClipboard(): ClipboardReads {
+		const image = this.clipboard.readImage();
+		const text = this.clipboard.readText();
+		const fileUrls = this.clipboard.readMacFileUrls?.();
+		// The paste may skip a read (a text-only prompt skips the image): none surfaces as an unhandled rejection.
+		for (const read of [image, text, fileUrls]) read?.catch(() => {});
+		return {
+			readImage: () => image,
+			readText: () => text,
+			readMacFileUrls: fileUrls && (() => fileUrls),
+			isTerminalLocal: this.clipboard.isTerminalLocal,
+		};
+	}
+
+	async #pasteClipboard(hold: PasteHold, clipboard: ClipboardReads = this.clipboard): Promise<boolean> {
 		if (!this.#clipboardIsTerminalLocal()) {
 			this.ctx.showStatus(REMOTE_CLIPBOARD_STATUS);
 			return false;
@@ -4672,14 +4709,14 @@ export class InputController {
 			// runs first.
 			const paths: string[] = [];
 			if (!textOnlyFocus) {
-				for (const url of (await this.clipboard.readMacFileUrls?.()) ?? []) {
+				for (const url of (await clipboard.readMacFileUrls?.()) ?? []) {
 					const candidate = extractImagePathFromText(url);
 					if (candidate) paths.push(candidate);
 				}
 			}
 			const sink = promptPaste?.sink ?? this.#editorImageSink(paths.length > 1 ? holdUntilSettled(hold) : hold);
 			if (paths.length > 0) {
-				await this.#pasteImagePaths(paths, sink);
+				await this.#pasteImagePaths(paths, sink, clipboard);
 				return true;
 			}
 			// No usable image-file URL (pure bitmap pasteboard: screenshots,
@@ -4689,7 +4726,7 @@ export class InputController {
 			// so serial awaits stall an empty clipboard by their sum before
 			// "Clipboard is empty" can surface. Image precedence is preserved —
 			// a resolved text payload is discarded unused when an image is present.
-			const textPromise = this.clipboard.readText();
+			const textPromise = clipboard.readText();
 			// Settle-mark the shared promise so a later image throw (which skips
 			// the text await below) can never surface as an unhandled rejection.
 			textPromise.then(
@@ -4704,7 +4741,7 @@ export class InputController {
 					return true;
 				}
 			}
-			const image = await this.clipboard.readImage();
+			const image = await clipboard.readImage();
 			if (image) {
 				if (textOnlyFocus) {
 					this.ctx.showStatus("Image paste is not supported in this prompt");
@@ -4733,7 +4770,7 @@ export class InputController {
 			// terminals do this for image clipboards).
 			const imagePath = textOnlyFocus ? null : extractImagePathFromText(text);
 			if (imagePath) {
-				await this.#pasteImagePath(imagePath, sink);
+				await this.#pasteImagePath(imagePath, sink, clipboard);
 				return true;
 			}
 			// Keep the initiating prompt as the only possible modal destination.

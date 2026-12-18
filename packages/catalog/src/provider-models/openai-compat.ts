@@ -93,6 +93,7 @@ import {
 	toModelSpec,
 } from "./bundled-references";
 import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
+import { readCatalogCopy, writeCatalogCopy } from "./catalog-copy";
 import { getClinePassModelMetadata } from "./cline-pass";
 import type { ModelManagerConfig } from "./descriptor-types";
 import { filterModelsDevCatalogRows } from "./models-dev-policies";
@@ -109,6 +110,13 @@ const MODELS_DEV_URL = "https://models.dev/api.json";
 
 /** Little-endian magic number opening every zstd frame (RFC 8878). */
 const ZSTD_MAGIC = 0xfd2fb528;
+
+/**
+ * Marks a session's first catalog request (value `new`). The server logs one
+ * row per session, so it counts that request's 304 (a copy kept from an
+ * earlier session is still current) in place of the download it saved.
+ */
+const CATALOG_SESSION_HEADER = "Catalog-Session";
 
 const ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1";
 const ANTHROPIC_OAUTH_BETA =
@@ -274,31 +282,59 @@ function fetchRevalidatedWellKnownModelsWithTimeout(
 	return withOpenAICompatibleDiscoveryTimeout(timeoutMs, signal => fetchRevalidatedWellKnownModels(fetchImpl, signal));
 }
 
+/**
+ * Revalidates the session's payload, or on its first request the copy an
+ * earlier session kept; downloads the catalog when neither is current.
+ */
 async function fetchCatalogPayload(
 	fetchImpl: FetchImpl,
 	session: CatalogSession,
 	signal?: AbortSignal,
 ): Promise<unknown> {
+	if (session.hasPayload) {
+		const response = await requestCatalog(fetchImpl, { etag: session.etag, signal });
+		if (response.status !== 304) return acceptCatalog(session, response);
+		// A revalidation counts as fresh for memos keyed on it (published effort ladders).
+		session.validationVersion++;
+		return session.payload;
+	}
+	const copy = await readCatalogCopy();
+	const response = await requestCatalog(fetchImpl, { etag: copy?.etag, sessionStart: true, signal });
+	if (response.status !== 304 || !copy) return acceptCatalog(session, response);
+	try {
+		return keepCatalog(session, await decodeCatalog(copy.body), copy.etag);
+	} catch (error) {
+		logger.debug("models catalog copy unusable; downloading it again", { error: String(error) });
+		return acceptCatalog(session, await requestCatalog(fetchImpl, { signal }));
+	}
+}
+
+function requestCatalog(
+	fetchImpl: FetchImpl,
+	options: { etag?: string | null; sessionStart?: boolean; signal?: AbortSignal },
+): Promise<Response> {
 	const headers: Record<string, string> = {
 		Accept: "application/zstd, application/json",
 		"User-Agent": USER_AGENT,
 	};
-	if (session.hasPayload && session.etag) headers["If-None-Match"] = session.etag;
-	const response = await fetchImpl(MODELS_DEV_URL, { method: "GET", headers, signal });
-	if (response.status === 304 && session.hasPayload) {
-		session.validationVersion++;
-		return session.payload;
-	}
-	if (!response.ok) {
-		throw new Error(`models catalog fetch failed: ${response.status}`);
-	}
-	const bytes = new Uint8Array(await response.arrayBuffer());
-	const isZstd = bytes.length >= 4 && new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true) === ZSTD_MAGIC;
-	const text = new TextDecoder().decode(isZstd ? await Bun.zstdDecompress(bytes) : bytes);
-	const payload: unknown = JSON.parse(text);
-	if (!isRecord(payload)) throw new Error("Invalid models.dev catalog envelope");
+	if (options.etag) headers["If-None-Match"] = options.etag;
+	if (options.sessionStart) headers[CATALOG_SESSION_HEADER] = "new";
+	return fetchImpl(MODELS_DEV_URL, { method: "GET", headers, signal: options.signal });
+}
+
+/** Decodes a full catalog response and keeps it for the session and, given an ETag, for later sessions. */
+async function acceptCatalog(session: CatalogSession, response: Response): Promise<unknown> {
+	if (!response.ok) throw new Error(`models catalog fetch failed: ${response.status}`);
+	const body = new Uint8Array(await response.arrayBuffer());
+	const payload = await decodeCatalog(body);
+	const etag = response.headers.get("etag");
+	if (etag) await writeCatalogCopy({ etag, body });
+	return keepCatalog(session, payload, etag);
+}
+
+function keepCatalog(session: CatalogSession, payload: unknown, etag: string | null): unknown {
 	session.payload = payload;
-	session.etag = response.headers.get("etag");
+	session.etag = etag;
 	session.hasPayload = true;
 	session.validationVersion++;
 	return payload;
@@ -346,6 +382,14 @@ function indexModelsDevCatalog(payload: unknown): Map<string, ModelsDevModel> {
 		}
 	}
 	return index;
+}
+
+/** Parses a catalog body served zstd-compressed or as plain JSON. */
+async function decodeCatalog(body: Uint8Array): Promise<unknown> {
+	const isZstd = body.length >= 4 && new DataView(body.buffer, body.byteOffset).getUint32(0, true) === ZSTD_MAGIC;
+	const payload: unknown = JSON.parse(new TextDecoder().decode(isZstd ? await Bun.zstdDecompress(body) : body));
+	if (!isRecord(payload)) throw new Error("Invalid models.dev catalog envelope");
+	return payload;
 }
 
 /** The wire values (any array) that name omp effort tiers, in canonical order; `undefined` when none do. */

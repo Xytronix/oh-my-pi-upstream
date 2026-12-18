@@ -537,8 +537,8 @@ describe("judge_batch bridge", () => {
 
 		const job = manager?.getJob(created.id);
 		expect(job?.status).toBe("completed");
-		// Two valid native replies expose usage; the malformed item reports a failed attempt without usage.
-		expect(job?.resultText).toMatch(/^judged 3\/3 · 1 failed · \$0\.0020 · typesafe\/jev-1\.14\.0 · [\d.]+s$/);
+		// All three native replies bill usage: a malformed reply is rejected but its billed usage still counts.
+		expect(job?.resultText).toMatch(/^judged 3\/3 · 1 failed · \$0\.0030 · typesafe\/jev-1\.14\.0 · [\d.]+s$/);
 	});
 
 	it("retries an image-backed item once and preserves its prepared image for the answer", async () => {

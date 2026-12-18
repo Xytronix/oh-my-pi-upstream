@@ -103,6 +103,7 @@ import {
 	typesafeModelManagerOptions,
 	webModelManagerOptions,
 } from "./special";
+import { stencilModelManagerOptions } from "./stencil";
 
 type ModelManagerFactory = (config: ModelManagerConfig) => ModelManagerOptions<Api>;
 
@@ -177,6 +178,7 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	"siliconflow-cn": config => siliconflowCnModelManagerOptions(config),
 	"singularityapi-dev": config => singularityApiDevModelManagerOptions(config),
 	"singularityapi-tech": config => singularityApiTechModelManagerOptions(config),
+	stencil: config => stencilModelManagerOptions(config),
 	stepfun: config => stepfunModelManagerOptions(config),
 	synthetic: config => syntheticModelManagerOptions(config),
 	together: config => togetherModelManagerOptions(config),

@@ -305,7 +305,7 @@ export async function handleRealtimeCall(opts: AuthGatewayRouteOptions, req: Req
 export async function handleRealtimeUpgrade(
 	opts: AuthGatewayRouteOptions,
 	req: Request,
-	server: { upgrade(req: Request, options?: { data?: RealtimeSocketData }): boolean },
+	server: { upgrade(req: Request, options: { data: RealtimeSocketData }): boolean },
 	peer: string,
 ): Promise<Response | undefined> {
 	const url = new URL(req.url);
@@ -374,7 +374,7 @@ export async function handleRealtimeUpgrade(
 async function openRealtimePipe(
 	opts: AuthGatewayRouteOptions,
 	req: Request,
-	server: { upgrade(req: Request, options?: { data?: RealtimeSocketData }): boolean },
+	server: { upgrade(req: Request, options: { data: RealtimeSocketData }): boolean },
 	peer: string,
 	upstreamTarget: { url: string; headers: Record<string, string>; model: Model<Api> },
 ): Promise<Response | undefined> {

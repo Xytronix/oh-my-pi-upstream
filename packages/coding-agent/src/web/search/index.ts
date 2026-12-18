@@ -570,6 +570,7 @@ async function searchChain(
 				thinkingLevel: candidate.thinkingLevel,
 				modelRegistry,
 				explicit: candidate.explicit,
+				keylessAllowed,
 				sessionId,
 			};
 			// An extension may own the request for its provider's models; availability stays the backend's.
