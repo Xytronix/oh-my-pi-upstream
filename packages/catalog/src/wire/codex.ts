@@ -40,7 +40,7 @@ export function isOfficialCodexApiUrl(baseUrl: string | undefined): boolean {
  * omitted from `/models` at 0.155.1 and listed at 0.159.0. An older version
  * silently hides newer SKUs from discovery.
  */
-export const CODEX_CLIENT_VERSION = "0.172.0";
+export const CODEX_CLIENT_VERSION = "0.179.0";
 
 /**
  * Full build version codex-rs reports in its `User-Agent`
@@ -49,7 +49,7 @@ export const CODEX_CLIENT_VERSION = "0.172.0";
  * codex would send `client_version=0.159.0` while its agent string said
  * `0.159.0-alpha.3`. The pinned build is a stable release, so both match.
  */
-export const CODEX_CLIENT_BUILD_VERSION = "0.172.0";
+export const CODEX_CLIENT_BUILD_VERSION = "0.179.0";
 
 /**
  * Follows the fork's `providers.clientVersionChannel`: by default the newest

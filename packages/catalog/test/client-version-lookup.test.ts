@@ -275,18 +275,28 @@ describe("npmLatestVersion", () => {
 
 describe("createChannelVersionLookup", () => {
 	afterEach(() => {
-		setClientVersionChannel("newest");
+		setClientVersionChannel("pinned");
 	});
 
 	const tags = { latest: "1.0.0", next: "1.1.0-next.2", "linux-x64": "1.2.0-linux-x64" };
 
-	it("follows the newest dist-tag by default, ignoring per-platform publications", async () => {
+	it("stays pinned by default, looking nothing up", async () => {
+		const lookup = createChannelVersionLookup("@scope/tool");
+		const { fetcher, urls } = countingFetch(distTags(tags));
+		await lookup.ensure(fetcher);
+		expect(lookup.current()).toBeUndefined();
+		expect(urls).toHaveLength(0);
+	});
+
+	it("follows the newest dist-tag on the newest channel, ignoring per-platform publications", async () => {
+		setClientVersionChannel("newest");
 		const lookup = createChannelVersionLookup("@scope/tool");
 		await lookup.ensure(countingFetch(distTags(tags)).fetcher);
 		expect(lookup.current()).toBe("1.1.0-next.2");
 	});
 
 	it("keeps a separate version per channel and reports none when pinned", async () => {
+		setClientVersionChannel("newest");
 		const lookup = createChannelVersionLookup("@scope/tool");
 		const { fetcher, urls } = countingFetch(distTags(tags));
 		await lookup.ensure(fetcher);

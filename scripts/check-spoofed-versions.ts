@@ -68,7 +68,8 @@ async function fetchLatestNpmVersion(pkg: string): Promise<string | null> {
 /**
  * Fetch a vendor document and pull the version out of it. Covers the clients
  * that publish no package: a channel pointer (Grok), an install script naming
- * the build it downloads (Cursor), and update manifests (Antigravity, Devin).
+ * the build it downloads (Cursor, Factory Droid), and update manifests
+ * (Antigravity, Devin).
  */
 async function fetchVersionFromText(url: string, pattern: RegExp): Promise<string | null> {
 	try {
@@ -116,11 +117,28 @@ const checks: VersionCheck[] = [
 			),
 	},
 	{
+		name: "Antigravity CLI",
+		file: "packages/catalog/src/wire/gemini-headers.ts",
+		sourcePattern: /DEFAULT_ANTIGRAVITY_CLI_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
+		fetchLatest: () =>
+			fetchVersionFromText(
+				"https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json",
+				/"version"\s*:\s*"(\d+\.\d+\.\d+)"/,
+			),
+	},
+	{
 		name: "Devin CLI",
 		file: "packages/catalog/src/wire/devin.ts",
 		sourcePattern: /DEVIN_CLI_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
 		fetchLatest: () =>
 			fetchVersionFromText("https://static.devin.ai/cli/current/manifest.json", /"version"\s*:\s*"(\d+\.\d+\.\d+)"/),
+	},
+	{
+		// The install script pins the release it downloads; droid publishes no feed.
+		name: "Factory Droid",
+		file: "packages/catalog/src/wire/factory-droid.ts",
+		sourcePattern: /FACTORY_DROID_CLIENT_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
+		fetchLatest: () => fetchVersionFromText("https://app.factory.ai/cli", /^VER="(\d+\.\d+\.\d+)"$/m),
 	},
 	{
 		name: "ZCode Desktop",
