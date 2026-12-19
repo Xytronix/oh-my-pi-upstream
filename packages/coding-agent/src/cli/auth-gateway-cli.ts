@@ -43,7 +43,7 @@ import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { isBifrostGateway } from "@oh-my-pi/pi-catalog/wire/bifrost";
 import { setClientVersionChannel } from "@oh-my-pi/pi-catalog/wire/client-version-lookup";
 import { refreshCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex";
-import { getConfigRootDir, isEnoent, logger, VERSION } from "@oh-my-pi/pi-utils";
+import { getConfigRootDir, getProjectDir, isEnoent, logger, VERSION } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { cfgProvidersClientVersionChannel } from "../config/fork-settings";
 import { ModelRegistry } from "../config/model-registry";
@@ -57,6 +57,7 @@ import {
 	createToolDiscoveryRankHandler,
 	type DiscoveryLimitsOptions,
 } from "../judgment/tool-discovery";
+import { loadCliExtensionProviders } from "../sdk";
 import {
 	type AuthBrokerClientConfig,
 	applyOperatorAuthSettings,
@@ -65,6 +66,7 @@ import {
 	resolveEffectiveSettings,
 } from "../session/auth-broker-config";
 import { GATEWAY_MODEL_KINDS, runAuthGatewayStdio } from "./auth-gateway-stdio";
+import { type AuthServiceExtensionFlags, authServiceExtensionDiscovery } from "./auth-service-extensions";
 import { untilShutdownSignal } from "./shutdown-signal";
 import { generateToken, printTokenFile, readTokenFile, writeTokenFile } from "./token-file";
 
@@ -72,7 +74,8 @@ export type AuthGatewayAction = "serve" | "stdio" | "token" | "status" | "check"
 
 export interface AuthGatewayCommandArgs {
 	action: AuthGatewayAction;
-	flags: {
+	/** `serve` also takes the extension flags. */
+	flags: AuthServiceExtensionFlags & {
 		json?: boolean;
 		bind?: string;
 		regenerate?: boolean;
@@ -237,6 +240,32 @@ export function createAuthGatewayClientsReloader(
 		});
 		return inFlight;
 	};
+}
+
+/**
+ * The registry `serve` routes through. `ignoreLocalModelConfig` keeps the host's `models.yml` out of the
+ * picture: local native-provider overrides (baseUrl/apiKey/headers/transport) and custom models must never
+ * route a broker-backed gateway or shadow broker credentials. Explicitly trusted upstream provider sections
+ * (`configProviders`) load for the gateway's own judgment calls only; they are never served to clients.
+ * Installed extensions' providers (and `--extension` files') register as in a session: they are the provider
+ * itself, not an override, and their logins live in the broker like any other. The catalog rebuild discovers
+ * their models.
+ */
+export async function createGatewayModelRegistry(
+	storage: AuthStorage,
+	settings: Settings,
+	flags: Pick<AuthGatewayCommandArgs["flags"], "configProviders" | "extensions" | "noExtensions">,
+): Promise<ModelRegistry> {
+	const registry = new ModelRegistry(storage, undefined, {
+		ignoreLocalModelConfig: true,
+		allowedLocalConfigProviders: flags.configProviders,
+		settings,
+	});
+	await loadCliExtensionProviders(registry, settings, getProjectDir(), {
+		...authServiceExtensionDiscovery(flags),
+		discoverModels: false,
+	});
+	return registry;
 }
 
 /** Every registry model of a kind the gateway can route, bundled catalog order within each kind. */
@@ -467,16 +496,10 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// `getAll()` is a superset of the bundled catalog (bundled first, then
 	// cached + broker-discovered), so the discovery-only models omp itself
 	// reaches become routable through the gateway instead of freezing on the
-	// compiled snapshot. Local native-provider overrides must never redirect
-	// broker credentials. Explicitly trusted upstream provider sections load for
-	// the gateway's own judgment calls only; they are never served to clients.
-	// Read-only settings retain the host's context and disabled-provider policies.
+	// compiled snapshot. Read-only settings retain the host's context and
+	// disabled-provider policies.
 	const settings = await Settings.loadReadOnly();
-	const registry = new ModelRegistry(storage, undefined, {
-		ignoreLocalModelConfig: true,
-		allowedLocalConfigProviders: flags.configProviders,
-		settings,
-	});
+	const registry = await createGatewayModelRegistry(storage, settings, flags);
 	let index = indexModelsByRequestId([], new Set());
 	// Rebuild the served catalog (a `registry.refresh()` pass, then re-index
 	// against the current credential set). Credential-triggered rebuilds force

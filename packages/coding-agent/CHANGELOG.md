@@ -6,6 +6,10 @@
 
 - `spotlight.ranker: judge` now covers `spotlight` compaction and `omp spot` too: the session's `judge` role ranks them and Stencil gets no credential lookup, access probe or request; `/compact spotlight`, idle and cold-resume compaction offer the method whenever judgments are enabled. `auto` asks Spotlight first and hands a request it cannot answer (no login, refused account, timeout) to the judge
 
+### Fixed
+
+- `omp auth-broker serve`, `login`, `list` and `refresh` and `omp auth-gateway serve` load the providers of installed extensions, as a session does: the broker refreshes their logins, which used to fail with "Unknown OAuth provider" so that every broker client lost the provider once its access tokens expired, and the gateway lists and routes their models instead of answering "Unknown model". `--no-extensions` skips extension discovery and `-e <path>` loads an extension file, as for `omp usage` ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
