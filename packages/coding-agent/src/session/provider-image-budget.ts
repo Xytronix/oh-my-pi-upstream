@@ -11,7 +11,7 @@ import type {
 	UserContentBlock,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
-import { reachesBudgetedHost } from "@oh-my-pi/pi-ai";
+import { modelWireApi, reachesBudgetedHost } from "@oh-my-pi/pi-ai";
 import { formatProviderImageOmission, PROVIDER_IMAGE_OMISSION_TEXT } from "@oh-my-pi/pi-ai/images/shared";
 import { adoptFactoryReplay, toGeminiTools } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { decodeDataUri } from "@oh-my-pi/pi-ai/providers/openai-data-uri";
@@ -85,10 +85,11 @@ function inlineImageBytes(image: ImageContent, model: Model): number {
  * Whether `model`'s request sends a computer result's `providerMetadata.screenshot` in place of its content image.
  * The Responses wire does (`appendResponsesToolResultMessages`: a `computer_call_output`, or an assistant note quoting
  * it on a model without native computer use), except Codex without native computer use, which unrolls the result to its
- * content. Every other wire sends only the content. Factory Droid sends each model over its registry wire.
+ * content. Every other wire sends only the content. Factory Droid sends each model over its registry wire, and a
+ * custom api that sends a built-in wire ({@link modelWireApi}) sends as that wire.
  */
 function sendsComputerScreenshotMetadata(model: Model): boolean {
-	const api = model.api === "factory-droid-agent" ? resolveFactoryDroidPolicy(model)?.wire : model.api;
+	const api = model.api === "factory-droid-agent" ? resolveFactoryDroidPolicy(model)?.wire : modelWireApi(model);
 	switch (api) {
 		case "openai-responses":
 		case "azure-openai-responses":
@@ -419,25 +420,28 @@ function measuredContent(
  * UTF-8 bytes `context` puts in the request body around its inline images. Text, tools and the system prompt ride in
  * the same body as the images; they are measured with every image's base64 emptied, so the cost follows the text
  * rather than the images. Never sent: tool-result `details` (UI-only), another provider's native payload (assistant
- * turns, compaction summaries), an assistant's Responses or Cursor history from another model, which those wires
- * replay only on the model that produced it, and inactive tool definitions anywhere but the Anthropic wire, the only
- * one that re-declares them. A same-model Responses turn, or a Factory Gemini turn kept for native replay, goes out
- * as its native content or as its rebuilt content, never both: the larger is charged. Factory's Gemini wire is
- * measured as it sends: tool schemas dereferenced, and replay reasoning and native content settled by
- * {@link adoptFactoryReplay}. A computer result carries its screenshot twice and sends one copy
+ * turns, compaction summaries), an assistant's Responses or Cursor history from another model (a turn records the
+ * model's own `api`, not the wire a custom api sends), which those wires replay only on the model that produced it,
+ * and inactive tool definitions anywhere but the Anthropic wire, the only one that re-declares them. A same-model
+ * Responses turn, or a Factory Gemini turn kept for native replay, goes out as its native content or as its rebuilt
+ * content, never both: the larger is charged. Factory's Gemini wire is measured as it sends: tool schemas
+ * dereferenced, and replay reasoning and native content settled by {@link adoptFactoryReplay}. A computer result
+ * carries its screenshot twice and sends one copy
  * (sentScreenshotBytes); where that is the metadata copy, none of its content is sent.
  */
 function otherRequestBytes(context: Context, model: Model, metadataWire: boolean): number {
 	// Factory Droid replays a turn on its upstream wire, and records the turn under that wire's api.
 	const factory = model.api === "factory-droid-agent" ? (model as Model<"factory-droid-agent">) : undefined;
 	const replayApi = factory ? resolveFactoryDroidPolicy(factory)?.wire : model.api;
+	// A custom api that sends a built-in wire sends in its shape, but records its turns under its own api.
+	const api = factory ? replayApi : modelWireApi(model);
 	const gemini = replayApi === "google-generate" ? factory : undefined;
 	const nativeReplay = gemini !== undefined && resolveModelPolicy(gemini).request.googleNativeReplay === true;
 	const stringArguments =
-		replayApi === "openai-responses" ||
-		replayApi === "azure-openai-responses" ||
-		replayApi === "openai-codex-responses" ||
-		replayApi === "openai-completions";
+		api === "openai-responses" ||
+		api === "azure-openai-responses" ||
+		api === "openai-codex-responses" ||
+		api === "openai-completions";
 	const messages = context.messages.map(original => {
 		const message = gemini ? adoptFactoryReplay(original, gemini, nativeReplay) : original;
 		if (message.role === "toolResult") {
@@ -485,7 +489,7 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
 			...context,
 			messages,
 			tools: gemini ? toGeminiTools(context.tools) : declaredTools(context.tools),
-			inactiveTools: replayApi === "anthropic-messages" ? declaredTools(context.inactiveTools) : undefined,
+			inactiveTools: api === "anthropic-messages" ? declaredTools(context.inactiveTools) : undefined,
 		}),
 	);
 }
@@ -612,22 +616,21 @@ async function unreadableImageReason(image: ImageContent): Promise<string | null
 function sendsInlineImageBytes(image: ImageContent, model: Model): boolean {
 	const reference = image.providerFile;
 	if (reference) {
+		const api = modelWireApi(model);
 		switch (reference.provider) {
 			case "openai":
 				if (
 					reference.id &&
-					(model.api === "openai-responses" ||
-						model.api === "openai-codex-responses" ||
-						model.api === "azure-openai-responses")
+					(api === "openai-responses" || api === "openai-codex-responses" || api === "azure-openai-responses")
 				) {
 					return false;
 				}
 				break;
 			case "anthropic":
-				if (reference.id && model.api === "anthropic-messages") return false;
+				if (reference.id && api === "anthropic-messages") return false;
 				break;
 			case "google":
-				if (reference.uri && (model.api === "google-generative-ai" || model.api === "google-vertex")) {
+				if (reference.uri && (api === "google-generative-ai" || api === "google-vertex")) {
 					return false;
 				}
 				break;

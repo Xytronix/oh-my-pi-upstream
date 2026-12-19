@@ -61,6 +61,7 @@ type TokenizerModel = Pick<Model, "tokenizer"> &
 		thinking?: Model["thinking"];
 		reasoning?: boolean;
 		requestModelId?: string;
+		wireApi?: Model["wireApi"];
 	};
 
 /** The api/provider/model a {@link Tokenizer} counts for. */
@@ -73,6 +74,14 @@ interface ModelIdentity {
 function modelIdentity(model: TokenizerModel | null | undefined): ModelIdentity | undefined {
 	if (!model?.api || !model.provider || !model.id) return undefined;
 	return { api: model.api, provider: model.provider, id: model.id };
+}
+
+/**
+ * `model` as the wire its requests take ({@link Model.wireApi}): the replay and billing policy a custom api that
+ * sends a built-in wire follows. Its turns keep the model's own `api`, so identity checks use `model` itself.
+ */
+function wireModel(model: TokenizerModel | null | undefined): TokenizerModel | null | undefined {
+	return model?.wireApi ? { ...model, api: model.wireApi } : model;
 }
 
 /**
@@ -382,6 +391,10 @@ export class Tokenizer {
 	readonly #readsDeploymentSignatures: boolean;
 	/** Factory's Gemini generate wire, whose replay pass keeps only Google-origin reasoning. */
 	readonly #factoryGeminiWire: boolean;
+	/** {@link Model.wireApi} of a custom api that sends a built-in wire; undefined otherwise. */
+	readonly #wireApi: Api | undefined;
+	/** {@link #reasoningReader} on the wire its requests take, for the wire's foreign-payload rule. */
+	readonly #wireReader: ModelIdentity | undefined;
 	readonly reasoningReplayKey: string;
 	/** How the reader bills replayed signed thinking (catalog `thinking-replay-tokens`). */
 	readonly thinkingReplayTokens: ThinkingReplayTokens;
@@ -416,27 +429,35 @@ export class Tokenizer {
 	 * that compat set.
 	 */
 	constructor(model?: TokenizerModel | null, options?: TokenizerOptions) {
+		// A custom api that sends a built-in wire follows that wire's policy; the
+		// turns it records keep the model's own api, so identities stay on `model`.
+		const wire = wireModel(model);
 		this.#encoding = tokenizerEncodingForModel(model);
-		this.#frameBilling = snapcompact.frameBilling(model ?? undefined);
+		this.#frameBilling = snapcompact.frameBilling(wire ?? undefined);
 		this.frameBillingKey = snapcompact.frameBillingKey(this.#frameBilling);
 		this.#reasoningReader = reasoningReplayReader(model);
 		this.#model = modelIdentity(model);
+		this.#wireApi = model?.wireApi;
+		this.#wireReader =
+			this.#reasoningReader && this.#wireApi
+				? { ...this.#reasoningReader, api: this.#wireApi }
+				: this.#reasoningReader;
 		this.#filtersReasoningHistory = filtersReasoningHistory(model);
 		this.#rebuiltThinkingTurns = rebuiltThinkingTurns(model);
-		this.#dropsOllamaThinking = ollamaChatDropsOwnThinking(model);
-		this.#dropsCompletionsThinking = completionsDropsOwnThinking(model);
+		this.#dropsOllamaThinking = ollamaChatDropsOwnThinking(wire);
+		this.#dropsCompletionsThinking = completionsDropsOwnThinking(wire);
 		this.#opaqueReplayPolicy = opaqueReplayPolicy(model);
 		const compat = model?.compat;
 		this.#readsDeploymentSignatures =
-			model?.api === "anthropic-messages" &&
+			wire?.api === "anthropic-messages" &&
 			((compat !== undefined && "officialEndpoint" in compat && compat.officialEndpoint) ||
-				model.thinking?.prefixBinding === true);
+				wire.thinking?.prefixBinding === true);
 		this.#factoryGeminiWire =
 			model?.api === "factory-droid-agent" &&
 			model.id !== undefined &&
 			isFactoryDroidGeminiWire({ id: model.id, requestModelId: model.requestModelId });
 		this.reasoningReplayKey = reasoningReplayKey(model);
-		this.thinkingReplayTokens = resolveThinkingReplayTokens(model ?? {});
+		this.thinkingReplayTokens = resolveThinkingReplayTokens(wire ?? {});
 		this.nativeHistoryReplay = options?.nativeHistoryReplay ?? true;
 		this.#counter = createMessageCounter(messageCounterOptions(this.#encoding, this.#frameBilling, this.#model));
 	}
@@ -558,7 +579,13 @@ export class Tokenizer {
 		const reader = this.#reasoningReader;
 		if (reader === undefined) return true;
 		if (this.#factoryGeminiWire) return keepsFactoryGeminiReasoning(message);
-		return !dropsForeignReasoningPayload(message, reader);
+		// The wire's rule judges another model's turn; the reader's own turn always keeps its payload.
+		return !dropsForeignReasoningPayload(message, this.#wireReader ?? reader) || isSameModelTurn(message, reader);
+	}
+
+	/** The api `message` was sent on: the reader's wire for a turn recorded under its own custom api. */
+	#turnWire(message: AssistantMessage): Api {
+		return this.#wireApi !== undefined && message.api === this.#model?.api ? this.#wireApi : message.api;
 	}
 
 	/**
@@ -601,7 +628,7 @@ export class Tokenizer {
 		latestTurn: boolean,
 	): number {
 		const invalidStop = message.stopReason === "aborted" || message.stopReason === "error";
-		const keepsLatestSignatures = latestTurn && message.api === "anthropic-messages";
+		const keepsLatestSignatures = latestTurn && this.#turnWire(message) === "anthropic-messages";
 		const abandonedToolUse =
 			!keepsLatestSignatures &&
 			!invalidStop &&
@@ -692,7 +719,7 @@ export class Tokenizer {
 			// strips them too); a per-message count cannot see position, so it
 			// follows the rule for older turns unless the caller says it is the
 			// latest (`countLatestTurn`).
-			keepsAbandonedSignatures: latestTurn && message.api === "anthropic-messages",
+			keepsAbandonedSignatures: latestTurn && this.#turnWire(message) === "anthropic-messages",
 		};
 	}
 
@@ -718,7 +745,7 @@ export class Tokenizer {
 			return rebuilt ? natives.ThinkingReplay.Text : natives.ThinkingReplay.Dropped;
 		}
 		const reader = this.#reasoningReader;
-		if (reader?.api === "ollama-chat") {
+		if (reader !== undefined && this.#wireReader?.api === "ollama-chat") {
 			// `transformMessages` drops another model's empty thinking and demotes
 			// the rest to visible text; only the reader's own thinking stays native.
 			if (!isSameModelTurn(message, reader)) return natives.ThinkingReplay.Demoted;
@@ -762,15 +789,17 @@ export class Tokenizer {
 
 	/** Whether a Tokenizer built for `model` with `options` would count every message as this one does. */
 	countsAlike(model: TokenizerModel | null | undefined, options?: TokenizerOptions): boolean {
+		const wire = wireModel(model);
 		return (
+			model?.wireApi === this.#wireApi &&
 			tokenizerEncodingForModel(model) === this.#encoding &&
-			snapcompact.frameBillingKey(snapcompact.frameBilling(model ?? undefined)) === this.frameBillingKey &&
+			snapcompact.frameBillingKey(snapcompact.frameBilling(wire ?? undefined)) === this.frameBillingKey &&
 			reasoningReplayKey(model) === this.reasoningReplayKey &&
 			filtersReasoningHistory(model) === this.#filtersReasoningHistory &&
 			rebuiltThinkingTurns(model) === this.#rebuiltThinkingTurns &&
-			resolveThinkingReplayTokens(model ?? {}) === this.thinkingReplayTokens &&
-			ollamaChatDropsOwnThinking(model) === this.#dropsOllamaThinking &&
-			completionsDropsOwnThinking(model) === this.#dropsCompletionsThinking &&
+			resolveThinkingReplayTokens(wire ?? {}) === this.thinkingReplayTokens &&
+			ollamaChatDropsOwnThinking(wire) === this.#dropsOllamaThinking &&
+			completionsDropsOwnThinking(wire) === this.#dropsCompletionsThinking &&
 			opaqueReplayPolicy(model) === this.#opaqueReplayPolicy &&
 			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay
 		);

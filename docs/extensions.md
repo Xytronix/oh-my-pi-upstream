@@ -167,6 +167,8 @@ Provider `models` entries and rows returned by `fetchDynamicModels` accept the s
 
 A model a subscription meters by a multiplier rather than a price can declare `planRate`: `{ rate: 2 }` draws the plan's allowance twice as fast as its base rate, and dated `changes` (`[{ effectiveFrom: <Unix ms>, rate: 1 }]`, ascending) switch the rate from a date; a change dated past the JavaScript `Date` range never takes effect. The model picker shows the rate in force beside the token price or pricing state (`$3·15 2×`, `included 2×`, or `2×` alone when the tokens are free), the next change in the detail line (`1× from 2027-01-15`), updates an open list when a change takes effect, and does not call a model `free` while the plan meters it. It is display data only and never enters cost accounting.
 
+A model whose own `api` is a custom one served through `streamSimple` or `stream`, but whose requests take a built-in shape (an Anthropic Messages, Responses, chat-completions or Gemini relay), can name that shape in `wireApi`. Token counting, image byte budgets and prompt-cache warming then treat it like that wire (thinking replay, string tool arguments, one-hour cache markers, capped replays), while requests still go through the model's own `api`. Turns the transport records keep the model's own `api` (what a built-in streamer stamps when handed the model), so the host still recognizes them as this model's own replay.
+
 ```ts
 pi.registerProvider("my-gateway", {
 	baseUrl: "https://gateway.example.com/v1",

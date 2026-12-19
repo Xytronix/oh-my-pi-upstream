@@ -4,6 +4,7 @@
 
 ### Added
 
+- Extension models with a custom `api` can declare `wireApi`; image byte budgets (tool arguments, uploaded file references) and prompt-cache warming (one-hour tier, OAuth long default, capped replays) treat them like that built-in wire instead of a generic api ([#23412](https://github.com/can1357/oh-my-pi/pull/23412) by [@Xytronix](https://github.com/Xytronix)).
 - Extension models (`registerProvider` `models` and `fetchDynamicModels` rows) can declare `planRate`; the model picker shows the rate beside the price or pricing state, the next dated change in the detail line, updates an open list when a dated price change takes effect, and no longer calls a model `free` while a plan meters it ([#23411](https://github.com/can1357/oh-my-pi/pull/23411) by [@Xytronix](https://github.com/Xytronix)).
 - `registerProvider` accepts `ranking` beside `usage`, so an extension provider ranks its stored accounts by its own usage reports (which windows bound an account, which limits a model draws on) the way built-in subscription providers do ([#23410](https://github.com/can1357/oh-my-pi/pull/23410) by [@Xytronix](https://github.com/Xytronix)).
 - Extension providers can set `oauth.refreshOnUseOnly` in `registerProvider` so their logins refresh only behind a request that uses the account, never in the auth broker's background sweep, a usage probe, a credential check without `--strict` or credential selection for another account ([#23406](https://github.com/can1357/oh-my-pi/pull/23406) by [@Xytronix](https://github.com/Xytronix)).

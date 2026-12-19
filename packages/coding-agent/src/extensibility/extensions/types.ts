@@ -2777,6 +2777,12 @@ export interface ProviderModelConfig {
 	kind?: Model["kind"];
 	providerType?: string;
 	gateway?: Model["gateway"];
+	/**
+	 * The built-in api whose requests this model's custom `api` sends (`"anthropic-messages"`,
+	 * `"openai-responses"`, …). Token counting, image byte budgets and prompt-cache warming then treat the
+	 * model like that wire; requests still go through the model's own `api`.
+	 */
+	wireApi?: Api;
 	/** Reviewed thinking capability; omitted when request-time discovery should determine support. */
 	reasoning?: boolean;
 	/** Optional canonical thinking capability metadata for per-model effort support. */
