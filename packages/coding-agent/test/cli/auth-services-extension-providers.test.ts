@@ -203,7 +203,10 @@ test("the broker sweep skips an extension login that refreshes only on use", asy
 	}
 });
 
-test("the gateway check leaves an expired extension login that refreshes only on use unrefreshed", async () => {
+test.each([
+	{ cmd: "check", strict: false },
+	{ cmd: "check --strict", strict: true },
+])("the gateway $cmd leaves an expired extension login that refreshes only on use unrefreshed", async ({ strict }) => {
 	using dir = TempDir.createSync("omp-gateway-check-on-use-");
 	const extension = await writeProviderExtension(dir, "http://127.0.0.1:9/token", PROVIDER, true);
 	const refreshes: string[] = [];
@@ -244,7 +247,7 @@ test("the gateway check leaves an expired extension login that refreshes only on
 		const output = await captureStdout(() =>
 			runAuthGatewayCommand({
 				action: "check",
-				flags: { json: true, extensions: [extension], noExtensions: true },
+				flags: { json: true, strict, extensions: [extension], noExtensions: true },
 			}),
 		);
 		const { credentials } = JSON.parse(output) as { credentials: CredentialHealthResult[] };
