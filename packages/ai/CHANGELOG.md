@@ -4,6 +4,7 @@
 
 ### Added
 
+- `usage.setProvider` takes a `CredentialRankingStrategy` for the runtime usage provider it installs; account selection, usage blocks and health use it ahead of `rankingStrategyResolver` while the override stays ([#23410](https://github.com/can1357/oh-my-pi/pull/23410) by [@Xytronix](https://github.com/Xytronix)).
 - `OAuthProviderInterface.refreshOnUseOnly` refreshes a login only behind a request about to use it: the auth broker's background sweep skips its accounts and announces no rotation for them, usage probes report with the token they have, a credential health check without a completion probe reports an expired account as unverified, and credential selection mints a token only for the account it serves with ([#23406](https://github.com/can1357/oh-my-pi/pull/23406) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed
