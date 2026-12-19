@@ -57,6 +57,7 @@ import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-st
 import { litellmUsageProvider } from "@oh-my-pi/pi-ai/usage/litellm";
 import { wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
+import { compileRuleDirectives } from "@oh-my-pi/pi-catalog/compat/axes";
 import {
 	cascadeRulesRevision,
 	catalogAxisProviders,
@@ -7181,6 +7182,8 @@ export class ModelRegistry {
 			},
 			"runtime-register",
 		);
+		// Rules install after a source handoff; an invalid directive must fail before it clears the previous owner.
+		if (config.rules) compileRuleDirectives(config.rules);
 	}
 
 	#createRuntimeModelManagerOptions(
