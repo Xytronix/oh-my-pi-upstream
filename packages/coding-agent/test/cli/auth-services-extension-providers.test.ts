@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { AuthStorage, getOAuthProviders, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient, AuthBrokerRefresher, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
@@ -22,6 +23,8 @@ import { captureStdout } from "../helpers/t-coding-agen-41";
 const PROVIDER = "acme-login";
 const CONFIGURED_PROVIDER = "acme-configured";
 const BEARER = "broker-ext-token";
+// POSIX mode bits do not deny reads to root and are not enforced on Windows.
+const skipPermissionTests = process.platform === "win32" || process.getuid?.() === 0;
 
 afterEach(() => {
 	unregisterOAuthProvider(PROVIDER);
@@ -68,6 +71,19 @@ async function writeProviderExtension(
 `,
 	);
 	return file;
+}
+
+/** Runs `use` with an extension path inside a directory nobody may enter, so stat'ing it fails with EACCES. */
+async function withUnreadableExtension(dir: TempDir, use: (unreadable: string) => Promise<void>): Promise<void> {
+	const locked = dir.join("locked");
+	const unreadable = dir.join("locked", "account.ts");
+	await Bun.write(unreadable, "export default function () {}\n");
+	await fs.chmod(locked, 0o000);
+	try {
+		await use(unreadable);
+	} finally {
+		await fs.chmod(locked, 0o700);
+	}
 }
 
 test("the broker refreshes the login of an extension provider", async () => {
@@ -215,4 +231,32 @@ test("the broker skips configured extensions with --no-extensions but loads --ex
 	const ids = getOAuthProviders().map(provider => provider.id);
 	expect(ids).toContain(PROVIDER);
 	expect(ids).not.toContain(CONFIGURED_PROVIDER);
+});
+
+test.skipIf(skipPermissionTests)("the broker skips an extension path it cannot read and loads the rest", async () => {
+	using dir = TempDir.createSync("omp-broker-unreadable-ext-");
+	const readable = await writeProviderExtension(dir, "http://127.0.0.1:9/token");
+	await withUnreadableExtension(dir, unreadable =>
+		loadBrokerExtensionProviders(Settings.isolated(), { extensions: [unreadable, readable], noExtensions: true }),
+	);
+	expect(getOAuthProviders().map(provider => provider.id)).toContain(PROVIDER);
+});
+
+test.skipIf(skipPermissionTests)("the gateway skips an extension path it cannot read and serves the rest", async () => {
+	using dir = TempDir.createSync("omp-gateway-unreadable-ext-");
+	const readable = await writeProviderExtension(dir, "http://127.0.0.1:9/token");
+	const storage = await AuthStorage.create(":memory:");
+	try {
+		await withUnreadableExtension(dir, async unreadable => {
+			const registry = await createGatewayModelRegistry(storage, Settings.isolated(), {
+				extensions: [unreadable, readable],
+				noExtensions: true,
+			});
+			expect(gatewayRoutableModels(registry).map(model => `${model.provider}/${model.id}`)).toContain(
+				`${PROVIDER}/acme-chat`,
+			);
+		});
+	} finally {
+		storage.close();
+	}
 });
