@@ -1,5 +1,5 @@
 import type { ApiKeyResolver, InferenceSessionContext } from "@oh-my-pi/pi-ai";
-import { isTranscriptionApi, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
+import { isTranscriptionApi, type TranscriptionHandler, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { openMicrophone } from "../utils/microphone";
 import type { ModelBrowserRegistry } from "../modes/view-model/overlays/model-browser";
@@ -61,6 +61,8 @@ function stopLateRecorder(recorder: CaptureHandle): void {
 
 interface SttRegistry extends ModelBrowserRegistry {
 	resolver(model: Model<Api>, sessionId?: string): ApiKeyResolver;
+	/** The extension transcription that replaces `provider`'s transport, if one is registered. */
+	getProviderTranscribe(provider: string): TranscriptionHandler | undefined;
 }
 
 export interface STTControllerDependencies {
@@ -418,6 +420,7 @@ export class STTController {
 						inferenceSession,
 						requestPurpose: inferenceSession?.purpose ?? "main",
 					},
+					registry.getProviderTranscribe(model.provider),
 				);
 				return result.text;
 			},
