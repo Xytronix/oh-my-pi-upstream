@@ -78,6 +78,7 @@ _decode_streaming_behavior = cast("Decoder[StreamingBehavior]", literal(_STREAMI
 
 
 PromptStreamingBehavior: TypeAlias = Literal["steer", "followUp", "aside"]
+"""How a `prompt` reaches a busy agent: `steer` interrupts the tool batch, `followUp` waits for the run to finish, `aside` joins at the next step boundary without interrupting."""
 _PROMPT_STREAMING_BEHAVIOR_VALUES: Final[frozenset[str]] = frozenset({"steer", "followUp", "aside"})
 _decode_prompt_streaming_behavior = cast("Decoder[PromptStreamingBehavior]", literal(_PROMPT_STREAMING_BEHAVIOR_VALUES))
 
@@ -227,6 +228,7 @@ AgentCommunication = TypedDict("AgentCommunication", {"kind": "Literal[\"irc\"]"
 
 
 PromptSource = TypedDict("PromptSource", {"kind": "Literal[\"agent\"]", "from": "str", "name": "NotRequired[str]", "title": "NotRequired[str]", "route": "NotRequired[Literal[\"omp\", \"supervisor\", \"grok-webhook\"]]"})
+"""Sender of a `prompt` another agent sent through the host: the model reads it as that agent's message, never the user's, and it never runs as a slash command or skill."""
 
 
 class TextContent(TypedDict):

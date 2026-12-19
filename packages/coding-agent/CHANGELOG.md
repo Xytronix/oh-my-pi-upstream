@@ -13,6 +13,10 @@
 - Extension OAuth providers can set `oauth.refreshOnUseOnly` so idle logins refresh only behind a request that uses them ([#23406](https://github.com/can1357/oh-my-pi/pull/23406) by [@Xytronix](https://github.com/Xytronix)).
 - `spotlight.ranker: judge` now covers `spotlight` compaction and `omp spot` too: the session's `judge` role ranks them and Stencil gets no credential lookup, access probe or request; `/compact spotlight`, idle and cold-resume compaction offer the method whenever judgments are enabled. `auto` asks Spotlight first and hands a request it cannot answer (no login, refused account, timeout) to the judge
 
+### Changed
+
+- An RPC `prompt` with an agent `source` now skips native `input` handlers, does not read the `@path` mentions of its text into context, waits out a run the agent started on its own when it has no `streamingBehavior`, and is recorded without starting a turn when a host `abort` leaves its aside undelivered. A `prompt` with an unknown `streamingBehavior`, or a `source.from` that is not an agent id (1 to 128 letters, digits, or any of `_ . : @ / -`), fails with an error response, and `null` for either field reads as omitted ([#23423](https://github.com/can1357/oh-my-pi/pull/23423) by [@Xytronix](https://github.com/Xytronix)).
+
 ### Fixed
 
 - Fixed extension web search hooks being skipped for custom-API models when the built-in grounding backend did not support their API ([#23414](https://github.com/can1357/oh-my-pi/pull/23414) by [@Xytronix](https://github.com/Xytronix)).

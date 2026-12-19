@@ -34,6 +34,8 @@ const held: MockResponse = { content: ["Started"], delayMs: 600_000 };
 //   as a live-steering provider (Codex `response.steer`) does, then holds.
 // - "live-steer-hold": accepts live steering, then stays in flight until aborted.
 // - "peer-queue": waits for an explicit release and snapshots the real Agent queues.
+// - "agent-run": the agent starts a run on its own (no client prompt) at startup; its call
+//   answers once a submission is admitted while it streams.
 // QUEUED_RPC_SESSION_FILE opens an isolated file-backed JSONL journal, never history.db.
 // QUEUED_RPC_REQUEST_LOG records actual model requests across fixture restarts.
 const firstCall: Record<string, MockHandler> = {
@@ -81,6 +83,10 @@ const firstCall: Record<string, MockHandler> = {
 		claim.accept();
 		await Bun.write(path.join(process.cwd(), "live-steer-accepted"), "");
 		return { content: ["Started"], delayMs: 60_000 };
+	},
+	"agent-run": async (_context, options) => {
+		while (!session.hasAdmittedSubmission) await delay(10, undefined, { signal: options?.signal });
+		return started;
 	},
 };
 const mock = createMockModel({
@@ -218,4 +224,5 @@ for (const input of JSON.parse(Bun.env.QUEUED_RPC_RAW_INPUTS ?? "[]") as Array<
 		await session.updatePendingInputDispatch(id, input.text, input.images);
 	session.releasePendingInput(id);
 }
+if (Bun.env.QUEUED_RPC_SCRIPT === "agent-run") void agent.prompt("agent-started turn");
 await runRpcMode(session);

@@ -420,6 +420,9 @@ export async function tryRunRpcSkillCommand(
 	return { agentInvoked: true };
 }
 
+/** `source.from` of an agent `prompt`: an agent id, shown to the model as the sender. */
+const RPC_AGENT_ID = /^[\w.:@/-]{1,128}$/;
+
 /**
  * Dependencies for {@link dispatchRpcInputFrame}. Provided by the RPC mode
  * entrypoint; broken out so tests can drive the input loop with stubs.
@@ -2437,21 +2440,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!(await isCurrent())) return "cancelled";
 			let text = command.message;
 			let images = command.images;
-			if (
-				command.type === "prompt" &&
-				command.source !== undefined &&
-				(!isRecord(command.source) ||
-					command.source.kind !== "agent" ||
-					typeof command.source.from !== "string" ||
-					!command.source.from.trim())
-			)
-				throw new Error("source requires kind agent and a non-empty from");
+			// Another agent's prompt is not the client's user's input: it skips their input handlers, as
+			// a peer's IRC message does, and never runs as a command. `null` reads as omitted.
+			const source = command.type === "prompt" ? (command.source ?? undefined) : undefined;
+			const streamingBehavior = command.type === "prompt" ? (command.streamingBehavior ?? undefined) : undefined;
 			// The client's user is attending: peers this instance is talking to get a fresh wake budget.
-			// A prompt sourced from another agent is not the user attending.
-			const fromAgent = command.type === "prompt" && command.source !== undefined;
-			if (!fromAgent && (text.trim() || images?.length)) agentMesh()?.noteUserInput();
+			if (!source && (text.trim() || images?.length)) agentMesh()?.noteUserInput();
 			const runner = session.extensionRunner;
-			if (runner?.hasHandlers("input")) {
+			if (!source && runner?.hasHandlers("input")) {
 				const result = await runner.emitInput(text, images, "rpc");
 				if (!(await isCurrent())) return "cancelled";
 				if (result.handled) return "local";
@@ -2470,13 +2466,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 			// A builtin command can rewrite the prompt; only text the client sent is typed.
 			let typed = true;
-			if (command.type === "prompt" && !command.source) {
+			if (command.type === "prompt" && !source) {
 				if (!ticket) return "cancelled";
 				const skillResult = await dispatchRpcSkillPrompt({
 					ticket,
 					session,
 					message: text,
-					streamingBehavior: command.streamingBehavior,
+					streamingBehavior,
 					results: promptResults,
 					onError: onPromptError(command.id, "prompt"),
 					extensionUserMessageTracker,
@@ -2526,20 +2522,20 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 			}
 			if (!(await isCurrent()) || !ticket) return "cancelled";
-			const incoming =
-				command.type === "prompt" && command.source
-					? prompt.render(ircIncomingTemplate, {
-							from: escapeHarnessTags(command.source.from),
-							message: escapeHarnessTags(text),
-							replyTo: "",
-							interrupting: session.isStreaming && command.streamingBehavior === "steer",
-							relayOnStop: false,
-						})
-					: text;
+			const incoming = source
+				? prompt.render(ircIncomingTemplate, {
+						from: escapeHarnessTags(source.from),
+						message: escapeHarnessTags(text),
+						replyTo: "",
+						// Steers and asides end an interruptible wait; a follow-up or a prompt taking the next turn does not.
+						interrupting: session.isStreaming && (streamingBehavior === "steer" || streamingBehavior === "aside"),
+						relayOnStop: false,
+					})
+				: text;
 			await watchAndReportPromptResult({
 				ticket,
 				startPrompt: onPromptAdmitted =>
-					command.type === "prompt" && command.source
+					source
 						? session.promptCustomMessage(
 								{
 									customType: "irc:incoming",
@@ -2547,23 +2543,25 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 									display: true,
 									details: {
 										id: command.id,
-										from: command.source.from,
+										from: source.from,
 										to: session.getAgentId(),
-										fromPeer: parseAgentPeerMetadata(command.source),
+										fromPeer: parseAgentPeerMetadata(source),
 										message: text,
 									},
 									attribution: "agent",
 								},
 								{
-									streamingBehavior: command.streamingBehavior,
+									streamingBehavior,
 									onPromptAdmitted,
 									onPromptQueued: queued => promptResults.queued(ticket, queued),
 									throwOnDrop: true,
+									waitOutAgentStartedRuns: true,
+									skipFileMentions: true,
 								},
 							)
 						: session.prompt(text, {
 								images,
-								...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
+								streamingBehavior,
 								onPromptAdmitted,
 								onPromptQueued: queued => promptResults.queued(ticket, queued),
 								throwOnDrop: true,
@@ -2602,6 +2600,27 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "prompt": {
+				// `null` reads as omitted, as it did before these fields were checked.
+				const streamingBehavior = command.streamingBehavior ?? undefined;
+				const source = command.source ?? undefined;
+				if (
+					streamingBehavior !== undefined &&
+					streamingBehavior !== "steer" &&
+					streamingBehavior !== "followUp" &&
+					streamingBehavior !== "aside"
+				) {
+					return error(id, "prompt", 'streamingBehavior must be "steer", "followUp" or "aside"');
+				}
+				if (source !== undefined && (!isRecord(source) || source.kind !== "agent")) {
+					return error(id, "prompt", 'source.kind must be "agent"');
+				}
+				if (source !== undefined && (typeof source.from !== "string" || !RPC_AGENT_ID.test(source.from))) {
+					return error(
+						id,
+						"prompt",
+						"source.from must be an agent id: 1 to 128 letters, digits, or any of _ . : @ / -",
+					);
+				}
 				// Taken before any dispatch so a builtin that schedules a turn (e.g. `/retry`)
 				// cannot start its run ahead of the prompt's event-stream position.
 				const ticket = promptResults.begin(id);

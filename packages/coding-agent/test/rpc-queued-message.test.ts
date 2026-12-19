@@ -9,7 +9,12 @@ import {
 	fitAbortAndRestoreQueueResponse,
 	fitRemoveQueuedMessageResponse,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
-import type { RpcPromptResultFrame, RpcResponse, RpcSessionState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import type {
+	RpcPromptResultFrame,
+	RpcPromptSource,
+	RpcResponse,
+	RpcSessionState,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { QueuedInputJournalEvent } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
 import { QUEUED_INPUT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -32,7 +37,8 @@ describe("RPC queued-message editing", () => {
 		| "until-steer"
 		| "instant"
 		| "peer-queue"
-		| "paused-job";
+		| "paused-job"
+		| "agent-run";
 	function createClient(
 		script?: FirstCallScript,
 		persistent = false,
@@ -821,6 +827,105 @@ describe("RPC queued-message editing", () => {
 			await reopen();
 			expect(await client.getPendingInputRecovery()).toEqual([]);
 			expect(await modelRequests()).toHaveLength(3);
+		}, 30_000);
+	});
+
+	describe("prompt from an agent source", () => {
+		const supervisor: RpcPromptSource = { kind: "agent", from: "supervisor" };
+		const fromSupervisor = (message: string) => ({
+			role: "custom",
+			customType: "irc:incoming",
+			attribution: "agent",
+			details: { from: "supervisor", message },
+		});
+
+		/** Sends a prompt and waits for its own `prompt_result`. */
+		async function promptResultOf(send: () => Promise<string>): Promise<RpcPromptResultFrame> {
+			const results: RpcPromptResultFrame[] = [];
+			const reported = Promise.withResolvers<void>();
+			let id: string | undefined;
+			const unsubscribe = client.onPromptResult(result => {
+				results.push(result);
+				if (result.id === id) reported.resolve();
+			});
+			try {
+				id = await send();
+				if (!results.some(result => result.id === id)) {
+					await withTimeout(reported.promise, 10_000, "The prompt never reported its result");
+				}
+				return results.find(result => result.id === id)!;
+			} finally {
+				unsubscribe();
+			}
+		}
+
+		test("on an idle session it does not read a file the agent's text mentions into context", async () => {
+			await Bun.write(path.join(directory, "notes.txt"), "NOTES_FILE_BODY");
+			await client.start();
+			const result = await promptResultOf(() =>
+				client.prompt("compare with @notes.txt", undefined, undefined, supervisor),
+			);
+			expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["custom", "assistant"]);
+			expect(JSON.stringify(messages)).not.toContain("NOTES_FILE_BODY");
+		}, 30_000);
+
+		test("without a streamingBehavior it waits out a run the agent started on its own and takes the next turn", async () => {
+			client = createClient("agent-run");
+			await client.start();
+			await withTimeout(
+				(async () => {
+					while (!(await client.getState()).isStreaming);
+				})(),
+				10_000,
+				"The agent-started run never streamed",
+			);
+			const result = await promptResultOf(() => client.prompt("check the build", undefined, undefined, supervisor));
+			expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom", "assistant"]);
+			expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
+			// It took a turn of its own, so it never tells the model that it cut a wait short.
+			expect(JSON.stringify(messages[2])).not.toContain("interruptible wait");
+		}, 30_000);
+
+		test("a host abort records an undelivered aside without starting a turn for it", async () => {
+			await startStreamingTurn();
+			await client.prompt("check the build", undefined, "aside", supervisor);
+			await client.abort();
+			await client.waitForSettled(10_000);
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom"]);
+			expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
+		}, 30_000);
+
+		test("reads a null streamingBehavior or source as omitted", async () => {
+			await client.start();
+			const result = await promptResultOf(() =>
+				client.prompt("hello", undefined, null as unknown as undefined, null as unknown as undefined),
+			);
+			expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			expect(userTexts(await client.getMessages())).toEqual(turns("hello"));
+		}, 30_000);
+
+		test("rejects an unknown streamingBehavior or source and delivers nothing", async () => {
+			await client.start();
+			for (const [streamingBehavior, source] of [
+				["interrupt", undefined],
+				[undefined, { kind: "user", from: "supervisor" }],
+				[undefined, { kind: "agent", from: " " }],
+				[undefined, { kind: "agent", from: "super`visor" }],
+			]) {
+				const sent = client.prompt(
+					"hello",
+					undefined,
+					streamingBehavior as unknown as "aside",
+					source as unknown as RpcPromptSource,
+				);
+				expect(await rejectionOf(sent)).toMatchObject({ command: "prompt" });
+			}
+			expect(await client.getMessages()).toEqual([]);
 		}, 30_000);
 	});
 

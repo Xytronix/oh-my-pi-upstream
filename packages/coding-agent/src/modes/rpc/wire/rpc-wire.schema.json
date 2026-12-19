@@ -973,7 +973,8 @@
 					"const": "agent"
 				},
 				"from": {
-					"type": "string"
+					"type": "string",
+					"description": "Id of the sending agent, shown to the model as the sender: 1 to 128 letters, digits, or any of `_ . : @ / -`."
 				},
 				"name": {
 					"type": "string"
@@ -994,6 +995,7 @@
 				"kind",
 				"from"
 			],
+			"description": "Sender of a `prompt` another agent sent through the host: the model reads it as that agent's message, never the user's, and it never runs as a slash command or skill.",
 			"x-open": true
 		},
 		"TextContent": {
@@ -2515,7 +2517,8 @@
 				"followUp",
 				"aside"
 			],
-			"type": "string"
+			"type": "string",
+			"description": "How a `prompt` reaches a busy agent: `steer` interrupts the tool batch, `followUp` waits for the run to finish, `aside` joins at the next step boundary without interrupting."
 		},
 		"QueuedMessageQueue": {
 			"enum": [
