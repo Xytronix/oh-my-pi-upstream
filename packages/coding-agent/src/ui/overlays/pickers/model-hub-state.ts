@@ -499,10 +499,12 @@ export class ModelHubState {
 				(registry.isUsingOAuth?.(model) ?? false) && !(model.cost && hasTokenPrice(model.cost)),
 			fastTier: model => this.fastTier(model),
 			granted: model => this.policyMarked(model),
+			watchedItems: () => this.#availableItems,
 		});
 		this.browser.onActivate = item => this.#activateItem(item);
 		this.browser.onCancel = () => this.callbacks.onCancel();
 		this.browser.onQueryChange = query => this.#onQueryChanged(query);
+		this.browser.onPriceChange = () => this.#onQueryChanged(this.browser.query);
 		this.browser.onSelectionChange = item => {
 			if (item?.selector !== this.#committed?.selector) this.#committed = null;
 			if (item?.selector !== this.#selectedSelector) {
@@ -536,10 +538,11 @@ export class ModelHubState {
 		}
 	}
 
-	/** Cancel pending provider refreshes and route tests (the host calls this when the hub closes). */
+	/** Cancel pending provider refreshes, route tests and price wakeups (the host calls this when the hub closes). */
 	dispose(): void {
 		this.#disposed = true;
 		this.#nativeEditor?.test?.controller.abort();
+		this.browser.dispose();
 		for (const timer of this.#scheduledRefreshes.values()) clearTimeout(timer);
 		this.#scheduledRefreshes.clear();
 		this.#refreshingProviders.clear();

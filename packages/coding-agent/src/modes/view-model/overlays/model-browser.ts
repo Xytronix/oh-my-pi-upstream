@@ -12,6 +12,8 @@ import {
 	getFactoryDroidCreditRate,
 	getModelPricingStatus,
 	modelsAreEqual,
+	type PlanRateAt,
+	planRateAt,
 } from "@oh-my-pi/pi-catalog/models";
 import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { formatModelPrice } from "@oh-my-pi/pi-catalog/utils";
@@ -886,7 +888,12 @@ export class ModelSearchIndex {
 		const raw = modelSearchText(item);
 		if (entry?.dynamicText === raw) return entry;
 		const fresh: ModelSearchEntry = { text: new FuzzyText(raw) };
-		if (item.model.cost?.timeBased || item.model.factoryDroidCreditCards?.length) fresh.dynamicText = raw;
+		if (
+			item.model.cost?.timeBased ||
+			item.model.factoryDroidCreditCards?.length ||
+			item.model.planRate?.changes?.length
+		)
+			fresh.dynamicText = raw;
 		this.#entries.set(item, fresh);
 		return fresh;
 	}
@@ -1065,25 +1072,34 @@ function listPrice(model: Model, text: string): string {
 	return pricingDeclaration(model) === "included" ? text.replace(/./gu, "$&\u0336") : text;
 }
 
-/** Zero known token rates and no subscription-credit charge, unless a declared pricing state says otherwise. */
+/** No token price and no plan draw now. */
 export function isFreeModel(model: Model): boolean {
+	return hasFreeTokens(model) && (modelPlanRate(model)?.rate ?? 0) === 0;
+}
+
+/** No token price: zero known rates, unless a pricing state is declared (then only `free`). */
+function hasFreeTokens(model: Model): boolean {
 	const declared = declaredPricingStatus(model);
 	return declared === undefined ? hasFreeRates(model) : declared === "free";
 }
 
 function hasFreeRates(model: Model): boolean {
 	const cost = model.cost ? getEffectiveTokenCost(model.cost) : undefined;
-	const credits = getFactoryDroidCreditRate(model)?.rate;
-	return (
-		!(
-			cost === undefined ||
-			cost.unknown === true ||
-			(cost.unknownLegs?.length ?? 0) > 0 ||
-			cost.input !== 0 ||
-			cost.output !== 0
-		) &&
-		(credits === undefined || credits === 0)
+	return !(
+		cost === undefined ||
+		cost.unknown === true ||
+		(cost.unknownLegs?.length ?? 0) > 0 ||
+		cost.input !== 0 ||
+		cost.output !== 0
 	);
+}
+
+/**
+ * How fast `model` draws a subscription's allowance at `timestamp` (default now), with the next dated change:
+ * its declared `planRate`, else its Factory Droid Standard Credits rate.
+ */
+function modelPlanRate(model: Model, timestamp?: number): PlanRateAt | undefined {
+	return planRateAt(model, timestamp) ?? getFactoryDroidCreditRate(model, timestamp);
 }
 
 /** One per-million price leg: `3`, `0.25`, `12.5`; `?` when unknown. */
@@ -1094,19 +1110,23 @@ export function formatCostLeg(n: number, unknown = false): string {
 	return s.includes(".") ? s.replace(/\.?0+$/, "") : s;
 }
 
-/** `2× from 2026-11-22` when a dated credit card changes the rate in force now. */
-export function nextCreditRateNote(model: Model): string | undefined {
-	const next = getFactoryDroidCreditRate(model)?.next;
+/** `2× from 2027-01-15` when a dated change alters the plan rate in force now. */
+export function nextPlanRateNote(model: Model): string | undefined {
+	const next = modelPlanRate(model)?.next;
 	return next ? `${formatCostLeg(next.rate)}× from ${new Date(next.at).toISOString().slice(0, 10)}` : undefined;
 }
 
-/** A dollar price with the credit rate in force now (`$3/15 2×`); the badge alone without a dollar reference. */
-function withCreditBadge(model: Model, price: string): string {
-	const credits = getFactoryDroidCreditRate(model);
-	if (credits === undefined) return price;
-	const badge = `${formatCostLeg(credits.rate)}×`;
-	const cost = model.cost ? getEffectiveTokenCost(model.cost) : undefined;
-	return cost && (cost.input !== 0 || cost.output !== 0) ? `${price} ${badge}` : badge;
+/**
+ * The token price fact `tokens` with the plan rate in force now after it (`$3/$15 2×`, `included 2×`); the
+ * rate alone when the tokens are free (`2×`), and `tokens` as is when the plan draws nothing either.
+ */
+function withPlanRate(model: Model, tokens: string): string {
+	const rate = modelPlanRate(model)?.rate;
+	if (rate === undefined) return tokens;
+	const free = hasFreeTokens(model);
+	if (free && rate === 0) return tokens;
+	const badge = `${formatCostLeg(rate)}×`;
+	return free ? badge : `${tokens} ${badge}`;
 }
 
 const PRICING_LABELS: Record<Exclude<ModelPricingStatus, "fixed">, { short: string; detail: string }> = {
@@ -1121,21 +1141,26 @@ function catalogPrice(model: Model): string {
 	return formatModelPrice(model.cost ? getEffectiveTokenCost(model.cost) : undefined, false);
 }
 
-/** List/detail dollar pair with any credit badge. Declared states and free cards stay words; numeric cards use the catalog formatter. */
+/**
+ * List/detail dollar pair with the plan rate in force (`$3/$15 2×`). Declared states and free cards stay
+ * words; numeric cards use the catalog formatter.
+ */
 export function formatCostPair(model: Model): string {
 	const declared = declaredPricingStatus(model);
-	if (declared !== undefined) return PRICING_LABELS[declared].short;
-	if (hasFreeRates(model)) return "free";
-	return withCreditBadge(model, listPrice(model, catalogPrice(model)));
+	if (declared !== undefined) return withPlanRate(model, PRICING_LABELS[declared].short);
+	return withPlanRate(model, hasFreeRates(model) ? "free" : listPrice(model, catalogPrice(model)));
 }
 
-/** Detail price fact: catalog `$in/$out per M`, `free per M`, or the declared pricing state. */
+/**
+ * Detail price fact: catalog `$in/$out per M`, `free per M`, or the declared pricing state; the plan rate in
+ * force after it (`$3/$15 per M 2×`).
+ */
 export function formatCostDetail(model: Model): string {
 	const declared = declaredPricingStatus(model);
-	if (declared !== undefined) return PRICING_LABELS[declared].detail;
-	if (isFreeModel(model)) return "free per M";
+	if (declared !== undefined) return withPlanRate(model, PRICING_LABELS[declared].detail);
+	if (hasFreeRates(model)) return withPlanRate(model, "free per M");
 	const included = pricingDeclaration(model) === "included" ? " (included)" : "";
-	return `${withCreditBadge(model, listPrice(model, catalogPrice(model)))} per M${included}`;
+	return withPlanRate(model, `${listPrice(model, catalogPrice(model))} per M${included}`);
 }
 
 /** Row price: subscription billing stays `(sub)`; otherwise the shared cost pair. */
@@ -1144,40 +1169,51 @@ export function rowPrice(model: Model, subscription: boolean): string {
 }
 
 /**
- * When the price facts of `model` (its price, `free`, the credit badge) may
- * next change: the earliest dated rate or credit card still ahead; infinity
- * when none is pending. Reads the clock only for rows with dated cards.
+ * When the price facts of `model` (its price, `free`, the plan-rate badge) may next change: the earliest
+ * dated rate card, credit card or plan-rate change still ahead; infinity when none is pending. Reads the
+ * clock only for rows with dated ones.
  */
 export function nextPriceChange(model: Model): number {
 	const rates = model.cost?.timeBased?.effectiveRates;
 	const credits = model.factoryDroidCreditCards;
-	if (!rates?.length && !credits?.length) return Number.POSITIVE_INFINITY;
+	if (!rates?.length && !credits?.length && !model.planRate?.changes?.length) return Number.POSITIVE_INFINITY;
 	const now = Date.now();
-	let next = Number.POSITIVE_INFINITY;
+	let next = planRateAt(model, now)?.next?.at ?? Number.POSITIVE_INFINITY;
 	for (const card of rates ?? []) if (card.effectiveFrom > now && card.effectiveFrom < next) next = card.effectiveFrom;
 	for (const card of credits ?? [])
 		if (card.effectiveFrom > now && card.effectiveFrom < next) next = card.effectiveFrom;
 	return next;
 }
 
-/** `$3·15` price fact of a picker row; `—` without known rates, `?` for an unknown leg. */
+/** `$3·15` price fact of a picker row, with the plan rate in force (`$3·15 2×`). */
 export function pickerPrice(model: Model): string {
+	return withPlanRate(model, pickerTokenPrice(model));
+}
+
+/** `$3·15` token price; `?` for an unknown leg, a dash without known rates. */
+function pickerTokenPrice(model: Model): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].short;
-	if (isFreeModel(model)) return "free";
+	if (hasFreeRates(model)) return "free";
 	const cost = model.cost ? getEffectiveTokenCost(model.cost) : undefined;
 	if (!cost || cost.unknown) return "—";
-	return withCreditBadge(
+	return listPrice(
 		model,
-		listPrice(
-			model,
-			`$${formatCostLeg(cost.input, cost.unknownLegs?.includes("input"))}·${formatCostLeg(cost.output, cost.unknownLegs?.includes("output"))}`,
-		),
+		`$${formatCostLeg(cost.input, cost.unknownLegs?.includes("input"))}·${formatCostLeg(cost.output, cost.unknownLegs?.includes("output"))}`,
 	);
 }
 
-/** Per-million token rates, or a non-rate pricing label without units. */
+/**
+ * Per-million token rates, or a non-rate pricing label without units; then the plan rate in force and its
+ * next dated change (`$3 in · $15 out per M 2× (1× from 2027-01-15)`, `free (2× from 2027-01-15)`).
+ */
 export function previewPrice(model: Model): string {
+	const price = withPlanRate(model, previewTokenPrice(model));
+	const note = nextPlanRateNote(model);
+	return note ? `${price} (${note})` : price;
+}
+
+function previewTokenPrice(model: Model): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].detail;
 	if (hasFreeRates(model)) return "free";
@@ -1188,10 +1224,8 @@ export function previewPrice(model: Model): string {
 		`${listPrice(model, `$${formatCostLeg(cost.output, cost.unknownLegs?.includes("output"))}`)} out`,
 	];
 	if (cost.cacheRead > 0) parts.push(`${listPrice(model, `$${formatCostLeg(cost.cacheRead)}`)} cache`);
-	const priced = withCreditBadge(model, parts.join(" · "));
-	const note = nextCreditRateNote(model);
 	const included = pricingDeclaration(model) === "included" ? " (included)" : "";
-	return `${priced}${note ? ` (${note})` : ""} per M${included}`;
+	return `${parts.join(" · ")} per M${included}`;
 }
 
 /** Where the catalog's benchmark metrics (`int`, catalog `tps`) come from. */
