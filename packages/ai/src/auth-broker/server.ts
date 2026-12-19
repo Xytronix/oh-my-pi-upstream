@@ -11,9 +11,10 @@
  */
 
 import { type Type, type } from "@oh-my-pi/omptype";
-import { authPolicyFor, providerRefreshesOnUseOnly } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AuthCredentialSnapshotEntry, AuthStorage, StoredCredentialBlock } from "../auth-storage";
+import { refreshesOnUseOnly } from "../registry/oauth";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
 import { AuthBrokerRefresher, type AuthBrokerRefresherSchedule } from "./refresher";
@@ -340,9 +341,10 @@ function computeRotatesInMs(
 	serverNowMs: number,
 ): number | null {
 	if (!schedule.enabled || entry.credential.type !== "oauth") return null;
-	// The sweep skips `refresh { on-use-only #true }` rows; announcing a rotation would
-	// only make clients wait before each request for one that never comes.
-	if (providerRefreshesOnUseOnly(entry.provider)) return null;
+	// The sweep skips on-use-only logins (`refresh { on-use-only #true }` or an OAuth provider's
+	// `refreshOnUseOnly`); announcing a rotation would only make clients wait before each request
+	// for one that never comes.
+	if (refreshesOnUseOnly(entry.provider)) return null;
 	const expires = entry.credential.expires;
 	if (typeof expires !== "number" || !Number.isFinite(expires)) return null;
 	if (!Number.isFinite(nextSweepAt) || !Number.isFinite(schedule.intervalMs) || schedule.intervalMs <= 0) return null;

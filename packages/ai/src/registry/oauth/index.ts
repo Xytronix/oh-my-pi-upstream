@@ -7,6 +7,7 @@ import {
 	providerDisabledReason,
 	providerListedFrom,
 	providerLoginWarning,
+	providerRefreshesOnUseOnly,
 	scheduledDisablesInEffect,
 } from "@oh-my-pi/pi-catalog/compat/auth";
 import { assertNotNativeTransportRegistration } from "../../api-registry";
@@ -93,6 +94,15 @@ export function unregisterOAuthProvider(id: string): void {
  */
 export function getOAuthProvider(id: OAuthProviderId): OAuthProviderInterface | undefined {
 	return customOAuthProviders.get(id);
+}
+
+/**
+ * Whether `provider`'s login refreshes a grant only behind a request about to use it: its auth rule says
+ * `refresh { on-use-only #true }`, or its registered OAuth provider sets
+ * {@link OAuthProviderInterface.refreshOnUseOnly}.
+ */
+export function refreshesOnUseOnly(provider: string): boolean {
+	return providerRefreshesOnUseOnly(provider) || customOAuthProviders.get(provider)?.refreshOnUseOnly === true;
 }
 
 /**
