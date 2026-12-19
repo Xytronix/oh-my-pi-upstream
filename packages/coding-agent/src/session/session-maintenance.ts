@@ -195,7 +195,7 @@ import {
 	cfgSnapcompactShape,
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
-import { journalCompletion } from "./model-usage-journal";
+import { journalCompletion, modelUsageRecord } from "./model-usage-journal";
 import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity } from "./settings";
 
 export type CompactionCheckResult = Readonly<{
@@ -1069,7 +1069,7 @@ export class SessionMaintenance {
 		};
 		return usage => {
 			const entryId = this.#host.sessionManager.appendModelUsage(
-				{ purpose: `compaction:${method}`, ...usage },
+				modelUsageRecord(`compaction:${method}`, usage),
 				owner,
 			);
 			if (entryId) owner.parentId = entryId;

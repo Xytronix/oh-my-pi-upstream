@@ -94,13 +94,17 @@ function stubCompact(
 			const result = outcome(model, preparation, attempts.length);
 			if (result instanceof Error) throw result;
 			if (gateway) {
-				options?.onUsage?.({
+				const response: ai.AssistantMessage = {
 					...assistantMsg("summary"),
 					api: model.api,
 					provider: model.provider,
 					model: model.id,
+					duration: 36_685.3,
+					ttft: 123,
+					providerPayload: { type: "anthropicCompaction", provider: model.provider, content: "summary" },
 					...gateway,
-				});
+				};
+				options?.onUsage?.(response);
 			}
 			return {
 				summary: result,
@@ -154,11 +158,18 @@ describe("compaction prefers the current session model over modelRoles.default",
 			inferenceSession: { id: session!.sessionManager.getSessionId() },
 			requestPurpose: "compaction",
 		});
-		expect(session!.sessionManager.getEntries().find(entry => entry.type === "model_usage")).toMatchObject({
+		const entry = session!.sessionManager.getEntries().find(entry => entry.type === "model_usage");
+		expect(entry).toMatchObject({
+			duration: 36_685.3,
+			ttft: 123,
 			purpose: "compaction:soft",
 			gatewayRequestId: "compaction-final",
 			gatewayRequestIds: ["compaction-first", "compaction-final"],
 		});
+		expect(entry!.timestamp).toBe(new Date(entry!.timestamp).toISOString());
+		expect(entry).not.toHaveProperty("content");
+		expect(entry).not.toHaveProperty("providerPayload");
+		expect(entry).not.toHaveProperty("role");
 	});
 
 	it("falls back when the authenticated Bedrock candidate cannot resolve AWS credentials", async () => {

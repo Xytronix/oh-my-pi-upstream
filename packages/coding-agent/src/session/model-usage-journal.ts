@@ -14,11 +14,30 @@
  * journal?.(message, userPrompt);
  * ```
  */
+import type { CompactionModelUsage } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
-import type { CompletionRecord } from "./session-entries";
+import type { CompletionRecord, ModelUsageRecord } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+
+/** A usage callback may receive a full assistant message. Keep payloads and its numeric timestamp out of the ledger. */
+export function modelUsageRecord(purpose: string, message: CompactionModelUsage): ModelUsageRecord {
+	return {
+		purpose,
+		api: message.api,
+		provider: message.provider,
+		model: message.model,
+		usage: message.usage,
+		stopReason: message.stopReason,
+		errorMessage: message.errorMessage,
+		duration: message.duration,
+		ttft: message.ttft,
+		// Fork: the gateway attempts behind the call, for ledger correlation.
+		...(message.gatewayRequestId ? { gatewayRequestId: message.gatewayRequestId } : {}),
+		...(message.gatewayRequestIds ? { gatewayRequestIds: message.gatewayRequestIds } : {}),
+	};
+}
 
 /** Session journal surface that records off-transcript model calls; journal-only managers omit it. */
 export type ModelUsageLedger = Pick<SessionManager, "appendModelUsage" | "getSessionId" | "getLeafId">;
@@ -85,25 +104,10 @@ export function journalCompletion(
 	const owner = { sessionId: manager.getSessionId(), parentId: manager.getLeafId() };
 	return (message, prompt) => {
 		try {
-			manager.appendModelUsage(
-				{
-					purpose: options.purpose,
-					role: options.role,
-					api: message.api,
-					provider: message.provider,
-					model: message.model,
-					usage: message.usage,
-					stopReason: message.stopReason,
-					errorMessage: message.errorMessage,
-					duration: message.duration,
-					ttft: message.ttft,
-					// Fork: the gateway attempts behind the call, for ledger correlation.
-					...(message.gatewayRequestId ? { gatewayRequestId: message.gatewayRequestId } : {}),
-					...(message.gatewayRequestIds ? { gatewayRequestIds: message.gatewayRequestIds } : {}),
-					...(options.usageOnly ? {} : { completion: completionRecord(prompt, message) }),
-				},
-				owner,
-			);
+			const record = modelUsageRecord(options.purpose, message);
+			if (options.role !== undefined) record.role = options.role;
+			if (!options.usageOnly) record.completion = completionRecord(prompt, message);
+			manager.appendModelUsage(record, owner);
 		} catch (error) {
 			logger.debug("model usage journal failed", { purpose: options.purpose, error: String(error) });
 		}
