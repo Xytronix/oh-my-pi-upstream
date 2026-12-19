@@ -280,6 +280,8 @@ export interface ModelPatch {
 	remoteCompaction?: RemoteCompactionConfig<Api>;
 	premiumMultiplier?: number;
 	planRate?: Model<Api>["planRate"];
+	/** Built-in api this custom-api model's requests take ({@link Model.wireApi}). */
+	wireApi?: Api;
 	voice?: string;
 	speechFormats?: Model<Api>["speechFormats"];
 }
@@ -329,6 +331,7 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	}
 	if (patch.premiumMultiplier !== undefined) result.premiumMultiplier = patch.premiumMultiplier;
 	if (patch.planRate !== undefined) result.planRate = patch.planRate;
+	if (patch.wireApi !== undefined) result.wireApi = patch.wireApi;
 	if (patch.voice !== undefined) result.voice = patch.voice;
 	if (patch.speechFormats !== undefined) result.speechFormats = patch.speechFormats;
 	if (patch.cost) {
