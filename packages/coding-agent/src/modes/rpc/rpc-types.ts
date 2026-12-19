@@ -51,9 +51,14 @@ import type { BtwHistoryRecord } from "../../session/btw-history";
  */
 export type RpcMessageUpdates = "full" | "delta";
 
-/** Peer provenance is explicit; optional presentation never changes the sender address. */
+/**
+ * Sender of a `prompt` that another agent sent through the host. The model reads the message as that
+ * agent's, never the user's, and its text is never run as a slash command or skill. Peer provenance
+ * is explicit; optional presentation never changes the sender address.
+ */
 export interface RpcPromptSource extends AgentPeerMetadata {
 	kind: "agent";
+	/** Id of the sending agent, shown to the model as the sender: 1 to 128 letters, digits, or any of `_ . : @ / -`. */
 	from: string;
 }
 

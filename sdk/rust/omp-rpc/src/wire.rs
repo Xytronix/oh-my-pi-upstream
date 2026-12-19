@@ -238,12 +238,14 @@ impl<'de> Deserialize<'de> for AgentCommunication {
 	}
 }
 
+/// Sender of a `prompt` another agent sent through the host: the model reads it as that agent's message, never the user's, and it never runs as a slash command or skill.
 ///
 /// Open record: declared fields are decoded leniently (a value that does not fit stays
 /// in `extra`) and every other key is kept in `extra`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PromptSource {
 	pub kind: Option<LitAgent>,
+	/// Id of the sending agent, shown to the model as the sender: 1 to 128 letters, digits, or any of `_ . : @ / -`.
 	pub from: Option<String>,
 	pub name: Option<String>,
 	pub title: Option<String>,
@@ -3052,6 +3054,7 @@ impl StreamingBehavior {
 	}
 }
 
+/// How a `prompt` reaches a busy agent: `steer` interrupts the tool batch, `followUp` waits for the run to finish, `aside` joins at the next step boundary without interrupting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PromptStreamingBehavior {
 	#[serde(rename = "steer")]

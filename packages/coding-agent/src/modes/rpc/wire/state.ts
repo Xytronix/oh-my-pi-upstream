@@ -13,7 +13,10 @@ export const stateDefs = {
 	QueueMode: "'all' | 'one-at-a-time'",
 	InterruptMode: "'immediate' | 'wait'",
 	StreamingBehavior: "'steer' | 'followUp'",
-	PromptStreamingBehavior: "'steer' | 'followUp' | 'aside'",
+	PromptStreamingBehavior: doc(
+		"'steer' | 'followUp' | 'aside'",
+		"How a `prompt` reaches a busy agent: `steer` interrupts the tool batch, `followUp` waits for the run to finish, `aside` joins at the next step boundary without interrupting.",
+	),
 	QueuedMessageQueue: "'steering' | 'followUp'",
 	CacheWarmingMode: "'off' | 'streaming' | 'idle'",
 	MessageUpdates: doc(

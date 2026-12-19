@@ -18,8 +18,10 @@ export interface AgentCommunication {
 	fromPeer?: AgentPeerMetadata;
 }
 
+/** Sender of a `prompt` another agent sent through the host: the model reads it as that agent's message, never the user's, and it never runs as a slash command or skill. */
 export interface PromptSource {
 	kind: "agent";
+	/** Id of the sending agent, shown to the model as the sender: 1 to 128 letters, digits, or any of `_ . : @ / -`. */
 	from: string;
 	name?: string;
 	title?: string;
@@ -434,6 +436,7 @@ export type InterruptMode = "immediate" | "wait";
 
 export type StreamingBehavior = "steer" | "followUp";
 
+/** How a `prompt` reaches a busy agent: `steer` interrupts the tool batch, `followUp` waits for the run to finish, `aside` joins at the next step boundary without interrupting. */
 export type PromptStreamingBehavior = "steer" | "followUp" | "aside";
 
 export type QueuedMessageQueue = "steering" | "followUp";
