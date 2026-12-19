@@ -4,6 +4,7 @@
 
 ### Added
 
+- `ctx.startAsyncJob` takes `options.deliveryGroup` and `ctx.startAgent` takes `spec.deliveryGroup`: jobs in one group deliver their results together once the last settles, like a `task` wave ([#23415](https://github.com/can1357/oh-my-pi/pull/23415) by [@Xytronix](https://github.com/Xytronix)).
 - `registerProvider` accepts `transcribe`, so an extension provider serves dictation and the `/v1/audio/transcriptions` route of `omp auth-gateway` (`serve` and `stdio`) with its own speech-to-text transport ([#23413](https://github.com/can1357/oh-my-pi/pull/23413) by [@Xytronix](https://github.com/Xytronix)).
 - Extension models with a custom `api` can declare `wireApi`; image byte budgets (tool arguments, uploaded file references) and prompt-cache warming (one-hour tier, OAuth long default, capped replays) treat them like that built-in wire instead of a generic api ([#23412](https://github.com/can1357/oh-my-pi/pull/23412) by [@Xytronix](https://github.com/Xytronix)).
 - Extension models (`registerProvider` `models` and `fetchDynamicModels` rows) can declare `planRate`; the model picker shows the rate beside the price or pricing state, the next dated change in the detail line, updates an open list when a dated price change takes effect, and no longer calls a model `free` while a plan meters it ([#23411](https://github.com/can1357/oh-my-pi/pull/23411) by [@Xytronix](https://github.com/Xytronix)).
