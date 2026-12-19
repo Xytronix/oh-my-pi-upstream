@@ -14,7 +14,7 @@ import { orderedSettings } from "../src/config/all-settings";
 import { cfgStatsJournaledGatewayClients } from "../src/config/fork-settings";
 import { lookup } from "../src/config/registry";
 import { Settings } from "../src/config/settings";
-import { loadDailyActivity, loadWrappedReport } from "../src/stats/activity-client";
+import { loadDailyActivity } from "../src/stats/activity-client";
 
 const isolation = installStatsTestIsolation("@omp-stats-journaled-setting-");
 const ENV_KEY = "PI_STATS_JOURNALED_GATEWAY_CLIENTS";
@@ -205,18 +205,5 @@ describe("stats.journaledGatewayClients", () => {
 		// The cached paint, then the synced one.
 		expect(pushes).toBe(2);
 		expect(accountingStatus(db, "activity")).toBe(expected);
-	});
-
-	it.each([
-		{ config: "Configured", env: undefined, expected: "unjournaled" },
-		{ config: "", env: "Configured", expected: "gateway" },
-	])("preserves the Wrapped sync's directives '$config' across IPC", async ({ config, env, expected }) => {
-		if (env !== undefined) process.env[ENV_KEY] = env;
-		const db = await initDb();
-		seedGateway(db, "wrapped", "Configured", Date.now() - HOUR);
-
-		await loadWrappedReport(new Date().getFullYear(), undefined, config);
-
-		expect(accountingStatus(db, "wrapped")).toBe(expected);
 	});
 });

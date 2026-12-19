@@ -58,7 +58,7 @@ import {
 import { endpointTypes, providerEntry } from "./providers";
 import { compareRevision, parseRevision, type Revision } from "./revision";
 import { classifyModel, stripThinkingVariantSuffix } from "./taxonomy";
-import type { ModelIdentity, RequestPolicy, ResolvedAxes, ResolveTarget } from "./types";
+import type { ModelIdentity, ResolvedAxes, ResolveTarget } from "./types";
 
 /** Result of resolving one model spec through the compat engine. */
 export interface ResolvedModelPolicy<TApi extends Api = Api> {
@@ -67,25 +67,6 @@ export interface ResolvedModelPolicy<TApi extends Api = Api> {
 	thinking: ThinkingConfig | undefined;
 	/** Catalog-data axis assignments (longContext, priority, …) for generation. */
 	catalog: Record<string, unknown>;
-	/** Request-shaping directives for the selected upstream. */
-	request: RequestPolicy;
-}
-
-/** Request routing context is separate from model identity and deployment. */
-export interface ResolveRoute {
-	upstream?: string;
-}
-
-const REQUEST_AXIS_KEYS = Object.values(AXES)
-	.filter(axis => axis.records?.includes("request"))
-	.map(axis => axis.key);
-
-function resolveRequestPolicy(axes: ResolvedAxes): RequestPolicy {
-	const policy: Record<string, unknown> = {};
-	for (const key of REQUEST_AXIS_KEYS) {
-		if (key in axes.wire) policy[key] = axes.wire[key];
-	}
-	return policy as RequestPolicy;
 }
 
 // ---------------------------------------------------------------------------
@@ -549,6 +530,7 @@ function detectOpenAICompat(
 		trustExplicitThinkingOnly: undefined,
 		supportsReasoningParams: true,
 		reasoningOpaqueReplay: false,
+		encryptedReasoningTrace: false,
 		supportsSamplingParams: true,
 		samplingParameters: STANDARD_SAMPLING_PARAMETERS,
 		supportsPenaltyAndStopParams: !(isGrok && reasoningCapable),
@@ -617,7 +599,9 @@ function detectOpenAICompat(
 				: d.isLocalOpenAICompatBackend
 					? "grammar"
 					: undefined,
-		streamFirstEventTimeoutMs: d.isLocalServingBackend ? 0 : undefined,
+		// Present as a key so rules and models.yml `compat` can set it; the local
+		// engine providers declare 0 in their KDL. A loopback URL alone keeps the default.
+		streamFirstEventTimeoutMs: undefined,
 		streamIdleTimeoutMs,
 		neutralizeDeepseekSpecialTokens: false,
 		// Present as a key so models.yml `compat` can set it; unset unless a rule assigns it.
@@ -845,7 +829,7 @@ function resolveOpenAIResponsesPolicy(
 		// Present as keys so models.yml `compat` can set them; unset unless a rule assigns them.
 		promptCacheSessionHeader: undefined,
 		sessionHeader: undefined,
-		streamFirstEventTimeoutMs: isLocalServingBackend ? 0 : spec.compat?.streamFirstEventTimeoutMs,
+		streamFirstEventTimeoutMs: undefined,
 		streamIdleTimeoutMs: isLocalServingBackend
 			? LOCAL_OPENAI_COMPAT_STREAM_IDLE_TIMEOUT_MS
 			: spec.compat?.streamIdleTimeoutMs,
@@ -1535,9 +1519,8 @@ export function resolveDiscoveryApi(spec: ModelSpec<Api>, providerType: string):
  * {@link resolveModelPolicy} without resolving the compat and thinking
  * policies, which dominate its cost on catalog-wide scans.
  */
-export function resolveCatalogAxes(spec: CatalogPolicyInputs, route?: ResolveRoute): Record<string, unknown> {
+export function resolveCatalogAxes(spec: CatalogPolicyInputs): Record<string, unknown> {
 	const target = buildResolveTarget(spec, resolveIdentity(spec));
-	target.upstream = route?.upstream;
 	return resolveCascadeCatalog(target);
 }
 
@@ -1556,16 +1539,12 @@ export function resolveCatalogAxis(model: CatalogPolicyInputs, axis: string): un
  * Resolves the full policy surface for one model spec: structured identity,
  * complete compat record, thinking metadata, and catalog-data corrections.
  */
-export function resolveModelPolicy<TApi extends Api>(
-	spec: ModelSpec<TApi>,
-	route?: ResolveRoute,
-): ResolvedModelPolicy<TApi>;
-export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute): ResolvedModelPolicy<Api> {
+export function resolveModelPolicy<TApi extends Api>(spec: ModelSpec<TApi>): ResolvedModelPolicy<TApi>;
+export function resolveModelPolicy(input: ModelSpec<Api>): ResolvedModelPolicy<Api> {
 	const spec = input.thinking?.unverified ? { ...input, reasoning: undefined, thinking: undefined } : input;
 	const identity = resolveIdentity(spec);
 	const facts = new IdentityFacts(identity);
 	const target = buildResolveTarget(spec, identity);
-	target.upstream = route?.upstream;
 	const axes = resolveCascade(target);
 	const catalogReasoningEffortSupport = axes.catalog.reasoningEffortSupport;
 	const reasoningEffortSupport =
@@ -1574,7 +1553,7 @@ export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute):
 		catalogReasoningEffortSupport === "unsupported"
 			? catalogReasoningEffortSupport
 			: spec.reasoningEffortSupport;
-	let compat = resolveCompat(spec, identity, facts, axes, route);
+	let compat = resolveCompat(spec, identity, facts, axes);
 	// Missing or explicitly unsupported effort metadata cannot synthesize controls for automatic requests.
 	if (
 		(reasoningEffortSupport === "unknown" || reasoningEffortSupport === "unsupported") &&
@@ -1588,28 +1567,25 @@ export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute):
 		compat,
 		thinking: resolveThinkingPolicy(spec, facts, axes, compat, reasoningEffortSupport),
 		catalog: axes.catalog,
-		request: resolveRequestPolicy(axes),
 	};
 }
 
 /**
  * The compat record a request for `input` is built with. A custom api that sends a built-in wire
  * ({@link ModelSpec.wireApi}) resolves the wire's record under the wire's rules, as a built-in model on that wire
- * at the same base URL (and upstream `route`) would, so `compat` overrides authored for it apply.
+ * at the same base URL would, so `compat` overrides authored for it apply.
  */
 function resolveCompat(
 	input: ModelSpec<Api>,
 	identity: ModelIdentity,
 	facts: IdentityFacts,
 	ownAxes: ResolvedAxes,
-	route: ResolveRoute | undefined,
 ): CompatOf<Api> {
 	const wireApi = input.wireApi !== input.api ? input.wireApi : undefined;
 	const spec: ModelSpec<Api> = wireApi === undefined ? input : { ...input, api: wireApi };
 	let axes = ownAxes;
 	if (wireApi !== undefined) {
 		const wireTarget = buildResolveTarget(spec, identity);
-		wireTarget.upstream = route?.upstream;
 		axes = resolveCascade(wireTarget);
 	}
 	let compat: CompatOf<Api>;

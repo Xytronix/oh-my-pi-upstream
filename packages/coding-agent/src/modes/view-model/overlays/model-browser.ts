@@ -7,14 +7,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogAxis } from "@oh-my-pi/pi-catalog/compat/resolve";
-import {
-	getEffectiveTokenCost,
-	getFactoryDroidCreditRate,
-	getModelPricingStatus,
-	modelsAreEqual,
-	type PlanRateAt,
-	planRateAt,
-} from "@oh-my-pi/pi-catalog/models";
+import { getEffectiveTokenCost, getModelPricingStatus, modelsAreEqual, planRateAt } from "@oh-my-pi/pi-catalog/models";
 import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { formatModelPrice } from "@oh-my-pi/pi-catalog/utils";
 import { errorMessage } from "@oh-my-pi/pi-utils";
@@ -888,12 +881,7 @@ export class ModelSearchIndex {
 		const raw = modelSearchText(item);
 		if (entry?.dynamicText === raw) return entry;
 		const fresh: ModelSearchEntry = { text: new FuzzyText(raw) };
-		if (
-			item.model.cost?.timeBased ||
-			item.model.factoryDroidCreditCards?.length ||
-			item.model.planRate?.changes?.length
-		)
-			fresh.dynamicText = raw;
+		if (item.model.cost?.timeBased || item.model.planRate?.changes?.length) fresh.dynamicText = raw;
 		this.#entries.set(item, fresh);
 		return fresh;
 	}
@@ -1074,7 +1062,7 @@ function listPrice(model: Model, text: string): string {
 
 /** No token price and no plan draw now. */
 export function isFreeModel(model: Model): boolean {
-	return hasFreeTokens(model) && (modelPlanRate(model)?.rate ?? 0) === 0;
+	return hasFreeTokens(model) && (planRateAt(model)?.rate ?? 0) === 0;
 }
 
 /** No token price: zero known rates, unless a pricing state is declared (then only `free`). */
@@ -1094,14 +1082,6 @@ function hasFreeRates(model: Model): boolean {
 	);
 }
 
-/**
- * How fast `model` draws a subscription's allowance at `timestamp` (default now), with the next dated change:
- * its declared `planRate`, else its Factory Droid Standard Credits rate.
- */
-function modelPlanRate(model: Model, timestamp?: number): PlanRateAt | undefined {
-	return planRateAt(model, timestamp) ?? getFactoryDroidCreditRate(model, timestamp);
-}
-
 /** One per-million price leg: `3`, `0.25`, `12.5`; `?` when unknown. */
 export function formatCostLeg(n: number, unknown = false): string {
 	if (unknown || !Number.isFinite(n) || n < 0) return "?";
@@ -1112,7 +1092,7 @@ export function formatCostLeg(n: number, unknown = false): string {
 
 /** `2× from 2027-01-15` when a dated change alters the plan rate in force now. */
 export function nextPlanRateNote(model: Model): string | undefined {
-	const next = modelPlanRate(model)?.next;
+	const next = planRateAt(model)?.next;
 	return next ? `${formatCostLeg(next.rate)}× from ${new Date(next.at).toISOString().slice(0, 10)}` : undefined;
 }
 
@@ -1121,7 +1101,7 @@ export function nextPlanRateNote(model: Model): string | undefined {
  * rate alone when the tokens are free (`2×`), and `tokens` as is when the plan draws nothing either.
  */
 function withPlanRate(model: Model, tokens: string): string {
-	const rate = modelPlanRate(model)?.rate;
+	const rate = planRateAt(model)?.rate;
 	if (rate === undefined) return tokens;
 	const free = hasFreeTokens(model);
 	if (free && rate === 0) return tokens;
@@ -1170,18 +1150,15 @@ export function rowPrice(model: Model, subscription: boolean): string {
 
 /**
  * When the price facts of `model` (its price, `free`, the plan-rate badge) may next change: the earliest
- * dated rate card, credit card or plan-rate change still ahead; infinity when none is pending. Reads the
+ * dated rate card or plan-rate change still ahead; infinity when none is pending. Reads the
  * clock only for rows with dated ones.
  */
 export function nextPriceChange(model: Model): number {
 	const rates = model.cost?.timeBased?.effectiveRates;
-	const credits = model.factoryDroidCreditCards;
-	if (!rates?.length && !credits?.length && !model.planRate?.changes?.length) return Number.POSITIVE_INFINITY;
+	if (!rates?.length && !model.planRate?.changes?.length) return Number.POSITIVE_INFINITY;
 	const now = Date.now();
 	let next = planRateAt(model, now)?.next?.at ?? Number.POSITIVE_INFINITY;
 	for (const card of rates ?? []) if (card.effectiveFrom > now && card.effectiveFrom < next) next = card.effectiveFrom;
-	for (const card of credits ?? [])
-		if (card.effectiveFrom > now && card.effectiveFrom < next) next = card.effectiveFrom;
 	return next;
 }
 

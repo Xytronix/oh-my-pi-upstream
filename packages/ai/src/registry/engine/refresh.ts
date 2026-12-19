@@ -102,7 +102,6 @@ function createRequestRefresh(rule: RequestRefresh, policy: CompiledAuthProvider
 					client_id: client.clientId,
 					client_secret: client.clientSecret,
 					scope: requestedScope,
-					organization_id: credentials.activeOrganizationId,
 				},
 				vars,
 				context,

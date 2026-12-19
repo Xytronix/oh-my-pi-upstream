@@ -119,7 +119,6 @@ describe("AuthStorage OAuth-only providers", () => {
 				accountId: "account-b",
 				orgId: "org-b",
 				region: "eu",
-				inferenceRegion: "us",
 			},
 		]);
 		const [accountA, accountB] = authStorage.oauth.accounts(PROVIDER);
@@ -133,7 +132,7 @@ describe("AuthStorage OAuth-only providers", () => {
 			credentialId: accountB.credentialId,
 			credentialType: "oauth",
 			oauthAccess: "account-b",
-			oauthIdentity: { orgId: "org-b", region: "eu", inferenceRegion: "us" },
+			oauthIdentity: { accountId: "account-b" },
 		});
 		expect(authStorage.oauth.identity(PROVIDER, "pooled")?.accountId).toBe("account-b");
 

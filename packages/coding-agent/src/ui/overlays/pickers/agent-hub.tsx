@@ -511,7 +511,11 @@ export function AgentHub<T extends AgentRecordLike>(
 		const matched = query
 			? refs.filter(ref => {
 					const { name, title } = agentPresentation(ref);
-					return fuzzyMatch(query, [ref.id, ref.displayName, name, title].filter(Boolean).join(" ")).matches;
+					if (fuzzyMatch(query, [ref.id, ref.displayName, name, title].filter(Boolean).join(" ")).matches) {
+						return true;
+					}
+					const task = agentTask(ref, observedById.get(ref.id));
+					return !!task && fuzzyMatch(query, taskSummary(task)).matches;
 				})
 			: refs;
 		// Scopes and counts follow the execution a row can truthfully claim:

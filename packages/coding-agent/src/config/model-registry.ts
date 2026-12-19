@@ -37,6 +37,7 @@ import {
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { OAuthRefreshUnavailableError, PaidOverageDisabledError } from "@oh-my-pi/pi-ai/error";
 import { serviceTierOffersByAccount } from "@oh-my-pi/pi-ai/types";
+import { wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
 import type {
 	Api,
 	Context,
@@ -55,7 +56,6 @@ import type {
 import type { TranscriptionHandler } from "@oh-my-pi/pi-ai/transcription";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { litellmUsageProvider } from "@oh-my-pi/pi-ai/usage/litellm";
-import { wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
 import { compileRuleDirectives } from "@oh-my-pi/pi-catalog/compat/axes";
 import {
@@ -1096,12 +1096,23 @@ export class ModelRegistry {
 		return undefined;
 	}
 
-	#discoveryFetch(provider: string, baseUrl: string | undefined): FetchImpl {
+	/**
+	 * Fetch for one provider's discovery requests: honors `PI_PROXY_<PROVIDER>` (then
+	 * `PI_PROXY`) the same way the provider's inference transport does.
+	 */
+	#discoveryFetch(provider: string): FetchImpl {
+		return wrapFetchForProxy(this.#fetch, provider);
+	}
+
+	/** {@link #discoveryFetch} for the provider at `baseUrl`, labeled as discovery traffic when that route is a Bifrost gateway. */
+	#gatewayDiscoveryFetch(provider: string, baseUrl: string | undefined): FetchImpl {
 		const route = this.#gatewayRoute(provider, baseUrl);
-		return route
-			? (input, init) =>
-					this.#fetch(input, withGatewayRequestHeaders(input, init, { ...route, requestPurpose: "discovery" }))
-			: this.#fetch;
+		if (!route) return this.#discoveryFetch(provider);
+		return wrapFetchForProxy(
+			(input, init) =>
+				this.#fetch(input, withGatewayRequestHeaders(input, init, { ...route, requestPurpose: "discovery" })),
+			provider,
+		);
 	}
 
 	/**
@@ -1582,7 +1593,7 @@ export class ModelRegistry {
 			const headers: Record<string, string> = { ...(await resolveConfigHeaders(target.headers)) };
 			const apiKey = await this.getApiKeyForProvider(provider);
 			if (isDiscoveryBearerApiKey(apiKey)) headers.Authorization = `Bearer ${apiKey}`;
-			const detection = await probeEndpointType(this.#fetch, target.baseUrl, headers);
+			const detection = await probeEndpointType(this.#discoveryFetch(provider), target.baseUrl, headers);
 			if (!detection) return false;
 			writeEndpointTypeDetection(provider, target.baseUrl, detection, this.#cacheDbPath);
 			if (detection.type === undefined) return false;
@@ -2254,12 +2265,12 @@ export class ModelRegistry {
 			discoveryConfig.discovery.type === "lm-studio"
 				? await discoverLmStudioModelRuntimeMetadata(
 						requestModel,
-						this.#nonResolvingDiscoveryContext(),
+						this.#nonResolvingDiscoveryContext(model.provider),
 						discoveryConfig.discovery.timeoutMs,
 					)
 				: await discoverLlamaCppModelRuntimeMetadata(
 						requestModel,
-						this.#nonResolvingDiscoveryContext(),
+						this.#nonResolvingDiscoveryContext(model.provider),
 						discoveryConfig.discovery.timeoutMs,
 					);
 		if (runtimeMetadata === undefined) {
@@ -2774,7 +2785,7 @@ export class ModelRegistry {
 		const cachedStandardModels = this.#getCachedStandardModels(providerFilter);
 		let bundled = this.#applyHardcodedModelPolicies(this.#loadBuiltInModels(this.#providerOverrides, providerFilter));
 		if (this.#cachedAuthoritativeProviders.size > 0) {
-			bundled = dropProviderModels(bundled, this.#cachedAuthoritativeProviders, { kind: "chat" });
+			bundled = dropProviderModels(bundled, this.#cachedAuthoritativeProviders, "roster");
 		}
 		return this.#mergeResolvedModels(bundled, cachedStandardModels);
 	}
@@ -2963,7 +2974,7 @@ export class ModelRegistry {
 			? this.#mergeResolvedModels(prewarmedStandard, this.#cachedDiscoverableModels)
 			: this.#composeCachedBaseModels(providerFilter);
 		if (this.#runtimeAuthoritativeProviders.size > 0) {
-			resolvedDefaults = dropProviderModels(resolvedDefaults, this.#runtimeAuthoritativeProviders, { kind: "chat" });
+			resolvedDefaults = dropProviderModels(resolvedDefaults, this.#runtimeAuthoritativeProviders, "roster");
 		}
 		return this.#mergeResolvedModels(
 			resolvedDefaults,
@@ -4328,7 +4339,7 @@ export class ModelRegistry {
 			);
 		}
 		if (authoritativeProviders.size > 0) {
-			baseModels = dropProviderModels(baseModels, authoritativeProviders, { kind: "chat" });
+			baseModels = dropProviderModels(baseModels, authoritativeProviders, "roster");
 		}
 		this.#baseModels = this.#mergeResolvedModels(baseModels, discoveredModels);
 		this.#unprojectedModels = this.#projectBaseModels(this.#baseModels);
@@ -4595,7 +4606,7 @@ export class ModelRegistry {
 					gateway: this.#gatewayRoute(providerConfig.provider, providerConfig.baseUrl, providerConfig)?.gateway,
 					headers: resolvedHeaders,
 				};
-				const discovered = await discoverModelsByProviderType(requestConfig, this.#discoveryContext());
+				const discovered = await discoverModelsByProviderType(requestConfig, this.#discoveryContext(providerId));
 				// A Bifrost aggregate that lost a whole gateway sub-provider (an upstream
 				// poll timed out or failed) must not erase its rows: merging as partial
 				// keeps the previous snapshot's rows and leaves the cache non-authoritative
@@ -4689,9 +4700,9 @@ export class ModelRegistry {
 		};
 	}
 
-	#discoveryContext(): DiscoveryContext {
+	#discoveryContext(provider: string): DiscoveryContext {
 		return {
-			fetch: this.#fetch,
+			fetch: this.#discoveryFetch(provider),
 			getBearerApiKeyResolver: async provider => {
 				const apiKey = await this.getApiKeyForProvider(provider);
 				if (!isDiscoveryBearerApiKey(apiKey)) {
@@ -4702,9 +4713,9 @@ export class ModelRegistry {
 		};
 	}
 
-	#nonResolvingDiscoveryContext(): DiscoveryContext {
+	#nonResolvingDiscoveryContext(provider: string): DiscoveryContext {
 		return {
-			fetch: this.#fetch,
+			fetch: this.#discoveryFetch(provider),
 			getBearerApiKeyResolver: async () => undefined,
 		};
 	}
@@ -4927,12 +4938,10 @@ export class ModelRegistry {
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
 			baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
-			fetch: wrapFetchForProxy(
-				this.#discoveryFetch(descriptor.providerId, this.#descriptorBaseUrl(descriptor.providerId)),
-				descriptor.providerId,
-			),
+			fetch: this.#gatewayDiscoveryFetch(descriptor.providerId, this.#descriptorBaseUrl(descriptor.providerId)),
+			// The models.dev catalog is shared across providers: one provider's proxy must not carry it.
+			catalogFetch: this.#fetch,
 			region: identity?.region,
-			inferenceRegion: identity?.inferenceRegion,
 			orgId: identity?.orgId,
 		};
 		const preparedConfig =
@@ -4971,7 +4980,7 @@ export class ModelRegistry {
 								})) ?? null
 							);
 						},
-						fetch: this.#fetch,
+						fetch: this.#discoveryFetch("kiro"),
 					}),
 			},
 			{
@@ -4997,13 +5006,13 @@ export class ModelRegistry {
 							resolveAccounts: async () =>
 								(await resolveOAuthDiscoveryAccounts(this.authStorage, "openai-codex", accessToken))
 									?.accounts ?? null,
-							fetch: this.#fetch,
+							fetch: this.#discoveryFetch("openai-codex"),
 						});
 					}
 					return openaiCodexModelManagerOptions({
 						baseUrl: configuredBaseUrl,
 						resolveAccounts: async () => [{ accessToken }],
-						fetch: this.#fetch,
+						fetch: this.#discoveryFetch("openai-codex"),
 					});
 				},
 			},
@@ -5085,7 +5094,7 @@ export class ModelRegistry {
 					cacheProviderId:
 						configuredScope ??
 						resolvePiNativeModelCacheProviderId(providerId, { baseUrl: gateway.baseUrl, apiKey }),
-					fetch: this.#fetch,
+					fetch: this.#discoveryFetch(providerId),
 				}),
 			);
 		}
@@ -5140,7 +5149,7 @@ export class ModelRegistry {
 				const models = await discover({
 					accounts,
 					baseUrl: this.#descriptorBaseUrl(providerId),
-					fetch: this.#fetch,
+					fetch: this.#discoveryFetch(providerId),
 				});
 				return models && [...models];
 			},

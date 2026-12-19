@@ -6,8 +6,6 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { factoryDroidRegistry } from "@oh-my-pi/pi-catalog/compat/factory-droid";
-import { buildFactoryDroidModel } from "@oh-my-pi/pi-catalog/discovery";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -1828,30 +1826,6 @@ describe("per-call model preflight", () => {
 		expect(policy.modelOverride).toEqual(["mock/worker-a"]);
 		expect(policy.perCallModelGrants?.matchPreferences?.usageOrder).toBeUndefined();
 		expect(usageOrder).toEqual(["mock/worker-b", "mock/worker-a"]);
-	});
-
-	it("admits a granted Factory role whose server-side fallbacks are suppressed at dispatch", async () => {
-		mockDiscovery();
-		const fable = buildModel(
-			buildFactoryDroidModel(
-				factoryDroidRegistry().find(entry => entry.spec.id === "claude-fable-5")!,
-				{ apiProviders: ["anthropic"] },
-			),
-		);
-		const base = policySession({
-			"modelPolicy.select": "on",
-			modelRoles: { review: "factory-droid/claude-fable-5", smol: "factory-droid/claude-opus-5" },
-		});
-		Object.assign(base, {
-			modelRegistry: {
-				getAll: () => [fable],
-				getAvailable: () => [fable],
-				awaitBackgroundRefresh: async () => {},
-			},
-		});
-		const policy = await resolveEffectiveSubagentPolicy(request({ session: base, perCallModel: "@review" }));
-		expect(policy.modelOverride).toEqual(["factory-droid/claude-fable-5"]);
-		expect(policy.perCallModelGrants).toBeDefined();
 	});
 
 	it("skips unavailable candidates in caller order and drops the role identity of a list", async () => {

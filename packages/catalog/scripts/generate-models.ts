@@ -96,6 +96,7 @@ const CREDENTIAL_SCOPED_PROVIDERS = new Set([
 	"arkanecloud",
 	"devin",
 	"sambanova",
+	"subq",
 	"stencil",
 	"otari",
 	"modal",

@@ -68,7 +68,7 @@ async function fetchLatestNpmVersion(pkg: string): Promise<string | null> {
 /**
  * Fetch a vendor document and pull the version out of it. Covers the clients
  * that publish no package: a channel pointer (Grok), an install script naming
- * the build it downloads (Cursor, Factory Droid), and an update manifest
+ * the build it downloads (Cursor), and an update manifest
  * (Devin).
  */
 async function fetchVersionFromText(url: string, pattern: RegExp): Promise<string | null> {
@@ -112,13 +112,6 @@ const checks: VersionCheck[] = [
 		sourcePattern: /DEVIN_CLI_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
 		fetchLatest: () =>
 			fetchVersionFromText("https://static.devin.ai/cli/current/manifest.json", /"version"\s*:\s*"(\d+\.\d+\.\d+)"/),
-	},
-	{
-		// The install script pins the release it downloads; droid publishes no feed.
-		name: "Factory Droid",
-		file: "packages/catalog/src/wire/factory-droid.ts",
-		sourcePattern: /FACTORY_DROID_CLIENT_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
-		fetchLatest: () => fetchVersionFromText("https://app.factory.ai/cli", /^VER="(\d+\.\d+\.\d+)"$/m),
 	},
 	{
 		name: "ZCode Desktop",

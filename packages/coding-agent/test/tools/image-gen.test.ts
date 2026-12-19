@@ -4,8 +4,6 @@ import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import { type Api, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { factoryDroidRegistry } from "@oh-my-pi/pi-catalog/compat/factory-droid";
-import { buildFactoryDroidModel } from "@oh-my-pi/pi-catalog/discovery";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -428,28 +426,6 @@ describe("imageGenTool catalog routing", () => {
 			expect(configs).toEqual([{ thinkingLevel: "HIGH" }, { thinkingLevel: "MINIMAL" }]);
 		});
 	});
-
-	it.each([
-		{ label: "explicit Factory role", explicit: true, alternate: false, id: "gpt-image-2.5-sunburst" },
-		{ label: "Factory login alone", explicit: false, alternate: false, id: "gpt-image-2.6-sunburst" },
-		{ label: "higher priority default", explicit: false, alternate: true, id: "grok-imagine-image" },
-	])("routes $label through the expected backend", async ({ explicit, alternate, id }) => {
-		const factory = factoryDroidRegistry()
-			.filter(({ spec }) => spec.id === "kimi-k3" || buildModel(spec).kind === "image")
-			.map(row => buildModel(buildFactoryDroidModel(row)));
-		const models = alternate ? [...factory, xai] : factory;
-		const chosen = factory.find(model => model.id === id);
-		const { run, requests } = imageClient({
-			models,
-			activeModel: factory.find(model => model.id === "kimi-k3"),
-			settings: explicit && chosen ? imageRole(chosen) : undefined,
-		});
-		expect((await run()).details?.model).toBe(id);
-		expect(requests.map(req => [req.url, req.body.model])).toEqual([
-			[alternate ? xaiGenerate : "https://api.factory.ai/api/llm/o/v1/images/generations", id],
-		]);
-	});
-
 	it("routes OpenAI hosted images through the active same-provider carrier", async () => {
 		const image = catalogModel("openai", "gpt-image-selected", "openai-responses");
 		const carrier = catalogModel("openai", "gpt-5.5", "openai-responses", "chat");

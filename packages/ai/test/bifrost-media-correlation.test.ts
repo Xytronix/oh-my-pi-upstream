@@ -3,7 +3,6 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import type { ApiKey } from "../src/auth-retry";
 import { embedOpenAI } from "../src/embeddings/openai-embeddings";
-import { generateFactoryDroidImage } from "../src/images/factory-droid";
 import type { MediaGatewayContext, MediaGatewayResult } from "../src/images/gateway-request";
 import { generateGoogleImage } from "../src/images/google-generative-ai";
 import { generateHostedImage } from "../src/images/openai-hosted";
@@ -14,7 +13,6 @@ import { synthesizeOpenAiSpeech } from "../src/speech/openai-speech";
 import { synthesizeXaiSpeech } from "../src/speech/xai-tts";
 import { transcribeOpenAI } from "../src/transcription/openai-transcriptions";
 import { downloadOpenRouterVideo, pollOpenRouterVideo, submitOpenRouterVideo } from "../src/video/openrouter-video";
-import { factoryModel, WORKOS_TOKEN } from "./helpers/factory-droid";
 
 const BASE_URL = "https://provider.example/bf/v1";
 const IMAGE = Buffer.from("image bytes").toString("base64");
@@ -388,36 +386,6 @@ describe("Bifrost native media correlation", () => {
 				expectNoGatewayHeaders(calls[0]);
 				expect(result.gatewayRequestId).toBeUndefined();
 			}
-		});
-	}
-
-	for (const id of ["gpt-image-2.5-flare", "gemini-3-pro-image-preview"]) {
-		test(`Factory ${id} labels a configured gateway without changing its identity headers`, async () => {
-			const calls: Headers[] = [];
-			const result = await generateFactoryDroidImage(
-				{ ...factoryModel(id), gateway: "bifrost", baseUrl: BASE_URL },
-				{ prompt: "a cat" },
-				{
-					...CONTEXT,
-					apiKey: WORKOS_TOKEN,
-					fetch: async (_input, init) => {
-						calls.push(new Headers(init?.headers));
-						return id.startsWith("gpt")
-							? imageResponse()
-							: new Response(
-									`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: IMAGE } }] }, finishReason: "STOP" }] })}\n\n`,
-									{ headers: { "Content-Type": "text/event-stream" } },
-								);
-					},
-				},
-			);
-			expect(calls).toHaveLength(1);
-			expect(calls[0].get("authorization")).toBe(`Bearer ${WORKOS_TOKEN}`);
-			expect(calls[0].get("x-factory-client")).toBe("cli");
-			expect(calls[0].get("x-factory-org-id")).toBe("org-1");
-			expect(calls[0].get("user-agent")).toStartWith("factory-cli/");
-			expect(calls[0].get("x-bf-session-id")).toBe("requesting-session");
-			expect(result.gatewayRequestIds).toEqual([calls[0].get("x-request-id")!]);
 		});
 	}
 });

@@ -21,7 +21,7 @@ Primary implementation files:
 
 Which models and efforts may run is decided by the operator's [model policy](./settings.md#model-policy): once `modelPolicy.models` is set, a pick runs only when its model is listed (directly or through a `modelPolicy.routes` prefix) and any explicit effort is in that model's list. The same rule checks implicit spawn models (agent overrides, frontmatter, routing profiles, `modelRoles.default`, an inherited parent model), fallback chain hops and `omp -p` children. `modelPolicy.mode: report` runs an out-of-policy pick and reports it; `enforce` refuses it with the allowed menu. While `modelPolicy.models` is empty, only configured chat-role values, the selected enabled bundled/user agent's own frontmatter, and the live parent's exactly representable route grant requestable models. Project settings and frontmatter, catalog membership, credentials and retry chains grant none. Every main-loop request and cold revival rechecks current authority; revival restores the saved exact identity and separate effort selector, never re-resolving a requested role. Omitted selectors retain ordinary routing, authentication fallback, retries, effort/AUTO and prewalk; SDK host `model` callers remain outside this gate.
 
-Per-call workers disable context promotion and prewalk. `modelPolicy.fallback` is `off` by default; `within-policy` permits checked client-side retries on later candidates or concrete operator-configured retry-chain models inside the policy, never an implicit parent-model fallback. An explicit effort survives each hop: the target runs at that level when its policy entry lists it, else the nearest listed level below, else the lowest listed above. Factory models with attached server-side fallback chains are always refused. See [Per-call `model`](./task-agent-discovery.md#per-call-model) for full matching, approval and revival rules.
+Per-call workers disable context promotion and prewalk. `modelPolicy.fallback` is `off` by default; `within-policy` permits checked client-side retries on later candidates or concrete operator-configured retry-chain models inside the policy, never an implicit parent-model fallback. An explicit effort survives each hop: the target runs at that level when its policy entry lists it, else the nearest listed level below, else the lowest listed above. See [Per-call `model`](./task-agent-discovery.md#per-call-model) for full matching, approval and revival rules.
 
 ## Live model scores
 
@@ -376,17 +376,19 @@ the same session sends over HTTP.
 
 It is on by default. A server that refuses the upgrade gets the request over HTTP
 instead (see below), so a Cloud without the tunnel keeps working. Turn it off with
-the `providers.stencilDeltaTunnel` setting:
+the `providers.deltaTunnel` setting (formerly `providers.stencilDeltaTunnel`; an
+existing value carries over):
 
 ```yaml
 providers:
-   stencilDeltaTunnel: false
+   deltaTunnel: false
 ```
 
 With the setting off, omp opens no tunnel socket and every request is plain HTTP.
 With it on, session turns of a provider whose catalog rule sets
-`supports-delta-tunnel` use the tunnel; the bundled `stencil` rule is the only one
-that does. Other providers are unaffected.
+`supports-delta-tunnel` use the tunnel, and so do `transport: pi-native`
+providers (see below); the bundled `stencil` rule is the only one that sets it.
+Other providers are unaffected.
 
 Behavior:
 
@@ -398,7 +400,8 @@ Behavior:
   session's previous response is still ending waits for it, for up to 3 seconds. A
   request without a session id, one whose session is still streaming after that
   wait, and a body over the server's limit go over HTTP as before.
-- Credentials travel on the upgrade only. Of the request headers, `content-type`,
+- Credentials, and a pi-native client's `x-omp-*` usage attribution, travel on
+  the upgrade only. Of the request headers, `content-type`,
   `accept`, `anthropic-version`, `anthropic-beta`, `x-session-id` and
   `idempotency-key` are sent with each turn; others are dropped.
 - If the upgrade fails, the request goes over HTTP; a refused upgrade keeps that
@@ -411,7 +414,11 @@ Behavior:
   provider's normal retry policy applies.
 - Requires Bun 1.4.5 or newer (zstd dictionaries); older runtimes stay on HTTP.
 
-`omp auth-gateway` serves the same tunnel at `GET /v1/tunnel` for its own routes.
+`omp auth-gateway` serves the same tunnel at `GET /v1/tunnel` for its own routes,
+including `/v1/pi/stream`. A `transport: pi-native` provider's session turns use
+it: the socket goes to `<baseUrl>/v1/tunnel` with the gateway bearer, and a
+gateway without the route keeps getting HTTP. A gateway behind a proxy that mounts
+it under a path prefix works as long as the proxy forwards WebSocket upgrades.
 
 ### Bedrock request options
 
@@ -441,9 +448,12 @@ override matching model tags. These fields do not configure the Anthropic Messag
 - `openai-decisions`
 - `google-decisions`
 - `workers-ai-systemone`
+- `liquid-systemone`
+- `nace-systemone`
+- `subq-systemone`
 
-`typesafe`, `openrouter-decisions`, `openai-decisions`, `google-decisions`, and `workers-ai-systemone` are judgment APIs, not chat transports: a model declared with one answers judgment requests and is selected by the `judge` model role. `typesafe` posts TypeSafe's System One body to `{baseUrl}/v1/systemone` (any System One server: TypeSafe, OpenJEV, Kev, self-hosted Clef); `openrouter-decisions` posts the same body to `{baseUrl}/decisions`; `openai-decisions` translates questions and answers to OpenAI's Decisions API at `{baseUrl}/decisions` (the bundled `openai/gpt-6-luna-decisions` row sends the wire model `gpt-6-luna`); `google-decisions` translates them to Google's Gemini Decisions API at `{baseUrl}/decisions` with the key in `x-goog-api-key` (the bundled `google/gemini-decision-1` row), serializing structured instructions, choice descriptions, and score levels to JSON text; `workers-ai-systemone` posts the System One body to Cloudflare Workers AI at `{baseUrl}/{model id}`, where `<account>` in the base URL is filled from the stored credential's account id or `CLOUDFLARE_ACCOUNT_ID`; a base URL without the placeholder (a proxy) needs no account id, and its response may be Cloudflare's `{ result }` envelope or the bare System One body. The key is sent as `Authorization: Bearer`; `headers` carry gateway routing or authentication (`cf-aig-gateway-id`, `cf-aig-authorization`) or custom headers for that traffic.
-Judgment requests can share image attachments with vision-chat requests. Native OpenAI Decisions, Gemini Decisions, TypeSafe Jev, OpenRouter Jev, and Workers AI judges support separate `images` when the selected model accepts image input; incompatible native candidates are skipped. `Judge.supportsImages` describes these separate image blocks, independently of caller-supplied SystemOne reference `assets` described below. A chain with no compatible native candidate fails explicitly rather than dropping images. The coding-agent judge chain fits separate image attachments into the selected native model's bounds before dispatch; a direct `NativeJudge` validates its inputs without resizing them. When constructing a `NativeJudge` directly for System One, opt in with `supportsImages: true`; `createNativeJudge` derives the flag from the selected model.
+`typesafe`, `openrouter-decisions`, `openai-decisions`, `google-decisions`, `workers-ai-systemone`, `liquid-systemone`, `nace-systemone`, and `subq-systemone` are judgment APIs, not chat transports: a model declared with one answers judgment requests and is selected by the `judge` model role. `typesafe` posts TypeSafe's System One body to `{baseUrl}/v1/systemone` (any System One server: TypeSafe, OpenJEV, Kev, self-hosted Clef); `openrouter-decisions` posts the same body to `{baseUrl}/decisions`; `openai-decisions` translates questions and answers to OpenAI's Decisions API at `{baseUrl}/decisions` (the bundled `openai/gpt-6-luna-decisions` row sends the wire model `gpt-6-luna`); `google-decisions` translates them to Google's Gemini Decisions API at `{baseUrl}/decisions` with the key in `x-goog-api-key` (the bundled `google/gemini-decision-1` row), serializing structured instructions, choice descriptions, and score levels to JSON text; `workers-ai-systemone` posts the System One body to Cloudflare Workers AI at `{baseUrl}/{model id}`, where `<account>` in the base URL is filled from the stored credential's account id or `CLOUDFLARE_ACCOUNT_ID`; a base URL without the placeholder (a proxy) needs no account id, and its response may be Cloudflare's `{ result }` envelope or the bare System One body. `liquid-systemone` posts to `{baseUrl}/decisions/v1/systemone`, `nace-systemone` to `{baseUrl}/v1/systemone`, and both carry image data URLs in a top-level `images` array. `subq-systemone` posts to `{baseUrl}/v1/systemone` and carries images as `{ mediaType, base64 }` objects. The key is sent as `Authorization: Bearer`; `headers` carry gateway routing or authentication (`cf-aig-gateway-id`, `cf-aig-authorization`) or custom headers for that traffic.
+Judgment requests can share image attachments with vision-chat requests. Native OpenAI Decisions, Gemini Decisions, TypeSafe Jev, OpenRouter Jev, Workers AI, Liquid AI, Nace Drex, and SubQ Snap judges support separate `images` when the selected model accepts image input; incompatible native candidates are skipped. `Judge.supportsImages` describes these separate image blocks, independently of caller-supplied SystemOne reference `assets` described below. A chain with no compatible native candidate fails explicitly rather than dropping images. The coding-agent judge chain fits separate image attachments into the selected native model's bounds before dispatch; a direct `NativeJudge` validates its inputs without resizing them. When constructing a `NativeJudge` directly for System One, opt in with `supportsImages: true`; `createNativeJudge` derives the flag from the selected model.
 
 Catalog-backed native judges apply the selected model's image bounds. Direct `NativeJudge` constructors can supply `imageInput` bounds explicitly; opting into images does not inherit Jev's size limits for unrelated System One models.
 
@@ -469,7 +479,9 @@ Every `judge`-role consumer, including generic runtime chains and standalone `@j
 
 #### Jev images (experimental)
 
-Native image judgments for Jev are experimental. Direct TypeSafe Jev supports `jev-latest`, `jev-preview`, `jev-1.13.0`, and `jev-1.14.0` (the default `judge` role uses `typesafe/jev-1.14.0`; `jev-latest` is TypeSafe's stable alias and has served `jev-1.14.0` since 2026-10-22). OpenRouter supports `typesafe/jev-1.13`, `typesafe/jev-1.14`, and `~typesafe/jev-latest`.
+Native image judgments for Jev are experimental. Direct TypeSafe Jev supports `jev-latest`, `jev-preview`, `jev-1.13.0`, `jev-1.14.0`, and `jev-1.16.0`. OpenRouter supports `typesafe/jev-1.13`, `typesafe/jev-1.14`, `typesafe/jev-1.16`, and `~typesafe/jev-latest`.
+
+The default `judge` chain starts with `stencil/jev-1.16.0`, then `typesafe/jev-1.14.0`, and reaches `openrouter/typesafe/jev-1.16` later as a fallback. To judge with Jev 1.16 directly on TypeSafe, set `modelRoles.judge` to `typesafe/jev-1.16.0`; it supports native image input and keeps the 32-question limit per request. TypeSafe's stable `jev-latest` alias has served `jev-1.14.0` since 2026-10-22.
 
 Images join `state` without replacing it: an object root keeps its fields and gains them under a collision-safe `__omp_judgment_images` key (with a numeric suffix if the key is taken), an array root gains them at the end, and a string root becomes `[original, ...images]`. Direct TypeSafe requests add each image as a referenced `assets` entry and put its reference in `state`, setting `TypeSafe-Danger-Zone-Images: true` only when images are attached; caller-supplied assets (auth gateway) must each be referenced in `state`, `instructions`, or `criteria`, and each split request carries only the assets it references. OpenRouter encodes each image as an `image_url` data URL part and uses neither the TypeSafe header nor a top-level `images` field. Existing caller-supplied referenced assets retain their independent opt-in and transport contract; attachment image-capability and minimum-size checks do not apply to that path.
 
@@ -580,7 +592,7 @@ Loading models.yml checks a `modelOverrides` `kind` only against an api the file
 - `discovery.bifrost` paginates OpenAI-compatible model lists through top-level `next_page_token`, retains authentication and custom headers on each request, validates pages, and rejects repeated or malformed cursors without publishing partial results. This flag is optional, defaults to `false`, and applies only to `openai-models-list`; its TypeSafe models continue to use the native `/typesafe` root. The configured inference `baseUrl` and provider routing are unchanged. A listing that loses a whole gateway sub-provider (the first id segment, such as `team-gateway`) keeps that sub-provider's previous rows and is cached non-authoritative, so the next session refetches after the five-minute retry instead of trusting it for the full TTL. A sub-provider counts as lost when the response's `key_statuses` reports `list_models_failed` for it with no successful key and some cached snapshot ever held rows for it, or when the previous authoritative snapshot held rows for it and the listing has none; a sub-provider still missing from the following listing is then dropped. A sub-provider that fails without ever having listed a model (a dead upstream key) does not make the listing non-authoritative. The cache is kept per app version, so the first listing after an upgrade compares against, and restores lost rows from, the newest snapshot an earlier version wrote. Sub-providers whose rows merely changed update as usual. The `apiKey` of a `bifrost` provider is resolved (including `!command` values) before it authenticates the Bifrost metadata-catalog request as well.
 - `discovery.advertisedReasoning`: optional boolean, default `true`, for `openai-models-list`, `lm-studio`, and `proxy`. Discovery reads what a `/v1/models` row states about its own reasoning surface (`supported_reasoning_levels` / `default_reasoning_level`, or the shared bifrost/omp `reasoning: { supported_efforts, default_effort, mandatory }` object, plus a boolean `reasoning`, top-level or under `metadata`; a row sending both ladder shapes keeps the flat ladder and its default) and lets it outrank the bundled-reference guess, so a gateway that dispatches with its own catalog offers exactly the tiers its route accepts. A row that lists `none` gets `reasoningDisableMode: none-effort`, so a thinking-off request sends the off-switch instead of being clamped to the lowest tier. `mandatory: true` locks reasoning on unless a flat `reasoning_required` says otherwise; `mandatory: false` never unlocks a thinking-variant model. An advertised ladder also pins `defaultLevel` inside itself, so catalog policy cannot inject a tier the row omits. A row reporting `reasoning: false` overrides a reasoning-enabled reference for that id. Set the flag to `false` when an endpoint advertises levels its route rejects: discovery then builds each model's thinking surface from the bundled reference alone. A row that says nothing about reasoning is unaffected either way. Explicit `modelOverrides.<id>.thinking` and `compat.supportsReasoningEffort` still win over both. `litellm` does not accept the flag: its authoritative reasoning metadata comes from `/model_group/info`, so the setting would only apply to its `/v1/models` fallback.
 - `gateway: bifrost`: mark a provider or model alias as a Bifrost route for correlation headers; providers identified as `bifrost` and aliases under the configured gateway URL are detected automatically. Discovery and usage requests carry their purpose without session metadata; direct routes are unchanged.
-- `transport`: `pi-native` only. When set, models under that provider are sent to an `omp auth-gateway` compatible `baseUrl` via `POST /v1/pi/stream`; `apiKey` is the gateway bearer. Explicit native judgment metadata is the exception: it keeps its own API and endpoint while retaining provider authentication and headers. The provider's model list is the gateway's: omp reads it from `GET /v1/pi/models`, so models the gateway discovered at runtime are selectable and models it cannot route disappear. A gateway without that route leaves the provider on the bundled list.
+- `transport`: `pi-native` only. When set, models under that provider are sent to an `omp auth-gateway` compatible `baseUrl` via `POST /v1/pi/stream`; `apiKey` is the gateway bearer. Explicit native judgment metadata is the exception: it keeps its own API and endpoint while retaining provider authentication and headers. The provider's model list is the gateway's: omp reads it from `GET /v1/pi/models`, so models the gateway discovered at runtime are selectable and models it cannot route disappear. A gateway without that route leaves the provider on the bundled list. Session turns ride the gateway's [delta tunnel](#delta-tunnel) (`GET /v1/tunnel`) unless `providers.deltaTunnel` is off.
 - `imageInputDecoder`: `stb` only. Set this on a custom model or `modelOverrides` entry when the serving backend uses an STB-compatible image decoder that cannot accept WebP; OMP converts attached and historical WebP images before provider dispatch.
 - `imageCountBudget`: positive integer. Set this on a custom model or `modelOverrides` entry to state how many images one request to its host may carry. It replaces the catalog budget, which is `fallbackImageCountBudget` (default 5) for a provider no catalog rule names. A gateway in front of a vendor with a higher limit needs it: once a session holds more images than the budget, OMP drops the oldest ones, which changes the cached prompt prefix.
 - `snapcompactShape`: `{ variant, frameSize? }`. Set this on a custom model or `modelOverrides` entry to choose the snapcompact frame shape its archive pages use, in place of the shape OMP picks for the model line. `variant` is a `snapcompact.shape` value other than `auto` (for example `11on16-bw`); `frameSize` is the frame edge in px, an integer from 64 to 2576, and defaults to the variant's own. The `snapcompact.shape` setting, when not `auto`, still wins, the frame is still shrunk to the host's `image-max-edge`, and billing estimates still follow the model.
@@ -757,9 +769,7 @@ command.
 
 Direct Anthropic keeps its existing 5 min / 1 h lifetimes (`short: 300`, `long: 3600`),
 defaulting to 5 min for API keys and 1 h for OAuth subscriber sessions; API keys can
-explicitly select `long`. Factory Droid's Claude models have the same 5 min / 1 h lifetimes and
-default to 5 min; `long` writes 1 h entries on the Anthropic, Vertex, Bedrock and Azure upstreams
-and stays 5 min elsewhere. Claude on native Amazon Bedrock Converse has a 5 min TTL; 1 h is
+explicitly select `long`. Claude on native Amazon Bedrock Converse has a 5 min TTL; 1 h is
 available only where both catalog metadata and the request wire support it. Claude on
 Bedrock Runtime or Mantle's Anthropic Messages route has a 5 min lifetime under existing
 request support; an explicit `long` request falls back to `short` when unsupported. A tier
@@ -770,13 +780,15 @@ Lifetimes alone do not warm a model: the warmer refreshes an entry only with the
 catalog declares for the provider's endpoint (`prompt-cache-refresh`). First-party Anthropic
 pre-warms with `max_tokens: 0`; Amazon Bedrock Converse replays under a one-token output cap,
 for any model whose responses report cache usage. Everything else — gateways and proxies
-reusing a provider id, Bedrock's Anthropic Messages routes, Factory Droid, OpenRouter (which
+reusing a provider id, Bedrock's Anthropic Messages routes, OpenRouter (which
 bills a cancelled replay in full) — is left to expire. See `providers.cacheWarming` in
 [Settings](./settings.md).
 
 ## Usage costs and time-based pricing
 
 OMP estimates token costs from the selected provider/model's catalog pricing, preferring server-reported monetary costs when available. Completed messages retain their recorded costs: crossing a pricing boundary, switching models, or reopening a session does not reprice accumulated usage.
+
+For `litellm` routing aliases, [enable cost reporting in streaming usage](https://docs.litellm.ai/docs/completion/usage#proxy-include-cost-in-streaming-usage) to track each request even when the alias has no fixed price. OMP uses the proxy's `usage.cost` in USD, including zero, and falls back to the catalog estimate if the amount is missing or invalid.
 
 For the first-party `deepseek` provider, the catalog follows [DeepSeek's official pricing](https://api-docs.deepseek.com/quick_start/pricing):
 
@@ -927,9 +939,7 @@ Silent endpoints can inherit bundled-reference limits, reasoning, and input moda
 use 128,000 context and 32,768 output as generic chat defaults, or 8,192 output for Anthropic routes.
 
 Discovery preserves source identity and quoted metadata: an explicit zero price is free, while an
-unpublished price remains unknown rather than borrowing another deployment's rate card. Factory
-catalogs refresh current organization policy on every online-eligible refresh; a fresh cache is an
-offline or fetch-failure snapshot, not current entitlement. Providers configured to keep bundled
+unpublished price remains unknown rather than borrowing another deployment's rate card. Providers configured to keep bundled
 display names retain those names across cached and live refreshes.
 
 When neither configuration, discovery nor the catalog establishes reasoning support, thinking is
@@ -1218,7 +1228,7 @@ Related settings:
 - `providers.openaiWebsockets` (`auto|off|on` websocket preference for OpenAI Codex transport)
 - `providers.openaiResponsesWebsockets` (opt-in standard Responses transport; see [Standard Responses WebSockets](#standard-responses-websockets))
 - `providers.openaiLiveSteering` (deliver mid-response user messages into GPT-6 responses over the Codex WebSocket)
-- `providers.stencilDeltaTunnel` (omp pass transport, on by default; see [Delta tunnel](#delta-tunnel))
+- `providers.deltaTunnel` (omp pass and auth-gateway transport, on by default; see [Delta tunnel](#delta-tunnel))
 
 `modelRoles` stores model selectors such as `provider/modelId`; `enabledModels` and CLI `--models`
 accept exact selectors, globs, and fuzzy matches. The resulting scope restricts chat models only

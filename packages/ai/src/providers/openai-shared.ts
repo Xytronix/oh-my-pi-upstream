@@ -1,4 +1,5 @@
 import { toClinePassWireModelId } from "@oh-my-pi/pi-catalog/cline-pass-model-id";
+import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { toFirepassWireModelId, toFireworksWireModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -526,26 +527,26 @@ export function applyOpenAIResponsesServiceTierCost(
 
 /**
  * Reconcile token-price estimates with a gateway's authoritative account
- * charge: OpenRouter / ClinePass, and any route whose model declares
- * `reportsUsageCost` (Bifrost forwarding the serving provider's report). The
- * charge is `usage.cost` as a USD number or Bifrost's `{ total_cost }`
- * object; a finite non-negative value, `0` included, replaces the estimate,
- * while an absent or invalid one leaves it untouched.
- * BYOK turns (`is_byok: true`) add the provider spend from
- * `cost_details.upstream_inference_cost` to OpenRouter's reported credits
- * charge, whose plan-dependent BYOK fee can be $0.
+ * charge: providers whose catalog entry declares `reported-cost` (OpenRouter,
+ * ClinePass, LiteLLM), and any route whose model declares `reportsUsageCost`
+ * (Bifrost forwarding the serving provider's report). The charge is
+ * `usage.cost` as a USD number or Bifrost's `{ total_cost }` object; a finite
+ * non-negative value, `0` included, replaces the estimate, while an absent or
+ * invalid one leaves it untouched.
+ * Only credit-based reports add the provider spend from
+ * `cost_details.upstream_inference_cost` on BYOK turns (`is_byok: true`):
+ * OpenRouter's reported credits charge, whose plan-dependent BYOK fee can be
+ * $0, excludes it.
  */
 export function applyProviderReportedCost(
 	model: Pick<Model, "provider" | "reportsUsageCost">,
 	usage: Usage,
 	rawUsage: unknown,
 ): void {
-	if (
-		(model.provider !== "openrouter" && model.provider !== "cline-pass" && model.reportsUsageCost !== true) ||
-		typeof rawUsage !== "object" ||
-		rawUsage === null
-	)
-		return;
+	// A relayed report keeps the BYOK addition it always had: the serving provider's raw usage rides through.
+	const mode =
+		providerEntry(model.provider)?.reportedCost ?? (model.reportsUsageCost === true ? "credits" : undefined);
+	if (!mode || typeof rawUsage !== "object" || rawUsage === null) return;
 	const rawCost = Reflect.get(rawUsage, "cost");
 	let reportedCost =
 		typeof rawCost === "object" && rawCost !== null && model.reportsUsageCost === true
@@ -557,7 +558,7 @@ export function applyProviderReportedCost(
 	// carries the provider spend. Both are real charges, so add them (verified
 	// live 2026-10-02: openrouter/openai/gpt-6.1-sol returned `cost: 0,
 	// is_byok: true, cost_details.upstream_inference_cost: 6.6e-05`).
-	if (Reflect.get(rawUsage, "is_byok") === true) {
+	if (mode === "credits" && Reflect.get(rawUsage, "is_byok") === true) {
 		const details = Reflect.get(rawUsage, "cost_details");
 		const upstreamCost =
 			typeof details === "object" && details !== null ? Reflect.get(details, "upstream_inference_cost") : undefined;

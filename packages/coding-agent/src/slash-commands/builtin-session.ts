@@ -35,7 +35,6 @@ import type { AgentSession, PendingInputRecovery } from "../session/agent-sessio
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../session/agent-session-types";
 import type { ResetUsageAccount } from "../modes/view-model/overlays/reset-usage-selector";
-import { parseWrappedYear } from "../wrapped/offer";
 import {
 	getChangelogPath,
 	parseChangelog,
@@ -792,21 +791,6 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			else if (verb === "reset" && rest) ctx.showStatus(await usageResetReply(rest, ctx.session));
 			else if (verb === "reset") await ctx.showResetUsageSelector();
 			else ctx.showStatus(USAGE_USAGE);
-		}),
-	},
-	{
-		name: "wrapped",
-		icon: "rocket",
-		description: "Replay your year in omp, Wrapped-style",
-		inlineHint: "[year]",
-		allowArgs: true,
-		handleTui: clearThen(async (ctx, command) => {
-			const year = command.args ? parseWrappedYear(command.args) : undefined;
-			if (command.args && year === undefined) {
-				ctx.showStatus("Usage: /wrapped [year]");
-				return;
-			}
-			await ctx.handleWrappedCommand(year);
 		}),
 	},
 	{

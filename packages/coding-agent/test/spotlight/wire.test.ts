@@ -230,8 +230,11 @@ describe("Spotlight Cloud credential scope", () => {
 		// Tokens and gateway URL of their own: verdicts other tests met are shared per process.
 		const gatewayKey = "access-scope-gateway-key";
 		const cloudKey = "access-scope-cloud-key";
-		const cloud = Settings.isolated({});
-		const gateway = Settings.isolated({ "spotlight.url": "https://access-scope-gateway.test/v1/spotlight" });
+		const cloud = Settings.isolated({ "spotlight.experiment.enabled": true });
+		const gateway = Settings.isolated({
+			"spotlight.experiment.enabled": true,
+			"spotlight.url": "https://access-scope-gateway.test/v1/spotlight",
+		});
 		delete Bun.env.STENCIL_AUTH_URL;
 		expect(spotlightSessionAccess(cloud, undefined, "anthropic", { STENCIL_API_KEY: gatewayKey })).toBe(
 			"unavailable",
@@ -627,7 +630,11 @@ describe("spotlight shaping hooks", () => {
 describe("Spotlight request transport", () => {
 	it.each([undefined, "whiskers-1.0.0", "local-ranker"])("sends the configured Spotlight model %s", async model => {
 		const url = "http://spotlight.test/v1/spotlight";
-		const settings = Settings.isolated({ "spotlight.url": url, ...(model && { "spotlight.model": model }) });
+		const settings = Settings.isolated({
+			"spotlight.experiment.enabled": true,
+			"spotlight.url": url,
+			...(model && { "spotlight.model": model }),
+		});
 		const credential = new StencilCredential(undefined, "spotlight-gateway");
 		vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
 		vi.spyOn(globalThis, "fetch").mockImplementation(
