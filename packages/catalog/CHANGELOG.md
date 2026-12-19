@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Model.planRate` describes how fast a model draws a subscription's allowance relative to the plan's base rate, with optional dated changes; `planRateAt()` returns the rate in force at a time and the next change, ignoring a change dated past the `Date` range ([#23411](https://github.com/can1357/oh-my-pi/pull/23411) by [@Xytronix](https://github.com/Xytronix)).
+
 ### Fixed
 
 - Devin's quota tiers list SWE-2.1, SWE-2 and SWE-2 Flash as the pool Pro, Max and Teams plans do not meter ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix))
