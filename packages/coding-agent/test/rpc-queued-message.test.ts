@@ -909,13 +909,23 @@ describe("RPC queued-message editing", () => {
 			expect(userTexts(await client.getMessages())).toEqual(turns("hello"));
 		}, 30_000);
 
+		test("accepts any non-blank sender label an RPC driver forwards", async () => {
+			await client.start();
+			const from = "Claude Code (laptop) · Läufer";
+			const result = await promptResultOf(() =>
+				client.prompt("hello", undefined, undefined, { kind: "agent", from }),
+			);
+			expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			expect((await client.getMessages())[0]).toMatchObject({ customType: "irc:incoming", details: { from } });
+		}, 30_000);
+
 		test("rejects an unknown streamingBehavior or source and delivers nothing", async () => {
 			await client.start();
 			for (const [streamingBehavior, source] of [
 				["interrupt", undefined],
 				[undefined, { kind: "user", from: "supervisor" }],
 				[undefined, { kind: "agent", from: " " }],
-				[undefined, { kind: "agent", from: "super`visor" }],
+				[undefined, { kind: "agent", from: 7 }],
 			]) {
 				const sent = client.prompt(
 					"hello",
