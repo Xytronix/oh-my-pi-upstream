@@ -165,7 +165,7 @@ function webSearchOnMain(webSearch: ProviderSearch, registry: ModelRegistry): Ma
 }
 
 function toWireProviderConfig(config: ProviderConfigInput, registry: ModelRegistry): WireProviderConfig {
-	// Discovery runs on main, so `discoverModels` stays there with `usage` and `credentials`.
+	// Discovery runs on main, so `discoverModels` stays there with `usage`, `ranking` and `credentials`.
 	const {
 		streamSimple,
 		stream,
@@ -173,6 +173,7 @@ function toWireProviderConfig(config: ProviderConfigInput, registry: ModelRegist
 		webSearch,
 		discoverModels: _discover,
 		usage: _usage,
+		ranking: _ranking,
 		credentials: _credentials,
 		oauth,
 		...rest

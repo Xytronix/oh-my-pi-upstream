@@ -4,6 +4,7 @@
 
 ### Added
 
+- `registerProvider` accepts `ranking` beside `usage`, so an extension provider ranks its stored accounts by its own usage reports (which windows bound an account, which limits a model draws on) the way built-in subscription providers do ([#23410](https://github.com/can1357/oh-my-pi/pull/23410) by [@Xytronix](https://github.com/Xytronix)).
 - Extension providers can set `oauth.refreshOnUseOnly` in `registerProvider` so their logins refresh only behind a request that uses the account, never in the auth broker's background sweep, a usage probe, a credential check without `--strict` or credential selection for another account ([#23406](https://github.com/can1357/oh-my-pi/pull/23406) by [@Xytronix](https://github.com/Xytronix)).
 - `spotlight.ranker: judge` now covers `spotlight` compaction and `omp spot` too: the session's `judge` role ranks them and Stencil gets no credential lookup, access probe or request; `/compact spotlight`, idle and cold-resume compaction offer the method whenever judgments are enabled. `auto` asks Spotlight first and hands a request it cannot answer (no login, refused account, timeout) to the judge
 

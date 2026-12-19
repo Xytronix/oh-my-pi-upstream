@@ -192,7 +192,7 @@ export async function loadBrokerExtensionProviders(
 	);
 	for (const { name, config, sourceId } of runtime.pendingProviderRegistrations) {
 		if (config.oauth) registerOAuthProvider({ ...config.oauth, id: name, sourceId });
-		if (config.usage) storage?.usage.setProvider(name, config.usage, config.apiKey);
+		if (config.usage) storage?.usage.setProvider(name, config.usage, config.apiKey, config.ranking);
 	}
 }
 
