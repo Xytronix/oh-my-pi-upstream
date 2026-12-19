@@ -438,8 +438,17 @@ export class UsageService implements UsageApi {
 		// A usage probe is not a request: for a login that mints tokens only behind
 		// one (`refresh { on-use-only #true }` or an OAuth provider's `refreshOnUseOnly`),
 		// refreshing here would rotate the pool from a host with nothing to send, which
-		// is what links the accounts. It probes with the token it has.
+		// is what links the accounts. It probes with the token it has, and an expired
+		// token has nothing to report: a 401 for it would read as a revoked account.
 		const probeRefreshable = !refreshesOnUseOnly(request.provider);
+		if (
+			!probeRefreshable &&
+			request.credential.type === "oauth" &&
+			request.credential.expiresAt !== undefined &&
+			request.credential.expiresAt <= Date.now()
+		) {
+			return null;
+		}
 		if (
 			probeRefreshable &&
 			request.credential.type === "oauth" &&
