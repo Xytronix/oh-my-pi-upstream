@@ -39,6 +39,7 @@ import {
 	type AssistantMessageEvent,
 	type Context,
 	type Model,
+	modelWireApi,
 	resolveCacheRetention,
 	type SimpleStreamOptions,
 	type Usage,
@@ -148,10 +149,12 @@ export function getCacheWarmingDelayMs(ttlMs: number): number | undefined {
  * Whether the provider emits a real one-hour cache marker. Unsupported long
  * retention is emitted as the provider's default five-minute entry, so the
  * warmer must use that actual tier rather than a nonexistent long lifetime.
+ * A custom api that sends a built-in wire ({@link modelWireApi}) answers as that wire.
  */
 function supportsLongCacheRetention(model: Model<Api>): boolean {
 	const compat = model.compat;
-	if (model.api === "anthropic-messages") {
+	const api = modelWireApi(model);
+	if (api === "anthropic-messages") {
 		return (
 			compat !== undefined && "supportsLongCacheRetention" in compat && compat.supportsLongCacheRetention === true
 		);
@@ -161,7 +164,7 @@ function supportsLongCacheRetention(model: Model<Api>): boolean {
 	// A model declaring only a 1h lifetime (a long-only `promptCache` override)
 	// starts on 1h instead, and stops if a response reports a 5m write.
 	if (model.api === "factory-droid-agent") return model.promptCache?.short === undefined;
-	if (model.api === "bedrock-converse-stream") {
+	if (api === "bedrock-converse-stream") {
 		return (
 			compat !== undefined &&
 			"supportsLongPromptCacheRetention" in compat &&
@@ -184,7 +187,8 @@ export function resolvePromptCacheTier(
 	options: SimpleStreamOptions | undefined,
 	isOAuthToken = false,
 ): PromptCacheTier | undefined {
-	const longByDefault = isOAuthToken && model.api === "anthropic-messages" && supportsLongCacheRetention(model);
+	const longByDefault =
+		isOAuthToken && modelWireApi(model) === "anthropic-messages" && supportsLongCacheRetention(model);
 	const retention = resolveCacheRetention(options?.cacheRetention, longByDefault ? "long" : "short");
 	if (retention === "none") return undefined;
 	return retention === "long" && !supportsLongCacheRetention(model) ? "short" : retention;
@@ -232,11 +236,12 @@ function answers(message: AssistantMessage, model: Model<Api>): boolean {
  * `max_tokens`; lowering the cap can change that budget and the cache key.
  */
 export function isReplayable(model: Model<Api>, options: SimpleStreamOptions | undefined): boolean {
-	if (model.api === "anthropic-messages") {
+	const api = modelWireApi(model);
+	if (api === "anthropic-messages") {
 		const reasoningRequested = model.reasoning && options?.reasoning !== undefined && !options.forceReasoningOff;
 		return !reasoningRequested || model.thinking?.mode === "anthropic-adaptive";
 	}
-	if (model.api === "bedrock-converse-stream") {
+	if (api === "bedrock-converse-stream") {
 		const reasoningRequested =
 			model.reasoning &&
 			((options?.reasoning !== undefined && !options.disableReasoning && !options.forceReasoningOff) ||
@@ -657,7 +662,9 @@ export class CacheWarmer {
 		// reports having written.
 		const apiKey = request.options.apiKey;
 		const isOAuthToken =
-			request.model.api === "anthropic-messages" && typeof apiKey === "string" && isAnthropicOAuthToken(apiKey);
+			modelWireApi(request.model) === "anthropic-messages" &&
+			typeof apiKey === "string" &&
+			isAnthropicOAuthToken(apiKey);
 		const tier = resolvePromptCacheTier(request.model, request.options, isOAuthToken);
 		const entry: TrackedCacheEntry | undefined =
 			tier === undefined

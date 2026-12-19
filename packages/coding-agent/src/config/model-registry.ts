@@ -7656,6 +7656,8 @@ export interface ProviderConfigInput {
 		premiumMultiplier?: number;
 		/** Subscription draw rate shown beside the price ({@link Model.planRate}). */
 		planRate?: Model<Api>["planRate"];
+		/** Built-in api this custom-api model's requests take ({@link Model.wireApi}). */
+		wireApi?: Api;
 	}>;
 }
 
