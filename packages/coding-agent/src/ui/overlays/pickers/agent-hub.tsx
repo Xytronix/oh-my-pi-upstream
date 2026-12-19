@@ -95,6 +95,8 @@ import {
 	compareFrozenRanks,
 	type FrozenRank,
 	formatMetricDuration,
+	type HubExecution,
+	hubExecution,
 	hubModel,
 	localDateTime,
 	metricsText,
@@ -1097,14 +1099,22 @@ export function AgentHub<T extends AgentRecordLike>(
 		return ref ? handleOf(ref) : { primary: sanitizeDisplaySingleLine(agentId) };
 	};
 
-	/** Route, machine, worker session and connection of a row's execution. */
-	const routeParts = (ref: T, session: ObservableSession | undefined): string[] => {
+	/**
+	 * Route of a row, then where it executes: the machine, worker session and connection of a Supervisor execution, or
+	 * the host, job and session an extension running it elsewhere `reported`.
+	 */
+	const routeParts = (
+		ref: T,
+		session: ObservableSession | undefined,
+		reported: HubExecution | undefined,
+	): string[] => {
 		const execution = ref.execution ?? session?.execution;
 		return [
 			agentPresentation(ref).route ?? "unknown",
 			execution?.machine ? sanitizeDisplaySingleLine(execution.machine) : undefined,
 			execution?.sessionId ? `session ${sanitizeDisplaySingleLine(execution.sessionId)}` : undefined,
 			execution?.connection === "disconnected" ? "disconnected" : undefined,
+			...(reported?.where ?? []),
 		].filter((part): part is string => part !== undefined);
 	};
 
@@ -1190,6 +1200,7 @@ export function AgentHub<T extends AgentRecordLike>(
 		const facts: { k: string; v: TspSpan[] | string }[] = [];
 		const task = agentTask(ref, session);
 		if (task) facts.push({ k: "Task", v: taskSummary(task) });
+		const execution = hubExecution(ref, session);
 		const current = agentCurrent(ref, session, SEP);
 		if (current) {
 			// Only an executing turn has current work; a settled or draining run shows its last tool.
@@ -1204,7 +1215,7 @@ export function AgentHub<T extends AgentRecordLike>(
 		const identity = agentPresentation(ref);
 		facts.push({ k: "Address", v: [span(sanitizeDisplaySingleLine(ref.id), "code")] });
 		if (identity.title) facts.push({ k: "Session", v: [span(identity.title, "muted")] });
-		facts.push({ k: "Route", v: [span(routeParts(ref, session).join(SEP), "dim")] });
+		facts.push({ k: "Route", v: [span(routeParts(ref, session, execution).join(SEP), "dim")] });
 		const runtime = agentRuntime(ref, session, metrics, now());
 		if (runtime) facts.push({ k: "Runtime", v: `${formatDuration(runtime.ms)} ${runtime.live ? "elapsed" : "ran"}` });
 		facts.push({
@@ -1222,6 +1233,8 @@ export function AgentHub<T extends AgentRecordLike>(
 		}
 		// A virtual endpoint's timestamps are local resolution times, not activity.
 		if (hasObservedActivity(ref)) facts.push({ k: "Registered", v: [span(localDateTime(ref.createdAt), "dim")] });
+		if (execution?.started) facts.push({ k: "Started", v: [span(execution.started, "dim")] });
+		if (execution?.finished) facts.push({ k: "Finished", v: [span(execution.finished, "dim")] });
 		facts.push({
 			k: "Changes",
 			v: [
@@ -1537,6 +1550,7 @@ export function AgentHub<T extends AgentRecordLike>(
 		const runtime = agentRuntime(ref, session, metrics, at);
 		const observedActivity = hasObservedActivity(ref);
 		const task = agentTask(ref, session);
+		const execution = hubExecution(ref, session);
 		return {
 			id: ref.id,
 			handle: handle.primary,
@@ -1546,12 +1560,13 @@ export function AgentHub<T extends AgentRecordLike>(
 			state: state.label,
 			executing: state.executing,
 			external: ref.execution !== undefined,
-			route: routeParts(ref, session),
+			route: routeParts(ref, session, execution),
 			observed: observedStatus(ref, session),
 			runtime: runtime ? `${formatDuration(runtime.ms)} ${runtime.live ? "elapsed" : "ran"}` : undefined,
 			active: observedActivity ? formatAge(Math.max(1, Math.round((at - ref.lastActivity) / 1000))) : undefined,
 			role: role && props.getRoleInfo ? roleBadge(role, props.getRoleInfo(role)) : undefined,
 			model: hubModel(ref, session),
+			execution,
 			task: task ? taskSummary(task) : undefined,
 			current: agentCurrent(ref, session, SEP),
 			retry:

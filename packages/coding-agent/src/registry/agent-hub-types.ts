@@ -21,6 +21,24 @@ export interface AgentMetricsSummary {
 	contextWindow?: number;
 }
 
+/**
+ * Where an agent runs when not in this process, as the extension that runs it reports it (`ctx.startAgent`).
+ * A display-only report on an agent this session owns and records; an {@link ExternalAgentExecution} is the confirmed
+ * state of a child another backend owns.
+ */
+export interface AgentExecution {
+	/** Machine or host label. */
+	host?: string;
+	/** Its job id on that host. */
+	jobId?: string;
+	/** Its session id on that host. */
+	sessionId?: string;
+	/** When it started there, as epoch milliseconds. */
+	startedAt?: number;
+	/** When it finished there, as epoch milliseconds. */
+	finishedAt?: number;
+}
+
 /** Confirmed execution metadata for an externally owned child. */
 export interface ExternalAgentExecution {
 	/** `supervisor` for a Supervisor job; an extension's external agent names its own backend. */
@@ -194,6 +212,8 @@ export interface AgentRecordLike {
 		patchPath?: string;
 		branchName?: string;
 		nestedPatchPaths?: string[];
+		/** Where it ran, when an extension runs it elsewhere. */
+		execution?: AgentExecution;
 	};
 	lifecycle?: { startedAt?: number; responseAt?: number; acceptedAt?: number; terminalAt?: number };
 }
