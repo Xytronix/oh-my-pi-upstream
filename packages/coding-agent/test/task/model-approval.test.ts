@@ -4,8 +4,6 @@ import * as path from "node:path";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { factoryDroidRegistry } from "@oh-my-pi/pi-catalog/compat/factory-droid";
-import { buildFactoryDroidModel } from "@oh-my-pi/pi-catalog/discovery";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
 	getModelMatchPreferences,
@@ -63,23 +61,7 @@ const pinnedSonnet = parseModelPattern("openrouter/anthropic/claude-sonnet-4.5@a
 // Separate catalog models: the base costs 8x the `:low` variant's input price.
 const codingRouter = routerModel("nanogpt", "nanogpt/coding-router", "https://nano-gpt.com/api/v1");
 const codingRouterLow = routerModel("nanogpt", "nanogpt/coding-router:low", "https://nano-gpt.com/api/v1");
-const droidFable = buildModel(
-	buildFactoryDroidModel(
-		factoryDroidRegistry().find(entry => entry.spec.id === "claude-fable-5")!,
-		{ apiProviders: ["anthropic"] },
-	),
-);
-const chat = [
-	target,
-	other,
-	bracketed,
-	bracketImposter,
-	wildcardLiteral,
-	sonnet,
-	codingRouter,
-	codingRouterLow,
-	droidFable,
-];
+const chat = [target, other, bracketed, bracketImposter, wildcardLiteral, sonnet, codingRouter, codingRouterLow];
 const registry = {
 	getAll: () => [...chat, image],
 	getAvailable: (kind?: string) => (kind === "chat" ? chat : [...chat, image]),
@@ -178,7 +160,6 @@ const rows: Array<[string, boolean, Row?]> = [
 		false,
 		review("nanogpt/coding-router:low", {}, { unavailable: codingRouterLow, model: codingRouter }),
 	],
-	["a Factory chat role", true, review("factory-droid/claude-fable-5", {}, { model: droidFable })],
 	["a subagent overlay's injected role", false, { overlay: { modelRoles: { advisor: "mock/target" } } }],
 	[
 		"operator role through a child overlay",
@@ -405,11 +386,6 @@ describe("per-call model advertisement", () => {
 		const modelRegistry = { getAll: () => [sonnet, second], getAvailable: () => [sonnet, second] };
 		expect(advertised(settings, modelRegistry).models).toEqual([]);
 		expect(advertised(settings, modelRegistry).roles).toEqual([]);
-	});
-
-	it("includes an approved Factory model whose per-call requests suppress server-side fallbacks", () => {
-		const settings = Settings.isolated({ modelRoles: { review: "factory-droid/claude-fable-5" } });
-		expect(advertised(settings).models.map(model => model.id)).toEqual(["factory-droid/claude-fable-5"]);
 	});
 
 	it("only lists available chat models and does not replace an unavailable exact role candidate", () => {
@@ -996,20 +972,6 @@ describe("per-call dispatch with runtime fallbacks", () => {
 		};
 		expect(dispatch(pinnedChain, pinnedSonnet)).not.toThrow();
 		expect(dispatch(pinnedChain, sonnet)).toThrow(/not approved/);
-	});
-
-	it("runtime: admits a concrete Factory chain entry whose requests suppress server-side fallbacks", () => {
-		const droidChain = {
-			modelRoles: { review: "mock/other" },
-			"retry.fallbackChains": { review: ["factory-droid/claude-fable-5"] },
-			"modelPolicy.fallback": "within-policy",
-		};
-		expect(dispatch(droidChain, droidFable)).not.toThrow();
-		const withTarget = {
-			...droidChain,
-			"retry.fallbackChains": { review: ["factory-droid/claude-fable-5", "factory-droid/claude-opus-5"] },
-		};
-		expect(dispatch(withTarget, droidFable)).not.toThrow();
 	});
 });
 

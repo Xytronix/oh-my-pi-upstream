@@ -2026,7 +2026,7 @@ export class SessionMaintenance {
 					const needs =
 						cfgSpotlightRanker.get(this.#host.settings) === "judge"
 							? "a judge role that can rank (spotlight.ranker: judge)"
-							: "Stencil auth and Spotlight access";
+							: "spotlight.experiment.enabled, Stencil auth, and Spotlight access";
 					throw new Error(`spotlight compaction requires ${needs} (${cause}). Run /compact shake instead.`);
 				}
 				if (countShakenItems(result) === 0 || result.tokensFreed === 0) {

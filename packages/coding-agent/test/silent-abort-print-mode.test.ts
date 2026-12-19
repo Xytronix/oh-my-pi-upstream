@@ -44,7 +44,7 @@ function mockSession(messages: AssistantMessage[], settledAs?: AssistantMessage)
 		getModelReport: () => ({ switches: [] }),
 		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
-		setTextOutputCommitted: () => {},
+		setTextOutput: () => {},
 		waitForAdvisorCatchup: async () => true,
 		waitForIdle: async () => {
 			await Promise.resolve();

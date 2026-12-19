@@ -173,7 +173,7 @@ describe("OAuth session pool identity after refresh and resynchronization", () =
 	] as const)(
 		"keeps $mode to $orgId within the pool (allowed sibling: $sibling)",
 		async ({ mode, orgId, sibling }) => {
-			const provider = "factory-droid";
+			const provider = "anthropic";
 			const store: AuthCredentialStore = await SqliteAuthCredentialStore.open(":memory:");
 			const original: OAuthCredential = {
 				type: "oauth",
@@ -182,16 +182,13 @@ describe("OAuth session pool identity after refresh and resynchronization", () =
 				expires: mode === "refresh" ? Date.now() - 1_000 : Date.now() + 3_600_000,
 				email: "user@example.test",
 				orgId: "org-a",
-				activeOrganizationId: "workos-a",
 				region: "global",
-				inferenceRegion: "us",
 			};
 			const refreshed: OAuthCredential = {
 				...original,
 				access: "refreshed-token",
 				expires: Date.now() + 3_600_000,
 				orgId,
-				activeOrganizationId: orgId === "org-a" ? "workos-a" : "workos-b",
 				region: "eu",
 			};
 			const siblingCredential: OAuthCredential = {
@@ -247,11 +244,7 @@ describe("OAuth session pool identity after refresh and resynchronization", () =
 						credentialId: account.credentialId,
 						credentialType: "oauth",
 						oauthAccess: expected.access,
-						oauthIdentity: {
-							orgId: expected.orgId,
-							region: expected.region,
-							inferenceRegion: expected.inferenceRegion,
-						},
+						oauthIdentity: { accountId: expected.accountId },
 					});
 				}
 			} finally {

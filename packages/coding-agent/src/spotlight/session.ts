@@ -274,19 +274,13 @@ export function startSpotlightExperiment(
 }
 
 /**
- * How `omp find` ranks filenames outside a session: Spotlight's handle when `spotlight.experiment.enabled`, else
- * undefined (the judge ranks). Nothing is journaled, since no session exists.
+ * How `omp find` ranks filenames outside a session: Spotlight's handle when {@link spotlightAllowed}, else undefined
+ * (the judge ranks). Nothing is journaled, since no session exists.
  */
 export function standaloneFindSpotlight(
 	settings: Settings,
 ): { client: SpotlightClient; thinking: SpotlightThinking } | undefined {
-	if (
-		!cfgSpotlightExperimentEnabled.get(settings) ||
-		cfgSpotlightRanker.get(settings) === "judge" ||
-		!spotlightAllowed(settings)
-	) {
-		return undefined;
-	}
+	if (cfgSpotlightRanker.get(settings) === "judge" || !spotlightAllowed(settings)) return undefined;
 	return { client: createSpotlightClient(settings), thinking: cfgSpotlightThinking.get(settings) };
 }
 

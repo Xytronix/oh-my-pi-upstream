@@ -36,7 +36,7 @@ Running Supervisor time advances from an observed backend elapsed span or execut
 
 The completion card uses the same readable name, then the worker's report, with route, host, and job id as secondary identity. `remote` spawn renders as an agent card; other operations stay compact. The `machines` block shows configured launch targets, while `list` shows session IDs, machine aliases, and reported host identities. An optional spawn `name` is display-only. Job-scoped status, result, steer, cancel, schedule, and events operations use the exact `sub_` id.
 
-The header aggregates status and usage across measured agents. The roster opens **By parent**, grouping children under their parents. Press `t` to switch to the stable, operationally ordered flat roster or back; selection is preserved, and the choice is not persisted across Hub openings. Press `/` to filter agents by id or display name.
+The header aggregates status and usage across measured agents. The roster opens **By parent**, grouping children under their parents. Press `t` to switch to the stable, operationally ordered flat roster or back; selection is preserved, and the choice is not persisted across Hub openings. Press `/` to search by agent id, display name, or task summary. For rows without a task, the filter searches the displayed activity instead.
 
 Press `f` to cycle **All**, **Running**, and **History**. History includes retained idle, parked, aborted, and terminal agents; completed/failed outcomes are shown when known. The running badge is not a count of all retained history. Native history remains attached to its original session; this filter does not recreate discarded ephemeral records.
 
@@ -56,7 +56,7 @@ Metrics depend on the progress or persisted usage data available for that agent.
 | `j` / `k`, `↑` / `↓`, wheel | Select an agent.                                                                         |
 | `Enter` or click            | Open the selected agent.                                                                 |
 | `t`                         | Toggle flat and parent/child views.                                                      |
-| `/`                         | Filter agents by id or display name.                                                     |
+| `/`                         | Filter agents by id, display name, or task summary.                                      |
 | `f`                         | Cycle All, Running, and History status filters.                                          |
 | `1` / `2`                   | Switch between Agents and Activity sections.                                             |
 | `Tab`                       | Toggle the inspector on narrow terminals.                                                |

@@ -32,6 +32,7 @@ const NATIVE_ROOTS: Record<JudgmentApi, string> = {
 	"liquid-systemone": "https://native.invalid/liquid",
 	"nace-systemone": "https://native.invalid/nace",
 	"stencil-systemone": "https://native.invalid/stencil",
+	"subq-systemone": "https://native.invalid/subq",
 };
 const runtimeModel: NonNullable<ProviderConfigInput["models"]>[number] = {
 	id: MODEL_ID,

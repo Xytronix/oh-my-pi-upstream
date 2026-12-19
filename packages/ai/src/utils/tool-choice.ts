@@ -1,7 +1,6 @@
 /**
  * Utility functions for mapping unified ToolChoice to provider-specific formats.
  */
-import { resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import type { Effort, Model, ToolChoice } from "../types";
 
 /** Whether the model's wire policy allows a forced tool choice rather than dropping or downgrading it. */
@@ -84,13 +83,7 @@ export function canForceToolChoiceWhilePreservingEffort(model: Model, reasoning?
 		if ("supportsNamedToolChoice" in compat && compat.supportsNamedToolChoice === false) return false;
 	}
 	if (reasoning === undefined || !model.reasoning) return true;
-	if (
-		model.api === "anthropic-messages" ||
-		model.api === "bedrock-converse-stream" ||
-		(model.api === "factory-droid-agent" && resolveFactoryDroidPolicy(model)?.wire === "anthropic-messages")
-	) {
-		return false;
-	}
+	if (model.api === "anthropic-messages" || model.api === "bedrock-converse-stream") return false;
 	if (compat && typeof compat === "object") {
 		if ("disableReasoningOnForcedToolChoice" in compat && compat.disableReasoningOnForcedToolChoice) return false;
 		if ("disableReasoningOnToolChoice" in compat && compat.disableReasoningOnToolChoice) return false;

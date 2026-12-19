@@ -2,6 +2,7 @@ import { type } from "@oh-my-pi/omptype";
 import { logger, VERSION } from "@oh-my-pi/pi-utils";
 import { buildModel } from "./build";
 import { collapseBuiltVariants } from "./compat/collapse";
+import { isRosterManagedModel } from "./compat/providers";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "./identity/metrics";
 import { type CacheEntry, forEachInSlices, readCacheForHeaderRestore, writeModelCacheAsync } from "./model-cache";
 import {
@@ -80,16 +81,6 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	 * Set from the provider's `keep-bundled-names` catalog entry.
 	 */
 	keepStaticNames?: boolean;
-	/**
-	 * When true, a fresh cache never satisfies an online-eligible refresh: the
-	 * dynamic fetch always runs (an explicit `"offline"` strategy is still
-	 * honored), and the cache serves only as the fetch-failure fallback. For
-	 * providers whose dynamic result encodes fast-changing live state that a
-	 * TTL cache would replay wrongly — e.g. Factory discovery includes live
-	 * organization model policy and upstream blocks. Cached eligibility is
-	 * an offline snapshot, not current entitlement.
-	 */
-	alwaysRefetchDynamicModels?: boolean;
 	/** Cached model ids whose presence forces refresh when the static or migration-policy fingerprint changes. */
 	dropCachedModelIdsOnStaticMismatch?: readonly string[];
 	/**
@@ -279,9 +270,6 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	signal?: AbortSignal,
 ): Promise<ModelResolutionResult<TApi>> {
 	throwIfAborted(signal);
-	if (options.alwaysRefetchDynamicModels && strategy === "online-if-uncached") {
-		strategy = "online";
-	}
 	const cacheProviderId = options.cacheProviderId ?? options.providerId;
 	const now = options.now ?? Date.now;
 	const ttlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
@@ -745,7 +733,7 @@ function retainModelIds<TApi extends Api>(
 ): Model<TApi>[] {
 	if (models.length === 0) return [];
 	const retainedIds = new Set(retainedModels.map(model => model.id));
-	return models.filter(model => modelKind(model) !== "chat" || retainedIds.has(model.id));
+	return models.filter(model => retainedIds.has(model.id) || !isRosterManagedModel(model));
 }
 
 const MODEL_CACHE_FINGERPRINT_VERSION = `merge-v5:${VERSION}`;
@@ -825,8 +813,6 @@ function mergeDynamicModel<TApi extends Api>(
 		: liveReasoning === true || fallbackReasoning === true
 			? true
 			: (liveReasoning ?? fallbackReasoning);
-	const longContextCost = dynamicModel.cost.longContext ?? existingModel.cost.longContext;
-	const timeBasedCost = dynamicModel.cost.timeBased ?? existingModel.cost.timeBased;
 	const existingHeaders = existingModel.resolveHeaders ?? existingModel.headers;
 	const dynamicHeaders = dynamicModel.resolveHeaders ?? dynamicModel.headers;
 	let resolveHeaders = dynamicModel.resolveHeaders ?? existingModel.resolveHeaders;
@@ -854,6 +840,8 @@ function mergeDynamicModel<TApi extends Api>(
 	// discovery `0` replaces an older positive rate, and an unquoted discovery
 	// leg keeps the existing card's rate (known or unknown) instead of
 	// overwriting it.
+	const longContextCost = dynamicModel.cost.longContext ?? existingModel.cost.longContext;
+	const timeBasedCost = dynamicModel.cost.timeBased ?? existingModel.cost.timeBased;
 	const cost: ModelCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 	const unknownLegs: TokenCostLeg[] = [];
 	for (const leg of ["input", "output", "cacheRead", "cacheWrite"] as const) {
@@ -896,7 +884,8 @@ function mergeDynamicModel<TApi extends Api>(
 		// carried over, it would erase that evidence (see `resolveModelPolicy`).
 		thinking: thinking?.unverified ? undefined : thinking,
 		input: dynamicInputAuthoritative ? dynamicModel.input : mergedInput,
-		cost,
+		// Explicitly free rows must not inherit any part of a paid fallback card.
+		cost: dynamicModel.pricingStatus === "free" ? dynamicModel.cost : cost,
 		contextWindow: authoritativeCursor
 			? dynamicModel.contextWindow
 			: preferDiscoveryLimit(dynamicModel.contextWindow, existingModel.contextWindow),

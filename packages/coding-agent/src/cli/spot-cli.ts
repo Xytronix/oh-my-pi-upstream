@@ -179,7 +179,11 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 	// `auto` skips a Stencil request policy forbids and goes to the judge; `judge` never builds a Stencil client.
 	const useStencil = ranker === "spotlight" || (ranker === "auto" && spotlightAllowed(settings));
 	if (ranker === "spotlight" && !useStencil) {
-		console.error(chalk.red("Error: Spotlight calls are disabled by settings (models.noSpotlight / models.offline)"));
+		console.error(
+			chalk.red(
+				"Error: Spotlight calls are disabled by settings (spotlight.experiment.enabled / models.noSpotlight / models.offline)",
+			),
+		);
 		process.exit(1);
 	}
 	let read: ReadText;
