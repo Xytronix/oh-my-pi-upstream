@@ -4,7 +4,7 @@
 
 ### Added
 
-- `Model.wireApi` names the built-in api whose request shape a custom-api model's requests take, and `modelWireApi()` resolves it (falling back to `api`) ([#23412](https://github.com/can1357/oh-my-pi/pull/23412) by [@Xytronix](https://github.com/Xytronix)).
+- `Model.wireApi` names the built-in api whose request shape a custom-api model's requests take, its `compat` resolves as that wire's record, and `modelWireApi()` resolves the wire (falling back to `api`) ([#23412](https://github.com/can1357/oh-my-pi/pull/23412) by [@Xytronix](https://github.com/Xytronix)).
 - `Model.planRate` describes how fast a model draws a subscription's allowance relative to the plan's base rate, with optional dated changes; `planRateAt()` returns the rate in force at a time and the next change, ignoring a change dated past the `Date` range ([#23411](https://github.com/can1357/oh-my-pi/pull/23411) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed

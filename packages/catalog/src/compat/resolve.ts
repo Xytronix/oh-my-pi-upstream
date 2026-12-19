@@ -1574,6 +1574,44 @@ export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute):
 		catalogReasoningEffortSupport === "unsupported"
 			? catalogReasoningEffortSupport
 			: spec.reasoningEffortSupport;
+	let compat = resolveCompat(spec, identity, facts, axes, route);
+	// Missing or explicitly unsupported effort metadata cannot synthesize controls for automatic requests.
+	if (
+		(reasoningEffortSupport === "unknown" || reasoningEffortSupport === "unsupported") &&
+		compat !== undefined &&
+		"supportsReasoningEffort" in compat
+	) {
+		compat = { ...compat, supportsReasoningEffort: false, omitReasoningEffort: true };
+	}
+	return {
+		identity,
+		compat,
+		thinking: resolveThinkingPolicy(spec, facts, axes, compat, reasoningEffortSupport),
+		catalog: axes.catalog,
+		request: resolveRequestPolicy(axes),
+	};
+}
+
+/**
+ * The compat record a request for `input` is built with. A custom api that sends a built-in wire
+ * ({@link ModelSpec.wireApi}) resolves the wire's record under the wire's rules, as a built-in model on that wire
+ * at the same base URL (and upstream `route`) would, so `compat` overrides authored for it apply.
+ */
+function resolveCompat(
+	input: ModelSpec<Api>,
+	identity: ModelIdentity,
+	facts: IdentityFacts,
+	ownAxes: ResolvedAxes,
+	route: ResolveRoute | undefined,
+): CompatOf<Api> {
+	const wireApi = input.wireApi !== input.api ? input.wireApi : undefined;
+	const spec: ModelSpec<Api> = wireApi === undefined ? input : { ...input, api: wireApi };
+	let axes = ownAxes;
+	if (wireApi !== undefined) {
+		const wireTarget = buildResolveTarget(spec, identity);
+		wireTarget.upstream = route?.upstream;
+		axes = resolveCascade(wireTarget);
+	}
 	let compat: CompatOf<Api>;
 	if (specUsesApi(spec, "openrouter")) {
 		const chat = resolveOpenAICompletionsPolicy(spec, facts, axes);
@@ -1612,21 +1650,7 @@ export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute):
 	} else {
 		compat = undefined;
 	}
-	// Missing or explicitly unsupported effort metadata cannot synthesize controls for automatic requests.
-	if (
-		(reasoningEffortSupport === "unknown" || reasoningEffortSupport === "unsupported") &&
-		compat !== undefined &&
-		"supportsReasoningEffort" in compat
-	) {
-		compat = { ...compat, supportsReasoningEffort: false, omitReasoningEffort: true };
-	}
-	return {
-		identity,
-		compat,
-		thinking: resolveThinkingPolicy(spec, facts, axes, compat, reasoningEffortSupport),
-		catalog: axes.catalog,
-		request: resolveRequestPolicy(axes),
-	};
+	return compat;
 }
 
 /**
