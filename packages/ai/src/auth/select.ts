@@ -1,8 +1,12 @@
 import { logger } from "@oh-my-pi/pi-utils";
-import { providerRefreshesOnUseOnly } from "@oh-my-pi/pi-catalog/compat/auth";
 import * as AIError from "../error";
 import { decodeJwtPayload } from "../registry/engine/common";
-import { getOAuthApiKey, getOAuthProvider, normalizeOAuthCredentialExpiry } from "../registry/oauth";
+import {
+	getOAuthApiKey,
+	getOAuthProvider,
+	normalizeOAuthCredentialExpiry,
+	refreshesOnUseOnly,
+} from "../registry/oauth";
 import type { Provider } from "../types";
 import type { CredentialRankingContext, CredentialRankingStrategy, PlanGate, UsageLimit, UsageReport } from "../usage";
 import { isWithinUsageReserve } from "../usage";
@@ -1017,15 +1021,16 @@ export class CredentialSelector {
 		const forceRefreshIndex = options?.forceRefresh
 			? (sessionPreferredIndex ?? candidates[0]?.selection.index)
 			: undefined;
-		// An on-use-only provider (`refresh { on-use-only #true }`) mints a token
-		// only behind a request that is about to use it. The preflight cannot know
+		// An on-use-only login (`refresh { on-use-only #true }` or an OAuth provider's
+		// `refreshOnUseOnly`) mints a token only behind a request that is about to use
+		// it. The preflight cannot know
 		// which candidate the final pass will reach — filters, blocks and failed
 		// attempts move it — and a preflight for an account nothing uses is exactly
 		// the request-less rotation that links a pool, so it refreshes none of them.
 		// `tryOAuth` still refreshes the credential it actually serves with, and a
 		// forced recovery keeps the preflight because that path must re-mint a token
 		// that still looks fresh.
-		const onUseOnlyPreflight = providerRefreshesOnUseOnly(provider);
+		const onUseOnlyPreflight = refreshesOnUseOnly(provider);
 		// Candidate IDs were captured before ranking. Their synchronous rebinds
 		// share one provider re-list; resyncs after refresh await re-read the store.
 		let preflightRows: StoredAuthCredential[] | undefined;
@@ -1236,7 +1241,11 @@ export class CredentialSelector {
 					rankingContext,
 					blockScope,
 					blockScopes,
-					onTransientRefreshFailure: recordTransientRefreshFailure,
+					onTransientRefreshFailure: error => {
+						recordTransientRefreshFailure(error);
+						// As after a failed preflight, a later pass must not replay this row's refresh token.
+						preflightFailures.add(candidate);
+					},
 					refusePaidOverage,
 					onPaidOverageRefused: () => {
 						paidOverageRefused = true;

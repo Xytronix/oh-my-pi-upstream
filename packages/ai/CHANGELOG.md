@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `OAuthProviderInterface.refreshOnUseOnly` refreshes a login only behind a request about to use it: the auth broker's background sweep skips its accounts and announces no rotation for them, usage probes report with the token they have, a credential health check without a completion probe reports an expired account as unverified, and credential selection mints a token only for the account it serves with ([#23406](https://github.com/can1357/oh-my-pi/pull/23406) by [@Xytronix](https://github.com/Xytronix)).
+
 ### Fixed
 
 - Devin's SWE-2.1, SWE-2 and SWE-2 Flash stay selectable on Pro, Max and Teams plans after the daily or weekly quota is spent, and a quota refused on a metered model no longer blocks them ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix))

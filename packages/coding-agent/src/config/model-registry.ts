@@ -4,7 +4,12 @@ import type { ApiKeyResolver, CredentialSource, FetchImpl, ResolvedApiKey, Usage
 import { type AuthApiKeyOptions, type AuthPeekOptions, oauthAccountKey } from "@oh-my-pi/pi-ai/auth-storage";
 import { nativeTransportShadowMessage, registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { getProviderHooks, type ProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
-import { registerOAuthProvider, unregisterOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import {
+	refreshesOnUseOnly,
+	registerOAuthProvider,
+	unregisterOAuthProvider,
+	unregisterOAuthProviders,
+} from "@oh-my-pi/pi-ai/oauth";
 import {
 	isJudgmentApi,
 	type JudgmentApi,
@@ -13,7 +18,6 @@ import {
 	validateNativeJudgeEndpointRoot,
 	validateNativeJudgeProviderId,
 } from "@oh-my-pi/pi-ai/judgment/native";
-import { providerRefreshesOnUseOnly } from "@oh-my-pi/pi-catalog/compat/auth";
 import { nativeTransportOwner } from "@oh-my-pi/pi-catalog/compat/providers";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
@@ -4841,10 +4845,11 @@ export class ModelRegistry {
 			if (cacheProviderId !== undefined) return peekedKey;
 			return (await this.#peekApiKeyForProvider(providerId, { includeExpired: true })) ?? peekedKey;
 		}
-		// `refresh { on-use-only #true }`: only a request about to use an account may
-		// refresh it, so discovery reads a still-valid stored token or keeps the
-		// cached/bundled catalog.
-		if (providerRefreshesOnUseOnly(providerId)) {
+		// On-use-only logins (`refresh { on-use-only #true }` or an OAuth provider's
+		// `refreshOnUseOnly`): only a request about to use an account may refresh it,
+		// so discovery reads a still-valid stored token or keeps the cached/bundled
+		// catalog.
+		if (refreshesOnUseOnly(providerId)) {
 			return peekedKey;
 		}
 		const oauthCredentials = getOAuthCredentialsForProvider(this.authStorage, providerId);
@@ -7588,6 +7593,8 @@ export interface ProviderConfigInput {
 		refreshToken?(credentials: OAuthCredentials): Promise<OAuthCredentials>;
 		getApiKey?(credentials: OAuthCredentials): string;
 		modifyModels?(models: Model<Api>[], credentials: OAuthCredentials): Model<Api>[];
+		/** Refresh only behind a request that uses the account (see `OAuthProviderInterface.refreshOnUseOnly`). */
+		refreshOnUseOnly?: boolean;
 	};
 	/**
 	 * Async factory that fetches the live model list from the provider endpoint.

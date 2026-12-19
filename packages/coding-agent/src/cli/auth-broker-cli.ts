@@ -12,8 +12,9 @@
  *     uploads local SQLite + env API keys to the broker, skipping anything
  *     the broker already has.
  *   - `refresh [provider]` — force-refreshes stored OAuth credentials, including
- *     providers the sweep leaves alone (`refresh { on-use-only #true }`); an
- *     explicit request is the "about to use" those providers gate on.
+ *     providers the sweep leaves alone (`refresh { on-use-only #true }` or an
+ *     OAuth provider's `refreshOnUseOnly`); an explicit request is the "about to
+ *     use" those providers gate on.
  *   - `status` — health-pings the configured remote broker.
  */
 import * as fs from "node:fs/promises";

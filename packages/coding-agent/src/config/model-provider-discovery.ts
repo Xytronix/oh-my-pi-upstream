@@ -1,6 +1,7 @@
 import type { OAuthAccess } from "@oh-my-pi/pi-ai";
+import { refreshesOnUseOnly } from "@oh-my-pi/pi-ai/oauth";
 import type { Api, Model } from "@oh-my-pi/pi-ai/types";
-import { authProviders, providerRefreshesOnUseOnly } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { ModelResolutionSource } from "@oh-my-pi/pi-catalog/model-manager";
 import { MODELS_DEV_CATALOG_PROVIDER_IDS, PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models";
 import type { AuthStorage, OAuthCredential } from "../session/auth-storage";
@@ -128,7 +129,8 @@ export interface OAuthDiscoveryAccounts {
  * `resolvedKey` is the access token or encoded key the discovery preflight
  * resolved; it is appended when it belongs to no stored account (runtime or
  * env credential).
- * A provider whose auth rule says `refresh { on-use-only #true }` refreshes
+ * A login that refreshes only on use (auth rule `refresh { on-use-only #true }`
+ * or an OAuth provider's `refreshOnUseOnly`) refreshes
  * nothing here, nor in the discovery preflight: stored accounts whose token
  * needs a refresh are left out. The result is then
  * `partial`, so the union adds models without pruning and is cached
@@ -147,7 +149,7 @@ export async function resolveOAuthDiscoveryAccounts(
 ): Promise<OAuthDiscoveryAccounts | null> {
 	const accesses = await authStorage.oauth.accessAll(
 		provider,
-		providerRefreshesOnUseOnly(provider) ? { refresh: "valid-only" } : undefined,
+		refreshesOnUseOnly(provider) ? { refresh: "valid-only" } : undefined,
 	);
 	const accounts: OAuthDiscoveryAccount[] = [];
 	let partial = false;

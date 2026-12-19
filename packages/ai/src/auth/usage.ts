@@ -1,4 +1,4 @@
-import { authPolicyFor, providerRefreshesOnUseOnly } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	discoverGitHubCopilotAccount,
 	parseGitHubCopilotApiKey,
@@ -10,7 +10,7 @@ import { getEnvApiKey } from "../env-api-key";
 import * as AIError from "../error";
 import { withGatewayRequestHeaders } from "../providers/inference-headers";
 import type { OAuthCredentials } from "../registry/oauth/types";
-import { providerPauseReason } from "../registry/oauth";
+import { providerPauseReason, refreshesOnUseOnly } from "../registry/oauth";
 import type { FetchImpl, Provider } from "../types";
 import { resolveUsedFraction } from "../usage";
 import type {
@@ -419,10 +419,11 @@ export class UsageService implements UsageApi {
 			signal: timeoutSignal,
 		};
 
-		// A usage probe is not a request: for a provider that mints tokens only
-		// behind one (`refresh { on-use-only #true }`), refreshing here would rotate
-		// the pool from a host with nothing to send, which is what links the accounts.
-		const probeRefreshable = !providerRefreshesOnUseOnly(request.provider);
+		// A usage probe is not a request: for a login that mints tokens only behind
+		// one (`refresh { on-use-only #true }` or an OAuth provider's `refreshOnUseOnly`),
+		// refreshing here would rotate the pool from a host with nothing to send, which
+		// is what links the accounts. It probes with the token it has.
+		const probeRefreshable = !refreshesOnUseOnly(request.provider);
 		if (
 			probeRefreshable &&
 			request.credential.type === "oauth" &&
