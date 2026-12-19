@@ -3,6 +3,7 @@ import type { Usage } from "@oh-my-pi/pi-ai";
 import type { AgentProgress as WireAgentProgress } from "@oh-my-pi/pi-wire";
 import type { ModelSelectionTier } from "../config/model-selector";
 import { sanitizeDisplayLabel } from "../extensibility/inventory/display-text";
+import type { AgentExecution } from "../registry/agent-hub-types";
 import type { HandedOffJob } from "../session/agent-session-types";
 import type { WorkerResult, WorkerResultMode } from "../worker-result";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -261,6 +262,8 @@ export interface AgentProgress extends WireAgentProgress {
 	resolvedModelIsFallback?: boolean;
 	/** Extension routing note (e.g. model-pools) explaining why {@link resolvedModel} was chosen. */
 	resolvedModelRoute?: string;
+	/** Where it runs, as the extension that runs it elsewhere reports it (`ctx.startAgent`). */
+	execution?: AgentExecution;
 	/** True when a live advisor was attached to this run's session, not merely enabled in settings. */
 	advisor?: boolean;
 	/** The agent's latest self-estimate of task completion (0–100), from the periodic `task.completionProbe` side request. */

@@ -29,6 +29,7 @@ import { formatCost } from "../../../modes/view-model/overlays/agent-hub-rendere
 import type { AgentStatus } from "../../../registry/agent-hub-types";
 import {
 	formatMetricDuration,
+	type HubExecution,
 	type HubModel,
 	metricsText,
 	STATUS_COLOR,
@@ -115,7 +116,7 @@ export interface HubDetail {
 	readonly executing: boolean;
 	/** A Supervisor execution: the route leads in accent. */
 	readonly external: boolean;
-	/** Route, machine, worker session and connection. */
+	/** Route, then machine, worker session and connection, or the host, job and session an extension reported. */
 	readonly route: readonly string[];
 	readonly observed?: string;
 	/** `3m ran`, `12s elapsed`. */
@@ -124,6 +125,8 @@ export interface HubDetail {
 	readonly active?: string;
 	readonly role?: HubBadge;
 	readonly model?: HubModel;
+	/** What an extension running it elsewhere reported: `route` shows the place, the lineage its start and finish. */
+	readonly execution?: HubExecution;
 	readonly task?: string;
 	readonly current?: string;
 	readonly retry?: string;
@@ -725,6 +728,8 @@ function detailPanel(
 	);
 	if (children.length > 0) add(theme.fg("dim", childIds(children, width)));
 	if (detail.registered) add(theme.fg("dim", `Registered ${detail.registered}`));
+	if (detail.execution?.started) add(theme.fg("dim", `Started ${detail.execution.started}`));
+	if (detail.execution?.finished) add(theme.fg("dim", `Finished ${detail.execution.finished}`));
 	section("Changes");
 	add(theme.fg("dim", detail.readOnly ? "Read-only · 0 LoC" : "Shared workspace · per-agent LoC not attributable"));
 	for (const artifact of detail.artifacts) addWrapped(artifact);
