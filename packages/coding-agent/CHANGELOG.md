@@ -4,6 +4,7 @@
 
 ### Added
 
+- `registerProvider` accepts `transcribe`, so an extension provider serves dictation and the `/v1/audio/transcriptions` route of `omp auth-gateway` (`serve` and `stdio`) with its own speech-to-text transport ([#23413](https://github.com/can1357/oh-my-pi/pull/23413) by [@Xytronix](https://github.com/Xytronix)).
 - Extension models with a custom `api` can declare `wireApi`; image byte budgets (tool arguments, uploaded file references) and prompt-cache warming (one-hour tier, OAuth long default, capped replays) treat them like that built-in wire instead of a generic api ([#23412](https://github.com/can1357/oh-my-pi/pull/23412) by [@Xytronix](https://github.com/Xytronix)).
 - Extension models (`registerProvider` `models` and `fetchDynamicModels` rows) can declare `planRate`; the model picker shows the rate beside the price or pricing state, the next dated change in the detail line, updates an open list when a dated price change takes effect, and no longer calls a model `free` while a plan meters it ([#23411](https://github.com/can1357/oh-my-pi/pull/23411) by [@Xytronix](https://github.com/Xytronix)).
 - `registerProvider` accepts `ranking` beside `usage`, so an extension provider ranks its stored accounts by its own usage reports (which windows bound an account, which limits a model draws on) the way built-in subscription providers do ([#23410](https://github.com/can1357/oh-my-pi/pull/23410) by [@Xytronix](https://github.com/Xytronix)).
@@ -12,6 +13,7 @@
 
 ### Fixed
 
+- An extension registering a provider another extension owns keeps its own `stream`, `generateImage`, `webSearch`, `discoverModels` and `rules` instead of losing them ([#23413](https://github.com/can1357/oh-my-pi/pull/23413) by [@Xytronix](https://github.com/Xytronix)).
 - `omp auth-broker serve`, `login`, `list` and `refresh` and `omp auth-gateway serve` load the providers of installed extensions, as a session does: the broker refreshes their logins, which used to fail with "Unknown OAuth provider" so that every broker client lost the provider once its access tokens expired, and the gateway lists and routes their models instead of answering "Unknown model". `--no-extensions` skips extension discovery and `-e <path>` loads an extension file, as for `omp usage` ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.2] - 2026-12-18

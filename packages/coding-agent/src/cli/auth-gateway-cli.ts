@@ -565,6 +565,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 				if (providers.has(model.provider)) yield model;
 			}
 		},
+		transcriptionHandler: provider => registry.getProviderTranscribe(provider),
 		handleToolDiscoveryRank: createToolDiscoveryRankHandler(discoveryOptions),
 		handleJudgmentLimits: createJudgmentLimitsHandler(discoveryOptions),
 		handleJudgmentRank: createJudgmentRankHandler(discoveryOptions),

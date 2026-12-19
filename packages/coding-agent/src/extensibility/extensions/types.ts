@@ -2690,9 +2690,9 @@ export interface ExtensionAPI {
 /**
  * Configuration for registering a provider via pi.registerProvider().
  *
- * `stream`, `generateImage`, `webSearch`, `discoverModels`, and `rules` take
+ * `stream`, `generateImage`, `transcribe`, `webSearch`, `discoverModels`, and `rules` take
  * over a built-in provider without redefining its models: they replace its
- * request adapter, image generation, grounded web search request, and roster
+ * request adapter, image generation, transcription, grounded web search request, and roster
  * fetch, and set KDL rule directives for its models. `credentials` lends its
  * pool OAuth logins kept fresh elsewhere, beside the stored ones. `ranking`
  * ranks the provider's accounts by the reports `usage` returns. Removed again
@@ -2700,7 +2700,7 @@ export interface ExtensionAPI {
  */
 export interface ProviderConfig extends Pick<
 	ProviderConfigInput,
-	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "credentials" | "ranking"
+	"stream" | "generateImage" | "transcribe" | "webSearch" | "discoverModels" | "rules" | "credentials" | "ranking"
 > {
 	/** Base URL for the API endpoint. Required when defining models. */
 	baseUrl?: string;

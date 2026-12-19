@@ -338,7 +338,15 @@ export type MainStreamSimple = (
  */
 export interface WireProviderConfig extends Omit<
 	ProviderConfigInput,
-	"streamSimple" | "stream" | "generateImage" | "webSearch" | "discoverModels" | "usage" | "ranking" | "credentials"
+	| "streamSimple"
+	| "stream"
+	| "generateImage"
+	| "transcribe"
+	| "webSearch"
+	| "discoverModels"
+	| "usage"
+	| "ranking"
+	| "credentials"
 > {
 	streamOnMain?: MainStreamSimple;
 	/** The provider `stream` hook, run on main like {@link streamOnMain}. */
