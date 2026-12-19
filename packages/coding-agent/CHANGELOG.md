@@ -15,7 +15,7 @@
 
 ### Changed
 
-- An RPC `prompt` with an agent `source` now skips native `input` handlers, does not read the `@path` mentions of its text into context, waits out a run the agent started on its own when it has no `streamingBehavior`, and is recorded without starting a turn when a host `abort` leaves its aside undelivered. A `prompt` with an unknown `streamingBehavior`, or a `source.from` that is not an agent id (1 to 128 letters, digits, or any of `_ . : @ / -`), fails with an error response, and `null` for either field reads as omitted ([#23423](https://github.com/can1357/oh-my-pi/pull/23423) by [@Xytronix](https://github.com/Xytronix)).
+- An RPC `prompt` with an agent `source` now skips native `input` handlers, does not read the `@path` mentions of its text into context, waits out a run the agent started on its own when it has no `streamingBehavior`, and is recorded without starting a turn when a host `abort` leaves its aside undelivered. A `prompt` with an unknown `streamingBehavior` or a blank `source.from` fails with an error response, and `null` for either field reads as omitted ([#23423](https://github.com/can1357/oh-my-pi/pull/23423) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed
 

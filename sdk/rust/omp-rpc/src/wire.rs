@@ -245,7 +245,7 @@ impl<'de> Deserialize<'de> for AgentCommunication {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PromptSource {
 	pub kind: Option<LitAgent>,
-	/// Id of the sending agent, shown to the model as the sender: 1 to 128 letters, digits, or any of `_ . : @ / -`.
+	/// Id or label of the sending agent, shown to the model as the sender: any non-blank string.
 	pub from: Option<String>,
 	pub name: Option<String>,
 	pub title: Option<String>,

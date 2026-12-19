@@ -420,9 +420,6 @@ export async function tryRunRpcSkillCommand(
 	return { agentInvoked: true };
 }
 
-/** `source.from` of an agent `prompt`: an agent id, shown to the model as the sender. */
-const RPC_AGENT_ID = /^[\w.:@/-]{1,128}$/;
-
 /**
  * Dependencies for {@link dispatchRpcInputFrame}. Provided by the RPC mode
  * entrypoint; broken out so tests can drive the input loop with stubs.
@@ -2614,12 +2611,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (source !== undefined && (!isRecord(source) || source.kind !== "agent")) {
 					return error(id, "prompt", 'source.kind must be "agent"');
 				}
-				if (source !== undefined && (typeof source.from !== "string" || !RPC_AGENT_ID.test(source.from))) {
-					return error(
-						id,
-						"prompt",
-						"source.from must be an agent id: 1 to 128 letters, digits, or any of _ . : @ / -",
-					);
+				// An RPC driver may forward any non-blank sender label; the envelope escapes it.
+				if (source !== undefined && (typeof source.from !== "string" || !source.from.trim())) {
+					return error(id, "prompt", "source.from must be a non-empty string");
 				}
 				// Taken before any dispatch so a builtin that schedules a turn (e.g. `/retry`)
 				// cannot start its run ahead of the prompt's event-stream position.
