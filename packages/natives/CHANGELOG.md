@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Apps using `omp-voice` on iPhone and iPad can now use the device's microphone and speaker or a Bluetooth headset for live calls.
+
 ## [19.8.5] - 2026-12-20
 
 ### Fixed
