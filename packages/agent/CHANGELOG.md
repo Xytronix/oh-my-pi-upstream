@@ -5,6 +5,11 @@
 ### Added
 
 - `Tokenizer` counts a model with `wireApi` under that wire's replay and billing policy (thinking replay, signatures, frame billing) while still matching the turns it records under its own `api` ([#23412](https://github.com/can1357/oh-my-pi/pull/23412) by [@Xytronix](https://github.com/Xytronix)).
+
+### Fixed
+
+- Remote compaction usage reports now include request duration in milliseconds ([#1](https://github.com/Xytronix/oh-my-pi-upstream/pull/1) by [@mrpops2ko](https://github.com/mrpops2ko)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Fixed
