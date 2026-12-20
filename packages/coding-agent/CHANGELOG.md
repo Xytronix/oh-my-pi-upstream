@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- Compaction and handoff usage entries keep ISO timestamps and request timings without storing assistant replies or provider payloads ([#1](https://github.com/Xytronix/oh-my-pi-upstream/pull/1) by [@mrpops2ko](https://github.com/mrpops2ko)).
 - Fixed extension web search hooks being skipped for custom-API models when the built-in grounding backend did not support their API ([#23414](https://github.com/can1357/oh-my-pi/pull/23414) by [@Xytronix](https://github.com/Xytronix)).
 - An extension registering a provider another extension owns keeps its own `stream`, `generateImage`, `webSearch`, `discoverModels` and `rules` instead of losing them ([#23413](https://github.com/can1357/oh-my-pi/pull/23413) by [@Xytronix](https://github.com/Xytronix)).
 - `omp auth-broker serve`, `login`, `list` and `refresh` and `omp auth-gateway serve` load the providers of installed extensions, as a session does: the broker refreshes their logins, which used to fail with "Unknown OAuth provider" so that every broker client lost the provider once its access tokens expired, and the gateway lists and routes their models instead of answering "Unknown model". `--no-extensions` skips extension discovery and `-e <path>` loads an extension file, as for `omp usage`; an extension that cannot be read or loaded is skipped with a warning ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).

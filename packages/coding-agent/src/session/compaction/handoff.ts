@@ -43,6 +43,7 @@ import {
 	cfgCompactionHandoffTimeoutSeconds,
 	cfgCompactionNumberCheck,
 } from "../context-settings";
+import { modelUsageRecord } from "../model-usage-journal";
 import type { SessionManager } from "../session-manager";
 
 function createHandoffFileName(date = new Date()): string {
@@ -186,7 +187,7 @@ export class SessionHandoff {
 						conversationShaped: modelsAreEqual(model, this.#host.agent.state.model),
 						onUsage: usage => {
 							const entryId = this.#host.sessionManager.appendModelUsage(
-								{ purpose: "compaction:handoff", ...usage },
+								modelUsageRecord("compaction:handoff", usage),
 								usageOwner,
 							);
 							if (entryId) usageOwner.parentId = entryId;

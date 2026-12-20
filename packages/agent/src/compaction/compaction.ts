@@ -755,7 +755,16 @@ function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boole
 
 export type CompactionModelUsage = Pick<
 	AssistantMessage,
-	"api" | "provider" | "model" | "usage" | "stopReason" | "errorMessage" | "gatewayRequestId" | "gatewayRequestIds"
+	| "api"
+	| "provider"
+	| "model"
+	| "usage"
+	| "stopReason"
+	| "errorMessage"
+	| "duration"
+	| "ttft"
+	| "gatewayRequestId"
+	| "gatewayRequestIds"
 >;
 
 /**
@@ -1148,6 +1157,7 @@ async function requestRemoteSummary(
 	signal: AbortSignal | undefined,
 	options: SummaryOptions,
 ): Promise<string> {
+	const startedAt = Date.now();
 	const remote = await withAuth(
 		apiKey,
 		key =>
@@ -1174,6 +1184,7 @@ async function requestRemoteSummary(
 			model: remote.model ?? model.remoteCompaction?.model ?? model.requestModelId ?? model.id,
 			usage: remote.usage,
 			stopReason: "stop",
+			duration: Date.now() - startedAt,
 			gatewayRequestId: remote.gatewayRequestId,
 			gatewayRequestIds: remote.gatewayRequestIds,
 		});
@@ -2320,6 +2331,7 @@ export async function compact(
 			model: requestModel,
 			usage: message.usage,
 			stopReason: message.stopReason,
+			duration: message.duration,
 			gatewayRequestId: message.gatewayRequestId,
 			gatewayRequestIds: message.gatewayRequestIds,
 		});

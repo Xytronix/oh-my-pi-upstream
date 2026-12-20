@@ -2420,6 +2420,7 @@ describe("compact() remote compaction", () => {
 					expect(response.api).toBe(model.api);
 					expect(response.provider).toBe(model.provider);
 					expect(response.model).toBe(model.id);
+					expect(response.duration).toBeGreaterThanOrEqual(0);
 					expect(response.usage.input).toBe(12);
 					expect(response.usage.cacheRead).toBe(5);
 					expect(response.usage.output).toBe(4);

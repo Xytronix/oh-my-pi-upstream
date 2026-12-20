@@ -688,7 +688,7 @@ import {
 	type SessionDumpLiveState,
 } from "./session-dump-format";
 import { collectSubSessions, type SubSession } from "./sub-sessions";
-import { completionRecord, journalCompletion } from "./model-usage-journal";
+import { completionRecord, journalCompletion, modelUsageRecord } from "./model-usage-journal";
 import {
 	type BranchSummaryEntry,
 	COMMITTED_HEAD_CUSTOM_TYPE,
@@ -5668,20 +5668,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		return message => {
 			if (!message.usage) return;
-			const entryId = this.sessionManager.appendModelUsage(
-				{
-					purpose,
-					api: message.api,
-					provider: message.provider,
-					model: message.model,
-					usage: message.usage,
-					stopReason: message.stopReason,
-					errorMessage: message.errorMessage,
-					gatewayRequestId: message.gatewayRequestId,
-					gatewayRequestIds: message.gatewayRequestIds,
-				},
-				owner,
-			);
+			const entryId = this.sessionManager.appendModelUsage(modelUsageRecord(purpose, message), owner);
 			if (entryId) owner.parentId = entryId;
 		};
 	}
