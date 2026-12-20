@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- TSP `mic-stream` queries and events describe remote dictation and identify which audio endpoints can record.
+
 ## [19.8.0] - 2026-12-17
 
 ### Breaking Changes

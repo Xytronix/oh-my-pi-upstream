@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Push-to-talk in a remote Tern pane can use the microphone on the device you're typing on. Enable Remote dictation in that device's Tern settings under Agents › Chat.
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed

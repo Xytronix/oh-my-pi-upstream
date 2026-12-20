@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Native TSP programs can receive remote microphone audio, levels and recording errors from Tern.
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

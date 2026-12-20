@@ -616,6 +616,8 @@ export class NativeBackend {
 			case "audio-endpoints":
 			case "live-levels":
 			case "live-ended":
+			case "mic-audio":
+			case "mic-ended":
 				return;
 		}
 		if (event.sf !== this.id || this.#options.active?.() === false) return;
