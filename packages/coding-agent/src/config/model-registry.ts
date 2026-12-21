@@ -542,6 +542,9 @@ type TaggedModel = Model<Api> & {
 	[kDiscoveredMerge]?: DiscoveredMerge;
 };
 
+/** Age past which a cached provider slice reads as stale. */
+const STANDARD_MODEL_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
 /**
  * Records `state` on `row` under `key`. Non-enumerable: object spreads that
  * derive a new row from `row` must not carry its memo along.
@@ -2827,7 +2830,7 @@ export class ModelRegistry {
 				namespaces.concat(
 					this.#discoverableProviders.map(config => this.#configuredDiscoveryCacheProviderId(config)),
 				),
-				DISCOVERY_CACHE_TTL_MS,
+				STANDARD_MODEL_CACHE_TTL_MS,
 				now,
 				this.#cacheDbPath,
 			);
@@ -3285,7 +3288,7 @@ export class ModelRegistry {
 			else startup.policyInputs = policy;
 		}
 		const namespaces = providerIds.map(id => this.#resolveStartupModelCacheProviderId(id));
-		const caches = readModelCaches<Api>(namespaces, DISCOVERY_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
+		const caches = readModelCaches<Api>(namespaces, STANDARD_MODEL_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
 		for (const [index, providerId] of providerIds.entries()) {
 			const cacheProviderId = namespaces[index];
 			const cache = caches.get(cacheProviderId);
@@ -3504,7 +3507,7 @@ export class ModelRegistry {
 		const cachedModels: Model<Api>[] = [];
 		using _cacheConnection = retainModelCacheConnection(this.#cacheDbPath);
 		const namespaces = this.#discoverableProviders.map(config => this.#configuredDiscoveryCacheProviderId(config));
-		const caches = readModelCaches<Api>(namespaces, DISCOVERY_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
+		const caches = readModelCaches<Api>(namespaces, STANDARD_MODEL_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
 		for (const [index, providerConfig] of this.#discoverableProviders.entries()) {
 			const cache = caches.get(namespaces[index]);
 			if (!cache) {
@@ -5817,7 +5820,7 @@ export class ModelRegistry {
 			// rows: their window policies are resolved here a row per step.
 			const cache = readModelCache<Api>(
 				this.#resolveStartupModelCacheProviderId(providerId),
-				DISCOVERY_CACHE_TTL_MS,
+				STANDARD_MODEL_CACHE_TTL_MS,
 				Date.now,
 				this.#cacheDbPath,
 			);
@@ -6189,7 +6192,7 @@ export class ModelRegistry {
 				pending.push(this.#resolveStartupModelCacheProviderId(other));
 			}
 		}
-		const caches = readModelCaches<Api>(pending, DISCOVERY_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
+		const caches = readModelCaches<Api>(pending, STANDARD_MODEL_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
 		for (const cache of caches.values()) {
 			const collision = startupRoleRowCollision(cache.models, selectors);
 			if (collision) return collision;

@@ -48,6 +48,7 @@
 - Running tool rows show their ticking seconds again: the transcript stopped passing a call's start time to its card, so the clock never appeared while a call ran
 - Background job results saved without a status (older sessions) read as completed again instead of `unknown`, and no longer hold a folded transcript span open
 - Agent hub `x` kills an already-killed subagent again (releasing it as before) instead of refusing, and the hub hints read `r:revive  x:kill` for native agents
+- Startup again treats cached provider model catalogues as fresh for 24 hours instead of 2, so a restart no longer refetches every catalogue after a short break
 
 ## [19.8.6] - 2026-12-20
 
