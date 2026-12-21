@@ -118,6 +118,7 @@ export class RemoteAsyncJob implements AsyncJob {
 	#endTime?: number;
 	readonly label: string;
 	readonly intent?: string;
+	readonly toolCallId?: string;
 	readonly resultText?: string;
 	readonly errorText?: string;
 	readonly structured?: AsyncJob["structured"];
@@ -155,6 +156,7 @@ export class RemoteAsyncJob implements AsyncJob {
 		if (wire.hasOutputs) this.outputs = local?.outputs ?? manager.outputsFor(wire.id, wire.generation);
 		this.label = wire.label;
 		this.intent = wire.intent;
+		this.toolCallId = wire.toolCallId;
 		this.resultText = wire.resultText;
 		this.errorText = wire.errorText;
 		this.structured = wire.structured;
@@ -370,6 +372,7 @@ export class RemoteAsyncJobManager
 			deliveryGroup: options?.deliveryGroup,
 			intent: options?.intent,
 			deliver: options?.deliver,
+			toolCallId: options?.toolCallId,
 			feed: feed?.wire(),
 			origin: options?.origin,
 			holdsRun: options?.holdsRun,

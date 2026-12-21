@@ -450,6 +450,8 @@ describe("generated model policies", () => {
 				efforts: [High, XHigh],
 				defaultLevel: High,
 				requiresEffort: false,
+				// The DeepSeek V4 lineage aliases unserved `medium`/`xhigh` to `high`; this ladder serves `xhigh`.
+				...(id.startsWith("deepseek/") ? { effortMap: { medium: High } } : {}),
 			});
 			expect(generated.reasoningEffortSupport).toBe("supported");
 			expect(generated.compatConfig?.trustExplicitThinkingOnly).toBe(true);
@@ -475,6 +477,7 @@ describe("generated model policies", () => {
 				efforts: [High, XHigh],
 				defaultLevel: High,
 				requiresEffort: false,
+				...(id.startsWith("deepseek/") ? { effortMap: { medium: High } } : {}),
 			});
 			expect(generated.reasoningEffortSupport).toBe("supported");
 			expect(generated.compatConfig).toEqual(snapshot.compatConfig);

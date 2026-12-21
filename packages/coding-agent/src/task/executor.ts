@@ -11,7 +11,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
-import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
+import {
+	AgentBusyError,
+	extractIntent,
+	recordHandoff,
+	resolveTelemetry,
+	telemetrySessionId,
+} from "@oh-my-pi/pi-agent-core";
 import type {
 	AgentPeerMetadata,
 	Api,
@@ -178,6 +184,7 @@ import { validateWorkerResult, workerResultModeOfSchema } from "../worker-result
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
+import type { PromptCacheFanoutMember } from "./prompt-cache-fanout";
 import { MAX_YIELD_TOOL_ERRORS, remindUntilYield, supersedesYield, toolResultText } from "./yield-driver";
 import {
 	type AgentDefinition,
@@ -783,6 +790,8 @@ export interface ExecutorOptions {
 	rootSessionId?: string;
 	/** Same-type siblings share a cache route without sharing conversation state. */
 	parentPromptCacheKey?: string;
+	/** This spawn's place among the subagents its parent starts together; its first request writes or awaits their shared head. */
+	promptCacheMember?: PromptCacheFanoutMember;
 	/**
 	 * Keep the finished subagent addressable in the registry for IRC/revival.
 	 * Defaults to true. Eval bridge agents are programmatic one-shot helpers and
@@ -5217,6 +5226,7 @@ interface SubagentLaunchInputs {
 	workPoolWorker: boolean;
 	resolveServiceTierByFamily?: CreateAgentSessionOptions["resolveServiceTierByFamily"];
 	onFirstChatDispatch?: () => void;
+	promptCacheMember?: PromptCacheFanoutMember;
 }
 
 /** Names of the child's explicitly supplied tools; they win over same-named MCP proxies on every rebind. */
@@ -5255,6 +5265,7 @@ function buildSubagentSessionOptions(
 		expectedAgentRef,
 		resolveServiceTierByFamily: launch?.resolveServiceTierByFamily,
 		onFirstChatDispatch: launch?.onFirstChatDispatch,
+		promptCacheMember: launch?.promptCacheMember,
 		workPoolWorker: launch?.workPoolWorker,
 		// A launch prompts its assignment only after setup; a revive's turns are its IRC wakes.
 		awaitingAssignment: launch !== undefined,
@@ -6347,8 +6358,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							...options.parentTelemetry,
 							agent: subagentAgentIdentity,
 							// Clear parent's conversationId; the child loop falls back to
-							// its own AgentLoopConfig.sessionId.
+							// its own AgentLoopConfig.sessionId. The trace-wide session
+							// stays the parent's live session (the host sets it), else the root's.
 							conversationId: undefined,
+							sessionId: telemetrySessionId(options.parentTelemetry, options.rootSessionId),
 						}
 					: undefined;
 
@@ -6639,6 +6652,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						onFirstChatDispatch: () => {
 							firstChatDispatchAt ??= performance.now();
 						},
+						promptCacheMember: options.promptCacheMember,
 					}),
 				).then(async created => {
 					try {

@@ -285,7 +285,9 @@ export class RpcGoalController {
 		const enabledTools = this.#session.getEnabledToolNames();
 		const state = await start();
 		this.#goalToolAddedByMode = !enabledTools.includes("goal");
-		await this.#session.setActiveToolsByName([...new Set([...enabledTools, "goal"])]);
+		await this.#session.setActiveToolsByName([...new Set([...enabledTools, "goal"])], {
+			modeSwitch: this.#goalToolAddedByMode,
+		});
 		this.#session.setGoalModeState(state);
 		this.#resetContinuation();
 		if (this.#session.isStreaming) {
@@ -382,7 +384,9 @@ export class RpcGoalController {
 		if (!restored?.goal) return;
 		const enabledTools = this.#session.getEnabledToolNames();
 		this.#goalToolAddedByMode = !enabledTools.includes("goal");
-		await this.#session.setActiveToolsByName([...new Set([...enabledTools, "goal"])]);
+		await this.#session.setActiveToolsByName([...new Set([...enabledTools, "goal"])], {
+			modeSwitch: this.#goalToolAddedByMode,
+		});
 	}
 
 	/**

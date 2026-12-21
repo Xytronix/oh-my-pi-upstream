@@ -807,6 +807,53 @@ describe("ModelRegistry native Judge route persistence", () => {
 		expect(discoveryRequests).toBe(0);
 	});
 
+	test("answers a matching wildcard override in the model's own entry and leaves the wildcard to its other models", async () => {
+		const modelsPath = path.join(tempDir, "models.json");
+		const original = fixtureDocument();
+		original.providers[PROVIDER].models.push({ id: "catalog-other", api: "openai-completions", supportsTools: true });
+		Object.assign(original.providers[PROVIDER].modelOverrides, {
+			"catalog-*": { api: "openai-completions", supportsTools: true, maxTokens: 2048 },
+		});
+		fs.writeFileSync(modelsPath, JSON.stringify(original));
+		const registry = registryAt(modelsPath);
+		const nativeRoute = { api: "typesafe", baseUrl: "http://127.0.0.1:9123/native", supportsTools: false } as const;
+		const refreshed = await registry.saveNativeJudgeRoute(selected(registry), nativeRoute.api, nativeRoute.baseUrl);
+		const expected = structuredClone(original);
+		Object.assign(expected.providers[PROVIDER].models[0]!, nativeRoute);
+		Object.assign(expected.providers[PROVIDER].modelOverrides, {
+			[MODEL_ID]: { api: nativeRoute.api, supportsTools: false },
+		});
+		expect(JSONC.parse(fs.readFileSync(modelsPath, "utf-8"))).toEqual(expected);
+		expect(refreshed).toMatchObject({ ...nativeRoute, kind: "judge", maxTokens: 2048 });
+		const fresh = registryAt(modelsPath);
+		expect(fresh.getError()).toBeUndefined();
+		expect(selected(fresh)).toMatchObject({ ...nativeRoute, kind: "judge" });
+		expect(fresh.find(PROVIDER, "catalog-other")).toMatchObject({ api: "openai-completions", supportsTools: true });
+		expect(discoveryRequests).toBe(0);
+	});
+
+	test("migrates the model's own override when a wildcard override layers under it", async () => {
+		const modelsPath = path.join(tempDir, "models.json");
+		const original = fixtureDocument();
+		Object.assign(original.providers[PROVIDER].modelOverrides, {
+			"catalog-*": { maxTokens: 2048 },
+			[MODEL_ID]: { api: "openai-completions", kind: "tiny", name: "Retained own name" },
+		});
+		fs.writeFileSync(modelsPath, JSON.stringify(original));
+		const registry = registryAt(modelsPath);
+		const nativeRoute = { api: "typesafe", baseUrl: "http://127.0.0.1:9123/native", supportsTools: false } as const;
+		const refreshed = await registry.saveNativeJudgeRoute(selected(registry), nativeRoute.api, nativeRoute.baseUrl);
+		const expected = structuredClone(original);
+		Object.assign(expected.providers[PROVIDER].models[0]!, nativeRoute);
+		Object.assign(expected.providers[PROVIDER].modelOverrides, {
+			[MODEL_ID]: { api: nativeRoute.api, name: "Retained own name" },
+		});
+		expect(JSONC.parse(fs.readFileSync(modelsPath, "utf-8"))).toEqual(expected);
+		expect(refreshed).toMatchObject({ ...nativeRoute, kind: "judge", name: "Retained own name", maxTokens: 2048 });
+		expect(registryAt(modelsPath).getError()).toBeUndefined();
+		expect(discoveryRequests).toBe(0);
+	});
+
 	test("writes the YAML fallback's physical target without replacing its symlink", async () => {
 		const ymlPath = path.join(tempDir, "models.yml");
 		const yamlPath = path.join(tempDir, "models.yaml");

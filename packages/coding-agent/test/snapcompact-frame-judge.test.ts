@@ -65,7 +65,7 @@ function fakeJudge(scores: Record<string, number>, answer?: () => Promise<unknow
 
 function judged(judge: Judge, deadlineMs = 3_500) {
 	const source: CompactionJudgeSource = { enabled: () => true, deadlineMs: () => deadlineMs, judge: () => judge };
-	return new SnapcompactInlineTransformer(OPTIONS, undefined, undefined, source);
+	return new SnapcompactInlineTransformer(OPTIONS, undefined, undefined, undefined, source);
 }
 
 describe("snapcompact frame judge", () => {

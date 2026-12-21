@@ -15,6 +15,7 @@ import {
 	resolveTelemetry,
 	type StreamFn,
 	type ThinkingLevel,
+	telemetrySessionId,
 	wireModelKey,
 } from "@oh-my-pi/pi-agent-core";
 import type {
@@ -291,6 +292,7 @@ import {
 	capArchiveFrameBytes,
 	clampProviderContextImageBytes,
 	dropUnreadableContextImages,
+	ImageEvictionMemory,
 } from "./session/provider-image-budget";
 import {
 	expandDefaultRetryFallbackChains,
@@ -360,6 +362,7 @@ import type { AgentDefinition } from "./task/types";
 import { refreshAgentDiscovery } from "./task";
 import { modelGrantAdvertisementNeedsCatalog } from "./task/model-approval";
 import { AgentOutputManager } from "./task/output-manager";
+import { PromptCacheFanout, type PromptCacheFanoutMember, sendWithPromptCacheHead } from "./task/prompt-cache-fanout";
 import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
 import { sessionDelegationBias } from "./task/prompt-policy";
 import { spawnRootSessionId } from "./task/root-session";
@@ -498,6 +501,7 @@ import {
 	cfgSkillful,
 	cfgThinkingBudgets,
 	cfgTiers,
+	configuredCacheRetention,
 	systemPromptTemplatePatterns,
 } from "./session/settings";
 import { cfgInterruptMode } from "./modes/settings";
@@ -565,6 +569,7 @@ import {
 	cfgTaskDisabledAgents,
 	cfgTaskEager,
 	cfgTaskPendingJobs,
+	cfgTaskPromptCacheFanout,
 	ovnfsCommand,
 } from "./task/settings";
 
@@ -1316,6 +1321,13 @@ export interface CreateAgentSessionOptions {
 	 * requests, follows it), which is the right granularity for launch timing.
 	 */
 	onFirstChatDispatch?: () => void;
+
+	/**
+	 * This subagent's place among the subagents its parent starts together: its
+	 * first request writes their shared prompt-cache head, or waits for the
+	 * sibling writing it (see `task/prompt-cache-fanout.ts`).
+	 */
+	promptCacheMember?: PromptCacheFanoutMember;
 
 	/** Whether to auto-approve all tool calls (--auto-approve CLI flag). Default: false */
 	autoApprove?: boolean;
@@ -3251,6 +3263,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getMnemopiSessionState: () => session?.getMnemopiSessionState(),
 			getAgentId: () => resolvedAgentId,
 			getAgentSession: () => session,
+			promptCacheFanout: cfgTaskPromptCacheFanout.get(settings) ? new PromptCacheFanout() : undefined,
 			getPromptCacheKey: () => {
 				if (!session) return undefined;
 				const model = session.agent.state.model;
@@ -3381,7 +3394,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			settings,
 			authStorage,
 			modelRegistry,
-			getTelemetry: () => agent?.telemetry,
+			// Children (subagents) inherit this; `sessionId` is the live effective session,
+			// which `/fresh` and `/new` rotate, so their spans stay in the parent's session.
+			getTelemetry: () =>
+				agent?.telemetry && {
+					...agent.telemetry,
+					sessionId: telemetrySessionId(agent.telemetry, agent.sessionId),
+				},
 			// Late-bound: the session is constructed after this object; completion()
 			// and other oneshots record here so their frames surface in `/debug`.
 			get rawSseDebugBuffer() {
@@ -5843,6 +5862,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// With a serving blob broker, frames become lazy URLs: rasterized
 			// only when a provider fetches them, never held as pixels here.
 			blobBroker,
+			// A tool result keeps the form (frames or text) it was sent in until the model's prefix moves.
+			model => session?.sentFormEpochFor(model) ?? 0,
 			{
 				enabled: () => cfgSnapcompactFrameJudge.get(settings),
 				deadlineMs: () => cfgSnapcompactFrameJudgeDeadlineMs.get(settings),
@@ -5855,6 +5876,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			deadlineMs: () => cfgCompactionImageJudgeDeadlineMs.get(settings),
 			judge: () => resolveCompactionJudge(compactionJudgeDeps(), "compaction-images"),
 		});
+		// Images the clamps evicted stay evicted until the model's prefix moves: a request with fewer images
+		// would otherwise bring one back and rewrite the cached prompt from it.
+		const imageEvictions = new ImageEvictionMemory();
 		// Shared by every conversation, so an image is described once for the session.
 		const imageDescriptions = new ImageDescriptions(() => ({
 			sentFormEpoch: model => session?.sentFormEpochFor(model) ?? 0,
@@ -5878,11 +5902,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
 				transformed = await snapcompactInline.transform(transformed, transformModel, signal);
+				const evictedImages = imageEvictions.for(transformModel, session?.sentFormEpochFor(transformModel) ?? 0);
 				transformed = await imageRetention.clamp(
 					transformed,
 					transformModel,
 					signal,
 					cfgImagesEvictionStep.get(settings),
+					evictedImages,
 				);
 				transformed = await normalizeProviderContextImagesForModel(
 					transformed,
@@ -5908,6 +5934,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					transformed,
 					transformModel,
 					cfgImagesEvictionStep.get(settings),
+					evictedImages,
 				);
 				// Keep per-request volatility out of the system prompt: the date/cwd
 				// reminder rides on the first user turn so open-weight providers keep
@@ -6001,6 +6028,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// One-shot launch-latency marker: fired the first time the loop dispatches
 		// a chat request to the provider transport. See onFirstChatDispatch.
 		let notifyFirstChatDispatch = options.onFirstChatDispatch;
+		// Consumed by the first main-loop request, the only one that can share a head still being written.
+		let promptCacheMember = options.promptCacheMember;
 		// Shared, settings-aware stream wrapper used by the main agent, advisor,
 		// and side-channel requests (`/btw`, `/omfg`, IRC auto-replies, handoff).
 		// Keeps configured thinking budgets, Kimi format, OpenRouter sticky-routing
@@ -6217,15 +6246,30 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				mainRequestProvider = streamModel.provider;
 				// The transcript's connection line follows the request from here to its reply's message_end.
 				const request = session.requests.begin(streamModel);
-				const stream = conversationStreamFn(streamModel, requestContext, {
-					...merged,
-					...request.instrument(merged),
-					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
-					onPayload: (payload, payloadModel, signal) => {
-						session.markPromptCacheDispatched(requestContext);
-						return onPayload?.(payload, payloadModel, signal);
-					},
-				});
+				const send = () =>
+					conversationStreamFn(streamModel, requestContext, {
+						...merged,
+						...request.instrument(merged),
+						...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
+						onPayload: (payload, payloadModel, signal) => {
+							session.markPromptCacheDispatched(requestContext);
+							return onPayload?.(payload, payloadModel, signal);
+						},
+					});
+				const member = promptCacheMember;
+				promptCacheMember = undefined;
+				const stream = member
+					? sendWithPromptCacheHead(
+							member,
+							{
+								model: streamModel,
+								context: requestContext,
+								options: merged,
+								cacheRetention: merged.cacheRetention ?? configuredCacheRetention(settings),
+							},
+							send,
+						)
+					: send();
 				// A request that waited for a provider slot is checked again when it goes out.
 				if (stream instanceof Promise) {
 					stream.catch(error => {

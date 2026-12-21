@@ -20,6 +20,7 @@ import {
 } from "./compaction-judge";
 import {
 	clampProviderContextImages,
+	dropEvictedProviderImages,
 	dropProviderContextImages,
 	type ImageBudgetSlot,
 	providerImageOverflow,
@@ -69,12 +70,24 @@ export class ImageRetention {
 		this.#source = source;
 	}
 
-	/** `evictionStepPercent` is `images.evictionStep`: drops come in steps so the cached prefix moves less often. */
-	async clamp(context: Context, model: Model, signal?: AbortSignal, evictionStepPercent?: number): Promise<Context> {
-		const oldestFirst = (): Context => clampProviderContextImages(context, model, evictionStepPercent);
+	/**
+	 * `evictionStepPercent` is `images.evictionStep`: drops come in steps so the cached prefix moves less often.
+	 * Images `evicted` holds ({@link ImageEvictionMemory.for}) stay dropped and every new drop joins them.
+	 */
+	async clamp(
+		context: Context,
+		model: Model,
+		signal?: AbortSignal,
+		evictionStepPercent?: number,
+		evicted?: Set<string>,
+	): Promise<Context> {
+		const oldestFirst = (): Context => clampProviderContextImages(context, model, evictionStepPercent, evicted);
 		if (!this.#source.enabled()) return oldestFirst();
-		const overflow = providerImageOverflow(context, model, evictionStepPercent);
-		if (!overflow) return context;
+		// The judge ranks only what remembered evictions leave. The clamps map messages 1:1, so slot indices still
+		// address `context.messages`, whose unclamped text keeps the judge's cache keys stable.
+		const base = dropEvictedProviderImages(context, model, evicted);
+		const overflow = providerImageOverflow(base, model, evictionStepPercent);
+		if (!overflow) return base;
 		const turnStart = context.messages.findLastIndex(isUserRequest);
 		const candidates = overflow.slots.filter(slot => slot.messageIndex < turnStart);
 		const keep = candidates.length - overflow.drops;
@@ -136,6 +149,6 @@ export class ImageRetention {
 		for (const slot of candidates) {
 			if (!kept.has(slot)) drop.add(slot.target);
 		}
-		return dropProviderContextImages(context, model, drop);
+		return dropProviderContextImages(base, model, drop, evicted);
 	}
 }
