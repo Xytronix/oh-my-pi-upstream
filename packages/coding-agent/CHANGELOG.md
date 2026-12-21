@@ -46,6 +46,7 @@
 - In Tern, charts and ```svg figures in replies draw their series in distinct colors: Tern took `--c1`…`--c6` from the theme's syntax colors, which repeat in a third of the built-in themes (titanium drew its first and fourth series in one blue, dark-retro every series in amber). omp now gives Tern the accent and five hues turned from it
 - A table whose columns are ordered periods of one quantity (`Q1 | Q2 | Q3 | Q4`, `Jan | Feb | …`, `2023 | 2024 | …`) with up to six named rows charts as one colored line per row, instead of a one-hue heatmap or bars grouped by period
 - Running tool rows show their ticking seconds again: the transcript stopped passing a call's start time to its card, so the clock never appeared while a call ran
+- Background job results saved without a status (older sessions) read as completed again instead of `unknown`, and no longer hold a folded transcript span open
 
 ## [19.8.6] - 2026-12-20
 

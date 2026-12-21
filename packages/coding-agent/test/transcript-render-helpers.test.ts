@@ -101,21 +101,19 @@ describe("assistant message tool timeline", () => {
 });
 
 describe("async result transcript replay", () => {
-	it("does not turn missing or unfamiliar legacy outcomes into successful jobs", () => {
-		for (const status of [undefined, "future-terminal-state"]) {
-			const message: CustomMessage = {
-				role: "custom",
-				customType: "async-result",
-				content: "legacy completion",
-				display: true,
-				timestamp: 1,
-				details: { jobId: "legacy-job", type: "bash", status },
-			};
-			const rendered = asyncResultRows(message, 120).join("\n");
-			expect(rendered).toContain(currentTheme().symbols.symbol("status.warning"));
-			expect(rendered).toContain("unknown");
-			expect(rendered).not.toContain("completed");
-		}
+	it("does not turn an unfamiliar outcome into a successful job", () => {
+		const message: CustomMessage = {
+			role: "custom",
+			customType: "async-result",
+			content: "legacy completion",
+			display: true,
+			timestamp: 1,
+			details: { jobId: "legacy-job", type: "bash", status: "future-terminal-state" },
+		};
+		const rendered = asyncResultRows(message, 120).join("\n");
+		expect(rendered).toContain(currentTheme().symbols.symbol("status.warning"));
+		expect(rendered).toContain("unknown");
+		expect(rendered).not.toContain("completed");
 	});
 
 	it("omits unconfirmed or invalid terminal durations instead of displaying fabricated elapsed time", () => {

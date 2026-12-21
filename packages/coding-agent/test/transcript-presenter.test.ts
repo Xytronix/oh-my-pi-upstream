@@ -843,7 +843,7 @@ describe("extension transcript presenters", () => {
 		);
 		appendCustom("advisor", { notes: [{ note: "ADVISOR-NOTE" }] }, 10);
 		appendCustom("skill-prompt", { name: "demo-skill", path: "/skills/demo/SKILL.md", lineCount: 1 }, 20);
-		appendCustom("async-result", { jobId: "bg-7", type: "bash", status: "completed", durationMs: 1200 }, 30);
+		appendCustom("async-result", { jobId: "bg-7", type: "bash", durationMs: 1200 }, 30);
 		await startRendered();
 		for (const type of ["advisor", "skill-prompt", "async-result"]) expect(chat()).toContain(`MSG-${type}`);
 		expectText(chat(), [], ["ADVISOR-NOTE", "Background job completed"]);

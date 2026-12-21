@@ -91,14 +91,14 @@ function asyncResultJobs(details: AsyncResultDetails | undefined): readonly Asyn
 /**
  * Whether an `async-result` message reports an outcome a transcript fold must leave in view: a job
  * that did not complete (failed, cancelled, timed out or of unknown state), invalid structured
- * output, or lost capture.
+ * output, or lost capture. A job without a status (older sessions) completed.
  */
 export function asyncResultNeedsAttention(details: unknown): boolean {
 	const result = details as AsyncResultDetails | undefined;
 	if (result?.meta?.artifactError) return true;
 	return asyncResultJobs(result).some(
 		job =>
-			job.status !== "completed" ||
+			(job.status !== undefined && job.status !== "completed") ||
 			(job.schema !== undefined && job.schema.status !== "valid") ||
 			!!job.captureError ||
 			!!job.meta?.artifactError,
@@ -137,7 +137,8 @@ function deliveryNote(details: AsyncResultDetails | undefined, indent: number | 
  * completions (an agent id or external execution) head with identity, status,
  * model and timing, then their session title, task, address and report or
  * last tool beneath; plain jobs keep one `Background job <status>` row. A
- * missing or unfamiliar status renders as `unknown`, never as a success. A native subagent whose
+ * missing status (older sessions) reads as completed; an unfamiliar one renders as `unknown`,
+ * never as a success. A native subagent whose
  * receipt is in the transcript (`receipted`: its result card) draws no rows here.
  */
 export function asyncResultRows(
@@ -167,12 +168,14 @@ export function asyncResultRows(
 		if (receipted && job.type === "task" && !job.execution && receipted(job.agentId ?? job.jobId ?? "")) continue;
 		const jobId = sanitizeText(job.jobId ?? "unknown");
 		const status =
-			job.status === "completed" ||
-			job.status === "failed" ||
-			job.status === "cancelled" ||
-			job.status === "timed_out"
-				? job.status
-				: "unknown";
+			job.status === undefined
+				? "completed"
+				: job.status === "completed" ||
+					  job.status === "failed" ||
+					  job.status === "cancelled" ||
+					  job.status === "timed_out"
+					? job.status
+					: "unknown";
 		const statusText = status === "timed_out" ? "timed out" : status;
 		const tone =
 			status === "completed" ? "success" : status === "failed" || status === "timed_out" ? "error" : "warning";
