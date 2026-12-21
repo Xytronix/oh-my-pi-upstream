@@ -1,4 +1,5 @@
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { glob } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -997,6 +998,9 @@ async function foreignCheckoutForPath(cwd: string, filePath: string): Promise<st
 	if (!checkout) return undefined;
 	const currentCheckout = await findRepoRoot(path.resolve(cwd));
 	if (currentCheckout && resolveEquivalentPath(checkout) === resolveEquivalentPath(currentCheckout)) return undefined;
+	// A repository at or above the home directory (a dotfiles checkout) would have the
+	// server index everything under it.
+	if (isPathInsideWorkspace(await realPathOf(os.homedir()), await realPathOf(checkout))) return undefined;
 	return checkout;
 }
 

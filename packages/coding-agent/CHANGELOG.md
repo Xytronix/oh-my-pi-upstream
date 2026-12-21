@@ -87,6 +87,7 @@
 - `/model <selector>` in the terminal switches the model for this session only, like `/switch`, instead of changing the saved default model
 - A new session started on `auto` thinking no longer records the `auto` selector before its first turn resolves an effort
 - `git worktree add` chained after other commands in the bash tool (for example `cd x && git worktree add ../wt`) is copy-on-write cloned again
+- A language server is no longer given a Git checkout at or above the home directory (a dotfiles repository) as an extra workspace folder when a file inside it is opened
 
 ## [19.8.6] - 2026-12-20
 

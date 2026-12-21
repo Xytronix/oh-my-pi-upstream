@@ -3116,7 +3116,7 @@ describe("lsp regressions", () => {
 			expect(calls).toBe(hovers);
 		});
 
-		it("adds worktrees and checkouts nested in or around the session's, a home Git checkout included", async () => {
+		it("adds worktrees and checkouts nested in or around the session's, never one holding home", async () => {
 			const repo = path.join(cwd, "repo");
 			const worktree = path.join(repo, ".worktrees", "feature");
 			const vendored = path.join(worktree, "vendor", "lib");
@@ -3132,7 +3132,7 @@ describe("lsp regressions", () => {
 
 			for (const dir of [worktree, repo, notes, vendored]) await references(target(dir), worktree);
 
-			expect(folderAdds(server)).toEqual([folderAdd(repo), folderAdd(home), folderAdd(vendored)]);
+			expect(folderAdds(server)).toEqual([folderAdd(repo), folderAdd(vendored)]);
 		});
 
 		it("rejects a newly added checkout that is a shared temporary root", async () => {
