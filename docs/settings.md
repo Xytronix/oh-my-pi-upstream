@@ -694,7 +694,7 @@ OMP is the default. Use Grok only when explicitly selected, through the canonica
 - Inventory describes configuration, not reachability. Optional descriptions, hostname/platform/architecture, `default_cwd`, and declared launch/session capabilities help placement; missing metadata stays unknown. Remote host metadata is administrator-declared, not probed.
 - `remote({op:"list"})` lists registered OMP sessions and running steerable Supervisor children, with optional `machineFilter` and `limit`. Explicit `includeGrok:true` maps to Supervisor's `include_grok:true`; omission excludes webhook peers. Included webhooks are configured/unobserved, not live executions, and have no observed heartbeat, model, or runtime. A session's `agent_id` is not a launch-target selector; its `machine` is the host alias and its optional `host` is reported runtime identity. An empty session roster does not mean there are no configured targets.
 
-The model's workstation context includes its actual runtime hostname alongside OS and architecture. A Supervisor without the `machines` tool returns an ordinary tool error; omp does not synthesize an inventory.
+A Supervisor without the `machines` tool returns an ordinary tool error; omp does not synthesize an inventory.
 
 ### Thinking
 

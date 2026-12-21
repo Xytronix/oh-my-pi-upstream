@@ -178,12 +178,11 @@ function renderActiveRepoContextPrompt(activeRepoContext: ActiveRepoContext | nu
 
 const SYSTEM_PROMPT_PREP_TIMEOUT_MS = 5000;
 /**
- * Workstation runtime facts: platform, architecture and container resource limits.
-187d
+ * Workstation facts the model needs to pick commands, paths and problem sizes: platform/release, CPU
+ * architecture, and (Linux) the cgroup limits a container enforces below the host's resources.
  */
 function getEnvironmentInfo(): Array<{ label: string; value: string }> {
 	return [
-		{ label: "Host", value: os.hostname() },
 		{ label: "OS", value: `${os.platform()} ${os.release()}` },
 		{ label: "Arch", value: os.arch() },
 		...describeResourceLimits(
