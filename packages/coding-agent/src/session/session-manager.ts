@@ -6477,6 +6477,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			...(entry.perCallModel ? { perCallModel: true } : undefined),
 			perCallModelIdentity: entry.perCallModelIdentity,
 			perCallThinkingLevel: entry.perCallThinkingLevel,
+			parentEffortCeiling: entry.parentEffortCeiling,
 			retryFallback: entry.retryFallback,
 			...(entry.fallback === "none" ? { fallback: entry.fallback } : {}),
 			readOnly: entry.readOnly,

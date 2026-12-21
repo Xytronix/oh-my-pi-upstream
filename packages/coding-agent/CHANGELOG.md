@@ -25,6 +25,8 @@
 - Choosing a Task model in the alt+p picker without a task routing profile sets the session-only Task subagent model again instead of failing with "No host role is configured for task model selection"
 - Viewing a subagent that hands its result over returns you to its parent agent again (the main session when the parent is not live); a parked or stopped subagent's history stays open for inspection
 - RPC `get_state` omits `sessionName` again for an unnamed session instead of sending an empty string
+- The system prompt no longer includes the machine hostname in its workstation context
+- Subagents again never think harder than the agent that spawned them: the parent's effort caps their thinking at spawn, on later effort changes and after a revive from the stored session, a parent thinking `off` spawns them with thinking off, and a user's `^model:level` tag keeps its level
 - Compaction and handoff usage entries keep ISO timestamps and request timings without storing assistant replies or provider payloads ([#1](https://github.com/Xytronix/oh-my-pi-upstream/pull/1) by [@mrpops2ko](https://github.com/mrpops2ko)).
 - Fixed extension web search hooks being skipped for custom-API models when the built-in grounding backend did not support their API ([#23414](https://github.com/can1357/oh-my-pi/pull/23414) by [@Xytronix](https://github.com/Xytronix)).
 - An extension registering a provider another extension owns keeps its own `stream`, `generateImage`, `webSearch`, `discoverModels` and `rules` instead of losing them ([#23413](https://github.com/can1357/oh-my-pi/pull/23413) by [@Xytronix](https://github.com/Xytronix)).

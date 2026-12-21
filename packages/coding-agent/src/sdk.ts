@@ -840,7 +840,7 @@ export interface CreateAgentSessionOptions {
 	disableServerSideFallback?: boolean;
 	/** Thinking selector. Default: from settings, else unset */
 	thinkingLevel?: ConfiguredThinkingLevel;
-	/** Hard ceiling on the session's thinking effort for SDK callers (one level, or one per model); retry-fallback recovery re-clamps to it. Task spawns do not set it: the model policy decides their efforts. */
+	/** Hard ceiling on the session's thinking effort for SDK callers (one level, or one per model); retry-fallback recovery re-clamps to it. Task spawns set it to the parent session's effort. */
 	thinkingLevelCeiling?: ThinkingLevelCeiling;
 	/** Exact task-spawn effort. When set, startup and retry fallback keep this value instead of clamping or following a selector suffix. */
 	requiredThinkingLevel?: Effort;
@@ -3289,6 +3289,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getActiveModelString,
 			getActiveModelSelector,
 			getActiveModel: () => (session?.isDisposed ? undefined : (agent?.state.model ?? model)),
+			getThinkingLevel: () => session?.thinkingLevel,
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
 			resolveVideoAttachment: videoId => session?.resolveVideoAttachment(videoId),

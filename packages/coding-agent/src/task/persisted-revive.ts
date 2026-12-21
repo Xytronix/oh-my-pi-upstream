@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { capEffortCeilingAtParent } from "../thinking/levels";
 import { logger } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -495,6 +496,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			subagentEventBus: spec.subagentEventBus,
 			modelRegistry: spec.modelRegistry,
 			requiredThinkingLevel: init.requiredThinkingLevel,
+			// The parent's effort capped the spawn; a revive from the stored session caps it there again. Older files carry no mark.
+			...(init.parentEffortCeiling
+				? { thinkingLevelCeiling: capEffortCeilingAtParent(undefined, init.parentEffortCeiling) }
+				: {}),
 			// Keep the SDK's restore entry recognizable as the last-run identity on the next revival.
 			...(perCallModel
 				? {

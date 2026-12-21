@@ -18,6 +18,7 @@ import {
 	resolveTelemetry,
 	telemetrySessionId,
 } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type {
 	AgentPeerMetadata,
 	Api,
@@ -142,7 +143,14 @@ import { remapMovePath } from "../session/move-control";
 import type { SessionStorage } from "../session/session-storage";
 import { truncateTail } from "../tools/streaming-output";
 import { applyModelPolicy, cfgModelPolicyFallback } from "../config/model-policy";
-import { AUTO_THINKING, prewalkWouldBeNoop, resolveTaskEffortLevel } from "../thinking/levels";
+import {
+	AUTO_THINKING,
+	capEffortCeilingAtParent,
+	clampThinkingLevelToCeiling,
+	effortCeilingFor,
+	prewalkWouldBeNoop,
+	resolveTaskEffortLevel,
+} from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ContextFileEntry, ToolSession } from "../tools";
 import { resolveEvalBackends } from "../tools/eval-backends";
@@ -606,6 +614,12 @@ export interface ExecutorOptions {
 	 */
 	pinnedModel?: boolean;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/**
+	 * The spawning session's effective thinking level (its resolved level under `auto`). The child never thinks
+	 * harder: an effort caps every level it resolves to, and `off` spawns it with thinking off. Unset (a parent
+	 * model without an effort surface, or a user's `^model:level` tag) leaves the child uncapped.
+	 */
+	parentThinkingLevel?: ThinkingLevel;
 	/** Exact caller-requested effort; must be supported and overrides {@link thinkingLevel}. */
 	effort?: Effort;
 	/** Caller's description of how open-ended the work is; rides the initial prompt into the child's `auto` thinking classifier. */
@@ -6288,19 +6302,39 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				progress.contextWindow = model.contextWindow;
 			}
 			// Caller effort outranks explicit suffixes, agent defaults and inherited effort. The model
-			// policy, not a ceiling, decides which efforts may run: nothing is clamped.
+			// policy decides which efforts may run; the parent's effort caps whichever wins, so a subagent
+			// never thinks harder than the agent that spawned it. A model whose floor is above the parent's
+			// effort runs at its floor instead of failing the spawn (see capEffortCeilingAtParent).
+			const parentThinking = options.parentThinkingLevel;
+			const parentEffort =
+				parentThinking === ThinkingLevel.Off || parentThinking === ThinkingLevel.Inherit
+					? undefined
+					: parentThinking;
+			const spawnEffortCeiling = parentEffort ? capEffortCeilingAtParent(undefined, parentEffort) : undefined;
+			const modelEffortCeiling = effortCeilingFor(spawnEffortCeiling, model);
 			// A per-call `model`'s explicit `:level` comes from the same caller as
 			// `effort` and is the more precise of the two, so it wins; `:auto`
 			// names no level and leaves the hint in charge.
 			const perCallLevel =
 				options.callerSelectedModel && explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING;
+			// A parent thinking `off` drops the hint: the child runs with thinking off.
 			const effortLevel =
-				options.effort !== undefined && !perCallLevel ? resolveTaskEffortLevel(model, options.effort) : undefined;
+				options.effort !== undefined && !perCallLevel && parentThinking !== ThinkingLevel.Off
+					? clampThinkingLevelToCeiling(model, resolveTaskEffortLevel(model, options.effort), modelEffortCeiling)
+					: undefined;
 			const inheritedThinkingLevel =
 				explicitThinkingLevel && (authFallbackUsed || selectedInheritsLiveThinkingLevel);
 			const requestedThinkingLevel =
 				explicitThinkingLevel && !inheritedThinkingLevel ? resolvedThinkingLevel : undefined;
-			const effectiveThinkingLevel = effortLevel ?? requestedThinkingLevel ?? thinkingLevel ?? resolvedThinkingLevel;
+			// Precedence: a parent thinking `off` > caller `effort` > explicit `:level` > agent-definition default
+			// (e.g. task's `auto`) > pattern-derived level. The session clamps whichever wins to `spawnEffortCeiling`.
+			const selectedThinkingLevel = effortLevel ?? requestedThinkingLevel ?? thinkingLevel ?? resolvedThinkingLevel;
+			const effectiveThinkingLevel =
+				parentThinking === ThinkingLevel.Off
+					? ThinkingLevel.Off
+					: selectedThinkingLevel === AUTO_THINKING
+						? selectedThinkingLevel
+						: clampThinkingLevelToCeiling(model, selectedThinkingLevel, modelEffortCeiling);
 			progress.selectionTier = options.selectionTier;
 			if (model) {
 				const displayLevel = effectiveThinkingLevel;
@@ -6544,6 +6578,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							}
 						: {}),
 					requiredThinkingLevel: effortLevel,
+					thinkingLevelCeiling: spawnEffortCeiling,
 					// Bridge long tool waits (a third of them happen in subagents), but never
 					// warm after the subagent settles; the user's `off` still wins.
 					cacheWarming: "streaming",
@@ -6844,6 +6879,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							perCallThinkingLevel: session.configuredThinkingLevel() ?? null,
 						}
 					: {}),
+				...(parentEffort !== undefined ? { parentEffortCeiling: parentEffort } : {}),
 				// Deferred model resolution installs this role inside createAgentSession,
 				// so read it back from the settings both install paths write.
 				retryFallback: getRetryFallbackRole(subagentSettings, subagentRetryFallbackRole(id)),

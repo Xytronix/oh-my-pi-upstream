@@ -550,6 +550,11 @@ export interface PersistedSessionInit {
 	perCallModelIdentity?: string;
 	/** Configured thinking selector, or null when unset; required for per-call revival. */
 	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
+	/**
+	 * The spawning session's effective effort, which capped this subagent's thinking; cold revival caps it there
+	 * again. Absent when the parent thought `off` or had no effort surface, and on older files.
+	 */
+	parentEffortCeiling?: Effort;
 	/** Subagent's `subagent:<id>` retry fallback role as installed at spawn; cold revival reinstalls it. Absent when none was installed or on older files. */
 	retryFallback?: RetryFallbackRole;
 	/** Explicit per-run restriction, independent of any later change to the operator's chains. */
