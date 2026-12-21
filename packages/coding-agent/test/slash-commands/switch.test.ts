@@ -53,29 +53,16 @@ describe("/model and /switch slash commands", () => {
 		["/switch sonnet:high", MODELS[1], "high", undefined],
 		["/switch ^anthropic/claude-sonnet-4-5:high", MODELS[1], "high", undefined],
 		["/switch @smol", MODELS[2], undefined, undefined],
+		["/model sonnet:high", MODELS[1], "high", undefined],
 		["/switch opus:fast:low", MODELS[0], "low", "fast"],
+		["/model ^anthropic/claude-opus-4-5:low:std", MODELS[0], "low", "std"],
+		["/model gpt-5.2:ultra", MODELS[2], undefined, "ultrafast"],
 	])("%s resolves the model and switches session-only", async (input, model, thinking, speed) => {
 		const h = harness();
 		h.settings.setModelRole("smol", "openai/gpt-5.2");
 		expect(await h.run(input)).toBe(true);
 		expect(h.showError).not.toHaveBeenCalled();
 		expect(h.switchSessionModel).toHaveBeenCalledWith(model, thinking, speed);
-		expect(h.showModelSelector).not.toHaveBeenCalled();
-	});
-
-	// Fork: `/model <selector>` in the TUI sets the persistent model of the main session; `/switch` is session-only.
-	it.each([
-		["/model sonnet:high", MODELS[1], "high", undefined],
-		["/model ^anthropic/claude-opus-4-5:low:std", MODELS[0], "low", "std"],
-		["/model gpt-5.2:ultra", MODELS[2], undefined, "ultrafast"],
-	])("%s sets the persistent model with its effort and speed", async (input, model, thinking, speed) => {
-		const h = harness();
-		expect(await h.run(input)).toBe(true);
-		expect(h.showError).not.toHaveBeenCalled();
-		expect(h.session.setModel).toHaveBeenCalledWith(model);
-		expect(h.session.setThinkingLevel.mock.calls).toEqual(thinking ? [[thinking]] : []);
-		expect(h.session.setModelSpeed.mock.calls).toEqual(speed ? [[speed]] : []);
-		expect(h.switchSessionModel).not.toHaveBeenCalled();
 		expect(h.showModelSelector).not.toHaveBeenCalled();
 	});
 

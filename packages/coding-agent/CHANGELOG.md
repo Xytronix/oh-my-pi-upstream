@@ -51,6 +51,7 @@
 - Startup again treats cached provider model catalogues as fresh for 24 hours instead of 2, so a restart no longer refetches every catalogue after a short break
 - OpenAI-compatible model discovery takes a row's `max_model_len` over its `context_length` again when it publishes both, so vLLM-style servers report the window they actually serve
 - A `persistent` default thinking level now outranks a model's own default level when a session starts, as `auto` already did
+- `/model <selector>` in the terminal switches the model for this session only, like `/switch`, instead of changing the saved default model
 
 ## [19.8.6] - 2026-12-20
 

@@ -65,7 +65,7 @@ function resolveModelSwitch(
 	return { ...resolveSessionModelSelector(base, session, settings), speed };
 }
 
-/** TUI `/switch <selector>`: a session-only switch of the viewed session, like a pick in either picker. */
+/** TUI `/model <selector>` and `/switch <selector>`: a session-only switch of the viewed session, like a pick in either picker. */
 async function switchModelTui(selector: string, ctx: InteractiveModeContext): Promise<void> {
 	const { model, thinkingLevel, speed, warning } = resolveModelSwitch(selector, ctx.viewSession, ctx.settings);
 	if (!model) {
@@ -518,35 +518,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 		handleTui: async (command, runtime) => {
 			clearSubmittedText(runtime);
-			const { ctx } = runtime;
 			const selector = command.args.trim();
-			if (!selector) {
-				ctx.showModelSelector();
-				return;
-			}
-			const resolved = resolveModelSwitch(selector, ctx.viewSession, ctx.settings);
-			if (!resolved.model) {
-				ctx.showError(resolved.error ?? `Unknown model: ${selector}`);
-				return;
-			}
-			const speedError = resolved.speed && modelSpeedError(resolved.model, resolved.speed);
-			if (speedError) {
-				ctx.showError(speedError);
-				return;
-			}
-			try {
-				if (ctx.focusedAgentId) {
-					await ctx.switchSessionModel(resolved.model, resolved.thinkingLevel, resolved.speed);
-				} else {
-					await ctx.session.setModel(resolved.model);
-					if (resolved.thinkingLevel !== undefined) ctx.session.setThinkingLevel(resolved.thinkingLevel);
-					if (resolved.speed) ctx.session.setModelSpeed(resolved.speed);
-				}
-				if (resolved.warning) ctx.showStatus(resolved.warning);
-				ctx.statusLine.refresh();
-			} catch (error) {
-				ctx.showError(`Failed to set model: ${errorMessage(error)}`);
-			}
+			if (selector) await switchModelTui(selector, runtime.ctx);
+			else runtime.ctx.showModelSelector();
 		},
 	},
 	{
