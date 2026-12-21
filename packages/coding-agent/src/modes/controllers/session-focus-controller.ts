@@ -93,6 +93,11 @@ export class SessionFocusController {
 	 * session's own view: main's view is gone, so the next attachment has nothing of it to park.
 	 */
 	#snapshotShown = false;
+	/**
+	 * When the focused agent's last run handed its result over, if that run was already over when
+	 * the view focused it: only a later handover ends the agent.
+	 */
+	#handedOverAt: number | undefined;
 
 	constructor(
 		private ctx: InteractiveModeContext,
@@ -116,6 +121,14 @@ export class SessionFocusController {
 	async focusAgent(id: string, options?: { refresh?: boolean }): Promise<void> {
 		if (this.ctx.collabGuest) throw new Error("Viewing agents is unavailable in a collab session.");
 		if (id === MAIN_AGENT_ID) return this.unfocus();
+		return this.#focus(id, options);
+	}
+
+	/**
+	 * Focus agent `id`. `reuseRequest` focuses as that existing focus request instead of minting a
+	 * newer one, so a focus the user asked for meanwhile still lands after it.
+	 */
+	async #focus(id: string, options?: { refresh?: boolean }, reuseRequest?: number): Promise<void> {
 		const ref = this.registry.get(id);
 		if (!ref) throw new Error(`Agent ${id} is no longer available`);
 		if (ref.runsElsewhere) {
@@ -125,7 +138,7 @@ export class SessionFocusController {
 			throw new Error("Supervisor child belongs to another session.");
 		}
 		if (ref.kind === "external" && !ref.external) throw new Error("Supervisor transcript controls are unavailable");
-		const request = ++this.#focusRequestSeq;
+		const request = reuseRequest ?? ++this.#focusRequestSeq;
 		if (!options?.refresh && id === this.#focusedAgentId && this.#worker && !this.#focusAttachment) return;
 		const handle = ref.session ?? undefined;
 		// Main-thread handles are local sessions or mirrors of worker-homed ones, both viewable; only a
@@ -157,6 +170,7 @@ export class SessionFocusController {
 			this.#switchDraft(id);
 			this.#focusedAgentId = id;
 			this.#focusedRef = ref;
+			this.#handedOverAt = ref.status === "running" ? undefined : ref.lifecycle?.acceptedAt;
 			this.#attachedSession = session;
 			const snapshot = { messages: history?.messages ?? session?.messages ?? [] };
 			this.#history = snapshot;
@@ -379,15 +393,17 @@ export class SessionFocusController {
 				return;
 			// Reopen retires the killed ref; its new parked generation needs a fresh action target.
 			this.#focusedRef = event.ref;
+			this.#handedOverAt = event.ref.lifecycle?.acceptedAt;
 			if (this.#history) this.#worker = this.#createWorkerView(event.ref, this.#history);
 		} else if (event.ref !== this.#focusedRef) {
 			return;
 		}
-		if (event.type === "removed") {
-			void this.#detachToMain().then(() => {
-				if (request === this.#focusRequestSeq && !this.#focusedAgentId) {
-					this.ctx.showStatus(`Agent ${event.ref.id} is gone; returned to main session`);
-				}
+		const ended = event.type === "removed" ? "gone" : this.#handedOver(event.ref) ? "done" : undefined;
+		if (ended) {
+			const ref = event.ref;
+			void this.#leave(ref).then(to => {
+				if (to && request === this.#focusRequestSeq)
+					this.ctx.showStatus(`Agent ${ref.id} is ${ended}; returned to ${to}`);
 			});
 		} else if (
 			event.ref.kind !== "external" &&
@@ -420,6 +436,41 @@ export class SessionFocusController {
 			this.ctx.statusLine.setWorker(event.ref);
 			this.ctx.syncRetryHintRow();
 		}
+	}
+
+	/**
+	 * Whether the focused native agent `ref` is done: a run handed its result over to whoever gave
+	 * it the work. A run that hands nothing over (a reply to what the user sent it from the view)
+	 * keeps the view, as does a parked or killed agent, whose history stays inspectable. The
+	 * handover may land before the run's end (`status_changed`) or after it (`metadata_changed`).
+	 */
+	#handedOver(ref: AgentRef): boolean {
+		if (ref.kind === "external" || ref.status !== "idle") return false;
+		const handedOverAt = ref.lifecycle?.acceptedAt;
+		return handedOverAt !== undefined && handedOverAt !== this.#handedOverAt;
+	}
+
+	/**
+	 * Leave the focused agent `ref`, which ended, for its parent agent while that is live (its run
+	 * open or idle), else for the main session. Reactive, as a teardown is: a pending explicit
+	 * focus still wins. Resolves to where the view went; undefined when something else moved it.
+	 */
+	async #leave(ref: AgentRef): Promise<string | undefined> {
+		const request = this.#focusRequestSeq;
+		const parentId = ref.parentId === MAIN_AGENT_ID ? undefined : ref.parentId;
+		const parent = parentId ? this.registry.get(parentId) : undefined;
+		if (parent && (parent.status === "running" || parent.status === "idle")) {
+			try {
+				await this.#focus(parent.id, undefined, request);
+			} catch {
+				// Not viewable after all (homed on another thread, gone meanwhile): main below.
+			}
+			if (request !== this.#focusRequestSeq) return undefined;
+			if (this.#focusedAgentId === parent.id) return parent.id;
+		}
+		if (request !== this.#focusRequestSeq || this.#focusedRef !== ref) return undefined;
+		await this.#detachToMain();
+		return "main session";
 	}
 
 	/**

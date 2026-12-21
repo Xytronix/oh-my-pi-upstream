@@ -21,6 +21,7 @@
 
 - The saved rate-limit reset prompt offers "Not now" (the default: spends nothing and asks again), "Redeem once", "Always redeem" and "Never redeem" again; the default no longer saves auto-redeem as off
 - Reloading the current session file rebuilds the cost cap from the spend recorded in that file, as switching to another session does
+- Viewing a subagent that hands its result over returns you to its parent agent again (the main session when the parent is not live); a parked or stopped subagent's history stays open for inspection
 - RPC `get_state` omits `sessionName` again for an unnamed session instead of sending an empty string
 - Compaction and handoff usage entries keep ISO timestamps and request timings without storing assistant replies or provider payloads ([#1](https://github.com/Xytronix/oh-my-pi-upstream/pull/1) by [@mrpops2ko](https://github.com/mrpops2ko)).
 - Fixed extension web search hooks being skipped for custom-API models when the built-in grounding backend did not support their API ([#23414](https://github.com/can1357/oh-my-pi/pull/23414) by [@Xytronix](https://github.com/Xytronix)).

@@ -160,6 +160,8 @@ interface Harness {
 	pendingDisplays: string[][];
 	/** Events the main session's extension runner received. */
 	extensionEvents: unknown[];
+	/** Call `listener` once on the next event the main session's extension runner receives. */
+	onExtensionEvent(listener: () => void): void;
 	counts: {
 		clearTransientSessionUi: () => number;
 		resetTranscriptAnchors: () => number;
@@ -177,10 +179,14 @@ function makeHarness(
 ): Harness {
 	const main = makeSessionStub();
 	const extensionEvents: unknown[] = [];
+	let extensionListener: (() => void) | undefined;
 	Object.assign(main.session, {
 		extensionRunner: {
 			emit: async (event: unknown) => {
 				extensionEvents.push(event);
+				const listener = extensionListener;
+				extensionListener = undefined;
+				listener?.();
 			},
 		},
 	});
@@ -330,6 +336,9 @@ function makeHarness(
 		reloadTodoSessions,
 		pendingDisplays,
 		extensionEvents,
+		onExtensionEvent: listener => {
+			extensionListener = listener;
+		},
 		counts: {
 			clearTransientSessionUi: () => clearTransientSessionUi,
 			resetTranscriptAnchors: () => resetTranscriptAnchors,
@@ -824,6 +833,71 @@ describe("SessionFocusController", () => {
 		expect(h.controller.worker).toBeUndefined();
 		expect(h.controller.target).toBeUndefined();
 		expect(h.setSessionCalls.at(-1)).toEqual([h.main.session, undefined]);
+	});
+
+	it("a viewed agent that ends returns to its live parent, else to the main session", async () => {
+		const h = makeHarness();
+		const parent = makeSessionStub();
+		const worker = makeSessionStub();
+		registerSub(h.registry, "Parent", parent.session, MAIN_AGENT_ID);
+		registerSub(h.registry, "Worker", worker.session, "Parent");
+		/** Run `end` and wait for the view the controller returns to. */
+		const ending = async (end: () => void) => {
+			const returned = Promise.withResolvers<void>();
+			h.onExtensionEvent(returned.resolve);
+			end();
+			await returned.promise;
+		};
+
+		await h.controller.focusAgent("Worker");
+		// Its run handed its result over: it is done.
+		await ending(() => h.registry.markResultAccepted("Worker"));
+		expect(h.controller.focusedAgentId).toBe("Parent");
+		expect(h.controller.target).toBe(parent.session);
+
+		// Opened after it finished, a reply to the user's own message hands nothing over: the view stays.
+		await h.controller.focusAgent("Worker");
+		h.registry.setStatus("Worker", "running");
+		h.registry.setStatus("Worker", "idle");
+		await flushAsync();
+		expect(h.controller.focusedAgentId).toBe("Worker");
+
+		// A parked parent is not revived for it.
+		await h.controller.unfocus();
+		h.registry.setStatus("Parent", "parked");
+		await h.controller.focusAgent("Worker");
+		await ending(() => h.registry.unregister("Worker"));
+		expect(h.controller.focusedAgentId).toBeUndefined();
+		expect(h.controller.target).toBeUndefined();
+		expect(h.ensureLiveCalls).toEqual([]);
+	});
+
+	it("a focus pending when the viewed agent ends lands after the return to its parent", async () => {
+		using temp = TempDir.createSync("@omp-focus-pending-return-");
+		const file = writeTranscript(temp.path(), "PENDING_PARKED_BODY");
+		const h = makeHarness();
+		const parent = makeSessionStub();
+		const worker = makeSessionStub();
+		registerSub(h.registry, "Parent", parent.session, MAIN_AGENT_ID);
+		registerSub(h.registry, "Worker", worker.session, "Parent");
+		h.registry.register({
+			id: "Parked",
+			displayName: "Parked",
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			session: null,
+			sessionFile: file,
+			status: "parked",
+		});
+		await h.controller.focusAgent("Worker");
+
+		// The parked transcript read is still pending when the worker hands its result over.
+		const pending = h.controller.focusAgent("Parked");
+		h.registry.markResultAccepted("Worker");
+		expect(h.controller.focusedAgentId).toBe("Parent");
+		await pending;
+		expect(h.controller.focusedAgentId).toBe("Parked");
+		expect(JSON.stringify(h.snapshots.at(-1))).toContain("PENDING_PARKED_BODY");
 	});
 
 	it("reports each attached view change to the main session's extensions (#16546)", async () => {
