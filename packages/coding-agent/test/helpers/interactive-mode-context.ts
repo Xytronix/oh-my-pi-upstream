@@ -169,7 +169,7 @@ export function createSessionStub(
 		},
 		modelRegistry: {},
 		getToolByName: () => undefined,
-		buildToolContext: (): AgentToolContext => ({
+		buildAskReanswerContext: (): AgentToolContext => ({
 			sessionManager,
 			settings: sessionSettings,
 			modelRegistry: stub.modelRegistry as ModelRegistry,

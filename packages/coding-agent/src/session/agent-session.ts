@@ -21340,11 +21340,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Build a standalone context for host tool calls outside a normal agent turn,
-	 * including `/tree` ask re-answer. Mode controllers cannot reach
+	 * Build a standalone context for running `AskTool.execute()` outside a normal
+	 * agent turn, for `/tree` ask re-answer. Mode controllers cannot reach
 	 * the SDK's ToolContextStore, so every required field is backed by live session state.
 	 */
-	buildToolContext(uiContext?: ExtensionUIContext): AgentToolContext {
+	buildAskReanswerContext(uiContext: ExtensionUIContext): AgentToolContext {
 		return {
 			sessionManager: this.sessionManager,
 			modelRegistry: this.#modelRegistry,
@@ -21356,7 +21356,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			settings: this.settings,
 			ui: uiContext,
-			hasUI: uiContext !== undefined,
+			hasUI: true,
 		};
 	}
 
