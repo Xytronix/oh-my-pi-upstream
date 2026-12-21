@@ -16,6 +16,7 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgTaskAgentModelOverrides } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
@@ -222,6 +223,21 @@ describe("SelectorController model selector writes", () => {
 			expect(showError).not.toHaveBeenCalled();
 		},
 	);
+
+	it("sets the session-only Task subagent model when no routing profile names a task role", async () => {
+		const settings = Settings.isolated({});
+		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
+		const { callbacks, options } = openModelPicker(controller);
+		// The bundled task agent inherits the session model by default.
+		expect(options.taskSelector).toBe("anthropic/claude-sonnet-4-5");
+
+		callbacks.onPickTask?.(model("claude-opus-4-5"), "anthropic/claude-opus-4-5");
+
+		expect(showError).not.toHaveBeenCalled();
+		expect(cfgTaskAgentModelOverrides.get(settings).task).toBe("anthropic/claude-opus-4-5");
+		expect(session!.model?.id).toBe("claude-sonnet-4-5");
+		expect(openModelPicker(controller).options.taskSelector).toBe("anthropic/claude-opus-4-5");
+	});
 
 	it("applies a pick of a different model made while the first apply is in flight", async () => {
 		const opus = model("claude-opus-4-5");

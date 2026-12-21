@@ -205,6 +205,7 @@ import { cfgCycleOrder, cfgDisabledProviders, cfgModelRoleStorage } from "../../
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgSessionWorktreeScope } from "../../session/settings";
 import { HANDBACK_BUSY_MESSAGE } from "../../slash-commands/helpers/model-handback";
 import { cfgTreeFilterMode } from "../settings";
+import { cfgTaskAgentModelOverrides } from "../../task/settings";
 import {
 	cfgModelEffortChangeWarning,
 	cfgModelHandbackOnSwitch,
@@ -1354,7 +1355,13 @@ export class SelectorController {
 		const currentSelector = current ? `${current.provider}/${current.id}` : undefined;
 		const taskRoleAlias = cfgTaskRoutingProfiles.get(this.ctx.settings).cross_file_refactor;
 		const taskRole = /^@([A-Za-z0-9_-]+)$/.exec(taskRoleAlias ?? "")?.[1];
-		const taskSelector = taskRole ? this.ctx.settings.getModelRole(taskRole) : undefined;
+		// Preselect the effective Task model in task mode: the routed role's model when a routing
+		// profile names one, else the configured override, else the session model (the bundled task
+		// agent inherits it by default).
+		const taskOverride = cfgTaskAgentModelOverrides.get(this.ctx.settings).task;
+		const taskSelector = taskRole
+			? this.ctx.settings.getModelRole(taskRole)
+			: ((Array.isArray(taskOverride) ? taskOverride[0] : taskOverride) ?? currentSelector);
 		const menu = this.#claimMenu(menuKind);
 		const done = () => {
 			if (this.#openMenus.get(menuKind) !== menu) return;
@@ -1431,13 +1438,25 @@ export class SelectorController {
 			onPickTask: (model, selector) => {
 				if (!isCurrent() || focusedAgentId) return;
 				try {
-					if (!taskRole) throw new Error("No host role is configured for task model selection.");
 					this.ctx.session.modelRegistry.assertModelUsageAvailable(model);
-					this.ctx.settings.overrideModelRoles({ [taskRole]: selector });
-					this.ctx.showStatus(
-						`Task role @${taskRole} (session-only): ${selector}. Saved settings unchanged.`,
-						feedback.state,
-					);
+					if (taskRole) {
+						this.ctx.settings.overrideModelRoles({ [taskRole]: selector });
+						this.ctx.showStatus(
+							`Task role @${taskRole} (session-only): ${selector}. Saved settings unchanged.`,
+							feedback.state,
+						);
+					} else {
+						// Session-only: layer the Task override onto the runtime settings
+						// layer so it is never persisted, mirroring the session-model pick.
+						cfgTaskAgentModelOverrides.override(this.ctx.settings, {
+							...cfgTaskAgentModelOverrides.get(this.ctx.settings),
+							task: selector,
+						});
+						this.ctx.showStatus(
+							`Task subagent model (session-only): ${selector}. Use /agents to persist.`,
+							feedback.state,
+						);
+					}
 					done();
 				} catch (error) {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
