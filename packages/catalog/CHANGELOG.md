@@ -10,6 +10,11 @@
 ### Fixed
 
 - Devin's quota tiers list SWE-2.1, SWE-2 and SWE-2 Flash as the pool Pro, Max and Teams plans do not meter ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix))
+- Google Antigravity model discovery no longer names the account's tier (or a location) in the roster request: the tier Google reports for an AI Pro or Ultra sign-in is the free or standard one, so its roster hid paid models such as Gemini 4 Neon and Carbon or listed them disabled
+- Google Antigravity model discovery lists roster rows Google flags `isInternal`, as agy does; only rows flagged `disabled` are still dropped
+- Discovered rows whose `supported_parameters` name `reasoning` (or `include_reasoning`) but no effort control keep their effort support unknown instead of losing thinking; only a list naming no reasoning control at all vetoes it
+- A published effort ladder no longer forces `thinking.mode` to `effort`: Claude rows on Anthropic Messages gateways (Vercel AI Gateway) keep `anthropic-adaptive`, and other rows keep their rule-derived mode
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed

@@ -1,4 +1,5 @@
 import { type } from "@oh-my-pi/omptype";
+import { resolveModelPolicy } from "../compat/resolve";
 import { Effort, THINKING_EFFORTS } from "../effort";
 import type {
 	Api,
@@ -88,9 +89,11 @@ export function readDiscoveryCatalogMetadata(row: Record<string, unknown>): Disc
 					? THINKING_EFFORTS.filter(effort => values.includes(effort))
 					: tokens.length > 0
 						? tokens
-						: parameters !== undefined &&
-							  !parameters.includes("reasoning_effort") &&
-							  !parameters.includes("effort")
+						: // A parameter list naming no reasoning control vetoes effort; one naming any leaves it unknown.
+							parameters !== undefined &&
+							  !["reasoning_effort", "effort", "reasoning", "include_reasoning"].some(name =>
+									parameters.includes(name),
+							  )
 							? []
 							: undefined));
 	const inputs = [row.input, architecture?.input_modalities, row.input_modalities, modalities?.input].find(
@@ -301,7 +304,17 @@ export function applyDiscoveryCatalogMetadata<TApi extends Api>(
 			result.reasoning = metadata.reasoning ?? true;
 			result.thinking = {
 				...model.thinking,
-				mode: "effort",
+				// Published tiers replace the ladder only; the API-specific control stays rule-derived.
+				mode:
+					model.thinking?.mode ??
+					resolveModelPolicy({
+						...model,
+						reasoning: true,
+						reasoningEffortSupport: undefined,
+						thinking: undefined,
+						compat: { ...compat, trustExplicitThinkingOnly: false } as ModelSpec<TApi>["compat"],
+					}).thinking?.mode ??
+					"effort",
 				efforts: [...efforts!],
 				...(defaultEffort !== undefined && efforts!.includes(defaultEffort) && { defaultLevel: defaultEffort }),
 				...(mandatory !== undefined && { requiresEffort: mandatory }),

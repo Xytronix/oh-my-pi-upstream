@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { buildModel } from "../src/build";
+import { applyDiscoveryCatalogMetadata, discoveryReasoningEffortSupport } from "../src/discovery/openai-compatible";
 import { Effort } from "../src/effort";
 import {
 	enrichDiscoveredModelMetadata,
@@ -358,6 +359,37 @@ describe("presence-aware discovery metadata", () => {
 		expect(byId.get("kimi-k3-muted")?.thinking).toBeUndefined();
 		expect(byId.get("unreviewed-thinking")?.reasoningEffortSupport).toBe("unknown");
 		expect(byId.get("unreviewed-thinking")?.thinking).toBeUndefined();
+	});
+
+	test("a parameter list naming reasoning without an effort control leaves effort support unknown", () => {
+		// OpenRouter-shaped rows list `reasoning` alone for models whose ladder is not published.
+		const reasoningOnly = { reasoning: true, supported_parameters: ["tools", "reasoning"] };
+		expect(readDiscoveryCatalogMetadata(reasoningOnly).efforts).toBeUndefined();
+		expect(discoveryReasoningEffortSupport(readDiscoveryCatalogMetadata(reasoningOnly))).toBe("unknown");
+		expect(readDiscoveryCatalogMetadata({ supported_parameters: ["tools", "include_reasoning"] }).efforts).toBe(
+			undefined,
+		);
+		// A list naming no reasoning control at all is still a published veto.
+		expect(readDiscoveryCatalogMetadata({ supported_parameters: ["tools", "temperature"] }).efforts).toEqual([]);
+	});
+
+	test("published tiers keep the rule-derived anthropic-messages thinking mode", () => {
+		const claude: ModelSpec<"anthropic-messages"> = {
+			id: "anthropic/claude-opus-4.7",
+			provider: "vercel-ai-gateway",
+			api: "anthropic-messages",
+			name: "Claude Opus 4.7",
+			baseUrl: "https://ai-gateway.vercel.sh",
+			reasoning: true,
+			input: ["text", "image"],
+			contextWindow: null,
+			maxTokens: null,
+			cost: { ...zeroCost, unknown: true },
+		};
+		const efforts = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
+		const model = buildModel(applyDiscoveryCatalogMetadata(claude, { reasoning: true, efforts }));
+		expect(model.thinking?.mode).toBe("anthropic-adaptive");
+		expect(model.thinking?.efforts).toEqual(efforts);
 	});
 });
 
