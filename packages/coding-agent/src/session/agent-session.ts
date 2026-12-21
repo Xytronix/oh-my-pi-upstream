@@ -20237,7 +20237,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#maintenance.cancelSpeculation();
 			this.#maintenance.resetColdCompactionState();
 
-			if (switchingToDifferentSession) this.#reseedCostGate();
+			this.#reseedCostGate();
 			await this.#secrets.load(
 				this.sessionManager.getBranch(),
 				switchingToDifferentSession ? undefined : previousObfuscator?.getNamedSecrets(),
