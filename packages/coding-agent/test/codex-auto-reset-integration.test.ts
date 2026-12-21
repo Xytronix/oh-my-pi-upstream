@@ -633,14 +633,14 @@ describe("codex saved-reset trigger integration", () => {
 		await coordinator.sweepPromise;
 
 		expect(promptedLabels).toHaveLength(1);
-		expect(promptedLabels[0][0]).toBe("No");
+		expect(promptedLabels[0][0]).toBe("Not now");
 		expect(redeemTargets).toHaveLength(0);
-		// The 5h window governs this spend; the answer lands on its key only.
-		expect(session.settings.getGlobalSettings().codexResets).toEqual({ autoRedeem5h: "no" });
+		// "Not now" asks again next time: nothing is persisted.
+		expect(session.settings.getGlobalSettings().codexResets).toBeUndefined();
 	});
 
-	it("spends exactly once on 'Yes, once' without enabling auto-redeem", async () => {
-		const { session, coordinator, redeemTargets } = expiringCreditHarness(() => "Yes, once");
+	it("spends exactly once on 'Redeem once' without enabling auto-redeem", async () => {
+		const { session, coordinator, redeemTargets } = expiringCreditHarness(() => "Redeem once");
 
 		await session.fetchUsageReports();
 		await coordinator.sweepPromise;
@@ -651,8 +651,8 @@ describe("codex saved-reset trigger integration", () => {
 		expect(session.settings.getGlobalSettings().codexResets).toBeUndefined();
 	});
 
-	it("persists auto-redeem only on an explicit 'Always'", async () => {
-		const { session, coordinator, redeemTargets } = expiringCreditHarness(() => "Always");
+	it("persists auto-redeem only on an explicit 'Always redeem'", async () => {
+		const { session, coordinator, redeemTargets } = expiringCreditHarness(() => "Always redeem");
 
 		await session.fetchUsageReports();
 		await coordinator.sweepPromise;

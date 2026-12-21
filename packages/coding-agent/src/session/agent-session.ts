@@ -21691,32 +21691,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			actions.length === 1
 				? `Spend a saved ${providerLabel} rate-limit reset?\n${lines[0]}`
 				: `Spend ${actions.length} saved ${providerLabel} rate-limit resets?\n${lines.join("\n")}`;
-		// Spending a saved reset is irreversible, so the default (first, pre-selected)
-		// option must never spend: a stray Enter — or an automated keypress in a
-		// driven terminal — keeps the credit. Spending takes an explicit choice, and
-		// only "Always" persists auto-redeem.
 		try {
 			const choice = await runner.getUIContext().select(question, [
-				{
-					label: "No",
-					description: `Keep the saved ${providerLabel} reset and stop asking (${keyList}: no).`,
-				},
-				{
-					label: "Yes, once",
-					description: `Spend this saved ${providerLabel} reset now; ask again next time.`,
-				},
-				{
-					label: "Always",
-					description: `Spend now and auto-redeem future eligible ${providerLabel} resets (${keyList}: yes).`,
-				},
+				{ label: "Not now", description: "Do not redeem; ask again next time." },
+				{ label: "Redeem once", description: "Redeem now without changing settings." },
+				{ label: "Always redeem", description: `Redeem now and set ${keyList} to yes.` },
+				{ label: "Never redeem", description: `Do not redeem, and set ${keyList} to no.` },
 			]);
-			if (choice === "Yes, once") return actions;
-			if (choice === "Always" || choice === "No") {
+			if (choice === "Always redeem" || choice === "Never redeem") {
 				for (const key of keys) {
-					if (key.get(this.settings) === "unset") key.set(this.settings, choice === "Always" ? "yes" : "no");
+					if (key.get(this.settings) === "unset")
+						key.set(this.settings, choice === "Always redeem" ? "yes" : "no");
 				}
-				if (choice === "Always") return actions;
 			}
+			if (choice === "Redeem once" || choice === "Always redeem") return actions;
 		} catch (error) {
 			logger.warn(`${source} prompt failed`, { error: String(error) });
 		}
