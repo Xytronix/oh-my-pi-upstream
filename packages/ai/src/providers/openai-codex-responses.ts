@@ -189,7 +189,7 @@ import {
 	videoReadCallStreamingBlock,
 	videoReadToolArgs,
 } from "./openai-shared";
-import { applyInferenceHeaders, isBifrostGateway, setHeader } from "./inference-headers";
+import { isBifrostGateway, setHeader } from "./inference-headers";
 import {
 	isResponsesWebSocketProgressEvent,
 	ResponsesWebSocketConnection,
@@ -1338,13 +1338,6 @@ function createCodexRequestContext(
 	if (options?.headers) {
 		for (const name in options.headers) setHeader(requestHeaders, name, options.headers[name]);
 	}
-	applyInferenceHeaders(requestHeaders, {
-		provider: model.provider,
-		baseUrl,
-		protocol: "openai",
-		sessionId: options?.sessionId,
-		inferenceSession: options?.inferenceSession,
-	});
 	const rawRequestDump: RawHttpRequestDump = {
 		provider: model.provider,
 		api: model.api,
@@ -3476,13 +3469,6 @@ export async function prewarmOpenAICodexResponses(
 	if (options?.headers) {
 		for (const name in options.headers) setHeader(requestHeaders, name, options.headers[name]);
 	}
-	applyInferenceHeaders(requestHeaders, {
-		provider: model.provider,
-		baseUrl,
-		protocol: "openai",
-		sessionId: options?.sessionId,
-		inferenceSession: options?.inferenceSession,
-	});
 	const headers = logger.time(
 		"prewarmCodex:createHeaders",
 		createCodexHeaders,

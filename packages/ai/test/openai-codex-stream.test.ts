@@ -1779,8 +1779,10 @@ describe("openai-codex streaming", () => {
 		expect(headers.get("x-client-request-id")).toBe("main-session:side:1");
 		expect(requireRecord(body.client_metadata, "client_metadata").session_id).toBe("main-session:side:1");
 		expect(headers.get("User-Agent")).toMatch(/^codex_cli_rs\//);
-		expect(headers.get("x-opencode-session-id")).toBe("conversation");
-		expect(headers.get("x-session-affinity")).toBe("conversation");
+		// Codex sends only codex-rs's own session headers, never the OpenCode ones.
+		for (const name of ["x-opencode-session-id", "x-opencode-client", "x-opencode-project", "x-session-affinity"]) {
+			expect(headers.has(name)).toBe(false);
+		}
 		expect(uncached?.headers.get("session-id")).toBe("main-session:side:1");
 	});
 
