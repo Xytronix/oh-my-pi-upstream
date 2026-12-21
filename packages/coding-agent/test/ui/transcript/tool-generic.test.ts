@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { isUiNode, jsx } from "@oh-my-pi/pi-tui";
+import { createRoot, isUiNode, jsx, resolveChildren } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { SecretObfuscator } from "../../../src/secrets/obfuscator";
 import { printRows } from "../../../src/ui/print-rows";
+import { toolProps } from "../../../src/ui/styles/tools/look";
 import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
 import { nativeShell } from "../../helpers/native-shell";
 import { type FlowHooks, flowSuite, textComponent } from "./tool-flows";
@@ -58,4 +59,21 @@ test("tool args and result previews mask provider tokens before formatting or tr
 	expect(rows).not.toContain("C2FFEE");
 	expect(rows).not.toContain("D4CB00");
 	expect(args.input).toBe(named);
+});
+
+// The compact and concise rows tick their seconds off `term.startedAt`: a running call must hand it on.
+test("a running call hands its execution start to the tool node so its row clock ticks", () => {
+	const call = new ToolCall({ id: "running", name: "unregistered-tool", args: {} });
+	call.setExecutionStarted(Date.now() - 5_000);
+	const term = createRoot(dispose => {
+		try {
+			const nodes = resolveChildren(() => jsx(ToolBlock, { call }))().filter(isUiNode);
+			return toolProps(nodes[0]!).term;
+		} finally {
+			dispose();
+		}
+	});
+	expect(term?.running).toBe(true);
+	expect(term?.startedAt).toBeNumber();
+	expect(Date.now() - term!.startedAt!).toBeGreaterThanOrEqual(5_000);
 });

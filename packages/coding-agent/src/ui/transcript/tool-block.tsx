@@ -1186,6 +1186,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			status: call.status(),
 			expanded: state.expanded,
 			fold: facts.fold(),
+			startedAt: facts.startedAt(),
 			elapsedFrom: call.elapsedFrom(),
 			elapsedMs: state.elapsedMs,
 			sealedWithoutResult: facts.sealed() && (result === undefined || facts.partial()),
