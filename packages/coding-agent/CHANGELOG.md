@@ -21,6 +21,7 @@
 
 - The saved rate-limit reset prompt offers "Not now" (the default: spends nothing and asks again), "Redeem once", "Always redeem" and "Never redeem" again; the default no longer saves auto-redeem as off
 - Reloading the current session file rebuilds the cost cap from the spend recorded in that file, as switching to another session does
+- Picking a model in the session-only picker (alt+p, /switch) keeps your thinking level again instead of borrowing the level of a role that names that model; quick-role picks still apply their role's level
 - Choosing a Task model in the alt+p picker without a task routing profile sets the session-only Task subagent model again instead of failing with "No host role is configured for task model selection"
 - Viewing a subagent that hands its result over returns you to its parent agent again (the main session when the parent is not live); a parked or stopped subagent's history stays open for inspection
 - RPC `get_state` omits `sessionName` again for an unnamed session instead of sending an empty string

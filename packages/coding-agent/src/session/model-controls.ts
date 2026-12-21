@@ -40,7 +40,6 @@ import {
 	resolveModelOverride,
 	resolveModelRoleValue,
 } from "../config/model-resolver";
-import { getKnownRoleIds } from "../config/model-roles";
 import {
 	type FastServiceTier,
 	MODEL_SPEED_TIERS,
@@ -83,42 +82,6 @@ import type { SessionManager } from "./session-manager";
 
 import { cfgDefaultThinkingLevel, cfgProvidersFireworksTier, cfgTiers } from "./settings";
 import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings";
-
-/**
- * First configured role that resolves to `model` among `availableModels` and carries a thinking
- * selector: its explicit suffix, or `auto` for a bare `default` role under a global `auto` preference.
- * What a temporary picker applies when it selects that model.
- */
-export function roleThinkingForModel(
-	settings: Settings,
-	availableModels: Model[],
-	model: Model,
-): { role: string; level: ConfiguredThinkingLevel } | undefined {
-	if (availableModels.length === 0) return undefined;
-	const matchPreferences = getModelMatchPreferences(settings);
-	for (const role of getKnownRoleIds(settings)) {
-		const roleValue = settings.getModelRole(role);
-		if (!roleValue) continue;
-		const resolved = resolveModelRoleValue(roleValue, availableModels, { settings, matchPreferences });
-		if (!resolved.model || !modelsAreEqual(resolved.model, model)) continue;
-		if (resolved.explicitThinkingLevel && resolved.thinkingLevel !== undefined)
-			return { role, level: resolved.thinkingLevel };
-		// A bare default selector can still inherit `auto` from the global
-		// thinking preference; a suffix-only scan would miss that configuration.
-		if (role === "default" && parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings)) === AUTO_THINKING)
-			return { role, level: AUTO_THINKING };
-	}
-	return undefined;
-}
-
-/** Thinking selector of {@link roleThinkingForModel}. */
-export function roleThinkingLevelForModel(
-	settings: Settings,
-	availableModels: Model[],
-	model: Model,
-): ConfiguredThinkingLevel | undefined {
-	return roleThinkingForModel(settings, availableModels, model)?.level;
-}
 
 /**
  * Role-model cycle in `roleOrder` for a session running `currentModel` whose
@@ -221,11 +184,6 @@ export type ModelSwitchEffortReason =
 	| "unchanged";
 
 export interface ModelSwitchEffortOptions {
-	/**
-	 * Resolve an omitted selector through the first configured role carrying an
-	 * explicit effort suffix. This preserves quick-switch role inheritance.
-	 */
-	matchingRole?: boolean;
 	/** Attribute an explicit requested effort to the selected role. */
 	source?: "explicit-suffix" | "matching-role";
 	/** Role name used when the caller already resolved a role entry. */
@@ -387,10 +345,6 @@ export class ModelControls {
 		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model);
 	}
 
-	resolveTemporaryModelThinkingLevel(model: Model): ConfiguredThinkingLevel | undefined {
-		return roleThinkingLevelForModel(this.#host.settings, this.#host.modelRegistry.getAvailable(), model);
-	}
-
 	/**
 	 * Preview the effective effort a model switch will apply without mutating
 	 * model, agent, settings, or session history.
@@ -402,18 +356,9 @@ export class ModelControls {
 	): ModelSwitchEffortResolution {
 		const current = this.#thinkingLevel;
 		let configured = requested;
-		let source = options?.source;
-		let role = options?.role;
-		if (this.#requiredThinkingLevel !== undefined) {
-			configured = this.#requiredThinkingLevel;
-		} else if (configured === undefined && (options?.matchingRole ?? requested === undefined)) {
-			const matchingRole = roleThinkingForModel(this.#host.settings, this.#host.modelRegistry.getAvailable(), model);
-			if (matchingRole) {
-				configured = matchingRole.level;
-				source = source ?? "matching-role";
-				role = role ?? matchingRole.role;
-			}
-		}
+		const source = options?.source;
+		const role = options?.role;
+		if (this.#requiredThinkingLevel !== undefined) configured = this.#requiredThinkingLevel;
 
 		let effort: ThinkingLevel | undefined;
 		let reason: Exclude<ModelSwitchEffortReason, "unchanged"> = "model-default";
@@ -503,9 +448,7 @@ export class ModelControls {
 		this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
 
 		const requestedThinking = options?.thinkingLevel === ThinkingLevel.Inherit ? undefined : options?.thinkingLevel;
-		const thinkingResolution = this.resolveModelSwitchEffort(targetModel, requestedThinking, {
-			matchingRole: false,
-		});
+		const thinkingResolution = this.resolveModelSwitchEffort(targetModel, requestedThinking);
 		this.setThinkingLevel(thinkingResolution.configured);
 		await this.#host.reconcileHead();
 		return { switched: true };
@@ -541,9 +484,7 @@ export class ModelControls {
 			resolveTaskEffortLevel(targetModel, this.#requiredThinkingLevel, this.thinkingLevelCeilingFor(targetModel));
 		}
 
-		const thinkingResolution = this.resolveModelSwitchEffort(targetModel, thinkingLevel, {
-			matchingRole: false,
-		});
+		const thinkingResolution = this.resolveModelSwitchEffort(targetModel, thinkingLevel);
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(targetModel, selection);
 		// Identity, not object equality: the agent's resolver and metadata rebinds swap in refitted rows of the

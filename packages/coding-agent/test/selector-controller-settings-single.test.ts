@@ -97,7 +97,6 @@ function modelSession(models: Model[], current: Model) {
 		...pickerSession,
 		model: current,
 		scopedModels: [] as { model: Model }[],
-		resolveTemporaryModelThinkingLevel: () => undefined,
 		hasInterruptedWork: () => false,
 		resolveModelSwitchEffort: () => ({
 			effort: undefined,

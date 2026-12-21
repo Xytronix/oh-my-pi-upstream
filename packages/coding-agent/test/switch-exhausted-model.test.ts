@@ -59,7 +59,6 @@ describe("/switch with a usage-exhausted model", () => {
 			scopedModels: [],
 			modelRegistry: registry,
 			getContextUsage: () => undefined,
-			resolveTemporaryModelThinkingLevel: () => undefined,
 			setModel,
 			setModelTemporary,
 			setThinkingLevel: vi.fn(),

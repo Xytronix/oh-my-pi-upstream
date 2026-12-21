@@ -63,7 +63,7 @@ describe("SelectorController model selector writes", () => {
 		initial: Model,
 		scope?: Pick<AgentSessionConfig, "scopedModels" | "scopedModelsFromSettings">,
 		modelRegistry = new ModelRegistry(authStorage),
-	): { controller: SelectorController; showError: () => unknown; overlays: Overlays } {
+	): { controller: SelectorController; showError: () => unknown } {
 		const live = new AgentSession({
 			agent: new Agent({ initialState: { model: initial, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.inMemory(),
@@ -75,7 +75,6 @@ describe("SelectorController model selector writes", () => {
 		session = live;
 		const showError = vi.fn();
 		const focused = signal<UiNode | null>(null);
-		const overlays = new Overlays({ focused, focus: node => focused.set(node), fallback: () => null });
 		const ctx = {
 			session: live,
 			viewSession: live,
@@ -85,7 +84,7 @@ describe("SelectorController model selector writes", () => {
 				native: () => false,
 				focus: (node: UiNode | null) => focused.set(node),
 				size: () => ({ columns: 120, rows: 40 }),
-				overlays,
+				overlays: new Overlays({ focused, focus: node => focused.set(node), fallback: () => null }),
 			},
 			keybindings: { keysFor: () => [] },
 			statusLine: { refresh: () => {} },
@@ -96,7 +95,7 @@ describe("SelectorController model selector writes", () => {
 			showError,
 		} as unknown as InteractiveModeContext;
 		const controller = new SelectorController(ctx);
-		return { controller, showError, overlays };
+		return { controller, showError };
 	}
 
 	function openModelHub(controller: SelectorController): modelHubModule.ModelHubProps["callbacks"] {
@@ -136,7 +135,7 @@ describe("SelectorController model selector writes", () => {
 	it("shows and keeps the session's own level on its current model, not its role's", async () => {
 		const sonnet = model("claude-sonnet-4-5");
 		const settings = Settings.isolated({ modelRoles: { default: "anthropic/claude-sonnet-4-5:high" } });
-		const { controller, showError, overlays } = start(settings, sonnet);
+		const { controller, showError } = start(settings, sonnet);
 		session!.setThinkingLevel(Effort.Low);
 		const first = openModelPicker(controller);
 
@@ -147,16 +146,9 @@ describe("SelectorController model selector writes", () => {
 		first.callbacks.onCancel();
 		expect(session!.configuredThinkingLevel()).toBe(Effort.Medium);
 
-		// Picking the current model again with the slider untouched asks before its role's level
-		// replaces the session's; declining the sheet keeps it.
+		// Picking the current model again with the slider untouched keeps it.
 		const second = openModelPicker(controller);
-		const picker = overlays.top();
-		const pick = second.callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", {});
-		for (let tick = 0; tick < 50 && overlays.top() === picker; tick++) await Bun.sleep(0);
-		const sheet = overlays.top();
-		expect(sheet).not.toBe(picker);
-		sheet?.close();
-		await pick;
+		await second.callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", {});
 		expect(session!.configuredThinkingLevel()).toBe(Effort.Medium);
 		expect(showError).not.toHaveBeenCalled();
 	});
@@ -182,17 +174,19 @@ describe("SelectorController model selector writes", () => {
 		expect(showError).not.toHaveBeenCalled();
 	});
 
-	it("carries the session's level to a picked model, clamped to its ladder", async () => {
-		// The fork applies a role's explicit level to a session-only pick of its model and confirms
-		// effort changes (model-switch-effort-warning.test.ts); neither is under test here.
-		const settings = Settings.isolated({ "model.effortChangeWarning": "off" });
+	it("carries the session's level to a picked model, clamped to its ladder, over a role's level for it", async () => {
+		// Effort-change confirmations (model-switch-effort-warning.test.ts) are not under test here.
+		const settings = Settings.isolated({
+			modelRoles: { smol: "anthropic/claude-opus-4-5:low" },
+			"model.effortChangeWarning": "off",
+		});
 		const { controller, showError } = start(settings, model("claude-opus-4-7"));
 		session!.setThinkingLevel(Effort.Max);
 
 		const { callbacks } = openModelPicker(controller);
 		await callbacks.onPick(model("claude-opus-4-5"), "anthropic/claude-opus-4-5", {});
 
-		// Opus 4.5 tops out at xhigh: the nearest level to max.
+		// Opus 4.5 tops out at xhigh: the nearest level to max, not the smol role's low.
 		expect(session!.model?.id).toBe("claude-opus-4-5");
 		expect(session!.configuredThinkingLevel()).toBe(Effort.XHigh);
 		expect(showError).not.toHaveBeenCalled();

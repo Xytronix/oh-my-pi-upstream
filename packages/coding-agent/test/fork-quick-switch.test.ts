@@ -50,7 +50,6 @@ function buildQuickSwitchHarness(
 		scopedModels: [],
 		modelRegistry: { getModelUsageBlock: () => undefined },
 		getContextUsage: () => undefined,
-		resolveTemporaryModelThinkingLevel: () => undefined,
 		setModel,
 		setModelTemporary,
 		setThinkingLevel: vi.fn(),

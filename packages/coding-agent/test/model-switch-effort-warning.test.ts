@@ -65,15 +65,17 @@ interface SwitchHarness {
 	/** Every effort-change confirmation: the sheet over the open picker and the composer-slot dialog. */
 	confirm: Mock<Confirm>;
 	errors: string[];
+	/** Level the thinking slider is moved to before the pick; untouched when undefined. */
+	pickedEffort?: Effort;
 }
 
 async function createHarness(
 	warning: "auto" | "always" | "off",
 	target: ModelFixture,
 	confirmResult = false,
-	// `/model` assigns a model to a role with an explicit effort; that is what a
-	// plain switch adopts now that an unconfigured switch keeps the live tier.
-	configuredEffort?: Effort,
+	// An untouched pick carries the live tier over (clamped), so an effort change comes from the
+	// thinking slider: the level it is moved to before the pick.
+	pickedEffort?: Effort,
 ): Promise<SwitchHarness> {
 	const auth = await AuthStorage.create(":memory:");
 	const source = makeModel("source", "source-model", { defaultLevel: Effort.High });
@@ -97,10 +99,9 @@ async function createHarness(
 	const registeredSource = registry.find(source.provider, source.definition.id);
 	const registeredTarget = registry.find(target.provider, target.definition.id);
 	if (!registeredSource || !registeredTarget) throw new Error("Expected registered effort-warning fixture models");
-	if (configuredEffort !== undefined) {
-		requireSelectableEffort(registeredTarget, configuredEffort);
-		requireSupportedEffort(registeredTarget, configuredEffort);
-		settings.setModelRole("smol", `${registeredTarget.provider}/${registeredTarget.id}:${configuredEffort}`);
+	if (pickedEffort !== undefined) {
+		requireSelectableEffort(registeredTarget, pickedEffort);
+		requireSupportedEffort(registeredTarget, pickedEffort);
 	}
 	const session = new AgentSession({
 		agent: new Agent({
@@ -149,12 +150,13 @@ async function createHarness(
 		target: registeredTarget,
 		confirm,
 		errors,
+		pickedEffort,
 	};
 }
 
 /**
- * Open the session-only picker (alt+p) and pick the target with the thinking slider
- * untouched, as Enter on its row does. While the picker is open the effort
+ * Open the session-only picker (alt+p) and pick the target as Enter on its row does, with the
+ * thinking slider at the harness's picked effort. While the picker is open the effort
  * confirmation is a Yes/No sheet stacked above it; it answers through `confirm`.
  */
 async function pickTarget(harness: SwitchHarness): Promise<void> {
@@ -171,9 +173,15 @@ async function pickTarget(harness: SwitchHarness): Promise<void> {
 	try {
 		harness.controller.showModelSelector({ temporaryOnly: true });
 		if (!callbacks) throw new Error("Expected model picker overlay");
-		const { target } = harness;
+		const { target, pickedEffort } = harness;
 		// The host's pick handler is async; its promise settles once the switch (or decline) is done.
-		await Promise.resolve(callbacks.onPick(target, `${target.provider}/${target.id}`, {}));
+		await Promise.resolve(
+			callbacks.onPick(
+				target,
+				`${target.provider}/${target.id}`,
+				pickedEffort === undefined ? {} : { thinkingLevel: pickedEffort },
+			),
+		);
 	} finally {
 		picker.mockRestore();
 		sheet.mockRestore();
@@ -227,7 +235,7 @@ describe("interactive model-switch effort warnings", () => {
 		const automatic = await createHarness("auto", stableTarget(), true, Effort.Low);
 		harnesses.push(automatic);
 		expect(automatic.session.thinkingLevel).toBe(Effort.High);
-		expect(automatic.session.resolveModelSwitchEffort(automatic.target)).toMatchObject({
+		expect(automatic.session.resolveModelSwitchEffort(automatic.target, Effort.Low)).toMatchObject({
 			configured: Effort.Low,
 			effort: Effort.Low,
 			cacheStable: true,
@@ -279,10 +287,10 @@ describe("interactive model-switch effort warnings", () => {
 		const harness = await createHarness("off", unstableTarget(), false, Effort.Low);
 		harnesses.push(harness);
 
-		const preview = harness.session.resolveModelSwitchEffort(harness.target);
+		const preview = harness.session.resolveModelSwitchEffort(harness.target, Effort.Low);
 		await harness.session.setModelTemporary(harness.target, preview.configured);
 
 		expect(preview.effort).toBe(harness.session.thinkingLevel);
-		expect(preview.reason).toBe("matching-role");
+		expect(preview.reason).toBe("explicit-suffix");
 	});
 });

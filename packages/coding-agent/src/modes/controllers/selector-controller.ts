@@ -1163,7 +1163,7 @@ export class SelectorController {
 		model: Model,
 		requested: ConfiguredThinkingLevel | undefined,
 		overlayHandle?: OverlayHandle,
-		options?: { matchingRole?: boolean; source?: "explicit-suffix" | "matching-role"; role?: string },
+		options?: { source?: "explicit-suffix" | "matching-role"; role?: string },
 		target: AgentViewSession = this.ctx.session,
 	): Promise<boolean> {
 		const resolution = await target.resolveModelSwitchEffort(model, requested, options);
@@ -1227,16 +1227,7 @@ export class SelectorController {
 		if (!this.#canControlViewedSession()) return;
 		const target = this.ctx.viewSession;
 		const focusedAgentId = this.ctx.focusedAgentId;
-		if (
-			interactive &&
-			!(await this.#confirmEffortChange(
-				model,
-				thinkingLevel,
-				overlayHandle,
-				{ matchingRole: thinkingLevel === undefined },
-				target,
-			))
-		) {
+		if (interactive && !(await this.#confirmEffortChange(model, thinkingLevel, overlayHandle, undefined, target))) {
 			return;
 		}
 		if (target !== this.ctx.viewSession || focusedAgentId !== this.ctx.focusedAgentId) return;
@@ -1246,16 +1237,15 @@ export class SelectorController {
 		const persist = !focusedAgentId && !usageBlock && cfgModelPersistQuickSwitch.get(this.ctx.settings);
 		const apply = async () => {
 			// Without a slider level, the session's level carries over (clamped to the model).
-			const level = thinkingLevel ?? target.resolveTemporaryModelThinkingLevel(model);
 			if (persist) {
-				if (!(await this.#persistQuickSwitch(model, selector, level))) return;
+				if (!(await this.#persistQuickSwitch(model, selector, thinkingLevel))) return;
 				this.ctx.statusLine.refresh();
 				this.ctx.updateEditorBorderColor();
 				this.ctx.showStatus(`Default model: ${selector}`, feedback.state);
 				return;
 			}
-			if (usageBlock) await target.setModelTemporary(model, level, { allowExhaustedUsage: true });
-			else await target.setModelTemporary(model, level);
+			if (usageBlock) await target.setModelTemporary(model, thinkingLevel, { allowExhaustedUsage: true });
+			else await target.setModelTemporary(model, thinkingLevel);
 			this.ctx.statusLine.refresh();
 			this.ctx.updateEditorBorderColor();
 			if (usageBlock) {
@@ -1421,7 +1411,6 @@ export class SelectorController {
 						{
 							source: entry.explicitThinkingLevel ? "matching-role" : undefined,
 							role: entry.explicitThinkingLevel ? entry.role : undefined,
-							matchingRole: false,
 						},
 						viewed,
 					);
@@ -1559,7 +1548,6 @@ export class SelectorController {
 						const requested = thinkingLevel === ThinkingLevel.Inherit ? undefined : thinkingLevel;
 						if (
 							!(await this.#confirmEffortChange(model, requested, menu.handle, {
-								matchingRole: false,
 								source: requested === undefined ? undefined : "explicit-suffix",
 							}))
 						)

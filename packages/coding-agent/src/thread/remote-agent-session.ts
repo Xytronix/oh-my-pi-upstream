@@ -101,7 +101,6 @@ import {
 	type ModelSwitchEffortOptions,
 	type ModelSwitchEffortResolution,
 	resolveRoleModelCycle,
-	roleThinkingLevelForModel,
 	serviceTierForModel,
 } from "../session/model-controls";
 import { computeOwnerWake, hasOwnerWake } from "../session/owner-wake";
@@ -691,10 +690,6 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (!next) return undefined;
 		this.setThinkingLevel(next);
 		return next;
-	}
-
-	resolveTemporaryModelThinkingLevel(model: Model): ConfiguredThinkingLevel | undefined {
-		return roleThinkingLevelForModel(this.settings, this.modelRegistry.getAvailable(), model);
 	}
 
 	resolveModelSwitchEffort(
