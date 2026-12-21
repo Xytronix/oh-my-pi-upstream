@@ -6,6 +6,7 @@ import {
 	isSqliteCorruptionError,
 	openSqliteDatabase,
 	openSqliteDatabaseSync,
+	openSqliteReader,
 	readSalvageableRows,
 	rebuildCorruptSqliteStore,
 	SALVAGE_MAX_IMAGE_BYTES,
@@ -572,5 +573,14 @@ describe("readSalvageableRows", () => {
 		expect(ids).toEqual(expect.arrayContaining(range(17, 24)));
 		expect(ids.filter(id => id <= 4 || (id >= 13 && id <= 16))).toEqual([]);
 		expect(new Set(ids).size).toBe(ids.length);
+	});
+});
+
+describe("openSqliteReader", () => {
+	test("rejects a missing file with ENOENT and creates nothing", async () => {
+		await using dir = await TempDir.create("omp-sqlite-reader-missing-");
+		const dbPath = path.join(dir.path(), "absent.db");
+		expect(() => openSqliteReader(dbPath)).toThrow(expect.objectContaining({ code: "ENOENT" }));
+		expect(fs.existsSync(dbPath)).toBe(false);
 	});
 });

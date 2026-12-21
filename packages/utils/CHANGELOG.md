@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- `formatBytes` takes an optional `resolution` in bytes and writes the decimals that show a difference that small (`4.01MB` beside `4.02MB`) ([#22733](https://github.com/can1357/oh-my-pi/pull/22733) by [@Xytronix](https://github.com/Xytronix))
+- Added `getAntigravityHelperDir()`, where a standalone omp extracts its google-antigravity network helper (`~/.omp/cache/antigravity-helper`)
+- Added `@oh-my-pi/pi-utils/gzip-content`, which reads files stored as gzip under their original name transparently: magic-sniffing whole-file, stream, head and tail-window readers, plus the encoder `omp gc --compress` uses on Linux
+- Added `rebuildCorruptSqliteStore()`, which rebuilds a damaged store in place from its readable rows once no other connection holds it (optionally waiting for short-lived readers), preserving the damaged file.
+- Added `getWebKitHostPath()`, where the WebKit browser engine's host executable is installed (`~/.o2/lib/abkit/ABHost`, `ABHost.exe` on Windows; shared with Tern)
+- Exported `BROWSER_ARCHIVE_LIMITS` from `@oh-my-pi/pi-utils/browsers`: the extraction ceilings for trusted browser engine archives
+
+### Fixed
+
+- `openSqliteReader` throws `ENOENT` for a missing file again instead of `SQLITE_CANTOPEN`
+
 ## [19.8.3] - 2026-12-19
 
 ### Added

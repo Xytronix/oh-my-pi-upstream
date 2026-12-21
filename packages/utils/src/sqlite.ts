@@ -651,6 +651,8 @@ export interface SqliteReaderOptions {
  * delete it).
  */
 export function openSqliteReader(filePath: string, { queryOnly = true }: SqliteReaderOptions = {}): Database {
+	// A missing file fails with ENOENT, as callers expect; stat opens no descriptor.
+	fs.statSync(filePath);
 	try {
 		return configureSqliteReader(new Database(filePath, { readonly: true, strict: true }), queryOnly);
 	} catch (error) {
