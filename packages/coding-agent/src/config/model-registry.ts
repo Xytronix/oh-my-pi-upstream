@@ -227,6 +227,7 @@ export {
 
 import {
 	getUnknownCompatKeys,
+	matchesModelOverrideKey,
 	ModelsConfigFile,
 	type ProviderValidationModel,
 	SKIPPED_MODELS_CONFIG_ENTRIES_STAGE,
@@ -1811,20 +1812,41 @@ export class ModelRegistry {
 			definition.supportsTools = false;
 			// Overrides are applied after declarations, including retired variant aliases.
 			// Migrate only native route fields; retain credentials and unrelated model edits.
-			const override = provider.modelOverrides
-				? resolveModelOverrideWithAliases(
-						new Map(Object.entries(provider.modelOverrides)),
-						current,
-						(providerId, id) => {
-							const candidate = this.find(providerId, id);
-							return candidate?.provider === providerId && candidate.id === id;
-						},
-					)
-				: undefined;
-			if (override) {
-				if (override.api !== undefined) override.api = api;
-				if (override.kind !== undefined && !apiServesKind(api, override.kind)) delete override.kind;
-				if (override.supportsTools !== undefined) override.supportsTools = false;
+			// A `*` key belongs to every model it matches and the layered lookup returns a copy, so
+			// only the model's own entry is edited; it also answers the route fields a wildcard sets.
+			const overrides = provider.modelOverrides;
+			if (overrides) {
+				const entries = Object.entries(overrides);
+				let override = resolveModelOverrideWithAliases(
+					new Map(entries.filter(([key]) => !key.includes("*"))),
+					current,
+					(providerId, id) => {
+						const candidate = this.find(providerId, id);
+						return candidate?.provider === providerId && candidate.id === id;
+					},
+				);
+				let wildcardApi: Api | undefined;
+				let wildcardTools: boolean | undefined;
+				for (const [key, layer] of entries) {
+					if (!key.includes("*") || !matchesModelOverrideKey(key, current.id)) continue;
+					wildcardApi = layer.api ?? wildcardApi;
+					wildcardTools = layer.supportsTools ?? wildcardTools;
+				}
+				const answersApi = wildcardApi !== undefined && wildcardApi !== api;
+				if (!override && (answersApi || wildcardTools === true)) {
+					override = {};
+					Object.defineProperty(overrides, current.id, {
+						value: override,
+						enumerable: true,
+						writable: true,
+						configurable: true,
+					});
+				}
+				if (override) {
+					if (override.api !== undefined || answersApi) override.api = api;
+					if (override.kind !== undefined && !apiServesKind(api, override.kind)) delete override.kind;
+					if (override.supportsTools !== undefined || wildcardTools === true) override.supportsTools = false;
+				}
 			}
 			requestModelId = definition.requestModelId ?? current.requestModelId;
 			if (requestModelId !== undefined) definition.requestModelId = requestModelId;

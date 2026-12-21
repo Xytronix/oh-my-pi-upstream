@@ -2106,6 +2106,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				},
 				intent: options.intent,
 				deliver: options.deliver,
+				toolCallId: options.toolCallId,
 				widgetInputs: {
 					sources: () => (pipeSources ? [outputTap, ...pipeSources.list()] : [outputTap]),
 					brief: () => ({
