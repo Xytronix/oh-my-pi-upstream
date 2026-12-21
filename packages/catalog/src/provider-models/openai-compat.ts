@@ -679,18 +679,8 @@ function modelsDevDiscoveryMetadata(dev: ModelsDevModel): DiscoveryCatalogMetada
 		cacheRead: publishedRate(dev.cost.cache_read),
 		cacheWrite: publishedRate(dev.cost.cache_write),
 	};
-	const unknownLegs = (Object.keys(legs) as TokenCostLeg[]).filter(leg => legs[leg] === undefined);
-	if (unknownLegs.length === 4) return metadata;
-	return {
-		...metadata,
-		cost: {
-			input: legs.input ?? 0,
-			output: legs.output ?? 0,
-			cacheRead: legs.cacheRead ?? 0,
-			cacheWrite: legs.cacheWrite ?? 0,
-			...(unknownLegs.length > 0 && { unknownLegs }),
-		},
-	};
+	const cost = quotedLegsCost(legs);
+	return cost.unknown === true ? metadata : { ...metadata, cost };
 }
 
 function metadataNeedsCatalog(metadata: DiscoveryCatalogMetadata, allowCost: boolean): boolean {
@@ -1031,6 +1021,11 @@ export function perTokenPricingCost(pricing: unknown): ModelCost {
 			(perMillion ? pricingLeg(rates.cacheWriteInputPer1kTokens, 1_000) : undefined) ??
 			pricingLeg(rates.input_cache_write ?? rates.input_cache_writes, scale),
 	};
+	return quotedLegsCost(legs);
+}
+
+/** A card from the legs a source quoted: an unquoted leg is marked unknown, never priced at 0. */
+function quotedLegsCost(legs: Record<TokenCostLeg, number | undefined>): ModelCost {
 	const unknownLegs = (Object.keys(legs) as TokenCostLeg[]).filter(leg => legs[leg] === undefined);
 	if (unknownLegs.length === 4) return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unknown: true };
 	return {
@@ -3402,13 +3397,13 @@ function toZenMuxAnthropicBaseUrl(openAiBaseUrl: string): string {
 	}
 }
 
-function getZenMuxPricingValue(pricings: Record<string, unknown>, key: string): number {
+function getZenMuxPricingValue(pricings: Record<string, unknown>, key: string): number | undefined {
 	const bucket = pricings[key];
 	for (const item of Array.isArray(bucket) ? bucket : []) {
 		const value = isRecord(item) ? toNumber(item.value) : undefined;
 		if (value !== undefined) return value;
 	}
-	return 0;
+	return undefined;
 }
 
 export function zenmuxModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<Api> {
@@ -3435,7 +3430,7 @@ export function zenmuxModelManagerOptions(config?: ProviderConfig): ModelManager
 			const cacheWrite =
 				["input_cache_write_1_h", "input_cache_write_5_min"]
 					.map(key => getZenMuxPricingValue(pricings, key))
-					.find(value => value > 0) ?? getZenMuxPricingValue(pricings, "input_cache_write");
+					.find(value => value !== undefined && value > 0) ?? getZenMuxPricingValue(pricings, "input_cache_write");
 			return {
 				...defaults,
 				name: toModelName(entry.display_name, defaults.name),
@@ -3443,12 +3438,12 @@ export function zenmuxModelManagerOptions(config?: ProviderConfig): ModelManager
 				baseUrl: isAnthropicModel ? anthropicBaseUrl : openAiBaseUrl,
 				reasoning: typeof capabilities?.reasoning === "boolean" ? capabilities.reasoning : defaults.reasoning,
 				input: toInputCapabilities(entry.input_modalities),
-				cost: {
+				cost: quotedLegsCost({
 					input: getZenMuxPricingValue(pricings, "prompt"),
 					output: getZenMuxPricingValue(pricings, "completion"),
 					cacheRead: getZenMuxPricingValue(pricings, "input_cache_read"),
 					cacheWrite,
-				},
+				}),
 				contextWindow: toPositiveNumber(entry.context_length, defaults.contextWindow),
 				maxTokens: toPositiveNumber(entry.max_completion_tokens, defaults.maxTokens),
 			};
@@ -3547,7 +3542,10 @@ export function vercelAiGatewayModelManagerOptions(config?: ProviderConfig): Mod
 		filterModel: entry => Array.isArray(entry.tags) && entry.tags.includes("tool-use"),
 		mapModel: (entry, defaults) => {
 			const pricing = isRecord(entry.pricing) ? entry.pricing : {};
-			const rate = (key: string): number => (toNumber(pricing[key]) ?? 0) * 1_000_000;
+			const rate = (key: string): number | undefined => {
+				const value = toNumber(pricing[key]);
+				return value === undefined ? undefined : value * 1_000_000;
+			};
 			const tags = Array.isArray(entry.tags) ? (entry.tags as string[]) : [];
 			const reportedMaxTokens = typeof entry.max_tokens === "number" ? entry.max_tokens : defaults.maxTokens;
 			const modelId = typeof entry.id === "string" ? entry.id : defaults.id;
@@ -3556,12 +3554,12 @@ export function vercelAiGatewayModelManagerOptions(config?: ProviderConfig): Mod
 				baseUrl,
 				reasoning: Array.isArray(entry.tags) ? tags.includes("reasoning") : defaults.reasoning,
 				input: tags.includes("vision") ? ["text", "image"] : ["text"],
-				cost: {
+				cost: quotedLegsCost({
 					input: rate("input"),
 					output: rate("output"),
 					cacheRead: rate("input_cache_read"),
 					cacheWrite: rate("input_cache_write"),
-				},
+				}),
 				contextWindow: typeof entry.context_window === "number" ? entry.context_window : defaults.contextWindow,
 				maxTokens:
 					modelId === "meta/muse-spark-1.2-contributor" && typeof reportedMaxTokens === "number"
@@ -4318,8 +4316,7 @@ function mapAiandCost(entry: OpenAICompatibleModelRecord): ModelSpec<"openai-com
 	if (typeof entry.currency === "string" && entry.currency !== "usd") return UNKNOWN_COST;
 	const input = publishedRate(entry.input_per_1m);
 	const output = publishedRate(entry.output_per_1m);
-	if (input === undefined && output === undefined) return UNKNOWN_COST;
-	return { input: input ?? 0, output: output ?? 0, cacheRead: 0, cacheWrite: 0 };
+	return quotedLegsCost({ input, output, cacheRead: undefined, cacheWrite: undefined });
 }
 
 /** ai& rows carry a blurb, capabilities, an effort ladder, context, and per-1M prices in the org's billing currency. */

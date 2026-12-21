@@ -14,6 +14,7 @@
 - Google Antigravity model discovery lists roster rows Google flags `isInternal`, as agy does; only rows flagged `disabled` are still dropped
 - Discovered rows whose `supported_parameters` name `reasoning` (or `include_reasoning`) but no effort control keep their effort support unknown instead of losing thinking; only a list naming no reasoning control at all vetoes it
 - A published effort ladder no longer forces `thinking.mode` to `effort`: Claude rows on Anthropic Messages gateways (Vercel AI Gateway) keep `anthropic-adaptive`, and other rows keep their rule-derived mode
+- ZenMux, Vercel AI Gateway and ai& discovery mark a price they do not publish as unknown instead of 0, so a missing leg keeps the bundled rate rather than zeroing it
 
 ## [19.8.6] - 2026-12-20
 

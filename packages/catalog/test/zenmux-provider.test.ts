@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { zenmuxModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import { discoverById, listFetch, restoreEnvAfterEach } from "./helpers/ucatalog2";
+import { discoverById, listFetch, restoreEnvAfterEach, spec } from "./helpers/ucatalog2";
 
 restoreEnvAfterEach("ZENMUX_API_KEY");
 
@@ -56,6 +57,27 @@ describe("zenmux provider support", () => {
 			api: "anthropic-messages",
 			baseUrl: "https://zenmux.ai/api/anthropic",
 			cost: { input: 0 },
+		});
+	});
+
+	test("a row that publishes no price keeps the bundled rates instead of zeroing them", async () => {
+		const { fetch } = listFetch([
+			{ id: "openai/o4-mini", owned_by: "openai", pricings: { input_cache_read: price(0.275) } },
+		]);
+		const options = zenmuxModelManagerOptions({ apiKey: "zenmux-test-key", fetch });
+		const discovered = (await discoverById(options)).get("openai/o4-mini");
+		expect(discovered?.cost.unknownLegs).toEqual(["input", "output", "cacheWrite"]);
+		const bundled = spec("openai-completions", "zenmux", "openai/o4-mini", {
+			cost: { input: 1.1, output: 4.4, cacheRead: 0.275, cacheWrite: 0 },
+		});
+		const { models } = await resolveProviderModels(
+			{ ...options, modelsDev: undefined, staticModels: [bundled], cacheDbPath: ":memory:" },
+			"online",
+		);
+		expect(models.find(model => model.id === "openai/o4-mini")?.cost).toMatchObject({
+			input: 1.1,
+			output: 4.4,
+			cacheRead: 0.275,
 		});
 	});
 });
