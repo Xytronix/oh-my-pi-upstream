@@ -346,19 +346,12 @@ class KiroAttempt {
 	 */
 	finalizeUsage(model: Model): void {
 		const usage = this.output.usage;
-		const contextTokens =
-			this.contextUsagePercentage !== undefined && model.contextWindow
-				? Math.round((this.contextUsagePercentage / 100) * model.contextWindow)
-				: undefined;
-		if (contextTokens !== undefined) usage.contextTokens = contextTokens;
+		if (this.contextUsagePercentage !== undefined && model.contextWindow) {
+			usage.contextTokens = Math.round((this.contextUsagePercentage / 100) * model.contextWindow);
+		}
 		if (this.credits !== undefined) usage.credits = { cost: this.credits };
 		const tokenUsage = this.tokenUsage;
 		if (!tokenUsage) {
-			// Kiro streams no token counts without `tokenUsage`; the server's context estimate stands in for input.
-			if (contextTokens !== undefined) {
-				usage.input = contextTokens;
-				usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
-			}
 			// Only a response that produced or billed something has counts that went missing.
 			if (this.visible || this.metered) usage.tokensMissing = true;
 			return;

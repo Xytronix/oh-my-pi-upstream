@@ -11,6 +11,9 @@
 ### Fixed
 
 - Devin's SWE-2.1, SWE-2 and SWE-2 Flash stay selectable on Pro, Max and Teams plans after the daily or weekly quota is spent, and a quota refused on a metered model no longer blocks them ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix))
+- Kiro turns whose stream carries no token counts report 0 input tokens again instead of Kiro's context estimate (the estimate stays in `contextTokens`), and Kiro's usage report no longer asks for or carries the account email
+- Google Antigravity's usage model-list fallback asks for the project alone, as agy does, instead of naming the account's tier
+- Google Antigravity logins and refreshes record the scopes Google granted (`OAuthCredentials.scope`), and a grant without `aicode`, which Antigravity Remote Agents refuse with `403 insufficient authentication scopes`, is logged once per account (and shown during login) with a request to run `omp login google-antigravity` again; a refresh cannot add the scope to an older grant
 - Factory Droid requests no longer fail with `403 content_policy_rejected`: tools named `read`, `bash`, `edit`, `write`, `glob`, `grep`, `task` and `web_search` go out under Droid's own names (`Read`, `Execute`, `Edit`, `Create`, `Glob`, `Grep`, `Task`, `WebSearch`) on every wire, `Bash`, `Write` and `Shell` (and a tool already named like a Droid tool it would collide with) take an `omp_` prefix, and returned calls come back under the original names
 - Subagent turns and remote compactions now use the same subagent session ID, so proxies can track usage separately for each subagent ([#2](https://github.com/Xytronix/oh-my-pi-upstream/pull/2) by [@mrpops2ko](https://github.com/mrpops2ko)).
 
