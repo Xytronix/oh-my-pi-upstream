@@ -378,7 +378,7 @@ describe("RPC queued-message editing", () => {
 			if (results.some(result => result.id === requestId)) completed.resolve();
 			await withTimeout(completed.promise, 10_000, "Idle peer prompt did not settle");
 			const state = await client.getState();
-			expect(state.sessionName).toBe("");
+			expect(state.sessionName).toBeUndefined();
 			expect(state.sessionId).toBe(before.sessionId);
 			expect(state.queuedMessageCount).toBe(0);
 			expect(results.filter(result => result.id === requestId)).toHaveLength(1);
@@ -413,7 +413,7 @@ describe("RPC queued-message editing", () => {
 			});
 			await client.newSession();
 			expect((await client.getState()).sessionId).not.toBe(before.sessionId);
-			expect((await client.getState()).sessionName).toBe("");
+			expect((await client.getState()).sessionName).toBeUndefined();
 			expect(await client.getMessages()).toEqual([]);
 		} finally {
 			stop();

@@ -2973,7 +2973,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					continueShortcuts: [...cfgContinueShortcuts.get(session.settings)],
 					sessionFile: session.sessionFile,
 					sessionId: session.sessionManager.getSessionId(),
-					sessionName: session.sessionName ?? "",
+					sessionName: session.sessionName,
 					autoCompactionEnabled: session.autoCompactionEnabled,
 					queuedMessageCount: session.queuedMessageCount,
 					pendingInputRecoveryCount: session.getPendingInputRecovery().length,
