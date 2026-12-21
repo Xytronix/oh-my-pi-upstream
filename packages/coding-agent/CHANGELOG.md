@@ -26,6 +26,8 @@
 - Viewing a subagent that hands its result over returns you to its parent agent again (the main session when the parent is not live); a parked or stopped subagent's history stays open for inspection
 - RPC `get_state` omits `sessionName` again for an unnamed session instead of sending an empty string
 - The system prompt no longer includes the machine hostname in its workstation context
+- Background job completion notices read as upstream's again (`Background job <id> has completed.` and `── Job <id> (<label>) ──` rows); a Supervisor job adds a `Supervisor · <machine>` line
+- The advisor `advise` tool takes a plain `note` again, as upstream does: it no longer requires an `action` of `advise` or `silent`, an advisor stays silent by not calling it, and content-free filler such as `Stop.` or `LGTM` is dropped as noise
 - The task tool and eval `agent()` drop keys they do not declare again instead of refusing the whole call, so `{ context }` without `tasks` reports the missing `tasks`
 - Subagents again never think harder than the agent that spawned them: the parent's effort caps their thinking at spawn, on later effort changes and after a revive from the stored session, a parent thinking `off` spawns them with thinking off, and a user's `^model:level` tag keeps its level
 - Compaction and handoff usage entries keep ISO timestamps and request timings without storing assistant replies or provider payloads ([#1](https://github.com/Xytronix/oh-my-pi-upstream/pull/1) by [@mrpops2ko](https://github.com/mrpops2ko)).

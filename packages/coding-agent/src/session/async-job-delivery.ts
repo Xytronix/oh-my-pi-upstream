@@ -352,7 +352,7 @@ export function buildAsyncResultBatchMessage(
 			showHistoryUrl: handles === "history",
 			result: escapeHarnessTags(external ? entry.text : tail ? `${entry.result}\n${tail}` : entry.result),
 			headerLabel: headerLabel ? escapeHarnessTags(headerLabel) : undefined,
-			statusLabel: status === "cancelled" ? "canceled" : status === "timed_out" ? "timed out" : status,
+			namedByCommand: command !== undefined,
 			structuredJson: structuredJson === undefined ? undefined : escapeHarnessTags(structuredJson),
 			hasStructuredData,
 			schemaStatus: structured?.status,

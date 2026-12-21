@@ -955,13 +955,11 @@ describe("receipts", () => {
 	it("draw every job's output open where the transcript is expanded (a search replica), each still folding alone", () => {
 		const content = [
 			"<system-notice>",
-			"2 background results are available. Resume your work using the results below.",
+			"2 background jobs have completed. Resume your work using the results below.",
 			"",
-			"Background job tern docs — completed",
-			"Job: tern-docs-2",
+			"── Job tern-docs-2 (tern docs) ──",
 			"docs/a.md",
-			"Background job sh-4 — completed",
-			"Job: sh-4",
+			"── Job sh-4 ──",
 			"ok",
 			"</system-notice>",
 		].join("\n");
