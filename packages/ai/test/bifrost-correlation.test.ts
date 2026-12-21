@@ -74,8 +74,8 @@ for (const provider of ["bifrost", "openai"]) {
 			expect(calls).toHaveLength(1);
 			const headers = calls[0];
 			expect(headers.get("x-opencode-session-id")).toBe(session.id);
-			expect(headers.get("x-opencode-session")).toBe(session.parentId ?? session.id);
-			expect(headers.get("x-session-affinity")).toBe(session.parentId ?? session.id);
+			expect(headers.get("x-opencode-session")).toBe(session.id);
+			expect(headers.get("x-session-affinity")).toBe(session.id);
 			expect(headers.get("x-opencode-parent-session-id")).toBe(session.parentId ?? null);
 			expect(headers.get("x-opencode-project")).toBe("project-1");
 			expect(headers.get("x-opencode-client")).toBe("omp");
@@ -187,8 +187,8 @@ describe("gateway stream attempt journal", () => {
 		).result();
 		expect(headers.get("x-bf-session-id")).toBe("child-session");
 		expect(headers.get("x-bf-lh-purpose")).toBe("subagent");
-		expect(headers.get("x-session-affinity")).toBe("parent-session");
-		expect(headers.get("x-opencode-session")).toBe("parent-session");
+		expect(headers.get("x-session-affinity")).toBe("child-session");
+		expect(headers.get("x-opencode-session")).toBe("child-session");
 		expect(headers.get("x-opencode-session-id")).toBe("child-session");
 		expect(headers.get("user-agent")).toBe("configured-fingerprint/9");
 		expect(headers.get("x-opencode-client")).toBe("configured-client");

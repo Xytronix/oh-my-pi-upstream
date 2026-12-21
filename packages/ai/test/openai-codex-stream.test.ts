@@ -1780,7 +1780,7 @@ describe("openai-codex streaming", () => {
 		expect(requireRecord(body.client_metadata, "client_metadata").session_id).toBe("main-session:side:1");
 		expect(headers.get("User-Agent")).toMatch(/^codex_cli_rs\//);
 		expect(headers.get("x-opencode-session-id")).toBe("conversation");
-		expect(headers.get("x-session-affinity")).toBe("parent-conversation");
+		expect(headers.get("x-session-affinity")).toBe("conversation");
 		expect(uncached?.headers.get("session-id")).toBe("main-session:side:1");
 	});
 
