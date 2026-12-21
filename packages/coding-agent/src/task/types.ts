@@ -87,7 +87,7 @@ export const taskItemSchema = type({
 	"model?": "string",
 	"fallback?": '"none"',
 	"wake?": '"each" | "all"',
-	"+": "reject",
+	"+": "delete",
 });
 const taskItemSchemaIsolated = type({
 	"name?": "string",
@@ -103,7 +103,7 @@ const taskItemSchemaIsolated = type({
 	"fallback?": '"none"',
 	"isolated?": "boolean",
 	"wake?": '"each" | "all"',
-	"+": "reject",
+	"+": "delete",
 });
 
 export const taskSchema = type({
@@ -120,7 +120,7 @@ export const taskSchema = type({
 	"fallback?": '"none"',
 	"isolated?": "boolean",
 	"deliver?": '"now" | "idle"',
-	"+": "reject",
+	"+": "delete",
 });
 const taskSchemaNoIsolation = type({
 	"name?": "string",
@@ -135,10 +135,10 @@ const taskSchemaNoIsolation = type({
 	"model?": "string",
 	"fallback?": '"none"',
 	"deliver?": '"now" | "idle"',
-	"+": "reject",
+	"+": "delete",
 });
 function guardBatchAgent(schema: BaseType): BaseType {
-	// Inspect the input before undeclared-key rejection so a misplaced agent gets actionable guidance.
+	// Inspect the input before undeclared-key deletion so a misplaced agent gets actionable guidance.
 	return schema.in
 		.onUndeclaredKey("ignore")
 		.narrow((params, ctx) => {
@@ -156,7 +156,7 @@ const taskSchemaBatch = guardBatchAgent(
 		"wake?": '"each" | "all"',
 		"deliver?": '"now" | "idle"',
 		tasks: taskItemSchemaIsolated.array(),
-		"+": "reject",
+		"+": "delete",
 	}),
 );
 const taskSchemaBatchNoIsolation = guardBatchAgent(
@@ -165,7 +165,7 @@ const taskSchemaBatchNoIsolation = guardBatchAgent(
 		"wake?": '"each" | "all"',
 		"deliver?": '"now" | "idle"',
 		tasks: taskItemSchema.array(),
-		"+": "reject",
+		"+": "delete",
 	}),
 );
 const ALL_TASK_SCHEMAS = [taskSchema, taskSchemaNoIsolation, taskSchemaBatch, taskSchemaBatchNoIsolation] as const;
@@ -228,7 +228,7 @@ function createTaskSchema(options: {
 				...fallbackField,
 				"isolated?": "boolean",
 				...wakeField,
-				"+": "reject",
+				"+": "delete",
 			});
 			return guardBatchAgent(
 				type.raw({
@@ -236,7 +236,7 @@ function createTaskSchema(options: {
 					...wakeField,
 					...deliverField,
 					tasks: item.array(),
-					"+": "reject",
+					"+": "delete",
 				}),
 			);
 		}
@@ -252,7 +252,7 @@ function createTaskSchema(options: {
 			...modelFields,
 			...fallbackField,
 			...wakeField,
-			"+": "reject",
+			"+": "delete",
 		});
 		return guardBatchAgent(
 			type.raw({
@@ -260,7 +260,7 @@ function createTaskSchema(options: {
 				...wakeField,
 				...deliverField,
 				tasks: item.array(),
-				"+": "reject",
+				"+": "delete",
 			}),
 		);
 	}
@@ -278,7 +278,7 @@ function createTaskSchema(options: {
 			...fallbackField,
 			"isolated?": "boolean",
 			...deliverField,
-			"+": "reject",
+			"+": "delete",
 		});
 	}
 	return type.raw({
@@ -293,7 +293,7 @@ function createTaskSchema(options: {
 		...modelFields,
 		...fallbackField,
 		...deliverField,
-		"+": "reject",
+		"+": "delete",
 	});
 }
 

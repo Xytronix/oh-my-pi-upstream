@@ -8,8 +8,8 @@ import { mockDiscovery, taskSession } from "../helpers/Ucodingagen10";
 // Contract: the task tool's wire shape is flat `{ name?, agent?, task, isolated? }`
 // (batch: `{ context, tasks[] }` of the same items). `agent` defaults to the
 // schema's spawn-policy default, and unknown keys sent by stale callers (`role`,
-// `description`) are rejected before any dispatch. `model` is always declared,
-// so a disabled per-call model reaches preflight and is rejected.
+// `description`) are stripped by the schema's `+: "delete"` — never rejected. `model`
+// is always declared, so a disabled per-call model reaches preflight and is rejected.
 
 describe("oneLineLabel", () => {
 	it("collapses control and zero-width characters that \\s alone misses", () => {
@@ -44,12 +44,11 @@ function parsedItems(parsed: unknown): Array<Record<string, unknown>> {
 }
 
 describe("task wire schema", () => {
-	it("defaults the flat agent while preserving allowed fields and rejecting stale keys", () => {
+	it("defaults the flat agent while preserving allowed fields and stripping stale keys", () => {
 		const payload = { name: "AuthLoader", task: "map auth", solutionSpace: "c" };
 		const stale = { role: "specialist", description: "stale label" };
-		expect(taskSchema(payload)).toEqual({ ...payload, agent: "task" });
-		expect(taskSchema({ ...payload, agent: "scout" })).toEqual({ ...payload, agent: "scout" });
-		expect(taskSchema({ ...payload, ...stale }) instanceof type.errors).toBe(true);
+		expect(taskSchema({ ...payload, ...stale })).toEqual({ ...payload, agent: "task" });
+		expect(taskSchema({ ...payload, ...stale, agent: "scout" })).toEqual({ ...payload, agent: "scout" });
 	});
 
 	it("keeps a per-call model on the flat shape so preflight decides it", () => {
@@ -68,14 +67,16 @@ describe("task wire schema", () => {
 		["isolated fast path", { isolationEnabled: true, batchEnabled: true }],
 		["custom default agent", { isolationEnabled: false, batchEnabled: true, defaultAgent: "scout" }],
 		["isolated custom default agent", { isolationEnabled: true, batchEnabled: true, defaultAgent: "scout" }],
-	] as const)("rejects stale batch keys but keeps model for preflight (%s)", (_path, options) => {
+	] as const)("deletes stale keys from batch items but keeps model (%s)", (_path, options) => {
 		const batch = getTaskSchema(options);
 		const task = { name: "DbMigrator", task: "x", solutionSpace: "c", model: "p/m" };
-		expect(batch({ context: "ctx", tasks: [{ ...task, role: "stale" }] }) instanceof type.errors).toBe(true);
 		const items = parsedItems(
 			batch({
 				context: "ctx",
-				tasks: [task, { agent: "reviewer", task: "y", solutionSpace: "c" }],
+				tasks: [
+					{ ...task, role: "stale" },
+					{ agent: "reviewer", task: "y", solutionSpace: "c" },
+				],
 			}),
 		);
 		expect(items).toEqual([
@@ -92,9 +93,13 @@ describe("task wire schema", () => {
 		expect(getTaskSchema({ isolationEnabled: false, batchEnabled: false })(params) instanceof type.errors).toBe(true);
 	});
 
-	it("rejects per-spawn effort even when the legacy setting is enabled", () => {
+	it("strips per-spawn effort even when the legacy setting is enabled", () => {
 		const schema = getTaskSchema({ isolationEnabled: false, batchEnabled: false, effortEnabled: true });
-		expect(schema({ task: "x", solutionSpace: "c", effort: "high" }) instanceof type.errors).toBe(true);
+		expect(schema({ task: "x", solutionSpace: "c", effort: "high" })).toEqual({
+			agent: "task",
+			task: "x",
+			solutionSpace: "c",
+		});
 	});
 
 	it("rejects a batch-level specialist instead of silently spawning the default agent", () => {

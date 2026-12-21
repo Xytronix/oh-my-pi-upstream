@@ -277,7 +277,6 @@ describe("task.batch validation", () => {
 		[true, { context: "S.", tasks: "not a JSON array" }, "not a JSON string"],
 		[true, { tasks: [{ task: "Work." }] }, "Missing `context`"],
 		[true, { tasks: dupes }, "Duplicate task name"],
-		[false, { task: "Work.", unexpected: true }, "does not accept the field `unexpected`"],
 	])("with task.batch %p, rejects %j: %s", async (batch, params, message) => {
 		const tool = await taskTool({ "task.batch": batch });
 		expect(firstText(await tool.execute("tool-call", params))).toContain(message);
@@ -290,7 +289,7 @@ describe("task.batch validation", () => {
 		});
 
 		expect(result.isError).toBe(true);
-		expect(result.details?.results).toEqual([]);
+		expect(firstText(result)).toContain("Missing `tasks`");
 	});
 
 	it("rejects a misplaced specialist before spawning any agent", async () => {

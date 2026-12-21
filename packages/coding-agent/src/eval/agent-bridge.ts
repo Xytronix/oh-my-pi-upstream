@@ -41,7 +41,7 @@ const agentArgsSchema = type({
 	"apply?": "boolean",
 	"merge?": "boolean",
 	"tools?": "string[]",
-	"+": "reject",
+	"+": "delete",
 });
 
 interface EvalAgentArgs {

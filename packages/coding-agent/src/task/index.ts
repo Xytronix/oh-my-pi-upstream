@@ -291,8 +291,9 @@ function createTaskModeError(text: string): AgentToolResult<TaskToolDetails> {
 }
 
 /**
- * Reject stale legacy fields and unsupported shape/configuration combinations.
- * Raw unadvertised `effort` passes to the runtime gate; `schema` is still rejected.
+ * Reject legacy fields and shape/configuration combinations the current tool
+ * cannot accept. `outputSchema` is a first-class per-spawn field; stale
+ * `schema` remains an eval-only alias and is rejected.
  */
 function validateShapeParams(batchEnabled: boolean, params: TaskParams): string | undefined {
 	if (Object.hasOwn(params, "schema")) {
@@ -315,50 +316,6 @@ function validateShapeParams(batchEnabled: boolean, params: TaskParams): string 
 	}
 	if (batchEnabled && params.tasks !== undefined && (params.task !== undefined || params.steps !== undefined))
 		return "Top-level `task` or `steps` is not part of the batch shape. Put the work in `tasks[]` items.";
-	const flatFields = new Set([
-		"name",
-		"agent",
-		"task",
-		"steps",
-		"solutionSpace",
-		"outputSchema",
-		"schemaMode",
-		"workerResult",
-		"model",
-		"fallback",
-		"images",
-		"tools",
-		"isolated",
-	]);
-	const batchFields: Record<string, true> = { context: true, tasks: true, wake: true };
-	const unknown = Object.keys(params).find(key =>
-		params.tasks !== undefined ? !Object.hasOwn(batchFields, key) : !flatFields.has(key) && key !== "effort",
-	);
-	if (unknown) return `The task tool does not accept the field \`${unknown}\`; use the task model-selector contract.`;
-	if (Array.isArray(params.tasks)) {
-		const itemFields = new Set([
-			"name",
-			"agent",
-			"task",
-			"steps",
-			"solutionSpace",
-			"outputSchema",
-			"schemaMode",
-			"workerResult",
-			"model",
-			"fallback",
-			"images",
-			"tools",
-			"isolated",
-			"wake",
-		]);
-		for (const item of params.tasks) {
-			if (!item || typeof item !== "object") continue;
-			const itemUnknown = Object.keys(item).find(key => key !== "effort" && !itemFields.has(key));
-			if (itemUnknown)
-				return `The task tool does not accept the field \`${itemUnknown}\` on a task item; use the task model-selector contract.`;
-		}
-	}
 	return undefined;
 }
 
