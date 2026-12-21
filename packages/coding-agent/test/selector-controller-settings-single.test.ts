@@ -88,6 +88,7 @@ const pickerSession = {
 		getAvailable: () => [],
 		getAll: () => [],
 		refreshIfStale: async () => false,
+		onCatalogLanded: () => () => {},
 	},
 };
 

@@ -76,6 +76,8 @@ export interface ModelHubRegistry extends ModelBrowserRegistry {
 		| undefined;
 	find(provider: string, id: string): Model | undefined;
 	refreshIfStale(): Promise<boolean>;
+	/** Follow discovered models as they land; returns the unsubscribe function. */
+	onCatalogLanded(listener: () => void): () => void;
 	refreshProvider(
 		provider: string,
 		strategy: "online",
@@ -190,5 +192,5 @@ export interface ModelHubOptions {
 	/** Preserve the selected scope only during an in-hub login round trip. */
 	initialScope?: ModelRoleSelectionScope;
 	/** `provider/id` of the session's model, marked current in the native picker. */
-	currentSelector?: string;
+	currentSelector?: () => string | undefined;
 }

@@ -889,16 +889,16 @@ function modelRoleValueFromUnknown(value: unknown): string | undefined {
 
 /**
  * Roles, default thinking level and fast-mode preferences a session model preset supplies over config
- * (`null` unsets a role; `modelRoleFast` replaces the configured record whole).
+ * (`null` unsets an entry; only a named preset replaces the configured fast-mode record whole).
  */
 interface SessionPresetValues {
 	modelRoles: Record<string, string | null>;
 	defaultThinkingLevel: unknown;
-	modelRoleFast: Record<string, boolean>;
+	modelRoleFast: Record<string, boolean | null>;
 }
 
 /** Apply the fast-mode preferences of `fast` onto `target`: a boolean sets a role's, `null` drops it. */
-function copyPresetModelRoleFast(fast: unknown, target: Record<string, boolean>): void {
+function copyPresetModelRoleFast(fast: unknown, target: Record<string, boolean | null>): void {
 	if (!isRecord(fast)) return;
 	for (const role in fast) {
 		if (!Object.hasOwn(fast, role)) continue;
@@ -1663,14 +1663,14 @@ export class Settings {
 	}
 
 	/**
-	 * Whether the bound session preset decides `setting` (`key`: one `modelRoles` entry), so a global
+	 * Whether the bound session preset decides `setting` (`key`: one role or fast-mode entry), so a global
 	 * write of it becomes this session's preset edit rather than config (see {@link writeValue}).
 	 */
 	sessionPresetDecides(setting: AnySetting, key?: string): boolean {
 		if (setting === cfgDefaultThinkingLevel) {
 			return this.#boundSessionPresetValues()?.defaultThinkingLevel !== undefined;
 		}
-		if (setting === cfgModelRoleFast) return this.#boundSessionPresetValues() !== undefined;
+		if (setting === cfgModelRoleFast) return this.#sessionPresetMasksRoleFast(key);
 		return setting === cfgModelRoles && key !== undefined && this.#sessionPresetMasksRole(key);
 	}
 
@@ -1694,14 +1694,23 @@ export class Settings {
 				return;
 			}
 			if (setting === cfgModelRoles) {
-				const masked = this.#divertMaskedModelRoles(value);
+				const masked = this.#divertMaskedModelRoles("modelRoles", value, modelRoleValueFromUnknown);
 				if (masked) {
 					if (masked.rest !== undefined) this.writeValue(setting, masked.rest, layer);
 					this.#editSessionModelPreset({ roles: masked.edits });
 					return;
 				}
 			}
-			if (setting === cfgModelRoleFast) {
+			if (setting === cfgModelRoleFast && this.#sessionModelPreset?.preset === undefined) {
+				const masked = this.#divertMaskedModelRoles("modelRoleFast", value, v =>
+					typeof v === "boolean" ? v : undefined,
+				);
+				if (masked) {
+					if (masked.rest !== undefined) this.writeValue(setting, masked.rest, layer);
+					this.#editSessionModelPreset({ modelRoleFast: masked.edits });
+					return;
+				}
+			} else if (setting === cfgModelRoleFast) {
 				const values = this.#boundSessionPresetValues();
 				if (values) {
 					// The preset's record replaces config whole: the write becomes this session's edit of it.
@@ -1769,7 +1778,7 @@ export class Settings {
 			this.#editSessionModelPreset({ roles: { [key]: modelRoleValueFromUnknown(value) ?? null } });
 			return;
 		}
-		if (!this.#mirror && setting === cfgModelRoleFast && this.#boundSessionPresetValues()) {
+		if (!this.#mirror && setting === cfgModelRoleFast && this.#sessionPresetMasksRoleFast(key)) {
 			this.#editSessionModelPreset({ modelRoleFast: { [key]: typeof value === "boolean" ? value : null } });
 			return;
 		}
@@ -2984,26 +2993,34 @@ export class Settings {
 		return values !== undefined && Object.hasOwn(values.modelRoles, role);
 	}
 
+	#sessionPresetMasksRoleFast(role?: string): boolean {
+		const preset = this.#sessionModelPreset;
+		if (preset?.preset !== undefined) return this.#boundSessionPresetValues() !== undefined;
+		return role !== undefined && preset?.modelRoleFast !== undefined && Object.hasOwn(preset.modelRoleFast, role);
+	}
+
 	/**
-	 * Split a global `modelRoles` record write: the roles it assigns a new value that the bound session
+	 * Split a global role or fast-mode record write: the roles it assigns a new value that the bound session
 	 * preset decides become `edits`, and `rest` is the record to write with those roles kept at their
 	 * global values (undefined when nothing else changes). A role the write leaves out is removed from
 	 * config as before: the preset never hid that. Undefined when the write assigns no masked role.
 	 */
-	#divertMaskedModelRoles(
+	#divertMaskedModelRoles<T extends string | boolean>(
+		key: "modelRoles" | "modelRoleFast",
 		value: unknown,
-	): { edits: Record<string, string | null>; rest: Record<string, unknown> | undefined } | undefined {
+		parse: (value: unknown) => T | undefined,
+	): { edits: Record<string, T | null>; rest: Record<string, unknown> | undefined } | undefined {
 		const values = this.#boundSessionPresetValues();
 		if (!values || !isRecord(value)) return undefined;
-		const current = getByPath(this.#global, ["modelRoles"]);
+		const current = getByPath(this.#global, [key]);
 		const global: Record<string, unknown> = isRecord(current) ? current : {};
-		const edits: Record<string, string | null> = {};
+		const edits: Record<string, T | null> = {};
 		const rest: Record<string, unknown> = { ...value };
 		let restChanged = false;
 		for (const role of new Set([...Object.keys(global), ...Object.keys(value)])) {
-			const next = modelRoleValueFromUnknown(value[role]);
-			if (next === modelRoleValueFromUnknown(global[role])) continue;
-			if (!Object.hasOwn(value, role) || !Object.hasOwn(values.modelRoles, role)) {
+			const next = parse(value[role]);
+			if (next === parse(global[role])) continue;
+			if (!Object.hasOwn(value, role) || !Object.hasOwn(values[key], role)) {
 				restChanged = true;
 				continue;
 			}
@@ -3025,8 +3042,11 @@ export class Settings {
 	#editSessionModelPreset(edit: Pick<SessionModelPreset, "roles" | "defaultThinkingLevel" | "modelRoleFast">): void {
 		const current = this.#sessionModelPreset;
 		if (!current) return;
-		const saved = this.#sessionPresetValues(this.#ownLayers(), { preset: current.preset }, false);
-		const next: SessionModelPreset = { preset: current.preset };
+		const saved =
+			current.preset === undefined
+				? undefined
+				: this.#sessionPresetValues(this.#ownLayers(), { preset: current.preset }, false);
+		const next: SessionModelPreset = current.preset === undefined ? {} : { preset: current.preset };
 		const roles: Record<string, string | null> = { ...current.roles };
 		for (const [role, value] of Object.entries(edit.roles ?? {})) {
 			if (saved && Object.hasOwn(saved.modelRoles, role) && saved.modelRoles[role] === value) delete roles[role];
@@ -3041,7 +3061,7 @@ export class Settings {
 		const fast: Record<string, boolean | null> = { ...current.modelRoleFast };
 		for (const [role, value] of Object.entries(edit.modelRoleFast ?? {})) {
 			// `null` (no preference) matches a saved preset without one for the role.
-			if ((saved?.modelRoleFast[role] ?? null) === value) delete fast[role];
+			if (current.preset !== undefined && (saved?.modelRoleFast[role] ?? null) === value) delete fast[role];
 			else fast[role] = value;
 		}
 		if (Object.keys(fast).length > 0) next.modelRoleFast = fast;
@@ -3052,7 +3072,7 @@ export class Settings {
 		) {
 			return;
 		}
-		this.setSessionModelPreset(next);
+		this.setSessionModelPreset(next.preset === undefined && !hasSessionModelPresetEdits(next) ? undefined : next);
 		for (const listener of Array.from(this.#sessionPresetEditListeners)) {
 			try {
 				listener();
@@ -3081,15 +3101,22 @@ export class Settings {
 		operator: boolean,
 	): SessionPresetValues | undefined {
 		if (!preset) return undefined;
-		const entry = this.#ownedModelPresetIn(layers, preset.preset, operator)?.entry;
+		const entry =
+			preset.preset === undefined ? undefined : this.#ownedModelPresetIn(layers, preset.preset, operator)?.entry;
 		const base = isRecord(entry) && isRecord(entry.modelRoles) ? entry : undefined;
 		if (!base && !hasSessionModelPresetEdits(preset)) return undefined;
 		const modelRoles: Record<string, string | null> = {};
 		copyPresetModelRoles(base?.modelRoles, modelRoles);
 		copyPresetModelRoles(preset.roles, modelRoles);
-		const modelRoleFast: Record<string, boolean> = {};
-		copyPresetModelRoleFast(base?.modelRoleFast, modelRoleFast);
-		copyPresetModelRoleFast(preset.modelRoleFast, modelRoleFast);
+		let modelRoleFast: Record<string, boolean | null>;
+		if (preset.preset === undefined) {
+			// A cleared preference must mask the corresponding config entry, including on resume.
+			modelRoleFast = preset.modelRoleFast ?? {};
+		} else {
+			modelRoleFast = {};
+			copyPresetModelRoleFast(base?.modelRoleFast, modelRoleFast);
+			copyPresetModelRoleFast(preset.modelRoleFast, modelRoleFast);
+		}
 		// The preset parser accepts aliases (`med`); merge the level it resolves them to.
 		const level = preset.defaultThinkingLevel ?? base?.defaultThinkingLevel;
 		return {
@@ -3216,17 +3243,15 @@ export class Settings {
 	}
 
 	/**
-	 * A project write of a fast-mode preference never reaches a session whose bound preset supplies
-	 * the whole record: make it the session's own edit of its preset instead (`undefined` drops the
-	 * role's preference), replacing the role's runtime override unless `options.preserveRuntime`.
-	 * False when no session preset is in effect.
+	 * Divert a project write when the session decides this role's fast-mode preference, replacing
+	 * the role's runtime override unless `options.preserveRuntime`.
 	 */
 	#divertSessionPresetFast(
 		role: string,
 		fast: boolean | undefined,
 		options: { preserveRuntime?: boolean } | undefined,
 	): boolean {
-		if (!this.#boundSessionPresetValues()) return false;
+		if (!this.#sessionPresetMasksRoleFast(role)) return false;
 		if (!options?.preserveRuntime) {
 			this.#savedRuntimeModelRoleFastOverrides.delete(role);
 			this.#updateRuntimeModelRoleFastOverride(role, undefined);
@@ -5485,19 +5510,24 @@ export class Settings {
 			if (cfgDefaultThinkingLevel.accepts(presetValues.defaultThinkingLevel)) {
 				merged.defaultThinkingLevel = presetValues.defaultThinkingLevel;
 			}
-			// The preset's fast-mode preferences replace config's whole: one it leaves out has none.
-			const presetFast: Record<string, boolean | null> = { ...presetValues.modelRoleFast };
-			// An overlay merges over its parent's view by key ({@link #mergeOverParent}), so the
-			// preferences that view holds and the preset leaves out are masked here.
-			const inheritedFast = this.#parent
-				? getByPath(this.#parent.#presetlessView(options.operator === true), ["modelRoleFast"])
-				: undefined;
-			if (isRecord(inheritedFast)) {
-				for (const role of Object.keys(inheritedFast)) {
-					if (!Object.hasOwn(presetFast, role)) presetFast[role] = null;
+			if (preset?.preset === undefined) {
+				if (preset?.modelRoleFast) {
+					const configFast = merged.modelRoleFast;
+					merged.modelRoleFast = { ...(isRecord(configFast) ? configFast : {}), ...presetValues.modelRoleFast };
 				}
+			} else {
+				// A named preset replaces the whole record. Mask omitted preferences inherited by an overlay.
+				const presetFast = presetValues.modelRoleFast;
+				const inheritedFast = this.#parent
+					? getByPath(this.#parent.#presetlessView(options.operator === true), ["modelRoleFast"])
+					: undefined;
+				if (isRecord(inheritedFast)) {
+					for (const role of Object.keys(inheritedFast)) {
+						if (!Object.hasOwn(presetFast, role)) presetFast[role] = null;
+					}
+				}
+				merged.modelRoleFast = presetFast;
 			}
-			merged.modelRoleFast = presetFast;
 		}
 		merged = this.#deepMerge(merged, layers.configOverlay, { arrays: "layer" });
 		return this.#deepMerge(merged, layers.overrides);

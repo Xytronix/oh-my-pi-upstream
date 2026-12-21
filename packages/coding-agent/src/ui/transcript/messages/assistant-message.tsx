@@ -1097,6 +1097,8 @@ function ReplyPart(props: {
 				}
 				<md
 					key="body"
+					// A thought's links stay as written, as in the terminal: no extension scheme is routed from it.
+					links={[]}
 					text={() => {
 						const part = thinking();
 						return part?.stream && !part.marks?.length

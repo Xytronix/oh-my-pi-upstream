@@ -66,6 +66,7 @@ export const __ompInstallTokioRuntime = nativeBindings.__ompInstallTokioRuntime 
 export const __ompSetGrammarDir = nativeBindings.__ompSetGrammarDir ?? missingNativeExport("__ompSetGrammarDir");
 export const __piNativesBuildVersion = nativeBindings.__piNativesBuildVersion;
 export const __piNativesCapabilities = nativeBindings.__piNativesCapabilities;
+export const agentCursorArt = nativeBindings.agentCursorArt ?? missingNativeExport("agentCursorArt");
 export const analyzeBashApproval = nativeBindings.analyzeBashApproval ?? missingNativeExport("analyzeBashApproval");
 export const appleFmAvailability = nativeBindings.appleFmAvailability ?? missingNativeExport("appleFmAvailability");
 export const appleFmCancel = nativeBindings.appleFmCancel ?? missingNativeExport("appleFmCancel");

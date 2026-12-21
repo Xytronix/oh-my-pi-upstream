@@ -237,6 +237,7 @@ import {
 	cfgTaskMaxRecursionDepth,
 	cfgTaskAgentAdvisor,
 	cfgTaskAgentAccountPools,
+	cfgTaskCapEffortAtParent,
 	cfgTaskEnableLsp,
 	cfgTaskPendingJobs,
 	type TaskPendingJobs,
@@ -2090,6 +2091,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		if (budgetStopRequested) {
 			return `Soft request budget exceeded (${progress.requests} requests; budget ${softRequestBudget})`;
 		}
+		// No abort was requested: the turn ended aborted on its own (e.g. a provider
+		// that stopped without an errorMessage), so nobody here can name a cause.
+		if (abortReason === undefined) return "Aborted with no reported cause";
 		return resolveSignalAbortReason();
 	};
 	const PROGRESS_COALESCE_MS = 150;
@@ -3626,8 +3630,8 @@ async function driveSessionToResult(
 						// A real caller signal or the wall-clock timer carries a precise
 						// reason (signal.reason / "runtime limit exceeded"). An internal
 						// turn abort does NOT — prefer the assistant message's own
-						// errorMessage ("Request was aborted" or a specific stream error)
-						// over the misleading "Cancelled by caller".
+						// errorMessage ("Request was aborted" or a specific stream error),
+						// falling back to an unknown cause when it is blank.
 						abortReasonText ??= monitor.hasExplicitAbortReason()
 							? monitor.resolveAbortReasonText()
 							: lastAssistant.errorMessage?.trim() || monitor.resolveAbortReasonText();
@@ -6303,9 +6307,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 			// Caller effort outranks explicit suffixes, agent defaults and inherited effort. The model
 			// policy decides which efforts may run; the parent's effort caps whichever wins, so a subagent
-			// never thinks harder than the agent that spawned it. A model whose floor is above the parent's
-			// effort runs at its floor instead of failing the spawn (see capEffortCeilingAtParent).
-			const parentThinking = options.parentThinkingLevel;
+			// never thinks harder than the agent that spawned it unless `task.capEffortAtParent` is off. A
+			// model whose floor is above the parent's effort runs at its floor instead of failing the spawn
+			// (see capEffortCeilingAtParent).
+			const parentThinking = cfgTaskCapEffortAtParent.get(settings) ? options.parentThinkingLevel : undefined;
 			const parentEffort =
 				parentThinking === ThinkingLevel.Off || parentThinking === ThinkingLevel.Inherit
 					? undefined

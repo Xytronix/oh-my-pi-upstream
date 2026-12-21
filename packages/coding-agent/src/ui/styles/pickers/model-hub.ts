@@ -139,8 +139,9 @@ function statusRow(theme: Theme, hub: ModelHubState, width: number): string {
 				`${theme.style("accent", ` ${verb} `)}${label}${theme.style("accent", ` — ${enter} picks the fallback model, ${cancel} cancels`)}`,
 			);
 		}
+		const scope = hub.source.modelRoleStorage === "session" ? " (this session)" : "";
 		return cut(
-			`${theme.style("accent", " Assigning ")}${label}${theme.style("accent", ` — ${enter} assigns, ${cancel} cancels`)}`,
+			`${theme.style("accent", " Assigning ")}${label}${theme.style("accent", `${scope} — ${enter} assigns, ${cancel} cancels`)}`,
 		);
 	}
 	const entry = hub.activeEntry();

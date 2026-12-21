@@ -47,6 +47,7 @@ function registryOf(models: () => Model[], overrides: Partial<ModelHubRegistry> 
 		getProviderDiscoveryState: () => undefined,
 		find: () => undefined,
 		refreshIfStale: async () => false,
+		onCatalogLanded: () => () => {},
 		refreshProvider: async () => {},
 		...overrides,
 	};

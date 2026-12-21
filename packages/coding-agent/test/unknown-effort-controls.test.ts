@@ -176,6 +176,21 @@ describe("unknown effort choices across SDK, session, CLI, roles and cycling", (
 		}, 20_000);
 	}
 
+	test("a fresh transcript does not start sending schema effort to an unknown model", async () => {
+		const model = unknown("opaque-chat");
+		const settings = Settings.isolated({ modelRoleStorage: "session" });
+		const harness = await openSession({ models: [model], model, settings });
+		try {
+			expect(await harness.session.newSession()).toBe(true);
+			expect((await captureAgent(harness.session)).reasoning_effort).toBeUndefined();
+			cfgDefaultThinkingLevel.set(settings, Effort.Max);
+			expect(await harness.session.newSession()).toBe(true);
+			expect((await captureAgent(harness.session)).reasoning_effort).toBe(Effort.Max);
+		} finally {
+			await harness.close();
+		}
+	}, 20_000);
+
 	test("authored default effort opts in, unlike the schema default", async () => {
 		const model = unknown("opaque-chat");
 		const settings = Settings.isolated({});

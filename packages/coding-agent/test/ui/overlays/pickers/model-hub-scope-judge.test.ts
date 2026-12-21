@@ -112,6 +112,7 @@ function createHub(options: HarnessOptions = {}) {
 		getProviderDiscoveryState: () => undefined,
 		find: (provider, id) => models.find(model => model.provider === provider && model.id === id),
 		refreshIfStale: async () => false,
+		onCatalogLanded: () => () => {},
 		refreshProvider: async () => {},
 	};
 	const calls: string[] = [];

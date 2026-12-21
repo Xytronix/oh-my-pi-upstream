@@ -101,6 +101,7 @@ import { AssistantMessageEventStream } from "./utils/event-stream";
 import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
 import { withResolvedHeaders } from "./utils/model-headers";
+import { withResponseCredential } from "./utils/provider-response";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import { withDefusedToolMarkup } from "./utils/tool-markup-defuse";
 import { withGatewayRequestJournal, withTransportFetch } from "./utils/transport-fetch";
@@ -1054,6 +1055,7 @@ function streamSimpleRequestDispatch<TApi extends Api>(
 					...requestOptions,
 					apiKey: resolvedApiKeyBearer(resolved),
 					credentialId,
+					onResponse: withResponseCredential(requestOptions.onResponse, credentialId),
 					oauthIdentity: credential?.oauthIdentity,
 					...(withheldTier ? { serviceTier: undefined } : {}),
 				};

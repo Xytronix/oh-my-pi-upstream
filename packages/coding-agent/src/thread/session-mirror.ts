@@ -42,6 +42,7 @@ import type {
 	AgentSessionAdvisorOverview,
 	AgentSessionHandle,
 	AgentViewToolSchema,
+	TemporaryModelOptions,
 	ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
@@ -461,7 +462,7 @@ export type SessionHostProtocol = {
 	abortRetry: RpcMethod<[], void>;
 	abortCompaction: RpcMethod<[reason?: unknown], void>;
 	setModelTemporary: RpcMethod<
-		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: { ephemeral?: boolean }],
+		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: TemporaryModelOptions],
 		void
 	>;
 	resolveModelSwitchEffort: RpcMethod<

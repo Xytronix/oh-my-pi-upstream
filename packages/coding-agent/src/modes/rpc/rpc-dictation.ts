@@ -1,6 +1,7 @@
 import { toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../../session/agent-session";
 import { STTController, type SttCallbacks, type SttTarget } from "../../stt";
+import { RPC_LEVELS_INTERVAL_MS, RpcLevelsThrottle } from "./rpc-levels-throttle";
 import type { RpcDictationFrame } from "./rpc-types";
 
 /** The controller surface used by RPC; tests can substitute the microphone boundary. */
@@ -13,6 +14,8 @@ interface Capture {
 	committed: string;
 	volatile: string;
 	lastPreview: string;
+	/** Throttles this capture's `dictation_levels`, so no level crosses into another capture. */
+	levels: RpcLevelsThrottle<number>;
 	error?: string;
 	stopping: boolean;
 	ended: boolean;
@@ -25,6 +28,7 @@ export class RpcDictationBridge {
 	readonly #session: AgentSession;
 	readonly #output: (frame: RpcDictationFrame) => void;
 	readonly #createController: RpcDictationControllerFactory;
+	readonly #levelsIntervalMs: number;
 	#capture: Capture | undefined;
 	#disposed = false;
 
@@ -39,10 +43,12 @@ export class RpcDictationBridge {
 				getInferenceSessionContext: () => current.getInferenceSessionContext(),
 				getSessionProvider: () => current.model?.provider,
 			}),
+		levelsIntervalMs = RPC_LEVELS_INTERVAL_MS,
 	) {
 		this.#session = session;
 		this.#output = output;
 		this.#createController = createController;
+		this.#levelsIntervalMs = levelsIntervalMs;
 	}
 
 	get active(): boolean {
@@ -63,6 +69,9 @@ export class RpcDictationBridge {
 			committed: "",
 			volatile: "",
 			lastPreview: "",
+			levels: new RpcLevelsThrottle(this.#levelsIntervalMs, level =>
+				this.#output({ type: "dictation_levels", captureId: id, level }),
+			),
 			stopping: false,
 			ended: false,
 			startDone,
@@ -106,8 +115,14 @@ export class RpcDictationBridge {
 			showWarning: message => {
 				if (!capture.ended) capture.error = message;
 			},
+			onLevel: level => {
+				// Levels describe an open microphone, so none are sent outside `recording`.
+				if (!capture.ended && capture.controller.state === "recording") capture.levels.queue(level);
+			},
 			onStateChange: state => {
 				if (capture.ended) return;
+				// A level still queued when recording ends is dropped, not sent after the new state.
+				if (state !== "recording") capture.levels.cancel();
 				if (state === "idle") {
 					// Capture errors report idle immediately before their warning. Let both
 					// callbacks complete before publishing the single terminal frame.
@@ -174,6 +189,7 @@ export class RpcDictationBridge {
 	#finish(capture: Capture): void {
 		if (capture.ended) return;
 		capture.ended = true;
+		capture.levels.cancel();
 		capture.controller.dispose();
 		if (this.#capture === capture) this.#capture = undefined;
 		const frame: RpcDictationFrame = {

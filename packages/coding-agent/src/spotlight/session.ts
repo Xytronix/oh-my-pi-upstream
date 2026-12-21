@@ -101,7 +101,7 @@ export function accessDeniedNotice(reason: string, ranker: SpotlightRanker): str
 		ranker === "auto"
 			? "The judge role ranks tool output in Spotlight's place"
 			: "Tool output is cut by the unranked fallback rules";
-	return `Spotlight ranking is off: ${reason} ${instead}; omp asks again in a few hours, or as soon as you sign in to another Stencil account.`;
+	return `Spotlight ranking is off: ${reason} ${instead}; Spotlight resumes within a minute of the account getting an active plan, otherwise omp asks again in a few hours, or as soon as you sign in to another Stencil account.`;
 }
 
 /**

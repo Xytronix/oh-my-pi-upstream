@@ -250,7 +250,8 @@ describe("Codex model discovery", () => {
 		]);
 		const blue = byId.get("gpt-daybreak-blue-latest")!;
 		const red = byId.get("gpt-daybreak-red-latest")!;
-		expect(blue.contextWindow).toBe(872_000);
+		// No longer bundled, so discovery without a window falls back to the GPT-5.6 default.
+		expect(blue.contextWindow).toBe(372_000);
 		expect(getSupportedEfforts(buildModel(blue))).toEqual([
 			Effort.Low,
 			Effort.Medium,

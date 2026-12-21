@@ -37,9 +37,11 @@ export interface ModelPreset {
  * The model preset a session is on, recorded in its session file: `modelPresets.<preset>` as it is
  * now, under the session's own edits not yet saved back with `/modelpreset save`: `roles` (`null`
  * unsets a role), `defaultThinkingLevel` and `modelRoleFast` (`null` drops a role's preference).
+ * Without `preset`, the edits apply over config `modelRoles` and `modelRoleFast` alone (edits made on no
+ * preset with `modelRoleStorage: session`).
  */
 export interface SessionModelPreset {
-	preset: string;
+	preset?: string;
 	roles?: Record<string, string | null>;
 	defaultThinkingLevel?: SettingValueOf<typeof cfgDefaultThinkingLevel>;
 	modelRoleFast?: Record<string, boolean | null>;
@@ -172,23 +174,31 @@ export const cfgDisabledProviders = register({
 export const cfgModelRoleStorage = register({
 	id: "modelRoleStorage",
 	type: "enum",
-	values: ["global", "project"] as const,
+	values: ["global", "project", "session"] as const,
 	default: "global",
 	ui: {
 		tab: "model",
 		group: "Prompt",
 		label: "Model Role Storage",
-		description: "Saved-switch location and optional Project scope in /model",
+		description:
+			"Where model role edits and persistent switches are saved and whether preset switches change the startup preset",
 		options: [
 			{
 				value: "global",
 				label: "Global",
-				description: "Save persistent model switches in the active profile; /model opens in Global scope",
+				description:
+					"Save role models, persistent model switches and the startup preset in the active profile; /model opens in Global scope",
 			},
 			{
 				value: "project",
 				label: "Per-project",
-				description: "Enable Project in /model and save persistent switches to .omp/config.yml",
+				description:
+					"Enable Project in /model and save persistent switches to .omp/config.yml; save the startup preset globally",
+			},
+			{
+				value: "session",
+				label: "Session only",
+				description: "Keep role edits and preset switches in this session without changing config",
 			},
 		],
 	},
@@ -208,7 +218,7 @@ export const cfgModelPresets = register({
 	default: EMPTY_MODEL_PRESETS_RECORD,
 });
 
-/** The preset new sessions start on: the last one `/modelpreset switch` applied. */
+/** The configured preset new sessions start on. */
 export const cfgModelPreset = register({ id: "modelPreset", type: "string", default: undefined });
 
 export const cfgModelTags = register({ id: "modelTags", type: "record", default: EMPTY_MODEL_TAGS_RECORD });

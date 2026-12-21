@@ -62,6 +62,33 @@ declare module "*/template.js" {
 	export default content;
 }
 
+// Eval kernel scripts imported as text (coding-agent). Bun releases older than `.bun-version`
+// do not type a text-imported script by its import attribute.
+declare module "*/prelude.js" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/eval-namespace.js" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/_omp_preload.cjs" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/_omp_touch.cjs" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/_omp_touch_worker.cjs" {
+	const content: string;
+	export default content;
+}
+
 declare module "*.generated.js" {
 	const content: string;
 	export default content;

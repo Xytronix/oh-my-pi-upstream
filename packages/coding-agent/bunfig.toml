@@ -1,3 +1,4 @@
 [test]
-# Keep version lookups offline and allow tests to supply their own transport.
-preload = ["../../scripts/test-preload-client-versions.ts"]
+# `bun test` run from this directory reads this file, not the root bunfig.toml. The second
+# preload keeps version lookups offline and allows tests to supply their own transport.
+preload = ["./test/preload.ts", "../../scripts/test-preload-client-versions.ts"]

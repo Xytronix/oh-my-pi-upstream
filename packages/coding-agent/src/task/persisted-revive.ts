@@ -63,7 +63,12 @@ import {
 	PerCallModelUnavailableError,
 	type PerCallModelGrants,
 } from "./model-approval";
-import { cfgTaskAgentAccountPools, cfgTaskAgentAdvisor, cfgTaskDisabledAgents } from "./settings";
+import {
+	cfgTaskAgentAccountPools,
+	cfgTaskAgentAdvisor,
+	cfgTaskCapEffortAtParent,
+	cfgTaskDisabledAgents,
+} from "./settings";
 import { cfgModelPolicyFallback } from "../config/model-policy";
 import { isCompletionProbeEnabled } from "./completion-probe";
 import type { AgentDefinition } from "./types";
@@ -496,8 +501,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			subagentEventBus: spec.subagentEventBus,
 			modelRegistry: spec.modelRegistry,
 			requiredThinkingLevel: init.requiredThinkingLevel,
-			// The parent's effort capped the spawn; a revive from the stored session caps it there again. Older files carry no mark.
-			...(init.parentEffortCeiling
+			// The parent's effort capped the spawn; a revive from the stored session caps it there again unless
+			// task.capEffortAtParent is now off. Older files carry no mark.
+			...(init.parentEffortCeiling && cfgTaskCapEffortAtParent.get(spec.settings)
 				? { thinkingLevelCeiling: capEffortCeilingAtParent(undefined, init.parentEffortCeiling) }
 				: {}),
 			// Keep the SDK's restore entry recognizable as the last-run identity on the next revival.

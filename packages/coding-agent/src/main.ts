@@ -865,10 +865,15 @@ async function runInteractiveMode(
 		if (setupWizard && setupScenes.length > 0) await setupWizard.runSetupWizard(mode, setupScenes);
 
 		const checkedVersionPromise = versionCheckPromise.catch(() => undefined);
-		await logger.time("InteractiveMode.renderInitialMessages", () =>
-			mode.renderInitialMessages({ preserveExistingChat: true }),
-		);
-		mode.showPendingInputRecoveryNotice();
+		try {
+			await logger.time("InteractiveMode.renderInitialMessages", () =>
+				mode.renderInitialMessages({ preserveExistingChat: true }),
+			);
+			mode.showPendingInputRecoveryNotice();
+		} finally {
+			// The resumed transcript is drawn: a pane Tern woke from hibernation shows it in place of the frozen one.
+			mode.shell.host?.releaseFirstFrame();
+		}
 		const notifyNewVersion = (newVersion: string): void => {
 			if (cfgStartupCheckUpdate.get(settings)) mode.showNewVersionNotification(newVersion);
 		};
@@ -1524,6 +1529,7 @@ function applyStartupScopedModels(
 					options.rebindModelAfterDiscovery = true;
 					if (!parsed.thinking && rememberedSpec.explicitThinkingLevel && rememberedSpec.thinkingLevel) {
 						options.thinkingLevel = rememberedSpec.thinkingLevel;
+						options.thinkingLevelFromSettings = true;
 					}
 				}
 			}
@@ -1535,6 +1541,7 @@ function applyStartupScopedModels(
 				options.model = first.model;
 				options.rebindModelAfterDiscovery = true;
 			}
+			if (options.model) options.modelFromSettings = true;
 		} else if (cliScope) {
 			// A CLI scope that matched nothing yet names extension/discovery models: defer the choice to
 			// the SDK's post-extension `modelPattern` resolution (#6694, #9220).
@@ -1557,6 +1564,7 @@ function applyStartupScopedModels(
 		!restoringSession
 	) {
 		options.thinkingLevel = startScoped.thinkingLevel;
+		options.thinkingLevelFromSettings = true;
 	}
 
 	if (first) options.scopedModels = toSessionScopedModels(scopedModels, activeSettings);

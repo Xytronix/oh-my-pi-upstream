@@ -1495,7 +1495,10 @@ export class TranscriptPresenter {
 			...(spec.timestamp !== undefined ? { timestamp: spec.timestamp } : {}),
 		});
 		const editMode = toolEditMode(spec.name, spec.tool);
-		const fleet = (spec.name === "task" || spec.name === "wait") && builtIn ? this.#host.fleet : undefined;
+		const fleet =
+			(spec.name === "task" || spec.name === "wait" || spec.name === "bash") && builtIn
+				? this.#host.fleet
+				: undefined;
 		// The remote spawn card reads the worker's resolved model/effort; the receipt only carries the request.
 		const remoteContext = remoteRenderContext(spec.name, spec.tool);
 		if (editMode || fleet || remoteContext)

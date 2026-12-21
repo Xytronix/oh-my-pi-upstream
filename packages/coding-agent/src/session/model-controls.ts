@@ -44,6 +44,7 @@ import {
 	type FastServiceTier,
 	MODEL_SPEED_TIERS,
 	type ModelSpeed,
+	modelSpeedError,
 	realizesServiceTierSetting,
 	serviceTierSettingToTier,
 	supportedModelSpeeds,
@@ -74,7 +75,7 @@ import {
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
-import type { AgentKindModelChange } from "./agent-session-handle";
+import type { AgentKindModelChange, TemporaryModelOptions } from "./agent-session-handle";
 import type { ModelCycleResult, ResolvedRoleModel, RoleModelCycle, RoleModelCycleResult } from "./agent-session-types";
 import { formatRoleModelValue, resolveRoleModelFull } from "./role-models";
 import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE, TEMPORARY_MODEL_CHANGE_ROLE } from "./session-entries";
@@ -465,7 +466,7 @@ export class ModelControls {
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean; prewalk?: boolean; allowExhaustedUsage?: boolean; metadataResolved?: boolean },
+		options?: TemporaryModelOptions & { prewalk?: boolean; metadataResolved?: boolean },
 		selection: "explicit" | "automatic" = "explicit",
 		isCurrent?: () => boolean,
 	): Promise<boolean> {
@@ -482,6 +483,11 @@ export class ModelControls {
 		if (checkUsage) this.#host.modelRegistry.assertModelUsageAvailable(targetModel);
 		if (this.#requiredThinkingLevel !== undefined) {
 			resolveTaskEffortLevel(targetModel, this.#requiredThinkingLevel, this.thinkingLevelCeilingFor(targetModel));
+		}
+		const speed = options?.speed;
+		if (speed) {
+			const error = modelSpeedError(targetModel, speed);
+			if (error) throw new Error(error);
 		}
 
 		const thinkingResolution = this.resolveModelSwitchEffort(targetModel, thinkingLevel);
@@ -507,6 +513,7 @@ export class ModelControls {
 			this.#reapplyThinkingLevel();
 		} else {
 			this.setThinkingLevel(thinkingResolution.configured);
+			if (speed) this.setModelSpeed(speed);
 		}
 		await this.#host.reconcileHead();
 		return isCurrent?.() !== false && landed;
@@ -515,12 +522,13 @@ export class ModelControls {
 	/**
 	 * `/new`'s model: switch back to the default role's model, or keep the current model when no default
 	 * role is configured or it cannot be restored. Records the model in the fresh transcript under the role
-	 * it now runs as (`outgoingRole` for a kept model) and returns that role.
+	 * it now runs as (`outgoingRole` for a kept model) and returns that role. `launched`: the session is
+	 * already on its launch model (`modelRoleStorage: session`), which stands in for the default role.
 	 */
-	async resetForNewSession(outgoingRole: string): Promise<string> {
+	async resetForNewSession(outgoingRole: string, launched = false): Promise<string> {
 		this.#host.clearActiveRetryFallback();
-		let role = outgoingRole;
-		if (this.#host.settings.getModelRole("default")) {
+		let role = launched ? "default" : outgoingRole;
+		if (!launched && this.#host.settings.getModelRole("default")) {
 			const resolved = resolveCliModel({
 				cliModel: "@default",
 				modelRegistry: this.#host.modelRegistry,
@@ -796,6 +804,41 @@ export class ModelControls {
 	}
 
 	/**
+	 * The `default` role resolved within `candidates`; without one, `preferred.scoped` (the cycling
+	 * scope's first entry, as startup takes it) at its own level while still a candidate, else the
+	 * first credentialed model, of `preferred.provider` when it has one.
+	 */
+	resolveDefaultSelection(
+		candidates: Model[],
+		preferred: { provider?: string; scoped?: { model: Model; thinkingLevel?: ThinkingLevel } } = {},
+	): ResolvedModelRoleValue {
+		const role = resolveModelRoleValue(this.#host.settings.getModelRole("default"), candidates, {
+			settings: this.#host.settings,
+			matchPreferences: getModelMatchPreferences(this.#host.settings),
+		});
+		if (role.model) return role;
+		const scoped = preferred.scoped;
+		if (scoped && candidates.some(candidate => routedModelsAreEqual(candidate, scoped.model))) {
+			return {
+				model: scoped.model,
+				thinkingLevel: scoped.thinkingLevel,
+				explicitThinkingLevel: scoped.thinkingLevel !== undefined,
+				warning: role.warning,
+			};
+		}
+		const preferredProvider = preferred.provider;
+		const preferredModels = preferredProvider
+			? candidates.filter(candidate => candidate.provider === preferredProvider)
+			: [];
+		const pool = preferredModels.length > 0 ? preferredModels : candidates;
+		const model = pickDefaultAvailableModel(
+			pool.filter(candidate => this.#host.modelRegistry.hasConfiguredAuth(candidate)),
+			provider => this.#host.modelRegistry.hasConcreteAuth(provider),
+		);
+		return { model, explicitThinkingLevel: false, warning: role.warning };
+	}
+
+	/**
 	 * Adopt a default model when the session has none: the configured `default`
 	 * role resolved within the `enabledModels` scope, else the first credentialed
 	 * available model — preferring `preferredProvider`'s models so a fresh sign-in
@@ -806,25 +849,12 @@ export class ModelControls {
 	 */
 	async adoptDefaultModel(preferredProvider?: string): Promise<Model | undefined> {
 		if (this.#model) return undefined;
-		const candidates = this.getAvailableModels();
-		const role = resolveModelRoleValue(this.#host.settings.getModelRole("default"), candidates, {
-			settings: this.#host.settings,
-			matchPreferences: getModelMatchPreferences(this.#host.settings),
-		});
-		const preferred = preferredProvider
-			? candidates.filter(candidate => candidate.provider === preferredProvider)
-			: [];
-		const pool = preferred.length > 0 ? preferred : candidates;
-		const pick =
-			role.model ??
-			pickDefaultAvailableModel(
-				pool.filter(candidate => this.#host.modelRegistry.hasConfiguredAuth(candidate)),
-				provider => this.#host.modelRegistry.hasConcreteAuth(provider),
-			);
+		const role = this.resolveDefaultSelection(this.getAvailableModels(), { provider: preferredProvider });
+		const pick = role.model;
 		if (!pick) return undefined;
 		try {
 			await this.setModel(pick, "default");
-			if (role.model && role.explicitThinkingLevel && role.thinkingLevel !== undefined) {
+			if (role.explicitThinkingLevel && role.thinkingLevel !== undefined) {
 				this.setThinkingLevel(role.thinkingLevel);
 			}
 			return pick;

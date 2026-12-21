@@ -29,10 +29,10 @@ import {
 	acquireModelRoleMutation,
 	applyModelPreset,
 	editSessionModelRole,
+	editSessionModelRoleFast,
 	formatModelPresetSwitch,
 	roleModelCandidates,
 	saveSessionModelPreset,
-	sessionModelPresetInEffect,
 	unsavedModelPresetWarning,
 } from "../../config/model-presets";
 import { resolveAdvisorRoleSelection, resolveModelOverride, resolveModelRoleValue } from "../../config/model-resolver";
@@ -326,7 +326,19 @@ function treeSize(roots: readonly SessionTreeNode[]): number {
 }
 
 /** Menus that open at most once: a repeat request focuses the open one. */
-type MenuKind = "settings" | "model-picker" | "model-hub" | "agents-dashboard" | "agent-hub" | "usage-dashboard";
+type MenuKind =
+	| "settings"
+	| "model-picker"
+	| "agent-model-picker"
+	| "model-hub"
+	| "agents-dashboard"
+	| "agent-hub"
+	| "usage-dashboard";
+
+interface AgentModelTarget {
+	readonly id: string;
+	readonly session: AgentViewSession;
+}
 
 /** An open menu: registered when the request runs, given its overlay once the screen mounts. */
 interface OpenMenu {
@@ -1068,8 +1080,8 @@ export class SelectorController {
 
 	/**
 	 * Open a model selector. A focused subagent always gets the session-only
-	 * picker: the hub assigns persistent roles, which configure the main session
-	 * and future spawns rather than the agent being viewed.
+	 * picker: the hub assigns roles for the main session and future spawns,
+	 * not the agent being viewed.
 	 */
 	showModelSelector(options?: { temporaryOnly?: boolean }): void {
 		if (!this.#canControlViewedSession()) return;
@@ -1078,6 +1090,12 @@ export class SelectorController {
 			return;
 		}
 		this.#showModelHub({});
+	}
+
+	/** Switch explicitly addressed agents without changing the displayed session or its configured roles. */
+	showAgentModelPicker(targets: readonly AgentModelTarget[]): void {
+		if (targets.length === 0) return;
+		this.#showModelPicker(targets.map(({ id, session }) => ({ id, session })));
 	}
 
 	/**
@@ -1234,7 +1252,12 @@ export class SelectorController {
 		// An explicit pick may land on a model whose usage is exhausted: it switches for this
 		// session only, with a warning, and is never saved to a role. Nothing here redeems a reset.
 		const usageBlock = target.modelRegistry.getModelUsageBlock(model);
-		const persist = !focusedAgentId && !usageBlock && cfgModelPersistQuickSwitch.get(this.ctx.settings);
+		// `modelRoleStorage: session` keeps every model edit out of config, quick switches included.
+		const persist =
+			!focusedAgentId &&
+			!usageBlock &&
+			cfgModelPersistQuickSwitch.get(this.ctx.settings) &&
+			cfgModelRoleStorage.get(this.ctx.settings) !== "session";
 		const apply = async () => {
 			// Without a slider level, the session's level carries over (clamped to the model).
 			if (persist) {
@@ -1332,23 +1355,35 @@ export class SelectorController {
 	 * bottom-anchored overlay over the transcript. The current model is
 	 * highlighted and preselected; a leading `@` searches ctrl+p quick roles.
 	 */
-	#showModelPicker(): void {
-		if (!this.#canControlViewedSession()) return;
-		const menuKind = "model-picker";
-		if (this.#focusOpenMenu(menuKind)) return;
-		const viewed = this.ctx.viewSession;
+	#showModelPicker(targets?: readonly AgentModelTarget[]): void {
+		if (!targets && !this.#canControlViewedSession()) return;
+		const menuKind = targets ? "agent-model-picker" : "model-picker";
+		if (targets) {
+			this.#openMenus.get("model-picker")?.handle?.close();
+			this.#openMenus.get(menuKind)?.handle?.close();
+		} else {
+			if (this.#focusOpenMenu(menuKind)) return;
+			this.#openMenus.get("agent-model-picker")?.handle?.close();
+		}
+		const viewed = targets?.[0]?.session ?? this.ctx.viewSession;
 		const focusedAgentId = this.ctx.focusedAgentId;
-		const currentContextTokens = viewed.getContextUsage()?.tokens ?? 0;
+		const currentContextTokens =
+			targets?.reduce((max, { session }) => Math.max(max, session.getContextUsage()?.tokens ?? 0), 0) ??
+			viewed.getContextUsage()?.tokens ??
+			0;
 		const current = viewed.model;
-		const quickRoleOrder = cfgCycleOrder.get(this.ctx.settings);
-		const quickRoleCycle = viewed.getRoleModelCycle(quickRoleOrder);
-		const currentSelector = current ? `${current.provider}/${current.id}` : undefined;
-		const taskRoleAlias = cfgTaskRoutingProfiles.get(this.ctx.settings).cross_file_refactor;
+		const quickRoleOrder = targets ? [] : cfgCycleOrder.get(this.ctx.settings);
+		const quickRoleCycle = targets ? undefined : viewed.getRoleModelCycle(quickRoleOrder);
+		const currentSelector =
+			current && (!targets || targets.every(({ session }) => routedModelsAreEqual(session.model, current)))
+				? `${current.provider}/${current.id}`
+				: undefined;
+		const taskRoleAlias = targets ? undefined : cfgTaskRoutingProfiles.get(this.ctx.settings).cross_file_refactor;
 		const taskRole = /^@([A-Za-z0-9_-]+)$/.exec(taskRoleAlias ?? "")?.[1];
 		// Preselect the effective Task model in task mode: the routed role's model when a routing
 		// profile names one, else the configured override, else the session model (the bundled task
 		// agent inherits it by default).
-		const taskOverride = cfgTaskAgentModelOverrides.get(this.ctx.settings).task;
+		const taskOverride = targets ? undefined : cfgTaskAgentModelOverrides.get(this.ctx.settings).task;
 		const taskSelector = taskRole
 			? this.ctx.settings.getModelRole(taskRole)
 			: ((Array.isArray(taskOverride) ? taskOverride[0] : taskOverride) ?? currentSelector);
@@ -1358,10 +1393,10 @@ export class SelectorController {
 			menu.handle?.close();
 			this.focusActiveEditorArea();
 		};
+		// Addressed agents stay the pick's targets whatever view the user moves to.
 		const isCurrent = () =>
 			this.#openMenus.get(menuKind) === menu &&
-			viewed === this.ctx.viewSession &&
-			focusedAgentId === this.ctx.focusedAgentId;
+			(targets !== undefined || (viewed === this.ctx.viewSession && focusedAgentId === this.ctx.focusedAgentId));
 		// One pick per target: an Enter repeated while that pick applies is dropped, but a
 		// pick of a different model or role made meanwhile queues behind it, so a slower
 		// earlier apply can never resolve after and overwrite a newer pick; a queued pick
@@ -1375,10 +1410,8 @@ export class SelectorController {
 			pickInFlightKey = key;
 			const pickId = ++latestPickId;
 			const prev = pickQueue;
-			let release!: () => void;
-			pickQueue = new Promise<void>(resolve => {
-				release = resolve;
-			});
+			const { promise, resolve: release } = Promise.withResolvers<void>();
+			pickQueue = promise;
 			try {
 				await prev;
 				// A closed picker never applies, and a newer pick supersedes this one.
@@ -1392,88 +1425,141 @@ export class SelectorController {
 			}
 		};
 		const source = createModelBrowserSource(this.ctx.settings, undefined, model =>
-			viewed.effectiveServiceTier(model),
+			targets && targets.length > 1 ? undefined : viewed.effectiveServiceTier(model),
 		);
 		const size = this.ctx.shell.size;
 		const callbacks: ModelPickerProps["callbacks"] = {
-			onPick: (model, selector, { thinkingLevel }) =>
-				queuePick(`model:${selector}:${thinkingLevel ?? ""}`, async isLatest => {
-					await this.#applySessionModel(model, selector, thinkingLevel, true, menu.handle, "offer");
-					if (isLatest()) done();
-				}),
-			onPickRole: entry =>
-				queuePick(`role:${entry.role}`, async isLatest => {
-					const requested = entry.explicitThinkingLevel ? entry.thinkingLevel : undefined;
-					const confirmed = await this.#confirmEffortChange(
-						entry.model,
-						requested,
-						menu.handle,
-						{
-							source: entry.explicitThinkingLevel ? "matching-role" : undefined,
-							role: entry.explicitThinkingLevel ? entry.role : undefined,
-						},
-						viewed,
-					);
-					if (!confirmed || !isCurrent() || !isLatest()) return;
-					await viewed.applyRoleModel(entry);
-					this.ctx.statusLine.refresh();
-					this.ctx.updateEditorBorderColor();
-					this.ctx.showModelCycleTrack(
-						quickRoleOrder.map(role => ({ label: role })),
-						quickRoleOrder.indexOf(entry.role),
-					);
-					if (isLatest()) done();
-				}),
-			onPickTask: (model, selector) => {
-				if (!isCurrent() || focusedAgentId) return;
-				try {
-					this.ctx.session.modelRegistry.assertModelUsageAvailable(model);
-					if (taskRole) {
-						this.ctx.settings.overrideModelRoles({ [taskRole]: selector });
-						this.ctx.showStatus(
-							`Task role @${taskRole} (session-only): ${selector}. Saved settings unchanged.`,
-							feedback.state,
+			onPick: (model, selector, { thinkingLevel, speed }) =>
+				queuePick(`model:${selector}:${thinkingLevel ?? ""}:${speed ?? ""}`, async isLatest => {
+					if (targets) {
+						// As for a pick in the viewed session, an explicit pick may land on an exhausted model.
+						const usageBlock = viewed.modelRegistry.getModelUsageBlock(model);
+						const options =
+							speed || usageBlock
+								? { ...(speed ? { speed } : {}), ...(usageBlock ? { allowExhaustedUsage: true } : {}) }
+								: undefined;
+						const errors = await Promise.all(
+							targets.map(async ({ id, session }) => {
+								try {
+									await session.setModelTemporary(model, thinkingLevel, options);
+								} catch (error) {
+									return `Agent ${id}: ${errorMessage(error)}`;
+								}
+							}),
 						);
+						if (isCurrent()) {
+							this.ctx.statusLine.refresh();
+							this.ctx.updateEditorBorderColor();
+						}
+						const failures = errors.filter(error => error !== undefined);
+						if (failures.length > 0) throw new Error(failures.join("\n"));
+						if (usageBlock) {
+							this.ctx.showStatus(
+								`Warning: ${selector} ${formatUsageBlock(usageBlock)}. Requests may fail until then.`,
+								{ dim: false },
+							);
+						}
 					} else {
-						// Session-only: layer the Task override onto the runtime settings
-						// layer so it is never persisted, mirroring the session-model pick.
-						cfgTaskAgentModelOverrides.override(this.ctx.settings, {
-							...cfgTaskAgentModelOverrides.get(this.ctx.settings),
-							task: selector,
-						});
-						this.ctx.showStatus(
-							`Task subagent model (session-only): ${selector}. Use /agents to persist.`,
-							feedback.state,
-						);
+						await this.#applySessionModel(model, selector, thinkingLevel, true, menu.handle, "offer");
 					}
-					done();
-				} catch (error) {
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-				}
-			},
-			onKeepThinking: level => {
-				if (!isCurrent() || level === viewed.configuredThinkingLevel()) return;
-				viewed.setThinkingLevel(level);
-				this.ctx.statusLine.refresh();
-				this.ctx.updateEditorBorderColor();
-			},
-			onCatalogRefreshed: async () => {
-				await this.ctx.session.refreshScopedModels();
-				return this.ctx.session.scopedModels;
-			},
+					if (isLatest()) done();
+				}),
+			onPickRole: targets
+				? undefined
+				: entry =>
+						queuePick(`role:${entry.role}`, async isLatest => {
+							const requested = entry.explicitThinkingLevel ? entry.thinkingLevel : undefined;
+							const confirmed = await this.#confirmEffortChange(
+								entry.model,
+								requested,
+								menu.handle,
+								{
+									source: entry.explicitThinkingLevel ? "matching-role" : undefined,
+									role: entry.explicitThinkingLevel ? entry.role : undefined,
+								},
+								viewed,
+							);
+							if (!confirmed || !isCurrent() || !isLatest()) return;
+							await viewed.applyRoleModel(entry);
+							this.ctx.statusLine.refresh();
+							this.ctx.updateEditorBorderColor();
+							this.ctx.showModelCycleTrack(
+								quickRoleOrder.map(role => ({ label: role })),
+								quickRoleOrder.indexOf(entry.role),
+							);
+							if (isLatest()) done();
+						}),
+			onPickTask: targets
+				? undefined
+				: (model, selector) => {
+						if (!isCurrent() || focusedAgentId) return;
+						try {
+							this.ctx.session.modelRegistry.assertModelUsageAvailable(model);
+							if (taskRole) {
+								this.ctx.settings.overrideModelRoles({ [taskRole]: selector });
+								this.ctx.showStatus(
+									`Task role @${taskRole} (session-only): ${selector}. Saved settings unchanged.`,
+									feedback.state,
+								);
+							} else {
+								// Session-only: layer the Task override onto the runtime settings
+								// layer so it is never persisted, mirroring the session-model pick.
+								cfgTaskAgentModelOverrides.override(this.ctx.settings, {
+									...cfgTaskAgentModelOverrides.get(this.ctx.settings),
+									task: selector,
+								});
+								this.ctx.showStatus(
+									`Task subagent model (session-only): ${selector}. Use /agents to persist.`,
+									feedback.state,
+								);
+							}
+							done();
+						} catch (error) {
+							this.ctx.showError(error instanceof Error ? error.message : String(error));
+						}
+					},
+			onKeepThinking: targets
+				? undefined
+				: level => {
+						if (!isCurrent() || level === viewed.configuredThinkingLevel()) return;
+						viewed.setThinkingLevel(level);
+						this.ctx.statusLine.refresh();
+						this.ctx.updateEditorBorderColor();
+					},
+			onCatalogRefreshed: targets
+				? undefined
+				: async () => {
+						await this.ctx.session.refreshScopedModels();
+						return this.ctx.session.scopedModels;
+					},
 			onCancel: done,
 		};
 		const options: ModelPickerProps["options"] = {
+			agentTargets: targets?.length,
 			currentContextTokens,
 			currentSelector,
-			taskModeKeys: focusedAgentId ? [] : this.ctx.keybindings.keysFor("app.model.selectTemporary"),
+			taskModeKeys: targets
+				? undefined
+				: focusedAgentId
+					? []
+					: this.ctx.keybindings.keysFor("app.model.selectTemporary"),
 			taskSelector,
 			quickRoles: quickRoleCycle?.models,
 			quickRoleOrder,
 			currentQuickRole: quickRoleCycle?.models[quickRoleCycle.currentIndex]?.role,
 			// The level the session runs at, auto's resolved effort once a turn settles it (as the
 			// status line shows); an untouched slider still carries the selection, auto included.
-			thinkingLevelFor: () => viewed.autoResolvedThinkingLevel() ?? viewed.configuredThinkingLevel(),
+			thinkingLevelFor: () => {
+				const level = viewed.autoResolvedThinkingLevel() ?? viewed.configuredThinkingLevel();
+				return !targets ||
+					targets.every(
+						({ session }) =>
+							session === viewed ||
+							(session.autoResolvedThinkingLevel() ?? session.configuredThinkingLevel()) === level,
+					)
+					? level
+					: undefined;
+			},
 		};
 		menu.handle = this.ctx.shell.overlays.show(
 			() => {
@@ -1535,9 +1621,10 @@ export class SelectorController {
 			onAssign: async (model, role, thinkingLevel, selector, hubScope) => {
 				const releaseDefaultMutation = role === "default" ? await this.#acquireDefaultRoleMutation() : undefined;
 				const selectorValue = selector ?? `${model.provider}/${model.id}`;
-				// A session on a model preset keeps role edits to itself until `/modelpreset save` writes them back.
-				const onPreset = sessionModelPresetInEffect(this.ctx.settings) !== undefined;
-				const scope = onPreset ? "session" : hubScope;
+				// A session on a model preset, or with `modelRoleStorage: session`, records role edits in its own
+				// file until `/modelpreset save` writes them back.
+				const recorded = source.modelRoleStorage === "session";
+				const scope = recorded ? "session" : hubScope;
 				const scopeLabel = `${scope.charAt(0).toUpperCase()}${scope.slice(1)}`;
 				try {
 					if (role === "judge") {
@@ -1562,13 +1649,13 @@ export class SelectorController {
 						// An `auto` pick stays on the role's selector, so it never reaches the shared `defaultThinkingLevel`.
 						if (thinkingLevel === AUTO_THINKING) this.ctx.session.setThinkingLevel(AUTO_THINKING);
 						const value = formatModelSelectorValue(selectorValue, this.ctx.session.configuredThinkingLevel());
-						if (onPreset) editSessionModelRole(this.ctx.settings, this.ctx.session, "default", value);
+						if (recorded) editSessionModelRole(this.ctx.settings, this.ctx.session, "default", value);
 						else this.ctx.settings.overrideModelRoles({ default: value });
 						this.ctx.statusLine.refresh();
 						this.ctx.updateEditorBorderColor();
 					} else {
 						const value = formatModelSelectorValue(selectorValue, thinkingLevel);
-						if (onPreset) {
+						if (recorded) {
 							editSessionModelRole(this.ctx.settings, this.ctx.session, role, value);
 						} else if (scope === "session") {
 							this.ctx.settings.overrideModelRoles({ [role]: value });
@@ -1593,7 +1680,7 @@ export class SelectorController {
 					const roleInfo = getRoleInfo(role, this.ctx.settings, scope);
 					this.ctx.showStatus(
 						`${scopeLabel} ${roleInfo.tag ?? roleInfo.name ?? role} model: ${selectorValue}` +
-							(onPreset ? " (this session)" : scope === "session" ? "" : " — active model unchanged"),
+							(recorded ? " (this session)" : scope === "session" ? "" : " — active model unchanged"),
 						feedback.state,
 					);
 					return true;
@@ -1608,7 +1695,8 @@ export class SelectorController {
 			onUnassign: async (role, scope) => {
 				const releaseDefaultMutation = role === "default" ? await this.#acquireDefaultRoleMutation() : undefined;
 				try {
-					if (editSessionModelRole(this.ctx.settings, this.ctx.session, role, undefined)) {
+					if (source.modelRoleStorage === "session") {
+						editSessionModelRole(this.ctx.settings, this.ctx.session, role, undefined);
 						const roleInfo = getRoleInfo(role, this.ctx.settings, "session");
 						this.ctx.showStatus(
 							`${roleInfo.tag ?? roleInfo.name ?? role} role cleared (this session)`,
@@ -1695,10 +1783,10 @@ export class SelectorController {
 			onRoleFastChange: (role, fast, scope) => {
 				const settings = this.ctx.settings;
 				try {
-					// Same layers as role assignments: Session is a runtime override, Global/Project persist,
-					// and a session on a model preset keeps the edit to itself until `/modelpreset save`.
-					const onPreset = sessionModelPresetInEffect(settings) !== undefined;
-					if (onPreset) settings.setModelRoleFast(role, fast);
+					// Same layers as role assignments: Session is a runtime override, Global/Project persist, and a
+					// session on a model preset or with session storage records the edit until `/modelpreset save`.
+					const recorded = source.modelRoleStorage === "session";
+					if (recorded) editSessionModelRoleFast(settings, this.ctx.session, role, fast);
 					else if (scope === "session") settings.overrideModelRoleFast({ [role]: fast ?? null });
 					else if (scope === "project") {
 						if (fast === undefined) settings.clearProjectModelRoleFast(role, { preserveRuntime: true });
@@ -1713,7 +1801,7 @@ export class SelectorController {
 					const state = fast === undefined ? "unset" : fast ? "on" : "off";
 					this.ctx.showStatus(
 						`${scope.charAt(0).toUpperCase()}${scope.slice(1)} ${roleInfo.tag ?? roleInfo.name ?? role} fast mode: ${state}` +
-							(onPreset ? " (this session)" : ""),
+							(recorded ? " (this session)" : ""),
 						feedback.state,
 					);
 				} catch (error) {
@@ -1918,9 +2006,10 @@ export class SelectorController {
 					options: {
 						initialProviderId: hubOptions.initialProviderId,
 						initialScope: hubOptions.initialScope,
-						currentSelector: this.ctx.session.model
-							? `${this.ctx.session.model.provider}/${this.ctx.session.model.id}`
-							: undefined,
+						currentSelector: () => {
+							const model = this.ctx.session.model;
+							return model ? `${model.provider}/${model.id}` : undefined;
+						},
 					},
 					terminalRows: () => size().rows,
 					terminalColumns: () => size().columns,
