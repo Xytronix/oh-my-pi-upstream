@@ -21,14 +21,10 @@ import { classifyProviderHttpError, siteHosts, toSearchSources, withHardTimeout 
 
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 40;
+/** GA caps excerpts across all results; the beta cap was 10k chars per result, so keep that for the default count. */
+const MAX_EXCERPT_CHARS_TOTAL = DEFAULT_NUM_RESULTS * 10_000;
 const PARALLEL_MCP_URL = "https://mcp.parallel.ai/mcp";
 const PARALLEL_SEARCH_URL = "https://api.parallel.ai/v1/search";
-/**
- * Excerpt characters requested per result. `max_chars_total` is shared across results and Parallel
- * returns fewer results when it is too small, so the total scales with the requested count. The
- * search tool shows ~240 chars per snippet; the rest feeds evidence digests.
- */
-const PARALLEL_EXCERPT_CHARS_PER_RESULT = 1_000;
 
 /** Query-string caps for Parallel: natural-language objective, no field operators. */
 const PARALLEL_QUERY_SYNTAX = { phrases: true, negation: true, or: true } as const;
@@ -94,23 +90,15 @@ function cloudRefusal(text: string): { code: string | null; message: string } {
 }
 
 /** Parallel's REST search body, which Stencil Cloud forwards unchanged. */
-function searchBody(
-	objective: string,
-	queries: string[],
-	numResults: number,
-	sourcePolicy?: ParallelSourcePolicy,
-): string {
+function searchBody(objective: string, queries: string[], sourcePolicy?: ParallelSourcePolicy): string {
 	const nonEmptyQueries = queries.filter(query => query.trim().length > 0);
 	return JSON.stringify({
 		objective,
 		// v1 requires a non-empty query; beta accepted an objective alone.
 		search_queries: nonEmptyQueries.length > 0 ? nonEmptyQueries : [objective],
 		mode: "fast",
-		max_chars_total: numResults * PARALLEL_EXCERPT_CHARS_PER_RESULT,
-		advanced_settings: {
-			max_results: numResults,
-			...(sourcePolicy && { source_policy: sourcePolicy }),
-		},
+		max_chars_total: MAX_EXCERPT_CHARS_TOTAL,
+		...(sourcePolicy && { advanced_settings: { source_policy: sourcePolicy } }),
 	});
 }
 
@@ -279,7 +267,6 @@ async function searchWithAuthStorage(
 		timeoutMs?: number;
 		fetch?: FetchImpl;
 		mcpQuery: string;
-		numResults: number;
 		keylessAllowed?: boolean;
 	},
 	authStorage: AuthStorage,
@@ -288,7 +275,7 @@ async function searchWithAuthStorage(
 ): Promise<ParallelSearchResult> {
 	const hasConfiguredAuth = authStorage.keys.source("parallel") !== undefined;
 	const apiKey = await authStorage.keys.get("parallel", sessionId, { signal: params.signal });
-	const body = searchBody(objective, queries, params.numResults, sourcePolicy);
+	const body = searchBody(objective, queries, sourcePolicy);
 	if (!apiKey) {
 		// A failed credential lookup must not admit anonymous search to the automatic chain.
 		if (hasConfiguredAuth) {
@@ -372,7 +359,6 @@ export async function searchParallel(
 				timeoutMs: params.timeoutMs,
 				fetch: params.fetch,
 				mcpQuery,
-				numResults,
 				keylessAllowed: params.keylessAllowed,
 			},
 			authStorage,
@@ -380,9 +366,9 @@ export async function searchParallel(
 			sourcePolicy,
 		);
 
-		// `source_policy` takes bare domains, so the response can lead with results outside a
-		// `site:` path or `inurl:`. Keep in-scope results ahead of the cut; the central scope
-		// filter discards the rest regardless.
+		// `source_policy` takes bare domains and the request carries no result count, so the
+		// response can lead with results outside a `site:` path or `inurl:`. Keep in-scope results
+		// ahead of the cut; the central scope filter discards the rest regardless.
 		const scope = scopeConstraints(parsed);
 		const ranked = scope
 			? [...result.sources.filter(scope.matches), ...result.sources.filter(source => !scope.matches(source))]

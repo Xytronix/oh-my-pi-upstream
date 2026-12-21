@@ -29,7 +29,7 @@ const source = {
 	snippet: "First excerpt\n\nSecond excerpt",
 	publishedDate: "2025-01-01",
 };
-const defaults = { mode: "fast", max_chars_total: 10_000 };
+const defaults = { mode: "fast", max_chars_total: 100_000 };
 
 function rpc(result: object, sse = false) {
 	return (request: { id?: string }) => {
@@ -80,7 +80,7 @@ afterEach(() => {
 });
 
 describe("Parallel REST", () => {
-	it("posts an API-key search to the v1 endpoint with nested advanced settings and maps sources", async () => {
+	it("posts an API-key search to the v1 endpoint and maps sources", async () => {
 		const f = fixture();
 		expect(await searchParallel({ query: "query", num_results: 3, fetch: f.fetch }, restKey())).toMatchObject({
 			provider: "parallel",
@@ -94,13 +94,7 @@ describe("Parallel REST", () => {
 			"Content-Type": "application/json",
 			"x-api-key": "parallel-key",
 		});
-		expect(request.body).toEqual({
-			objective: "query",
-			search_queries: ["query"],
-			mode: "fast",
-			max_chars_total: 3_000,
-			advanced_settings: { max_results: 3 },
-		});
+		expect(request.body).toEqual({ ...defaults, objective: "query", search_queries: ["query"] });
 		expect(new Headers(f.request().headers).has("parallel-beta")).toBe(false);
 	});
 
@@ -132,7 +126,7 @@ describe("Parallel REST", () => {
 				...defaults,
 				objective,
 				search_queries: [objective],
-				advanced_settings: { max_results: 10, source_policy: policy },
+				advanced_settings: { source_policy: policy },
 			});
 		},
 	);
@@ -202,12 +196,7 @@ describe("Parallel through Stencil Cloud", () => {
 			"Bearer stencil-token-ok",
 			"session-1",
 		]);
-		expect(JSON.parse(String(init?.body))).toEqual({
-			...defaults,
-			objective: "query",
-			search_queries: ["query"],
-			advanced_settings: { max_results: 10 },
-		});
+		expect(JSON.parse(String(init?.body))).toEqual({ ...defaults, objective: "query", search_queries: ["query"] });
 	});
 
 	it.each([
