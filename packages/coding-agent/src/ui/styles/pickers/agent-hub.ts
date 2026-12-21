@@ -156,8 +156,11 @@ export interface HubAgentsView {
 	readonly counts: Readonly<Record<AgentStatus, number>>;
 	readonly aggregate: AggregateMetrics;
 	readonly notice?: string;
-	/** Whether the selected row can be resumed (`r`) or terminated (`x`). */
-	readonly controls: { readonly resume: boolean; readonly cancel: boolean };
+	/**
+	 * Whether the selected row is a Supervisor-owned execution (`owned`), and whether it can be
+	 * resumed (`r`) or terminated (`x`).
+	 */
+	readonly controls: { readonly owned: boolean; readonly resume: boolean; readonly cancel: boolean };
 	/** The saved-agent scan still runs. */
 	readonly loading: boolean;
 	readonly statusFilter: HubStatusFilter;
@@ -760,11 +763,15 @@ function keyHints(pen: Pen, view: HubAgentsView, narrowDetails: boolean, inner: 
 	const esc = bindingGlyph("tui.select.cancel", "escape", theme);
 	const pages = `${bindingGlyph("tui.select.pageUp", "pageUp", theme)}/${bindingGlyph("tui.select.pageDown", "pageDown", theme)}`;
 	const tab = keyLabel(theme, "tab");
-	// `r`/`x` show only when the selected row supports them (owned capabilities, native lifecycle).
-	const manage = [view.controls.resume ? "r:resume" : "", view.controls.cancel ? "x:terminate" : ""]
-		.filter(Boolean)
-		.map(hint => `${hint}  `)
-		.join("");
+	// A Supervisor-owned row shows `r`/`x` only when the execution supports them; native rows keep revive/kill.
+	const manage = view.controls.owned
+		? [view.controls.resume ? "r:resume" : "", view.controls.cancel ? "x:terminate" : ""]
+				.filter(Boolean)
+				.map(hint => `${hint}  `)
+				.join("")
+		: inner < FULL_HINTS_WIDTH
+			? "r/x:manage  "
+			: "r:revive  x:kill  ";
 	if (narrowDetails)
 		return pen.theme.fg(
 			"dim",

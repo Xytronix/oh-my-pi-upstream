@@ -151,6 +151,38 @@ test("Clear search restores the roster and activity results on their respective 
 	}
 });
 
+test("x on a killed native agent releases it again instead of refusing", async () => {
+	await using ui = await nativeShell();
+	const agents = [agent("Main", { kind: "main" }), agent("Gamma", { status: "aborted" })];
+	const released: string[] = [];
+	ui.shell.overlays.show(() => (
+		<AgentHub
+			registry={{ list: () => agents, get: id => agents.find(agent => agent.id === id), onChange: () => () => {} }}
+			observers={{ getSessions: () => [], getSession: () => undefined, onChange: () => () => {} }}
+			activity={{ setLive: () => {}, sync: async () => {}, query: () => [], recent: () => [] }}
+			irc={{ unreadCount: () => 0 }}
+			lifecycle={() => ({
+				ensureLive: async () => {},
+				release: async id => {
+					released.push(id);
+					return true;
+				},
+			})}
+			loadPersisted={async () => {}}
+			hubKeys={[]}
+			rows={() => 30}
+			onDone={() => {}}
+		/>
+	));
+	const picker = ui.node("picker");
+	ui.send({ ev: "select", sf: ui.sf, id: picker.id, item: "Gamma" });
+	const kill = (ui.node("picker").p as TspPickerProps).actions!.find(action => action.id === "kill")!;
+	expect(kill.disabled).toBeUndefined();
+	ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "kill" });
+	await Bun.sleep(5);
+	expect(released).toEqual(["Gamma"]);
+});
+
 pickerSuite({
 	dir: "overlays/agent-hub",
 	mount(caseName) {

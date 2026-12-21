@@ -711,14 +711,19 @@ export function AgentHub<T extends AgentRecordLike>(
 			touch();
 			return;
 		}
-		// A killed worker has nothing left to terminate; `x` never releases it again.
-		if (ref.kind === "main" || ref.status === "aborted") {
+		if (ref.kind === "main") {
 			notice = `"${ref.id}" is not a terminable worker execution.`;
 			touch();
 			return;
 		}
 		const owned = ownedCapability(ref, "cancel");
 		if (owned) {
+			// A terminated Supervisor execution has nothing left to terminate.
+			if (ref.status === "aborted") {
+				notice = `"${ref.id}" is not a terminable worker execution.`;
+				touch();
+				return;
+			}
 			if (!owned.available) {
 				notice = owned.reason;
 				touch();
@@ -1470,7 +1475,7 @@ export function AgentHub<T extends AgentRecordLike>(
 						readOnly ??
 						(!selected
 							? true
-							: selected.status === "aborted"
+							: ownedCancel && selected.status === "aborted"
 								? "Killed agents have nothing left to terminate"
 								: ownedCancel && !ownedCancel.available
 									? ownedCancel.reason
@@ -1630,15 +1635,13 @@ export function AgentHub<T extends AgentRecordLike>(
 			aggregate: aggregateNow(at),
 			notice,
 			controls: {
+				owned: ownedCancel !== undefined,
 				resume: ownedResume
 					? ownedResume.available
 					: selected?.kind === "sub" && (selected.status === "parked" || selected.status === "aborted"),
 				cancel: ownedCancel
-					? ownedCancel.available
-					: selected !== undefined &&
-						selected.kind !== "advisor" &&
-						selected.kind !== "main" &&
-						selected.status !== "aborted",
+					? ownedCancel.available && selected?.status !== "aborted"
+					: selected !== undefined && selected.kind !== "advisor" && selected.kind !== "main",
 			},
 			loading,
 			statusFilter,

@@ -47,6 +47,7 @@
 - A table whose columns are ordered periods of one quantity (`Q1 | Q2 | Q3 | Q4`, `Jan | Feb | …`, `2023 | 2024 | …`) with up to six named rows charts as one colored line per row, instead of a one-hue heatmap or bars grouped by period
 - Running tool rows show their ticking seconds again: the transcript stopped passing a call's start time to its card, so the clock never appeared while a call ran
 - Background job results saved without a status (older sessions) read as completed again instead of `unknown`, and no longer hold a folded transcript span open
+- Agent hub `x` kills an already-killed subagent again (releasing it as before) instead of refusing, and the hub hints read `r:revive  x:kill` for native agents
 
 ## [19.8.6] - 2026-12-20
 
