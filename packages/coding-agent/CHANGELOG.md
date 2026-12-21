@@ -42,7 +42,6 @@
 
 ### Removed
 
-- Removed the never-registered Exa Websets MCP helpers (`fetchWebsetsTools`, `callWebsetsTool`, `callExaTool`, `MCPWrappedTool`, `createMCPToolFromServer`) from the `@oh-my-pi/pi-coding-agent/exa` exports ([#22071](https://github.com/can1357/oh-my-pi/pull/22071) by [@Xytronix](https://github.com/Xytronix))
 - Removed the `image_gen` `provider` argument, which bypassed the configured image role chain; pass a `provider/id` selector as `model` instead
 
 ### Fixed
