@@ -88,6 +88,7 @@
 - A new session started on `auto` thinking no longer records the `auto` selector before its first turn resolves an effort
 - `git worktree add` chained after other commands in the bash tool (for example `cd x && git worktree add ../wt`) is copy-on-write cloned again
 - A language server is no longer given a Git checkout at or above the home directory (a dotfiles repository) as an extra workspace folder when a file inside it is opened
+- `/stats` and `/trace` sync sessions into the dashboard again: since ingest started at bind, the dashboards they opened stopped picking up new sessions
 
 ## [19.8.6] - 2026-12-20
 

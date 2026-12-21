@@ -85,11 +85,19 @@ export async function launchStatsDashboard(
 	let requestedAddressIgnored = false;
 
 	if (!activeStatsServer) {
-		activeStatsServer = await stats.startServer(args.port, args.host, { judge, journaledGatewayClients });
+		activeStatsServer = await stats.startServer(args.port, args.host, {
+			judge,
+			journaledGatewayClients,
+			ingest: true,
+		});
 	} else {
 		requestedAddressIgnored = args.port !== activeStatsServer.port || args.host !== activeStatsServer.hostname;
 		// Resolves to the live in-process server; refreshes the judge and ingest policy.
-		await stats.startServer(activeStatsServer.port, activeStatsServer.hostname, { judge, journaledGatewayClients });
+		await stats.startServer(activeStatsServer.port, activeStatsServer.hostname, {
+			judge,
+			journaledGatewayClients,
+			ingest: true,
+		});
 	}
 
 	const url = stats.formatStatsDashboardUrl(activeStatsServer.hostname, activeStatsServer.port);

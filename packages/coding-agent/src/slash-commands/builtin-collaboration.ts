@@ -244,6 +244,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				const { formatStatsDashboardUrl, startServer } = await import("@oh-my-pi/omp-stats");
 				const { hostname, port } = await startServer(undefined, undefined, {
 					journaledGatewayClients: cfgStatsJournaledGatewayClients.get(runtime.settings),
+					ingest: true,
 				});
 				await runtime.output(
 					`${formatStatsDashboardUrl(hostname, port)}/#/traces?s=${encodeURIComponent(sessionFile)}`,
