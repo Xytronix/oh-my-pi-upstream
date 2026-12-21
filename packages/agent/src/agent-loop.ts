@@ -1791,15 +1791,6 @@ async function runLoopBody(
 					stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
 				}
 				newMessages.push(message);
-				// Cursor executes inside the provider response. Agent persists these
-				// out of band, but this loop has its own context snapshot: without
-				// the pairs a steering continuation replays orphaned executed calls.
-				const cursorToolResults = preparedProviderCall.cursorToolResults;
-				if (cursorToolResults) {
-					currentContext.messages.push(...cursorToolResults);
-					newMessages.push(...cursorToolResults);
-					if (!config.cursorOnToolResult) emitInputMessages(stream, cursorToolResults);
-				}
 
 				// The escalation choice (if any) applied to the call above; clear it so
 				// only the single escalation turn carries the forced choice.
@@ -1827,7 +1818,7 @@ async function runLoopBody(
 					const toolCallAbortMessages =
 						message.toolCallAbortMessages ??
 						(scopedAbort ? buildToolCallAbortMessages(message, scopedAbort) : undefined);
-					const toolResults: ToolResultMessage[] = cursorToolResults ?? [];
+					const toolResults: ToolResultMessage[] = [];
 					for (const toolCall of toolCalls) {
 						// Fork: persisted placeholder results prefer the stable classification
 						// stub over full diagnostics (provider-generic; cursor + bedrock
@@ -1917,7 +1908,7 @@ async function runLoopBody(
 					softRequiredTool !== undefined && !hardToolChoiceBlocks(config.toolChoice, softRequiredTool);
 				const softNonCompliant = softGateActive && !calledOnlyRequiredTool;
 
-				const toolResults: ToolResultMessage[] = cursorToolResults ?? [];
+				const toolResults: ToolResultMessage[] = [];
 				const additionalMessages: AgentMessage[] = [];
 				let unresolvedToolCallIds: string[] | undefined;
 				// Whether the next request is the rest of this turn, not a new one: the forced call of a soft
@@ -1981,7 +1972,7 @@ async function runLoopBody(
 					toolResults.push(...executionResult.toolResults);
 					unresolvedToolCallIds = executionResult.unresolvedToolCallIds;
 
-					for (const result of executionResult.toolResults) {
+					for (const result of toolResults) {
 						currentContext.messages.push(result);
 						newMessages.push(result);
 					}
@@ -2204,8 +2195,6 @@ interface PreparedProviderCall {
 	ownedDialect: Dialect | undefined;
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
-	/** Exec results already delivered out of band, retained for this loop's next request. */
-	cursorToolResults?: ToolResultMessage[];
 	/** Preparation phases of the call, when the loop times it ({@link RequestPreparation}). */
 	laps?: Laps;
 }
@@ -2592,17 +2581,6 @@ async function streamAssistantResponse(
 				onResponse: captureOnResponse,
 				cursorOnToolResult: collectCursorToolResult,
 				liveSteering: providerCall.liveSteering,
-				...(model.api === "cursor-agent"
-					? {
-							cursorOnToolResult: async (result: ToolResultMessage) => {
-								const results = (providerCall.cursorToolResults ??= []);
-								const index = results.push(result) - 1;
-								const transformed = await config.cursorOnToolResult?.(result);
-								if (transformed) results[index] = transformed;
-								return results[index];
-							},
-						}
-					: {}),
 			});
 			if (promptToolWireTools && ownedDialect) {
 				// Re-materialize in-band tool-call text as native toolCall content blocks
