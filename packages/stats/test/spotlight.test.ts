@@ -754,6 +754,30 @@ describe("Spotlight compounding", () => {
 	});
 });
 
+describe("Spotlight session folders", () => {
+	it("labels a session with its decoded transcript folder, and relabels rows stored raw", async () => {
+		await writeCut("labeled.jsonl");
+		await syncAllSessions({ workers: 1 });
+		const db = await initDb();
+		expect(db.query<{ folder: string }, []>("SELECT folder FROM spotlight_sessions").all()).toEqual([
+			{ folder: "/repo/" },
+		]);
+
+		db.run(
+			"INSERT INTO spotlight_sessions (session_file, folder, marked_at) VALUES ('/x/raw.jsonl', '--work--pi--', 1)",
+		);
+		db.run("DELETE FROM meta WHERE key = 'spotlight_v9_folder_label'");
+		closeDb();
+
+		const reopened = await initDb();
+		expect(
+			reopened
+				.query<{ folder: string }, []>("SELECT folder FROM spotlight_sessions WHERE session_file = '/x/raw.jsonl'")
+				.get(),
+		).toEqual({ folder: "/work/pi/" });
+	});
+});
+
 describe("Spotlight tool-output share", () => {
 	it("splits every session's context into shaped and outside groups", async () => {
 		const sessions = [

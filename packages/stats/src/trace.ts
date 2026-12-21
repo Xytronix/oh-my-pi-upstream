@@ -14,7 +14,7 @@ import * as path from "node:path";
 import { getSessionsDir, inflateGzipContent, isEnoent, peekFileInflated } from "@oh-my-pi/pi-utils";
 import { initDb } from "./db";
 import {
-	extractFolderFromPath,
+	sessionFolderLabel,
 	finiteTokenCount,
 	isToolExecutionError,
 	parseAllSessionEntries,
@@ -1263,11 +1263,6 @@ let diskRootsMemo:
 	| undefined;
 const DISK_ROOTS_TTL_MS = 5_000;
 
-/** Preserve historical trace labels; never use lossy storage keys as project identity. */
-function traceFolderLabel(sessionPath: string): string {
-	return extractFolderFromPath(sessionPath).replace(/--/g, "/");
-}
-
 async function scanDiskRoots(limit: number): Promise<Array<{ file: string; mtimeMs: number; startedAt: number }>> {
 	const now = Date.now();
 	const sessionsDir = getSessionsDir();
@@ -1333,7 +1328,7 @@ export async function listSessionSummaries(limit = 100, q?: string): Promise<Ses
 		if (!fold) {
 			fold = {
 				file: rootFile,
-				folder: traceFolderLabel(rootFile),
+				folder: sessionFolderLabel(rootFile),
 				title: null,
 				startedAt: row.startedAt,
 				endedAt: row.endedAt,
@@ -1375,7 +1370,7 @@ export async function listSessionSummaries(limit = 100, q?: string): Promise<Ses
 		}
 		byRoot.set(root.file, {
 			file: root.file,
-			folder: traceFolderLabel(root.file),
+			folder: sessionFolderLabel(root.file),
 			title: null,
 			startedAt: root.startedAt,
 			endedAt: root.mtimeMs,
@@ -1395,7 +1390,7 @@ export async function listSessionSummaries(limit = 100, q?: string): Promise<Ses
 		folds.map(async fold => {
 			const metadata = await readSessionMetadata(fold.file);
 			fold.title = metadata.title;
-			fold.folder = metadata.cwd ?? traceFolderLabel(fold.file);
+			fold.folder = metadata.cwd ?? sessionFolderLabel(fold.file);
 			fold.models = [...fold.modelSet].sort();
 		}),
 	);

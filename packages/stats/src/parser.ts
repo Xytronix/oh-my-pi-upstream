@@ -81,6 +81,11 @@ export function extractFolderFromPath(sessionPath: string): string {
 	return rel.split(path.sep)[0];
 }
 
+/** Display label of the transcript directory: `--work--pi--` reads as `/work/pi/`. Stable per session, unlike the header cwd. */
+export function sessionFolderLabel(sessionPath: string): string {
+	return extractFolderFromPath(sessionPath).replace(/--/g, "/");
+}
+
 /**
  * Check if an entry is an assistant message.
  */
@@ -875,9 +880,9 @@ export async function parseSessionFile(
 	let info: nodeFs.Stats;
 	let checkpoint: string;
 	let read: number;
-	// Spotlight rows keep the transcript directory's folder; session metadata may move `folder` to the cwd.
-	const sessionFolder = extractFolderFromPath(sessionPath);
-	let folder = sessionFolder;
+	// Spotlight rows keep the transcript directory's decoded label; session metadata may move `folder` to the cwd.
+	const sessionFolder = sessionFolderLabel(sessionPath);
+	let folder = extractFolderFromPath(sessionPath);
 	const agentType = classifyAgentType(sessionPath);
 	const stats: MessageStatsInput[] = [];
 	const userStats: UserMessageStats[] = [];

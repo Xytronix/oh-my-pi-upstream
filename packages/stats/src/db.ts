@@ -160,6 +160,9 @@ const SPOTLIGHT_TOGGLE_BACKFILL_KEY = "spotlight_v6_toggle";
 // Results the judge ranked (`ranker: judge`), or that the `auto` ranker's fallback (the judge) reranked after Spotlight
 // failed, carry `sp_reranked` and the judge's spend in `sp_cost`; experiment sessions parsed before are re-parsed once.
 const SPOTLIGHT_RERANKED_BACKFILL_KEY = "spotlight_v8_reranked";
+// Spotlight sessions once stored the raw transcript directory (`--work--pi--`) as their folder; rows written
+// before the decoded label are relabeled once (INSERT OR IGNORE keeps the first row, so a re-parse would not).
+const SPOTLIGHT_FOLDER_LABEL_BACKFILL_KEY = "spotlight_v9_folder_label";
 /**
  * Meta key held while reconciliation or repricing may not have settled: each
  * sync holds it from its start and repricing that changes rows sets it anew.
@@ -669,6 +672,7 @@ function initializeStatsDatabase(database: Database): void {
 	reparseSpotlightSessions(database, SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY);
 	reparseModifiedSince(database, SPOTLIGHT_TOGGLE_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
 	reparseSpotlightSessions(database, SPOTLIGHT_RERANKED_BACKFILL_KEY);
+	backfillSpotlightFolderLabels(database);
 	reparseModifiedSince(database, SNAPCOMPACT_COMPACTIONS_BACKFILL_KEY, SNAPCOMPACT_COMPACTIONS_SINCE_MS);
 	reparseModifiedSince(database, MODEL_USAGE_PURPOSE_BACKFILL_KEY, MODEL_USAGE_SINCE_MS);
 	reparseModifiedSince(database, TOOL_APPROVALS_BACKFILL_KEY, TOOL_APPROVALS_SINCE_MS);
@@ -1021,6 +1025,20 @@ function reparseSpotlightSessions(database: Database, key: string): void {
 	database.transaction(() => {
 		database.run("DELETE FROM file_offsets WHERE session_file IN (SELECT session_file FROM spotlight_sessions)");
 		database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(key, BACKFILL_COMPLETE);
+	})();
+}
+
+/** Relabel Spotlight sessions stored with the raw transcript directory as their folder; see `sessionFolderLabel` in parser.ts. */
+function backfillSpotlightFolderLabels(database: Database): void {
+	const row = database
+		.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?")
+		.get(SPOTLIGHT_FOLDER_LABEL_BACKFILL_KEY);
+	if (row?.value === BACKFILL_COMPLETE) return;
+	database.transaction(() => {
+		database.run("UPDATE spotlight_sessions SET folder = replace(folder, '--', '/') WHERE folder LIKE '%--%'");
+		database
+			.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+			.run(SPOTLIGHT_FOLDER_LABEL_BACKFILL_KEY, BACKFILL_COMPLETE);
 	})();
 }
 
