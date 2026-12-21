@@ -14,12 +14,11 @@ import {
 	isDashScopeTokenLimitText,
 	isOpaqueStatusBody,
 	isUsageLimitStatus,
+	isZaiNoResourcePackageText,
 	matchesUsageLimitText,
 	parseJsonBody,
 	parseRateLimitReason,
 } from "./rate-limit";
-
-const ZAI_NO_RESOURCE_PACKAGE_PATTERN = /no resource package|please recharge|\b1113\b/i;
 
 export const Flag = {
 	Class: 0x1000,
@@ -799,7 +798,7 @@ function classifyText(
 			kinds |= Flag.ContentBlocked;
 			if (provider === "cursor") kinds |= Flag.AccountPolicy;
 		}
-		if (ZAI_NO_RESOURCE_PACKAGE_PATTERN.test(errorMessage)) kinds |= Flag.AccountPolicy;
+		if (isZaiNoResourcePackageText(errorMessage)) kinds |= Flag.AccountPolicy;
 		if (
 			isAnthropicAccountPolicyText(errorMessage, provider, statusClean) ||
 			GOOGLE_AI_PLAN_REQUIRED_PATTERN.test(errorMessage) ||
@@ -822,7 +821,7 @@ function classifyText(
 		// excluded from this gate: a 402 whose body merely mentions concurrency
 		// still classifies as a usage limit, mirroring isUsageLimitOutcome.
 		const concurrencyExcluded = reason === "CONCURRENT_LIMIT" && statusClean !== 402;
-		const isZaiNoResourcePackage = ZAI_NO_RESOURCE_PACKAGE_PATTERN.test(cleanMessage);
+		const isZaiNoResourcePackage = isZaiNoResourcePackageText(cleanMessage);
 		if (
 			!concurrencyExcluded &&
 			!isZaiNoResourcePackage &&

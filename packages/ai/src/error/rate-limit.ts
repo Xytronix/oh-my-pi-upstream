@@ -47,7 +47,15 @@ const PREPAID_BALANCE_EXHAUSTED_PATTERN =
 // "Your project has exceeded its monthly spending cap" (#13090). The `\b` after
 // `cap` keeps "spending capacity" — a throttle, not a billing ceiling — out.
 const SPEND_LIMIT_PATTERN = /spend(?:ing)?[\s_-]?(?:limit|cap)\b/i;
-const ZAI_NO_RESOURCE_PACKAGE_PATTERN = /no resource package|please recharge|\b1113\b/i;
+// Z.AI's 1113 "no resource package" refusal, matched only in Z.AI's envelope (the
+// phrase, a JSON `code` of 1113 or the bracketed `[1113]` message prefix) so another
+// provider's "please recharge" balance error or a stray 1113 keeps its own class.
+const ZAI_NO_RESOURCE_PACKAGE_PATTERN = /no resource package|"code\\?"\s*:\s*\\?"?1113\b|\[1113\]/i;
+
+/** Whether `text` is Z.AI's 1113 no-resource-package refusal. */
+export function isZaiNoResourcePackageText(text: string): boolean {
+	return ZAI_NO_RESOURCE_PACKAGE_PATTERN.test(text);
+}
 // LiteLLM rejects a spent virtual key with HTTP 422 and either "Budget
 // Exceeded" or "Budget has been exceeded!", not a quota/usage-limit phrase.
 const BUDGET_EXCEEDED_PATTERN = /\bbudget(?:[\s_-]+has[\s_-]+been)?[\s_-]+exceeded\b/i;

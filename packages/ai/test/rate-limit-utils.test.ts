@@ -227,6 +227,9 @@ describe("parseRateLimitReason", () => {
 		["Google API error (429): Too many requests", "RATE_LIMIT_EXCEEDED"],
 		// Z.AI 1113 (no resource package) is a permanent refusal, not a 30-minute quota wait.
 		[ZAI_NO_RESOURCE_PACKAGE, "UNKNOWN"],
+		// Only Z.AI's own envelope is 1113: another provider's recharge notice or a stray 1113 keeps its class.
+		["402 Insufficient balance, please recharge your account", "QUOTA_EXHAUSTED"],
+		["429 Too many requests, request id 1113", "RATE_LIMIT_EXCEEDED"],
 	])("%s → %s", (message, reason) => {
 		expect<string>(parseRateLimitReason(message)).toBe(reason);
 	});
@@ -343,6 +346,7 @@ describe("isUsageLimit", () => {
 		// #13090: Google's "spending cap" wording.
 		["monthly spending cap", "Google API error (429): Your project has exceeded its monthly spending cap.", true],
 		["Z.AI 1113 no resource package", ZAI_NO_RESOURCE_PACKAGE, false],
+		["another provider's please-recharge balance", "402 Insufficient balance, please recharge your account", true],
 		// Bare Connect resource_exhausted is capacity, not a usage-limit burn; Google's quota phrasing still rotates.
 		["bare Connect resource_exhausted", "Connect error resource_exhausted: Error", false],
 		["bare resource_exhausted", "resource_exhausted", false],
@@ -463,6 +467,7 @@ describe("isUsageLimitOutcome", () => {
 		[undefined, "Connect error resource exhausted: Error", false],
 		[undefined, "resource_exhausted", false],
 		[429, ZAI_NO_RESOURCE_PACKAGE, false],
+		[402, "402 Insufficient balance, please recharge your account", true],
 		...[403, undefined, 429].map(status => [status, XAI_CREDITS, true] as const),
 		[402, OPENROUTER_INFLIGHT, true],
 		[402, "Insufficient credits. Add more using https://openrouter.ai/settings/credits", true],

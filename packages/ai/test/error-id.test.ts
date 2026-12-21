@@ -271,6 +271,16 @@ describe("error-id classification", () => {
 		expect(AIError.retriable(id)).toBe(false);
 	});
 
+	it("keeps another provider's please-recharge balance error a usage limit, not Z.AI's 1113", () => {
+		const id = classifyMessage("402 Insufficient balance, please recharge your account", {
+			api: "openai-completions",
+			provider: "deepseek",
+			errorStatus: 402,
+		});
+		expect(AIError.is(id, AIError.Flag.AccountPolicy)).toBe(false);
+		expect(AIError.is(id, AIError.Flag.UsageLimit)).toBe(true);
+	});
+
 	it("classifies only the matching Codex ChatGPT-account model entitlement denial as account policy", () => {
 		const errorMessage =
 			"The 'gpt-daybreak-blue-latest' model is not supported when using Codex with a ChatGPT account. (code=invalid_request_error)";
