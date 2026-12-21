@@ -53,8 +53,7 @@ export const imageGenSchema = type({
 	"aspect_ratio?": aspectRatioSchema,
 	"image_size?": imageSizeSchema,
 	"input?": inputImageSchema.array().describe("input images"),
-	"model?": type("string").describe("image model selector"),
-	"provider?": type("string").describe("image provider for this request; overrides the configured image role chain"),
+	"model?": type("string").describe("image model selector for this request"),
 });
 export type ImageGenParams = typeof imageGenSchema.infer;
 
@@ -261,12 +260,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 			const registry = ctx.modelRegistry;
 			const pool = roleCandidatePool("image", effectiveSettings, registry);
 			let candidates: ImageCandidate[];
-			if (params.provider) {
-				const selected = pool.find(model => model.provider === params.provider || model.id === params.provider);
-				if (!selected)
-					throw new Error(`Image provider selector did not match an available model: ${params.provider}`);
-				candidates = [{ model: selected }];
-			} else if (params.model) {
+			if (params.model) {
 				const selected = resolveModelRoleValue(params.model, pool, { settings: effectiveSettings });
 				if (!selected.model)
 					throw new Error(`Image model selector did not match an available image model: ${params.model}`);

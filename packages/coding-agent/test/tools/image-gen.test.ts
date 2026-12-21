@@ -171,12 +171,6 @@ describe("imageGenTool catalog routing", () => {
 		expect(requests.map(req => req.url)).toEqual(["https://openrouter.example/v1/images"]);
 	});
 
-	it("exposes a per-request provider selector", () => {
-		const schema = JSON.stringify(imageGenTool.parameters.toJsonSchema());
-		expect(schema).toContain('"model"');
-		expect(schema).toContain('"provider"');
-	});
-
 	it.each([true, false])("forwards child requester context and retains gateway IDs (images=%s)", async hasImages => {
 		const model: Model<Api> = {
 			...catalogModel("deepinfra", "correlated-image", "openai-images"),
