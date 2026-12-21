@@ -1586,6 +1586,8 @@ export async function discoverOpenAIModelsList(
 							next_page_token?: unknown;
 							key_statuses?: unknown;
 						};
+						// A body without a data array fails discovery instead of listing
+						// nothing: an empty listing would replace the cached catalog.
 						if (!isRecord(page) || !Array.isArray(page.data)) {
 							throw new Error("Malformed model-list response: expected a data array");
 						}
@@ -1716,7 +1718,7 @@ export async function discoverOpenAIModelsList(
 		// registry's nested route identity (codex-lb `metadata.context_window`)
 		// outranks a flat `context_window` beside it.
 		const rowWindow =
-			toPositiveNumberOrUndefined(item.context_length) ?? toPositiveNumberOrUndefined(item.max_model_len);
+			toPositiveNumberOrUndefined(item.max_model_len) ?? toPositiveNumberOrUndefined(item.context_length);
 		const metadataWindow = isRecord(item.metadata)
 			? toPositiveNumberOrUndefined(item.metadata.context_window)
 			: undefined;
@@ -1929,7 +1931,7 @@ export async function discoverOpenAIModelsList(
 					: providerConfig.api;
 		const reportedLimitsContextWindow = nestedLimitsContextWindow(limits);
 		const reportedMaxTokens = advertisedOutputTokenLimit(item, limits);
-		// The published window (context_length, then max_model_len, then a
+		// The published window (max_model_len, then context_length, then a
 		// top-level max_input_tokens cap), else nested input+output limits, else
 		// local runtime metadata. LM Studio's native metadata (the only kind) reports
 		// the window its loaded instance actually serves, which must beat the
