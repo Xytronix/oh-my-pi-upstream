@@ -12,6 +12,8 @@
 
 - Devin's SWE-2.1, SWE-2 and SWE-2 Flash stay selectable on Pro, Max and Teams plans after the daily or weekly quota is spent, and a quota refused on a metered model no longer blocks them ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix))
 - Factory Droid requests no longer fail with `403 content_policy_rejected`: tools named `read`, `bash`, `edit`, `write`, `glob`, `grep`, `task` and `web_search` go out under Droid's own names (`Read`, `Execute`, `Edit`, `Create`, `Glob`, `Grep`, `Task`, `WebSearch`) on every wire, `Bash`, `Write` and `Shell` (and a tool already named like a Droid tool it would collide with) take an `omp_` prefix, and returned calls come back under the original names
+- Subagent turns and remote compactions now use the same subagent session ID, so proxies can track usage separately for each subagent ([#2](https://github.com/Xytronix/oh-my-pi-upstream/pull/2) by [@mrpops2ko](https://github.com/mrpops2ko)).
+
 ## [19.8.5] - 2026-12-20
 
 ### Changed

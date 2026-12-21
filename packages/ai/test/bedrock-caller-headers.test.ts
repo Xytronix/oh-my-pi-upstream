@@ -46,7 +46,7 @@ it("forwards ordinary caller headers but never lets callers supply SigV4's own",
 	expect(sent["x-trace"]).toBe("kept");
 	// Fork: the OpenCode session headers ride along and are signed.
 	expect(sent["x-opencode-session-id"]).toBe("conversation");
-	expect(sent["x-opencode-session"]).toBe("parent");
+	expect(sent["x-opencode-session"]).toBe("conversation");
 	expect(sent["x-opencode-project"]).toBe("project");
 	for (const [key, value] of Object.entries(forbidden)) expect(sent[key]).not.toBe(value);
 	expect(sent.authorization ?? sent.Authorization).toContain("AWS4-HMAC-SHA256");

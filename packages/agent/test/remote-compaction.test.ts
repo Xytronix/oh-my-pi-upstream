@@ -2438,6 +2438,30 @@ describe("compact() remote compaction", () => {
 		);
 	}
 
+	test("routes a subagent turn and remote compaction under the same child session", async () => {
+		const model = makeOpenAiModel({ remoteCompaction: { enabled: true, v2StreamingEnabled: false } });
+		const inferenceSession = { id: "child", parentId: "parent" };
+		const messages: UserMessage[] = [{ role: "user", content: "Start the turn", timestamp: 1 }];
+		const { fetch, requests } = recordFetch(url =>
+			url.endsWith("/responses/compact") ? v1Response() : sseResponse(assistantTextEvents("ack", "main")),
+		);
+		const options = { fetch, sessionId: inferenceSession.id };
+		const response = await ai
+			.streamSimple(model, { messages }, { ...options, apiKey: "test-key", inferenceSession })
+			.result();
+		expect(response.stopReason).toBe("stop");
+		await runCompact(makePreparation({ messagesToSummarize: messages }), model, options);
+
+		expect(pathnames(requests)).toEqual(["/v1/responses", "/v1/responses/compact"]);
+		for (const { headers } of requests) {
+			for (const name of ["x-session-affinity", "X-Session-Id", "x-opencode-session", "x-opencode-session-id"]) {
+				expect(headers.get(name)).toBe(inferenceSession.id);
+			}
+		}
+		expect(requests[0].headers.get("x-opencode-parent-session-id")).toBe(inferenceSession.parentId);
+		expect(requests[0].headers.get("x-parent-session-id")).toBe(inferenceSession.parentId);
+	});
+
 	test("V1 compact drops mixed-provider Anthropic state and keeps unrelated preserve data", async () => {
 		const compactionItem = { type: "compaction", encrypted_content: "enc-current-v1" };
 		const preparation = makePreparation({

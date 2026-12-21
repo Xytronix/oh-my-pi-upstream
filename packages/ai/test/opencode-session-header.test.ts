@@ -150,7 +150,7 @@ const unauthorized = () =>
 	});
 
 describe("opencode and gpt session header on OpenAI transports", () => {
-	it("separates the current conversation from parent affinity and prompt-cache identity", () => {
+	it("keeps fork affinity separate from parent provenance and prompt-cache identity", () => {
 		const record = setupHeaders(goCompletions(), {
 			sessionId: "transport-1",
 			promptCacheSessionId: "cache-1",
@@ -160,7 +160,7 @@ describe("opencode and gpt session header on OpenAI transports", () => {
 		expect(headers.get("x-opencode-session-id")).toBe("session-1");
 		expect(headers.get("x-opencode-parent-session-id")).toBe("parent-1");
 		expect(headers.get("x-parent-session-id")).toBe("parent-1");
-		for (const name of [SESSION, "x-session-affinity", "X-Session-Id"]) expect(headers.get(name)).toBe("parent-1");
+		for (const name of [SESSION, "x-session-affinity", "X-Session-Id"]) expect(headers.get(name)).toBe("fork-1");
 		expect(headers.get("x-opencode-project")).toBe("project-1");
 		expect(headers.get("x-opencode-client")).toBe("omp");
 		expect(headers.get("User-Agent")).toBe(CLIENT_IDENTITY);
@@ -426,7 +426,7 @@ describe("session header on the Google and Anthropic transports", () => {
 			googleSse,
 		);
 		expect(headers.get("x-opencode-session-id")).toBe("session-1");
-		expect(headers.get(SESSION)).toBe("parent-1");
+		expect(headers.get(SESSION)).toBe("session-1");
 		expect(headers.get("x-opencode-project")).toBe("project-1");
 		expect(headers.get("User-Agent")).toBe(scenario.userAgent ?? CLIENT_IDENTITY);
 		expect(headers.get("Accept")).toBe(scenario.accept);
