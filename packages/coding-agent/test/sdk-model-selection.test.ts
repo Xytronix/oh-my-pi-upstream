@@ -1181,6 +1181,24 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelFallbackMessage).toBeUndefined();
 	});
 
+	test("starts on a persistent default thinking level instead of the model's default level", async () => {
+		const astra = getBundledModel("openai-codex", "gpt-6.3-astra");
+		if (!astra?.thinking) throw new Error("Expected bundled gpt-6.3-astra with a thinking ladder");
+		const thinking = { ...astra.thinking, defaultLevel: Effort.Low };
+		fs.writeFileSync(
+			modelsPath(),
+			JSON.stringify({ providers: { "openai-codex": { modelOverrides: { "gpt-6.3-astra": { thinking } } } } }),
+		);
+		const settings = Settings.isolated({ defaultThinkingLevel: Effort.Persistent });
+		const { session } = await start({
+			...authed(["openai-codex"], { settings }),
+			settings,
+			modelPattern: "openai-codex/gpt-6.3-astra",
+		});
+		expect(session.model?.thinking?.defaultLevel).toBe(Effort.Low);
+		expect(session.configuredThinkingLevel()).toBe(Effort.Persistent);
+	});
+
 	test.each([
 		{ exclusion: "a disabled provider", values: { disabledProviders: ["anthropic"] } },
 		{

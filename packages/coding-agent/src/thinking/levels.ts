@@ -187,8 +187,9 @@ export function concreteThinkingLevel(level: ConfiguredThinkingLevel | undefined
 /**
  * Selector a new session on `model` starts with when neither the launch nor a
  * restored session pins one: the default role's explicit selector, then the
- * model's own default level (unless the user opted into `auto` or `persistent`), then the
- * configured default. Shared by session startup and the next launch's prepaint.
+ * model's own default level (unless the user opted into `auto` or `persistent`,
+ * or the model's effort support is not yet verified), then the configured
+ * default. Shared by session startup and the next launch's prepaint.
  */
 export function newSessionThinkingLevel(
 	model: Model | undefined,
@@ -199,7 +200,8 @@ export function newSessionThinkingLevel(
 	if (configuredDefault === AUTO_THINKING || configuredDefault === Effort.Persistent) {
 		return automaticThinkingLevel(model, configuredDefault);
 	}
-	return model?.thinking?.defaultLevel ?? configuredDefault;
+	const verified = model?.reasoningEffortSupport !== "unknown" && !model?.thinking?.unverified;
+	return (verified ? model?.thinking?.defaultLevel : undefined) ?? configuredDefault;
 }
 
 /**

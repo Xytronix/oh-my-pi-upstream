@@ -371,9 +371,9 @@ import { isMainThread } from "./thread/identity";
 import type { StructuredSubagentSchemaMode } from "./task/task-details";
 import {
 	AUTO_THINKING,
-	automaticThinkingLevel,
 	concreteThinkingLevel,
 	effortCeilingFor,
+	newSessionThinkingLevel,
 	parseConfiguredThinkingLevel,
 	parseThinkingLevel,
 	resolveConfiguredThinkingLevel,
@@ -2791,7 +2791,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// apply at startup: explicit option → persisted session entry → restored
 	// model selector suffix → default role's explicit selector → the host
 	// session preset's defaultThinkingLevel → selected model's defaultLevel →
-	// global settings default. A global `auto` is always
+	// global settings default. A global `auto` or `persistent` is always
 	// an explicit user choice (the setting defaults to a concrete level), so it
 	// outranks the model's defaultLevel. Run again after extension role reclaim
 	// so the final model's own defaults aren't masked by an earlier fallback
@@ -2806,29 +2806,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (restoredSessionThinkingLevel !== undefined && level === undefined) {
 			level = restoredSessionThinkingLevel;
 		}
-		if (level === undefined && !hasExplicitModel && !hasThinkingEntry && defaultRoleSpec.explicitThinkingLevel) {
-			level = defaultRoleSpec.thinkingLevel;
-		}
-		if (level === undefined && sessionModelPreset && !hasThinkingEntry) {
-			level = sessionModelPresetThinkingLevel(settings);
-		}
-		const configuredDefaultLevel = parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings));
-		if (
-			level === undefined &&
-			configuredDefaultLevel !== AUTO_THINKING &&
-			selectedModel?.reasoningEffortSupport !== "unknown" &&
-			!selectedModel?.thinking?.unverified &&
-			selectedModel?.thinking?.defaultLevel !== undefined
-		) {
-			level = selectedModel.thinking.defaultLevel;
-		}
-		if (
-			level === undefined &&
-			(selectedModel?.reasoningEffortSupport !== "unknown" || settings.isConfigured(cfgDefaultThinkingLevel))
-		) {
-			level = automaticThinkingLevel(selectedModel, configuredDefaultLevel);
-		}
-		return level;
+		if (level !== undefined) return level;
+		const roleLevel =
+			!hasExplicitModel && !hasThinkingEntry && defaultRoleSpec.explicitThinkingLevel
+				? defaultRoleSpec.thinkingLevel
+				: undefined;
+		const presetLevel =
+			sessionModelPreset && !hasThinkingEntry ? sessionModelPresetThinkingLevel(settings) : undefined;
+		// A model whose effort support is still unknown starts without a selector
+		// unless the user configured a default.
+		const configuredDefault =
+			selectedModel?.reasoningEffortSupport !== "unknown" || settings.isConfigured(cfgDefaultThinkingLevel)
+				? parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings))
+				: undefined;
+		return newSessionThinkingLevel(selectedModel, roleLevel ?? presetLevel, configuredDefault);
 	};
 	const applySessionThinking = (selectedModel: Model | undefined): void => {
 		if (options.requiredThinkingLevel !== undefined) {

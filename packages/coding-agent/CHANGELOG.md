@@ -50,6 +50,7 @@
 - Agent hub `x` kills an already-killed subagent again (releasing it as before) instead of refusing, and the hub hints read `r:revive  x:kill` for native agents
 - Startup again treats cached provider model catalogues as fresh for 24 hours instead of 2, so a restart no longer refetches every catalogue after a short break
 - OpenAI-compatible model discovery takes a row's `max_model_len` over its `context_length` again when it publishes both, so vLLM-style servers report the window they actually serve
+- A `persistent` default thinking level now outranks a model's own default level when a session starts, as `auto` already did
 
 ## [19.8.6] - 2026-12-20
 
