@@ -52,6 +52,7 @@
 - OpenAI-compatible model discovery takes a row's `max_model_len` over its `context_length` again when it publishes both, so vLLM-style servers report the window they actually serve
 - A `persistent` default thinking level now outranks a model's own default level when a session starts, as `auto` already did
 - `/model <selector>` in the terminal switches the model for this session only, like `/switch`, instead of changing the saved default model
+- A new session started on `auto` thinking no longer records the `auto` selector before its first turn resolves an effort
 
 ## [19.8.6] - 2026-12-20
 

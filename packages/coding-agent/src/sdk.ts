@@ -6395,10 +6395,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					sessionManager.appendModelChange(formatModelStringWithRouting(model), modelPatternRetryFallbackRole);
 				}
 			}
-			sessionManager.appendThinkingLevelChange(
-				effectiveThinkingLevel,
-				autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
-			);
+			if (!autoThinking) {
+				// Do not write the `auto` selector before the first turn resolves; auto
+				// classification persists its concrete effort once a real user turn runs.
+				sessionManager.appendThinkingLevelChange(effectiveThinkingLevel, effectiveThinkingLevel);
+			}
 			if (persistInitialServiceTier || Object.keys(initialServiceTierByFamily).length > 0) {
 				sessionManager.appendServiceTierChange(
 					Object.keys(initialServiceTierByFamily).length > 0 ? initialServiceTierByFamily : null,
