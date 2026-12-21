@@ -1,3 +1,3 @@
-Call with `{action: "advise", note: "...", severity?: "nit"|"concern"|"blocker"}` only when there is one concrete, terse, actionable issue.
-Call with `{action: "silent"}` when nothing matters; silent calls never reach the watched agent.
-Do not emit prose-only advice or empty notes. Use severity `nit` when omitted.
+Watched agent: send 1 concrete, terse advice.
+Use sparingly; stay silent when nothing matters.
+Call to avert likely-wrong or materially wasteful work.

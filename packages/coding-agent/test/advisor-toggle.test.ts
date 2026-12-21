@@ -954,7 +954,7 @@ describe("AgentSession advisor toggle", () => {
 		const adviseTool = advisorAgent.state.tools.find(tool => tool.name === "advise");
 		if (!(adviseTool instanceof advisorModule.AdviseTool)) throw new Error("Expected advisor advise tool");
 		adviseTool.beginUpdate(true);
-		const deferred = await adviseTool.execute("deferred-before-quota", { action: "advise", note, severity: "nit" });
+		const deferred = await adviseTool.execute("deferred-before-quota", { note, severity: "nit" });
 		expect(deferred.content.length).toBeGreaterThan(0);
 		// A note deferred behind an in-progress turn holds only a reservation:
 		// out of the primary transcript until the terminal-boundary flush.
@@ -1140,7 +1140,6 @@ describe("AgentSession advisor toggle", () => {
 			tool.beginUpdate(true);
 			for (let i = 1; i <= budget + 1; i++) {
 				const result = await tool.execute(`${prefix}-${i}`, {
-					action: "advise",
 					note: `${prefix} note ${i}`,
 					severity: "concern",
 				});

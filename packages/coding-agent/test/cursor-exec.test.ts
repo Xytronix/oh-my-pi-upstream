@@ -1395,9 +1395,7 @@ describe("CursorExecHandlers advise routing (issue #5680)", () => {
 		const advised: Array<{ note: string; severity?: string }> = [];
 		const adviseTool = new AdviseTool((note, severity) => advised.push({ note, severity }));
 		const { dispatch, written } = dispatcher(bridge({ tools: { advise: adviseTool as unknown as AgentTool } }));
-		await dispatch(
-			mcpFrame("advise", "call-advise-1", { action: "advise", note: "Consider the empty-input edge case" }),
-		);
+		await dispatch(mcpFrame("advise", "call-advise-1", { note: "Consider the empty-input edge case" }));
 		expect(advised).toEqual([{ note: "Consider the empty-input edge case", severity: undefined }]);
 		expect(written).toHaveLength(1);
 		expect(mcpResultCase(written[0])).toBe("success");
@@ -1405,7 +1403,7 @@ describe("CursorExecHandlers advise routing (issue #5680)", () => {
 
 	it("returns toolNotFound when no bridge is wired (the unfixed advisor path)", async () => {
 		const { dispatch, written } = dispatcher(undefined);
-		await dispatch(mcpFrame("advise", "call-advise-1", { action: "advise", note: "never delivered" }));
+		await dispatch(mcpFrame("advise", "call-advise-1", { note: "never delivered" }));
 		expect(written).toHaveLength(1);
 		expect(mcpResultCase(written[0])).toBe("toolNotFound");
 	});

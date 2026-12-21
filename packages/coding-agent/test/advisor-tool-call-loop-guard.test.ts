@@ -167,12 +167,7 @@ describe("advisor tool-call loop guard", () => {
 				repeating
 					? [
 							note
-								? {
-										type: "toolCall",
-										id: `tc-${turn}`,
-										name: "advise",
-										arguments: { action: "advise", ...note },
-									}
+								? { type: "toolCall", id: `tc-${turn}`, name: "advise", arguments: note }
 								: { ...READ_MISSING, id: `tc-${turn}` },
 						]
 					: [{ type: "text", text: "Stopped repeating." }],
@@ -206,7 +201,7 @@ describe("advisor tool-call loop guard", () => {
 		const advise = advisor.state.tools.find(tool => tool.name === "advise")!;
 		live().agent.state.isStreaming = true;
 		try {
-			await advise.execute(note, { action: "advise", note, severity: "concern" });
+			await advise.execute(note, { note, severity: "concern" });
 			await new Promise<void>(resolve => setImmediate(resolve));
 			expect(live().agent.peekSteeringQueue()).toHaveLength(1);
 			live().agent.clearSteeringQueue();
@@ -597,7 +592,6 @@ describe("advisor tool-call loop guard", () => {
 			await advisor.state.tools
 				.find(tool => tool.name === "advise")!
 				.execute("next-note", {
-					action: "advise",
 					note: "The next operation overwrites the destination file.",
 					severity: "concern",
 				});
@@ -676,7 +670,7 @@ describe("advisor tool-call loop guard", () => {
 						{
 							type: "toolCall",
 							name: "advise",
-							arguments: { action: "advise", note: "final review found a stale fixture", severity: "nit" },
+							arguments: { note: "final review found a stale fixture", severity: "nit" },
 						},
 					],
 				},

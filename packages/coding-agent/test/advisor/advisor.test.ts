@@ -74,7 +74,7 @@ function adviseHarness(budgetPerUpdate?: number) {
 	);
 	let calls = 0;
 	const say = async (note: string, severity: AdvisorNote["severity"] = "concern", signal?: AbortSignal) =>
-		JSON.stringify((await tool.execute(`tc-${calls++}`, { action: "advise", note, severity }, signal)).content);
+		JSON.stringify((await tool.execute(`tc-${calls++}`, { note, severity }, signal)).content);
 	return { tool, delivered, say, notes: () => delivered.map(d => d.note) };
 }
 
@@ -523,29 +523,6 @@ describe("advisor", () => {
 	});
 
 	describe("AdviseTool", () => {
-		it("routes typed advise actions and never routes silent", async () => {
-			const onAdvice = vi.fn();
-			const tool = new AdviseTool(onAdvice);
-			await tool.execute("silent", { action: "silent" });
-			await tool.execute("nit", { action: "advise", note: "Check the boundary.", severity: "nit" });
-			await tool.execute("concern", { action: "advise", note: "The boundary can throw.", severity: "concern" });
-			await tool.execute("blocker", { action: "advise", note: "The write is destructive.", severity: "blocker" });
-			expect(onAdvice).toHaveBeenCalledTimes(3);
-			expect(onAdvice).toHaveBeenNthCalledWith(1, "Check the boundary.", "nit", undefined);
-			expect(onAdvice).toHaveBeenNthCalledWith(2, "The boundary can throw.", "concern", undefined);
-			expect(onAdvice).toHaveBeenNthCalledWith(3, "The write is destructive.", "blocker", undefined);
-		});
-
-		it("rejects malformed and legacy payloads without routing", async () => {
-			const onAdvice = vi.fn();
-			const tool = new AdviseTool(onAdvice);
-			await tool.execute("empty", { action: "advise", note: "   " } as never);
-			await tool.execute("legacy", { note: "legacy prose" } as never);
-			expect(onAdvice).not.toHaveBeenCalled();
-			expect(tool.parameters({ action: "advise", note: "   " }) instanceof type.errors).toBe(false);
-			expect(tool.parameters({ note: "legacy prose" }) instanceof type.errors).toBe(true);
-		});
-
 		it("dedupes delivered notes until reset, forwarding only strict escalations", async () => {
 			const { tool, delivered, say } = adviseHarness();
 			const note = "The migration drops the users table without a backup.";
@@ -668,6 +645,15 @@ describe("advisor", () => {
 			]);
 		});
 
+		it("does not let a suppressed phrase burn the deferred slot ahead of a real concern", async () => {
+			const { tool, notes, say } = adviseHarness(1);
+			tool.beginUpdate(true);
+			expect(await say("Stop.")).toContain("nothing actionable");
+			await say("The migration drops the users table without a backup.");
+			tool.beginUpdate(false);
+			expect(notes()).toEqual(["The migration drops the users table without a backup."]);
+		});
+
 		it("rate-limits live over-budget notes, including escalations past a delivered nit", async () => {
 			const { tool, delivered, say } = adviseHarness(1);
 			tool.beginUpdate(false);
@@ -729,12 +715,8 @@ describe("advisor", () => {
 
 		it("validates parameters", () => {
 			const tool = new AdviseTool(vi.fn());
-			expect(tool.parameters({ action: "advise", note: "x", severity: "concern" }) instanceof type.errors).toBe(
-				false,
-			);
-			expect(tool.parameters({ action: "advise", note: 123, severity: "invalid" }) instanceof type.errors).toBe(
-				true,
-			);
+			expect(tool.parameters({ note: "x", severity: "concern" }) instanceof type.errors).toBe(false);
+			expect(tool.parameters({ note: 123, severity: "invalid" }) instanceof type.errors).toBe(true);
 		});
 	});
 

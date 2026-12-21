@@ -63,7 +63,7 @@ function yieldResponse(data: unknown): MockResponse {
 }
 
 function adviseCall(note: string, severity: Severity) {
-	return { type: "toolCall" as const, name: "advise", arguments: { action: "advise" as const, note, severity } };
+	return { type: "toolCall" as const, name: "advise", arguments: { note, severity } };
 }
 
 function advisorCard(content: string) {
@@ -72,7 +72,7 @@ function advisorCard(content: string) {
 		content,
 		display: true,
 		attribution: "agent" as const,
-		details: { notes: [{ action: "advise", note: content, severity: "concern" as const }] },
+		details: { notes: [{ note: content, severity: "concern" as const }] },
 	};
 }
 

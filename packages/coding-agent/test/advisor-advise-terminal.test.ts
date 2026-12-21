@@ -13,11 +13,10 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage, fixedAdvisorTools } from "./helpers/agent-session-setup";
 
-// Fork: the advise tool requires an explicit `action` ("advise" | "silent").
 const ADVISE_CALL = {
 	type: "toolCall",
 	name: "advise",
-	arguments: { action: "advise", note: "Check the null path before the retry.", severity: "concern" },
+	arguments: { note: "Check the null path before the retry.", severity: "concern" },
 } as const;
 
 describe("advisor advise-only turn terminates the review", () => {

@@ -39,6 +39,61 @@ export function normalizeAdvisorNote(note: string): string {
 }
 
 /**
+ * Normalized phrases the advisor occasionally emits that carry no concrete
+ * actionable content. Each must be the output of {@link normalizeAdvisorNote}
+ * so a single membership check covers every punctuation/casing variant
+ * (`"Stop."`, `"stop"`, `"STOP!"`).
+ *
+ * The list is conservative — only short, content-free filler the reporter
+ * observed driving primary-transcript pollution. A genuine `blocker` like
+ * `"Stop: 'await' missing on writeStream.end() will lose buffered writes."`
+ * does not match.
+ */
+const SUPPRESSED_NORMALIZED_PHRASES: Record<string, true> = {
+	// Self-stop noise — telling the agent to "stop" without a reason is useless.
+	stop: true,
+	"stop here": true,
+	"stop now": true,
+	halt: true,
+	abort: true,
+	// Completion self-talk — the agent already finished the task.
+	done: true,
+	"task done": true,
+	"task complete": true,
+	complete: true,
+	finished: true,
+	ok: true,
+	okay: true,
+	"ok done": true,
+	// "Nothing to flag" — silence is the correct expression of "no concerns".
+	"no issue": true,
+	"no issues": true,
+	"no issue continue": true,
+	"no concerns": true,
+	"no concern": true,
+	"nothing to add": true,
+	"nothing to flag": true,
+	"nothing to report": true,
+	"no notes": true,
+	"no further input": true,
+	"no further input needed": true,
+	"no further input required": true,
+	"no further watcher input": true,
+	"no further watcher input needed": true,
+	"no further advice": true,
+	"no further advice needed": true,
+	// Endorsements — equivalent to silence.
+	lgtm: true,
+	"looks good": true,
+	"all good": true,
+	"agent is on track": true,
+	"agent on track": true,
+	"on track": true,
+	continue: true,
+	"carry on": true,
+};
+
+/**
  * Bounds the dedupe history. Sessions with very long advisor activity could
  * otherwise grow the set without bound. The reporter's pathological session
  * had 92 unique notes; 4096 leaves headroom while staying tiny (≤ ~256 KB of
@@ -53,7 +108,7 @@ export const ADVISOR_MAX_BUDGET_PER_UPDATE = 32;
 export const ADVISOR_DEFAULT_BUDGET_PER_UPDATE = 4;
 
 /** Why the guard suppressed a note. Surfaced verbatim in the tool acknowledgment. */
-export type AdvisorSuppressionReason = "empty" | "duplicate" | "rate-limit";
+export type AdvisorSuppressionReason = "empty" | "noise" | "duplicate" | "rate-limit";
 
 /**
  * The guard's admission decision for one `advise()` call — the single source
@@ -78,9 +133,11 @@ export interface AdvisorAdmission {
 /**
  * Decides whether an advisor `advise()` call should reach the primary agent.
  *
- * Enforces session-scoped rank-aware dedupe (FIFO-evicted at {@link DEFAULT_HISTORY_CAPACITY})
- * and a per-update budget of admitted non-blocker notes. Suppressed calls never consume
- * the budget. A `blocker` is exempt from the budget: it must always interrupt.
+ * Enforces — in this order — the noise filter, session-scoped rank-aware
+ * dedupe (FIFO-evicted at {@link DEFAULT_HISTORY_CAPACITY}), and a per-update
+ * budget of admitted non-blocker notes. Suppressed calls never consume the
+ * budget — a noise call doesn't burn the slot for a real concern that follows
+ * in the same update. A `blocker` is exempt from the budget: it must always
  * interrupt, so a lower-severity note emitted earlier in the same update can
  * never rate-limit it out.
  *
@@ -213,13 +270,16 @@ export class AdvisorEmissionGuard {
 	 * `pending` declares the caller's routing intent: withheld behind an
 	 * in-progress primary turn (displaceable by a later strictly-higher-rank
 	 * admission this update) versus routed immediately (charged, never
-	 * A note that fails the empty/dedupe filter never consumes the budget. Empty /
-	 * whitespace-only notes are suppressed defensively even though the tool-args
-	 * contract requires a non-empty string.
+	 * displaceable). A note that fails the noise/empty/dedupe filter never
+	 * consumes the budget, so a suppressed phrase cannot burn the update's
+	 * slot ahead of a substantive concern. Empty / whitespace-only notes are
+	 * suppressed defensively even though the tool-args contract requires a
+	 * non-empty string.
 	 */
 	admit(note: string, opts: { rank: number; pending: boolean }): AdvisorAdmission {
 		const key = normalizeAdvisorNote(note);
 		if (!key) return { accepted: false, reason: "empty" };
+		if (SUPPRESSED_NORMALIZED_PHRASES[key]) return { accepted: false, reason: "noise" };
 		const rank = opts.rank;
 		const seenRank = this.#seen.get(key) ?? 0;
 		if (rank <= seenRank) return { accepted: false, reason: "duplicate" };
