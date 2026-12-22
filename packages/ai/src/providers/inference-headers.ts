@@ -45,8 +45,9 @@ export interface InferenceHeaderOptions {
 	 * unless cache retention is off). The affinity headers
 	 * (`x-session-affinity`, `X-Session-Id`, `x-opencode-session`) carry it so
 	 * the side request lands on the worker holding the parent's prompt cache;
-	 * `x-opencode-session-id` keeps {@link sessionId}. Defaults to the fork
-	 * source or the session itself. On Go, {@link cacheAffinity} still takes
+	 * `x-opencode-session-id` keeps {@link sessionId}. {@link inferenceSession}
+	 * takes precedence: its fork source, else its id, is what live turns route
+	 * under. On Go, {@link cacheAffinity} still takes
 	 * precedence for `x-opencode-session`.
 	 */
 	affinitySessionId?: string;
@@ -150,8 +151,10 @@ export function applyInferenceHeaders(headers: Record<string, string>, options: 
 	const cacheAffinity = backend === "opencode-go" ? options.cacheAffinity : undefined;
 	if (!sessionId && !cacheAffinity) return;
 
-	// A side request rides its parent conversation's affinity (`affinitySessionId`).
-	const affinity = options.affinitySessionId ?? session?.forkSessionId ?? sessionId;
+	// The conversation decides the route: a side request names the same session as the
+	// live turns it replays, not the provider id, which differs in a fork or after `/fresh`.
+	// `affinitySessionId` routes the requests that carry no conversation context.
+	const affinity = session?.forkSessionId ?? session?.id ?? options.affinitySessionId ?? sessionId;
 	if (sessionId) setHeaderIfAbsent(headers, "x-opencode-session-id", sessionId);
 	if (session?.parentId) {
 		setHeaderIfAbsent(headers, "x-opencode-parent-session-id", session.parentId);

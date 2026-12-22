@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Handoffs, `/btw` and other side requests of a session now carry the same `X-Session-Id` as its live turns in a fork or after `/fresh`, so a proxy that pins accounts by session keeps them on one account.
 - Devin's SWE-2.1, SWE-2 and SWE-2 Flash stay selectable on Pro, Max and Teams plans after the daily or weekly quota is spent, and a quota refused on a metered model no longer blocks them ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix))
 - Kiro turns whose stream carries no token counts report 0 input tokens again instead of Kiro's context estimate (the estimate stays in `contextTokens`), and Kiro's usage report no longer asks for or carries the account email
 - Another provider's "please recharge" balance error, or an error that merely contains the number 1113, is a usage limit (or its own class) again instead of being taken for Z.AI's 1113 no-resource-package refusal, which is now matched only in Z.AI's envelope
