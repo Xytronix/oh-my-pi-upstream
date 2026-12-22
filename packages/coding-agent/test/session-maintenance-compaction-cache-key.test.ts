@@ -133,9 +133,9 @@ describe("session-maintenance V2 compaction cache-key provenance", () => {
 		// The same header write createAgentSession performs for a Task child.
 		if (family) await session.sessionManager.setTaskPromptCacheKey(FAMILY_CACHE_KEY);
 		await compactVia(mode);
-		// Without a family key the raw child id stays on the header while the body keeps its normalized id.
+		// Without a family key the header names the conversation, as live turns do; the body keeps its normalized cache id.
 		if (family) expectWire(FAMILY_WIRE_KEY, FAMILY_WIRE_KEY);
-		else expectWire(RAW_SESSION_ID, RAW_WIRE_KEY);
+		else expectWire(session.sessionManager.getSessionId(), RAW_WIRE_KEY);
 	});
 
 	it("gates the remote compaction key on the override target, not the unopted active model", async () => {

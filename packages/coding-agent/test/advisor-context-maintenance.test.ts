@@ -10,6 +10,8 @@ import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
@@ -23,6 +25,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import { LEAN_STARTUP } from "./helpers/sdk-lean-session";
 
 const CONTEXT_WINDOW = 372_000;
 const ANCHOR_TOKENS = 371_200 + 200 + 150;
@@ -847,6 +850,93 @@ describe("AgentSession advisor context maintenance", () => {
 		expect(secondPreparation?.previousPreserveData).toEqual(nativePreserveData);
 		// One stable rewrite point across compactions.
 		expect(summaryAt(0).historyRewriteAt).toBe(firstRewriteMarker);
+	});
+
+	it.each(["v1", "v2"])("routes advisor compaction like the advisor's live turns (%s)", async protocol => {
+		const streaming = protocol === "v2";
+		const primary = getBundledModel("openai", "gpt-4o-mini");
+		const base = getBundledModel("openai", "gpt-5");
+		const reviewer: Model = {
+			...base,
+			remoteCompaction: { ...base.remoteCompaction, enabled: true, v2StreamingEnabled: streaming },
+		};
+		authStorage.keys.setRuntime("openai", "openai-key");
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([primary, reviewer]);
+		const sse = (events: Array<Record<string, unknown>>) =>
+			new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+				headers: { "content-type": "text/event-stream" },
+			});
+		const usage = { input_tokens: 8, output_tokens: 2, total_tokens: 10 };
+		const compactionItem = { type: "compaction", encrypted_content: "advisor-state" };
+		const live: Headers[] = [];
+		const compactions: Headers[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (url, init) => {
+				const path = new URL(String(url)).pathname;
+				if (!path.includes("/responses")) return new Response("{}", { status: 404 });
+				const body = JSON.parse(String(init?.body)) as { model: string; input: Array<{ type?: string }> };
+				const headers = new Headers(init?.headers);
+				if (path.endsWith("/compact")) {
+					compactions.push(headers);
+					return Response.json({ output: [compactionItem] });
+				}
+				if (body.input.at(-1)?.type === "compaction_trigger") {
+					compactions.push(headers);
+					return sse([
+						{ type: "response.output_item.done", output_index: 0, item: compactionItem },
+						{ type: "response.completed", response: { id: "compaction", usage } },
+					]);
+				}
+				if (body.model === reviewer.id) live.push(headers);
+				const item = { type: "message", id: "message", role: "assistant" };
+				const content = [{ type: "output_text", text: "done" }];
+				return sse([
+					{ type: "response.output_item.added", output_index: 0, item: { ...item, content: [] } },
+					{ type: "response.output_item.done", output_index: 0, item: { ...item, content } },
+					{ type: "response.completed", response: { id: "turn", status: "completed", usage } },
+				]);
+			}),
+		);
+		const cwd = tempDir.path();
+		// The SDK installs the stream function that labels an advisor's live turns.
+		({ session } = await createAgentSession({
+			...LEAN_STARTUP,
+			cwd,
+			agentDir: cwd,
+			sessionManager: SessionManager.inMemory(cwd),
+			agentRegistry: new AgentRegistry(),
+			authStorage,
+			modelRegistry,
+			settings: Settings.isolated({
+				"advisor.enabled": true,
+				"advisor.syncBacklog": "1",
+				"compaction.methodOrder": ["remote"],
+				"compaction.remoteStreamingV2Enabled": streaming,
+				"contextPromotion.enabled": false,
+				modelRoles: { advisor: key(reviewer) },
+			}),
+			model: primary,
+			workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+		}));
+		const advisor = session.getAdvisorAgent();
+		if (!advisor) throw new Error("Expected advisor agent to be active");
+		advisor.setModel(reviewer);
+		for (const age of [2_000, 1_000]) {
+			const anchor = usageAnchor(createMockModel({ provider: "openai" }), Date.now() - age);
+			advisor.state.messages.push({
+				...anchor,
+				usage: { ...anchor.usage, cacheRead: reviewer.contextWindow!, totalTokens: reviewer.contextWindow! + 350 },
+			});
+		}
+
+		await session.prompt("review this update");
+
+		expect(compactions).toHaveLength(1);
+		expect(live.length).toBeGreaterThan(0);
+		for (const headers of [...live, ...compactions]) {
+			expect(headers.get("X-Session-Id")).toBe(session.sessionManager.getSessionId());
+		}
 	});
 
 	describe("during a running review", () => {

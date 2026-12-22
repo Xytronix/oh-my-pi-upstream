@@ -2438,28 +2438,79 @@ describe("compact() remote compaction", () => {
 		);
 	}
 
-	test("routes a subagent turn and remote compaction under the same child session", async () => {
-		const model = makeOpenAiModel({ remoteCompaction: { enabled: true, v2StreamingEnabled: false } });
-		const inferenceSession = { id: "child", parentId: "parent" };
-		const messages: UserMessage[] = [{ role: "user", content: "Start the turn", timestamp: 1 }];
-		const { fetch, requests } = recordFetch(url =>
-			url.endsWith("/responses/compact") ? v1Response() : sseResponse(assistantTextEvents("ack", "main")),
-		);
-		const options = { fetch, sessionId: inferenceSession.id };
-		const response = await ai
-			.streamSimple(model, { messages }, { ...options, apiKey: "test-key", inferenceSession })
-			.result();
-		expect(response.stopReason).toBe("stop");
-		await runCompact(makePreparation({ messagesToSummarize: messages }), model, options);
-
-		expect(pathnames(requests)).toEqual(["/v1/responses", "/v1/responses/compact"]);
-		for (const { headers } of requests) {
-			for (const name of ["x-session-affinity", "X-Session-Id", "x-opencode-session", "x-opencode-session-id"]) {
-				expect(headers.get(name)).toBe(inferenceSession.id);
+	describe.each(["v1", "v2", "codex-v1", "codex-v2"])("remote compaction session routing (%s)", protocol => {
+		test.each([
+			{
+				name: "a subagent",
+				sessionId: "child",
+				inferenceSession: { id: "child", parentId: "parent" },
+				route: "child",
+			},
+			{
+				name: "a fork",
+				sessionId: "fork",
+				inferenceSession: { id: "fork", forkSessionId: "source" },
+				route: "source",
+			},
+			{
+				name: "a session after /fresh",
+				sessionId: "fresh",
+				inferenceSession: { id: "original" },
+				route: "original",
+			},
+		])("routes the live turn and the compaction of $name alike", async ({ sessionId, inferenceSession, route }) => {
+			const codex = protocol.startsWith("codex-");
+			const streaming = protocol.endsWith("v2");
+			const base = makeOpenAiModel({ remoteCompaction: { enabled: true, v2StreamingEnabled: streaming } });
+			const model = codex ? asCodexModel(base) : base;
+			if (protocol === "codex-v1") {
+				model.remoteCompaction = {
+					enabled: true,
+					v2StreamingEnabled: false,
+					endpoint: "https://chatgpt.example/v1/responses/compact",
+				};
 			}
-		}
-		expect(requests[0].headers.get("x-opencode-parent-session-id")).toBe(inferenceSession.parentId);
-		expect(requests[0].headers.get("x-parent-session-id")).toBe(inferenceSession.parentId);
+			const apiKey = `header.${Buffer.from(
+				JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "account" } }),
+			).toString("base64url")}.signature`;
+			const messages: UserMessage[] = [{ role: "user", content: "Start the turn", timestamp: 1 }];
+			const { fetch, requests } = recordFetch((_url, attempt) => {
+				if (attempt === 1) return sseResponse(assistantTextEvents("ack", "main"));
+				return streaming ? compactionSse() : v1Response();
+			});
+			const options = { fetch, sessionId, inferenceSession };
+
+			const response = await ai.streamSimple(model, { messages }, { ...options, apiKey }).result();
+			expect(response.stopReason).toBe("stop");
+			const preparation = makePreparation(
+				{ messagesToSummarize: messages },
+				{ remoteStreamingV2Enabled: streaming },
+			);
+			await compact(preparation, model, apiKey, undefined, undefined, options);
+
+			expect(requests).toHaveLength(2);
+			const [live, compaction] = requests.map(request => request.headers);
+			if (codex) {
+				// Codex turns name their route in `session-id` only: no session header may contradict it.
+				expect(live.get("session-id")).toBe(sessionId);
+				expect(live.get("X-Session-Id")).toBeNull();
+				for (const name of ["session-id", "X-Session-Id", "x-session-affinity"]) {
+					expect(compaction.get(name)).toBe(sessionId);
+				}
+				return;
+			}
+			for (const name of ["x-session-affinity", "X-Session-Id", "x-opencode-session"]) {
+				expect(live.get(name)).toBe(route);
+				expect(compaction.get(name)).toBe(route);
+			}
+			const { parentId } = inferenceSession;
+			if (parentId) {
+				for (const headers of [live, compaction]) expect(headers.get("x-opencode-session-id")).toBe(sessionId);
+				for (const name of ["x-opencode-parent-session-id", "x-parent-session-id"]) {
+					expect(live.get(name)).toBe(parentId);
+				}
+			}
+		});
 	});
 
 	test("V1 compact drops mixed-provider Anthropic state and keeps unrelated preserve data", async () => {

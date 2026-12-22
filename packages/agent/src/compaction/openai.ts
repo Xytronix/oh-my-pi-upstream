@@ -80,6 +80,7 @@ import { Tokenizer } from "../tokenizer";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
 import {
+	compactionAffinitySessionId,
 	compactionUsesResponsesLite,
 	isOpenAiRemoteCompactionApi,
 	parseResponsesCompactionUsage,
@@ -1200,6 +1201,7 @@ export async function requestOpenAiRemoteCompaction(
 			providerType: model.providerType,
 			protocol: "openai",
 			sessionId: opts?.sessionId,
+			affinitySessionId: compactionAffinitySessionId(model, opts?.inferenceSession),
 			compat: model.compat,
 			cacheAffinity: resolveOpenCodeGoCacheAffinity(
 				remoteCompactionPolicyModel(model),

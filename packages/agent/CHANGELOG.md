@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Remote compaction requests to OpenAI-compatible hosts now carry the same `X-Session-Id` and `x-session-affinity` as the session's live turns in a fork or after `/fresh`, so a proxy that pins accounts by session no longer sends the summary to another account.
 - Remote compaction usage reports now include request duration in milliseconds ([#1](https://github.com/Xytronix/oh-my-pi-upstream/pull/1) by [@mrpops2ko](https://github.com/mrpops2ko)).
 
 ## [19.8.9] - 2026-12-22

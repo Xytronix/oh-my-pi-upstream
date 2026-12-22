@@ -211,6 +211,20 @@ export function remoteCompactionPolicyModel(model: Model): CatalogPolicyInputs {
 		: { ...base, id: overrideId };
 }
 
+/**
+ * Session the affinity headers of a remote compaction request (V1 and V2) must
+ * name so an account-pinning proxy routes it like the session's live turns.
+ * Live turns on the Codex transport send no `X-Session-Id` and route by the
+ * provider session id, so their compactions keep it too (`undefined`).
+ */
+export function compactionAffinitySessionId(
+	model: Model,
+	inferenceSession: InferenceSessionContext | undefined,
+): string | undefined {
+	if (model.api === "openai-codex-responses") return undefined;
+	return inferenceSession?.forkSessionId ?? inferenceSession?.id;
+}
+
 // ============================================================================
 // Request Building
 // ============================================================================
@@ -531,6 +545,7 @@ function buildCompactionV2Headers(
 							apiKey,
 							messages: [],
 							sessionId: request.sessionId ?? routingSessionId,
+							affinitySessionId: compactionAffinitySessionId(model, request.inferenceSession),
 							promptCacheSessionId,
 							// The family affinity key rides only an explicit
 							// prompt-cache identity; the sessionId-derived cache-id

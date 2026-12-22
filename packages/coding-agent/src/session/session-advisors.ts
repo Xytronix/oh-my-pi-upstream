@@ -30,6 +30,7 @@ import {
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
+	InferenceSessionContext,
 	Judge,
 	Context,
 	Message,
@@ -613,6 +614,8 @@ export interface SessionAdvisorsHost {
 		phase: CodexCompactionContext["phase"];
 	}): CodexCompactionContext;
 	sessionId(): string;
+	/** Conversation attribution the advisor's live turns carry; its compaction must match. */
+	getInferenceSessionContext(): Promise<InferenceSessionContext>;
 	/** Put an advisor's provider session under the primary session's account pools. */
 	restrictOAuthAccounts(providerSessionId: string): void;
 	/** Whether the owning session is the top-level main session or a spawned subagent (`"main"` when omitted). */
@@ -2962,6 +2965,7 @@ export class SessionAdvisors {
 						// re-issues the advisor's request shape and reads its cached prefix.
 						remoteSystemPrompt: agent.state.systemPrompt,
 						sessionId: advisorProviderSessionId,
+						inferenceSession: await this.#host.getInferenceSessionContext(),
 						promptCacheKey: advisorProviderSessionId,
 						metadata: advisorMetadata,
 						providerSessionState: this.#host.providerSessionState,
