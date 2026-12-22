@@ -62,6 +62,7 @@ import {
 	automaticThinkingLevel,
 	clampAutoThinkingEffort,
 	clampThinkingLevelToCeiling,
+	canTurnThinkingOff,
 	parseConfiguredThinkingLevel,
 	effortCeilingFor,
 	modelSupportsEffortCeiling,
@@ -962,7 +963,9 @@ export class ModelControls {
 			ceiling === undefined
 				? efforts
 				: efforts.filter(level => THINKING_EFFORTS.indexOf(level) <= THINKING_EFFORTS.indexOf(ceiling));
-		return [ThinkingLevel.Off, AUTO_THINKING, ...selectable];
+		return canTurnThinkingOff(this.#model)
+			? [ThinkingLevel.Off, AUTO_THINKING, ...selectable]
+			: [AUTO_THINKING, ...selectable];
 	}
 
 	/**

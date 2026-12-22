@@ -19,6 +19,12 @@
 - Factory Droid requests no longer fail with `403 content_policy_rejected`: tools named `read`, `bash`, `edit`, `write`, `glob`, `grep`, `task` and `web_search` go out under Droid's own names (`Read`, `Execute`, `Edit`, `Create`, `Glob`, `Grep`, `Task`, `WebSearch`) on every wire, `Bash`, `Write` and `Shell` (and a tool already named like a Droid tool it would collide with) take an `omp_` prefix, and returned calls come back under the original names
 - Subagent turns and remote compactions now use the same subagent session ID, so proxies can track usage separately for each subagent ([#2](https://github.com/Xytronix/oh-my-pi-upstream/pull/2) by [@mrpops2ko](https://github.com/mrpops2ko)).
 
+## [19.8.8] - 2026-12-21
+
+### Fixed
+
+- Claude Opus 5.6 and Sonnet 5.6 replies that end with `schema_enforcement_failed` are now treated as failed and retried instead of being accepted with invalid tool input
+
 ## [19.8.7] - 2026-12-21
 
 ### Changed

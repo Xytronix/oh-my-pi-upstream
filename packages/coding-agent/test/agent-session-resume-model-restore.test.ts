@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
@@ -73,7 +73,7 @@ describe("AgentSession resume model restore", () => {
 	async function recordSession(
 		startModel: Model,
 		sessionModel: Model,
-		thinkingLevel?: Effort,
+		thinkingLevel?: ThinkingLevel,
 		registry = modelRegistry,
 	): Promise<string> {
 		const agent = new Agent({
@@ -319,6 +319,19 @@ describe("AgentSession resume model restore", () => {
 				"Could not restore effort high",
 			);
 			if (mode === "switch") expect(session.model).toBe(launchModel);
+		},
+	);
+
+	it.each(["startup", "switch"] as const)(
+		"%s resumes a session saved with thinking off at the lowest effort of a model that must think",
+		async mode => {
+			const launchModel = bundled("claude-sonnet-4-5");
+			const sessionModel = bundled("claude-opus-5-6");
+			const sessionFile = await recordSession(launchModel, sessionModel, ThinkingLevel.Off);
+
+			const restored = await restoreSession(sessionFile, mode, launchModel, Settings.isolated());
+			expect(restored.model?.id).toBe(sessionModel.id);
+			expect(restored.thinkingLevel).toBe(Effort.Low);
 		},
 	);
 

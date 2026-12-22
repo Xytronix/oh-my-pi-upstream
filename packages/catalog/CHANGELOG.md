@@ -16,6 +16,13 @@
 - A published effort ladder no longer forces `thinking.mode` to `effort`: Claude rows on Anthropic Messages gateways (Vercel AI Gateway) keep `anthropic-adaptive`, and other rows keep their rule-derived mode
 - ZenMux, Vercel AI Gateway and ai& discovery mark a price they do not publish as unknown instead of 0, so a missing leg keeps the bundled rate rather than zeroing it
 
+## [19.8.8] - 2026-12-21
+
+### Fixed
+
+- Refused Claude Opus 5.6 and Sonnet 5.6 requests can now use Anthropic's fallback credit when retried on a permitted model
+- Claude Opus 5.6 and Sonnet 5.6 are now marked as unable to turn thinking off
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

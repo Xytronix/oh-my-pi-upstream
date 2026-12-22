@@ -1855,6 +1855,8 @@ export interface ResolvedModelRoleValue {
 	/** matchedPatternIndex identifies the first configured pattern that matched an available model. */
 	matchedPatternIndex?: number;
 	explicitThinkingLevel: boolean;
+	/** The selector asked for `off`, which `model` cannot do: `thinkingLevel` is its lowest effort instead. */
+	clampedFromOff?: true;
 	warning: string | undefined;
 }
 
@@ -1869,7 +1871,7 @@ function toResolvedRoleValue(
 	parsed: ParsedModelResult,
 	matchedPatternIndex: number,
 ): ResolvedModelRoleValue {
-	return {
+	const resolved: ResolvedModelRoleValue = {
 		model,
 		matchedPatternIndex,
 		thinkingLevel: parsed.explicitThinkingLevel
@@ -1880,6 +1882,10 @@ function toResolvedRoleValue(
 		explicitThinkingLevel: parsed.explicitThinkingLevel,
 		warning: parsed.warning,
 	};
+	if (parsed.thinkingLevel === ThinkingLevel.Off && resolved.thinkingLevel !== ThinkingLevel.Off) {
+		resolved.clampedFromOff = true;
+	}
+	return resolved;
 }
 
 /**
@@ -2183,7 +2189,11 @@ export function resolveRoleChain(role: string, settings: Settings, pool: Model<A
 		const model =
 			index === 0
 				? resolved.model
-				: preferDirectBifrostFallback(resolved.model, authorizedAvailable, resolved.thinkingLevel);
+				: preferDirectBifrostFallback(
+						resolved.model,
+						authorizedAvailable,
+						resolved.clampedFromOff ? ThinkingLevel.Off : resolved.thinkingLevel,
+					);
 		const key = formatModelStringWithRouting(model);
 		const existing = candidateByRoute.get(key);
 		if (existing) {
@@ -2522,9 +2532,13 @@ export function resolveSessionModelSelector(
 	return { model, thinkingLevel };
 }
 
-/** A saved concrete effort must not silently become another tier on resume. */
+/**
+ * A saved concrete effort must not silently become another tier on resume. A saved `off`
+ * always restores: a model that cannot turn thinking off runs it at its lowest effort.
+ */
 export function assertRestoredSessionEffort(model: Model, level: ConfiguredThinkingLevel | undefined): void {
-	if (level === AUTO_THINKING || level === undefined || level === ThinkingLevel.Inherit) return;
+	if (level === AUTO_THINKING || level === undefined || level === ThinkingLevel.Inherit || level === ThinkingLevel.Off)
+		return;
 	if (resolveThinkingLevelForModel(model, level) !== level)
 		throw new Error(`Could not restore effort ${level} for model ${model.provider}/${model.id}`);
 }

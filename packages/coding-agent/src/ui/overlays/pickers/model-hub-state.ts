@@ -86,7 +86,7 @@ import {
 	nativeJudgeEligibilityError,
 	type ScopedModelItem,
 } from "../../../modes/view-model/overlays/model-hub";
-import { AUTO_THINKING, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
+import { AUTO_THINKING, canTurnThinkingOff, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
 import { END_SLICE, runSlicedWork, type SlicedWork } from "../../../utils/sliced-work";
 import { type ConfiguredThinkingLevel, sanitizeDisplayWarning } from "../../../utils/render-utils";
 import { type FastServiceTier, type FastTierStep, nextFastServiceTier } from "../../../config/service-tier";
@@ -889,8 +889,9 @@ export class ModelHubState {
 		if (modelKind(model) !== "chat") return [];
 		const efforts = getSelectableEfforts(model);
 		if (!model.reasoning && efforts.length === 0) return [];
-		if (model.thinking?.unverified) return [ThinkingLevel.Inherit, ThinkingLevel.Off, ...efforts];
-		return [ThinkingLevel.Inherit, ThinkingLevel.Off, AUTO_THINKING, ...efforts];
+		const off = canTurnThinkingOff(model) ? [ThinkingLevel.Off] : [];
+		if (model.thinking?.unverified) return [ThinkingLevel.Inherit, ...off, ...efforts];
+		return [ThinkingLevel.Inherit, ...off, AUTO_THINKING, ...efforts];
 	}
 
 	/** What `t` on a role row edits: the role's model in the selected scope; undefined when inert (and for Judge). */
@@ -1928,7 +1929,7 @@ export class ModelHubState {
 		if (!resolved) return;
 		const options: ConfiguredThinkingLevel[] = [
 			ThinkingLevel.Inherit,
-			ThinkingLevel.Off,
+			...(canTurnThinkingOff(resolved.item.model) ? [ThinkingLevel.Off] : []),
 			...getSelectableEfforts(resolved.item.model),
 		];
 		const current =

@@ -88,6 +88,12 @@
 - A language server is no longer given a Git checkout at or above the home directory (a dotfiles repository) as an extra workspace folder when a file inside it is opened
 - `/stats` and `/trace` sync sessions into the dashboard again: since ingest started at bind, the dashboards they opened stopped picking up new sessions
 
+## [19.8.8] - 2026-12-21
+
+### Fixed
+
+- Models that cannot turn thinking off no longer offer Off as a thinking level; choosing it applies their lowest effort
+
 ## [19.8.7] - 2026-12-21
 
 ### Breaking Changes
