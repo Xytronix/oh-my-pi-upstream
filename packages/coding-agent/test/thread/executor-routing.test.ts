@@ -433,7 +433,7 @@ describe("subagent runs routed into pooled workers", () => {
 	});
 
 	it("parks a finished worker-homed child and revives it in a worker for a follow-up turn and for an IRC message", async () => {
-		const first = await runSubprocess(runOptions("Parked", "ping"));
+		const first = await runSubprocess(runOptions("Parked", "ping", { selectionTier: "agent-override" }));
 		expect(first.output).toBe("pong");
 		// The run's IRC wake hold is released after the result without a session event, so the idle TTL can park it.
 		const mirror = mirrorOf(AgentRegistry.global().get("Parked")?.session);
@@ -452,6 +452,7 @@ describe("subagent runs routed into pooled workers", () => {
 		});
 		expect(followUp.error).toBeUndefined();
 		expect(followUp.output).toBe("pong");
+		expect(followUp.selectionTier).toBe("agent-override");
 		const revived = mirrorOf(AgentRegistry.global().get("Parked")?.session);
 		expect(pool.forThread(revived.home)?.alive).toBe(true);
 
@@ -467,7 +468,7 @@ describe("subagent runs routed into pooled workers", () => {
 	});
 
 	it("fails a first run whose worker dies mid-run instead of hanging, naming the worker", async () => {
-		const running = runSubprocess(runOptions("Lost", HANG_TASK));
+		const running = runSubprocess(runOptions("Lost", HANG_TASK, { selectionTier: "agent-override" }));
 		await server.hung();
 		const [worker] = pool.workers();
 		if (!worker) throw new Error("no pooled worker");
@@ -475,6 +476,7 @@ describe("subagent runs routed into pooled workers", () => {
 		const result = await running;
 		expect(result.exitCode).toBe(1);
 		expect(result.error).toBe(`Subagent worker ${worker.threadId} exited mid-run: worker crashed: boom`);
+		expect(result.selectionTier).toBe("agent-override");
 		const ref = AgentRegistry.global().get("Lost");
 		expect(ref?.session).toBeNull();
 		// Its transcript survives: the ref stays revivable through the persisted factory.
@@ -486,8 +488,9 @@ describe("subagent runs routed into pooled workers", () => {
 	});
 
 	it("fails a turn whose worker dies with an error naming it, and cold-revives the agent in a new worker", async () => {
-		const first = await runSubprocess(runOptions("Crash", "ping"));
+		const first = await runSubprocess(runOptions("Crash", "ping", { selectionTier: "agent-override" }));
 		expect(first.output).toBe("pong");
+		expect(first.selectionTier).toBe("agent-override");
 		const home = mirrorOf(AgentRegistry.global().get("Crash")?.session).home;
 		const worker = pool.forThread(home);
 		if (!worker) throw new Error("home worker missing");
@@ -499,6 +502,7 @@ describe("subagent runs routed into pooled workers", () => {
 		expect(failed.exitCode).toBe(1);
 		expect(failed.error).toContain(`Subagent worker ${home}`);
 		expect(failed.error).toContain("boom");
+		expect(failed.selectionTier).toBe("agent-override");
 		const ref = AgentRegistry.global().get("Crash");
 		expect(ref?.status).toBe("parked");
 		expect(ref?.session).toBeNull();
@@ -526,5 +530,6 @@ describe("subagent runs routed into pooled workers", () => {
 			message: "again",
 		});
 		expect(again.output).toBe("pong");
+		expect(again.selectionTier).toBe("agent-override");
 	});
 });

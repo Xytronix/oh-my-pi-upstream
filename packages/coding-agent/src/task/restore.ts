@@ -229,6 +229,7 @@ function startRevival(
 				id,
 				agent: persistedAgentDefinition(ref.displayName, init),
 				modelRole: init.modelRole,
+				selectionTier: init.selectionTier,
 				message: init.task,
 				restore: true,
 				continuing,

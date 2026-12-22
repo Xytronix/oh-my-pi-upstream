@@ -55,6 +55,7 @@ import { cfgTaskAgentAdvisor, cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import type { ModelSelectionTier } from "@oh-my-pi/pi-coding-agent/config/model-selector";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -218,6 +219,7 @@ async function createPersistedSession(
 		model?: Model;
 		resolvedModel?: string;
 		omitResolvedModel?: boolean;
+		selectionTier?: ModelSelectionTier;
 		requiredThinkingLevel?: Effort;
 		thinkingLevel?: AgentSession["thinkingLevel"];
 		isolated?: boolean;
@@ -251,6 +253,7 @@ async function createPersistedSession(
 		advisor,
 		readOnly: contract?.readOnly,
 		agent: contract?.agent,
+		selectionTier: contract?.selectionTier,
 		requiredThinkingLevel: contract?.requiredThinkingLevel,
 		isolated: contract?.isolated,
 		retryFallback: contract?.retryFallback,
@@ -980,6 +983,22 @@ describe("persisted subagent revival", () => {
 		// Restricted") for a cold-revived ref, not the durable agent definition
 		// name. `agents: [scout]` rule scoping must key on the latter.
 		expect(capturedOptions?.agentName).toBe("scout");
+	});
+
+	it("gives a cold-revived subagent's wake turns the tier its spawn recorded", async () => {
+		const cwd = makeTempDir("@pi-revive-selection-tier-");
+		const sessionFile = await createPersistedSession(cwd, undefined, undefined, undefined, {
+			selectionTier: "routed",
+		});
+		const attach = vi.spyOn(executorModule, "attachIrcWakeTurnMonitor").mockImplementation(() => {});
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(
+			async () => ({ session: createRevivedSession([]).session }) as CreateAgentSessionResult,
+		);
+		const ref = createRef(sessionFile);
+		const reviver = await createFactory(cwd)(ref);
+		if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
+		await reviver(ref);
+		expect(attach.mock.calls[0]?.[1].selectionTier).toBe("routed");
 	});
 
 	it("keys a revived subagent's soft request budget on its persisted agent name, not the ref display name", async () => {

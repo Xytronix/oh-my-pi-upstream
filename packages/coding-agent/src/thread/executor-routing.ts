@@ -18,6 +18,7 @@
 import type { SingleResult } from "../task/task-details";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
+import { activeSelectionTier } from "../session/session-manager";
 import { customSessionStorage } from "../session/session-storage";
 import {
 	type ExecutorOptions,
@@ -52,6 +53,7 @@ interface LostRun {
 	readonly description?: string;
 	readonly modelOverride?: string | string[];
 	readonly modelRole?: string;
+	readonly selectionTier?: SingleResult["selectionTier"];
 	readonly parentToolCallId?: string;
 	readonly detached?: boolean;
 	readonly eventBus?: EventBus;
@@ -101,6 +103,7 @@ function lostRunResult(run: LostRun, error: string, startTime: number): SingleRe
 		requests: 0,
 		modelOverride: run.modelOverride,
 		modelRole: run.modelRole,
+		selectionTier: run.selectionTier,
 		error,
 	};
 }
@@ -133,10 +136,18 @@ export async function runSubprocessPlaced(
 	// A custom backend can close over thread-local clients and synchronous hooks.
 	if (customSessionStorage(options.sessionStorage)) return runHere(options);
 	const placed = pool.place();
+	// What a lost run reports: the worker's last published tier, which an auth fallback there changes.
+	let selectionTier = options.selectionTier;
 	let request: SubagentRunRequest | undefined;
 	try {
 		if (placed.worker) {
-			const bridged = bridgeIntegrationOptions(options);
+			const bridged = bridgeIntegrationOptions({
+				...options,
+				onProgress: progress => {
+					selectionTier = progress.selectionTier;
+					options.onProgress?.(progress);
+				},
+			});
 			bridged.sessionStorage = undefined;
 			request = subagentRunRequest(bridged);
 		}
@@ -152,14 +163,14 @@ export async function runSubprocessPlaced(
 		return await callOnWorker(
 			worker,
 			() => worker.link.call("runSubprocess", request),
-			error => lostRunResult(options, error, startTime),
+			error => lostRunResult({ ...options, selectionTier }, error, startTime),
 		);
 	} finally {
 		placement.release();
 	}
 }
 
-function followUpRun(options: FollowUpTurnOptions): LostRun {
+function followUpRun(options: FollowUpTurnOptions, selectionTier: SingleResult["selectionTier"]): LostRun {
 	return {
 		index: options.index ?? 0,
 		id: options.id,
@@ -167,6 +178,7 @@ function followUpRun(options: FollowUpTurnOptions): LostRun {
 		task: options.message,
 		description: options.description,
 		modelRole: options.modelRole,
+		selectionTier,
 		parentToolCallId: options.parentToolCallId,
 		detached: true,
 		eventBus: options.eventBus,
@@ -191,14 +203,25 @@ export async function runFollowUpTurnOnHome(
 	}
 	const startTime = Date.now();
 	const worker = existingSubagentWorkerPool()?.forThread(session.home);
-	if (!worker?.alive) return lostRunResult(followUpRun(options), workerGone(worker, session.home), startTime);
+	// The mirror's journal is current only while the session is watched; the worker's progress is newer.
+	let selectionTier = activeSelectionTier(session.sessionManager.getBranch(), options.selectionTier);
+	if (!worker?.alive) {
+		return lostRunResult(followUpRun(options, selectionTier), workerGone(worker, session.home), startTime);
+	}
 	// A running turn occupies its worker for placement like a fresh run.
 	const endRun = worker.beginRun();
 	try {
 		return await callOnWorker(
 			worker,
-			() => worker.link.call("runFollowUpTurn", options),
-			error => lostRunResult(followUpRun(options), error, startTime),
+			() =>
+				worker.link.call("runFollowUpTurn", {
+					...options,
+					onProgress: progress => {
+						selectionTier = progress.selectionTier;
+						options.onProgress?.(progress);
+					},
+				}),
+			error => lostRunResult(followUpRun(options, selectionTier), error, startTime),
 		);
 	} finally {
 		endRun();

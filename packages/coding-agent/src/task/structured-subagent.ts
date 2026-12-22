@@ -799,6 +799,8 @@ async function applySpawnHook(
 		activeModelPattern: request.session.getActiveModelSelector?.() ?? request.session.getActiveModelString?.(),
 		fallbackModelPattern: request.session.getModelString?.(),
 	});
+	// Without a pattern of the handler's own, resolution falls through to the parent's model: not a replacement.
+	if (replacement.tier !== "request-explicit" && replacement.tier !== "request-default-inherit") return policy;
 	const registry = request.session.modelRegistry;
 	const previousSource = registry
 		? resolveAgentModelPatternSource(
@@ -809,18 +811,19 @@ async function applySpawnHook(
 			)
 		: undefined;
 	const preservedModelRole = previousSource ? previousSource.role : policy.modelRole;
-	return replacement.patterns.length === 0
-		? policy
-		: {
-				...policy,
-				modelOverride: replacement.patterns,
-				modelPatternSources: replacement.patternSources?.map(source => ({
-					...source,
-					role: source.role ?? preservedModelRole,
-				})),
-				modelRole: resolveExplicitModelRole(replacement.source, request.session.settings) ?? preservedModelRole,
-				modelRoute: spawnResult.note,
-			};
+	return {
+		...policy,
+		modelOverride: replacement.patterns,
+		modelPatternSources: replacement.patternSources?.map(source => ({
+			...source,
+			role: source.role ?? preservedModelRole,
+		})),
+		modelRole: resolveExplicitModelRole(replacement.source, request.session.settings) ?? preservedModelRole,
+		modelRoute: spawnResult.note,
+		// Not the replacement's own request tier: an extension's pick is no explicit selection by
+		// the caller, so the model policy applies to it. `@default` alone keeps the parent's live model.
+		selectionTier: replacement.inheritsLiveThinkingLevel ? "inherit-parent" : "spawn-hook",
+	};
 }
 
 /** Reserve a session-global agent id only after preflight has succeeded. */
@@ -1105,6 +1108,7 @@ function buildFailureResult(
 			requests: 0,
 			modelOverride: policy.modelOverride,
 			modelRole: policy.modelRole,
+			selectionTier: policy.selectionTier,
 			error: message,
 		};
 	};

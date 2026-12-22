@@ -1351,6 +1351,8 @@ export interface CreateAgentSessionResult {
 	mcpManager?: MCPManager;
 	/** Warning if session was restored with a different model than saved */
 	modelFallbackMessage?: string;
+	/** The session runs on `modelPatternParentFallback`: its own patterns had no match or no credentials. */
+	parentModelFallbackUsed?: boolean;
 	/** LSP servers detected for startup; warmup may continue in the background */
 	lspServers?: LspStartupServerInfo[];
 	/** Start cache-aware online runtime model discovery after the first UI paint. */
@@ -2752,6 +2754,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let model = options.model;
 	let initialModelRole = options.modelRole;
 	let modelFallbackMessage: string | undefined;
+	let parentModelFallbackUsed = false;
 	let initialRetryFallback: InitialRetryFallbackState | undefined;
 	// Set when startup binds a substitute for a configured default role the
 	// pre-discovery catalog could not resolve; the session rebinds once it can.
@@ -4311,6 +4314,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				}
 				model = selectedModel;
+				parentModelFallbackUsed = authFallbackUsed;
 				initialModelRole = modelRole;
 				const fallbackReason = retryFallback ? (primarySkipReason ?? usageFallbackReason?.reason) : undefined;
 				initialRetryFallback = retryFallback
@@ -4353,6 +4357,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					: undefined;
 				if (parentFallback?.model) {
 					model = parentFallback.model;
+					parentModelFallbackUsed = true;
 					if (parentFallback.explicitThinkingLevel) restoredSessionThinkingLevel = parentFallback.thinkingLevel;
 					adoptThinkingForModel(parentFallback.model);
 					void prewarmModelConnection(parentFallback.model);
@@ -7896,6 +7901,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			setToolUIContext,
 			mcpManager: ownedMcpManager ?? (mcpManager instanceof MCPManager ? mcpManager : undefined),
 			modelFallbackMessage,
+			parentModelFallbackUsed,
 			lspServers,
 			startBackgroundModelDiscovery: startRuntimeDiscovery,
 			hydrateDeferredModelCaches: fullStartupModelCaches === undefined ? hydrateFullStartupModelCaches : undefined,

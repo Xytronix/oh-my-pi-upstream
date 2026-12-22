@@ -48,6 +48,8 @@
 ### Fixed
 
 - An advisor's own compaction now routes under the same session ID as its live turns, so a proxy that pins accounts by session keeps both on one account.
+- `modelPolicy` now checks a model that an extension's `before_subagent_spawn` handler picks for a subagent; a handler's pick used to skip the policy, even under `enforce`
+- Subagent results, follow-up turns and revived or restored subagents report which setting chose their model, and name the parent's model when a missing login put the subagent on it
 - The saved rate-limit reset prompt offers "Not now" (the default: spends nothing and asks again), "Redeem once", "Always redeem" and "Never redeem" again; the default no longer saves auto-redeem as off
 - Reloading the current session file rebuilds the cost cap from the spend recorded in that file, as switching to another session does
 - Picking a model in the session-only picker (alt+p, /switch) keeps your thinking level again instead of borrowing the level of a role that names that model; quick-role picks still apply their role's level

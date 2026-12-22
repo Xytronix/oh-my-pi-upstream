@@ -2,7 +2,7 @@
 // (which scans from the end) picked the OLDEST role and broke role cycling and model restore.
 import { describe, expect, it } from "bun:test";
 import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { activeSelectionTier, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 function managerWithChanges(...roles: string[]) {
 	const manager = SessionManager.inMemory();
@@ -64,6 +64,18 @@ describe("SessionManager branch ordering", () => {
 
 		manager.appendModelChange(sharedModel, "default");
 		expect(manager.getActiveModelRole()).toBe("default");
+	});
+
+	it("activeSelectionTier() ends at a selected model and survives borrowed ones", () => {
+		const manager = SessionManager.inMemory();
+		const tier = () => activeSelectionTier(manager.getBranch(), "routed");
+		expect(tier()).toBe("routed");
+		manager.appendModelChange("p/a");
+		manager.appendSessionInit({ systemPrompt: ["s"], task: "t", tools: [], selectionTier: "agent-override" });
+		for (const role of ["subagent:Worker", "fallback", "prewalk"]) manager.appendModelChange("p/b", role);
+		expect(tier()).toBe("agent-override");
+		manager.appendModelChange("p/c", "temporary");
+		expect(tier()).toBeUndefined();
 	});
 
 	it.each(["customrole", "plaintext"])("keeps %s active while an internal subagent role owns retry routing", role => {

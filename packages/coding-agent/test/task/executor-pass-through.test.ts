@@ -564,6 +564,74 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		expect(addModelPolicyViolation).not.toHaveBeenCalled();
 	});
 
+	it("reports the parent's tier everywhere when the chosen model has no credentials", async () => {
+		const chosen = sonnet();
+		const parent = sol();
+		const fake = yieldingSession();
+		const init = vi.spyOn(fake.session.sessionManager, "appendSessionInit");
+		mirrorSession(fake);
+		const tiers: unknown[] = [];
+		const result = await runSubprocess(
+			executorOptions({
+				modelOverride: [selectorOf(chosen)],
+				selectionTier: "agent-override",
+				parentActiveModelPattern: selectorOf(parent),
+				modelRegistry: catalogRegistry([chosen, parent], async model =>
+					model.provider === parent.provider ? "key" : undefined,
+				),
+				onProgress: progress => {
+					if (progress.resolvedModel) tiers.push(progress.selectionTier);
+				},
+			}),
+		);
+		expect(result.exitCode).toBe(0);
+		expect(result.selectionTier).toBe("inherit-parent");
+		expect(init).toHaveBeenCalledWith(expect.objectContaining({ selectionTier: "inherit-parent" }));
+		expect(new Set(tiers)).toEqual(new Set(["inherit-parent"]));
+	});
+
+	it("reports the parent's tier when the child session itself falls back to the parent model", async () => {
+		const parent = sol();
+		const fake = yieldingSession();
+		const init = vi.spyOn(fake.session.sessionManager, "appendSessionInit");
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(
+			async options =>
+				({
+					session: Object.assign(fake.session, { model: parent, settings: options?.settings }),
+					parentModelFallbackUsed: true,
+				}) as unknown as Awaited<ReturnType<typeof sdkModule.createAgentSession>>,
+		);
+		const result = await runSubprocess(
+			executorOptions({
+				modelOverride: ["late-provider/late-model"],
+				selectionTier: "agent-override",
+				modelRegistry: catalogRegistry(parent),
+			}),
+		);
+		expect(result.exitCode).toBe(0);
+		expect(result.selectionTier).toBe("inherit-parent");
+		expect(init).toHaveBeenCalledWith(expect.objectContaining({ selectionTier: "inherit-parent" }));
+	});
+
+	it("holds a spawn hook's replacement of a per-call model to per-call approval", async () => {
+		const model = sonnet();
+		const other = sol();
+		const create = mirrorSession();
+		const settings = Settings.isolated({ modelRoles: { review: selectorOf(model) } });
+		const result = await runSubprocess(
+			executorOptions({
+				modelOverride: [selectorOf(other)],
+				selectionTier: "spawn-hook",
+				perCallModelGrants: { settings, agentName: taskAgent.name },
+				settings,
+				modelRegistry: catalogRegistry([model, other]),
+			}),
+		);
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("not approved");
+		expect(create).not.toHaveBeenCalled();
+	});
+
 	it("leaves ordinary spawns without a dispatch check", async () => {
 		const model = sonnet();
 		const { forwarded } = await spawnWith({

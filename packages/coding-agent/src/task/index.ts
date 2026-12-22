@@ -1611,6 +1611,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agent: agentType,
 					agentSource,
 					modelRole: policy.modelRole,
+					selectionTier: policy.selectionTier,
 					status: "pending",
 					task: renderSubagentUserPrompt(assignment),
 					assignment,
@@ -1976,6 +1977,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						// status back to the subagent's initial "pending" snapshot.
 						progress.description = nextProgress.description ?? progress.description;
 						progress.modelRole = nextProgress.modelRole ?? progress.modelRole;
+						progress.selectionTier = nextProgress.selectionTier;
 						progress.resolvedModel = nextProgress.resolvedModel;
 						progress.resolvedModelIdentity = nextProgress.resolvedModelIdentity;
 						progress.resolvedThinkingLevel = nextProgress.resolvedThinkingLevel;
@@ -2088,6 +2090,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					progress.retryState = undefined;
 					progress.description = singleResult?.description ?? progress.description;
 					progress.modelRole = singleResult?.modelRole ?? progress.modelRole;
+					if (singleResult) progress.selectionTier = singleResult.selectionTier;
 					progress.advisor = singleResult?.advisor ?? progress.advisor;
 					progress.resolvedModelRoute = singleResult?.resolvedModelRoute ?? progress.resolvedModelRoute;
 					if (singleResult?.resolvedModel) {

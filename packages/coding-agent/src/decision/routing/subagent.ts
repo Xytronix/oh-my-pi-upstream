@@ -33,7 +33,7 @@ export interface SubagentRoutingInput {
 	imageCount: number;
 	isolated: boolean;
 	parentModel?: string;
-	selectionTier: ModelSelectionTier;
+	selectionTier: ModelSelectionTier | undefined;
 	requiresTools: boolean;
 }
 export interface SubagentRoutingDecision {

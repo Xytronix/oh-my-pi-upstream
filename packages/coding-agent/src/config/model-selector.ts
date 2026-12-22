@@ -133,6 +133,7 @@ export function splitUpstreamRouting(pattern: string): { base: string; upstream:
 	return { base: pattern.slice(0, at) + trailing, upstream };
 }
 
+/** Which source chose a subagent's model. `spawn-hook`: a `before_subagent_spawn` extension handler replaced it. */
 export type ModelSelectionTier =
 	| "request-explicit"
 	| "request-default-inherit"
@@ -140,7 +141,8 @@ export type ModelSelectionTier =
 	| "agent-frontmatter"
 	| "inherit-parent"
 	| "routed"
-	| "role-default";
+	| "role-default"
+	| "spawn-hook";
 
 /** A model whose usage is exhausted (or cooling down) until `resetsAt`, when known. */
 export interface ModelUsageBlock {

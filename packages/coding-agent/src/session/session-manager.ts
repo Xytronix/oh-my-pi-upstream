@@ -1,4 +1,5 @@
 import { hasSessionModelPresetEdits, type SessionModelPreset } from "../config/model-settings";
+import type { ModelSelectionTier } from "../config/model-selector";
 import type { Settings } from "../config/settings";
 import { cfgDefaultThinkingLevel } from "./settings";
 import * as fs from "node:fs";
@@ -698,6 +699,33 @@ export function lastModelChangeRole(
 			initialRole ??= entry.modelRole ?? "default";
 	}
 	return initialRole;
+}
+
+/** Whether `entry` selected a model for the conversation; retry hops, prewalk and routing roles only borrow one. */
+function selectsConversationModel(entry: ModelChangeEntry): boolean {
+	return !(
+		entry.role === EPHEMERAL_MODEL_CHANGE_ROLE ||
+		entry.role === PREWALK_MODEL_CHANGE_ROLE ||
+		entry.role?.startsWith("subagent:") ||
+		entry.resolvedModelIsFallback
+	);
+}
+
+/**
+ * The selection tier behind a subagent's model on `branch`: its newest `session_init`'s, or undefined
+ * once a later model change selected another model. `fallback` when the branch carries no `session_init`.
+ */
+export function activeSelectionTier(
+	branch: readonly SessionEntry[],
+	fallback: ModelSelectionTier | undefined,
+): ModelSelectionTier | undefined {
+	let switched = false;
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+		if (entry.type === "session_init") return switched ? undefined : entry.selectionTier;
+		if (entry.type === "model_change" && selectsConversationModel(entry)) switched = true;
+	}
+	return fallback;
 }
 
 /**
@@ -5375,15 +5403,7 @@ export class SessionManager {
 			const entry = branch[index];
 			if (entry.type === "session_init" && (entry.modelRole !== undefined || entry.resolvedModel !== undefined))
 				initialRole ??= entry.modelRole ?? "default";
-			if (entry.type !== "model_change") continue;
-			if (
-				entry.role === EPHEMERAL_MODEL_CHANGE_ROLE ||
-				entry.role === PREWALK_MODEL_CHANGE_ROLE ||
-				entry.role?.startsWith("subagent:") ||
-				entry.resolvedModelIsFallback
-			)
-				continue;
-			return entry.role ?? "default";
+			if (entry.type === "model_change" && selectsConversationModel(entry)) return entry.role ?? "default";
 		}
 		return initialRole;
 	}

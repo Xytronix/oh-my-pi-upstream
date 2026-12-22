@@ -633,6 +633,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		id: ref.id,
 		agent: persistedAgentDefinition(ref.displayName, init),
 		modelRole: reopened.getActiveModelRole() ?? init.modelRole,
+		selectionTier: init.selectionTier,
 		completionProbe: isCompletionProbeEnabled(spec.settings, taskDepth - 1),
 		...softRequestBudgetFor(persistedAgentName(ref.displayName, init), spec.settings),
 		eventBus: spec.eventBus,

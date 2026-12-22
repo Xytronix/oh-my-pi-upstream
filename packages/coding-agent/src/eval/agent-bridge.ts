@@ -167,6 +167,7 @@ export interface EvalAgentResult {
 		model?: string | string[];
 		modelOverride?: string | string[];
 		modelRole?: string;
+		selectionTier?: SingleResult["selectionTier"];
 		resolvedModelIdentity?: string;
 		resolvedThinkingLevel?: SingleResult["resolvedThinkingLevel"];
 		/** Requested versus served model and effort of the child. */
@@ -263,6 +264,7 @@ async function buildEvalAgentResult(execution: StructuredSubagentResult): Promis
 				? { modelOverride: result.modelOverride ?? policy.modelOverride }
 				: {}),
 			...((result.modelRole ?? policy.modelRole) ? { modelRole: result.modelRole ?? policy.modelRole } : {}),
+			...(result.selectionTier ? { selectionTier: result.selectionTier } : {}),
 			...(result.resolvedModelIdentity ? { resolvedModelIdentity: result.resolvedModelIdentity } : {}),
 			...(result.resolvedThinkingLevel !== undefined ? { resolvedThinkingLevel: result.resolvedThinkingLevel } : {}),
 			...(result.modelReport ? { modelReport: result.modelReport } : {}),

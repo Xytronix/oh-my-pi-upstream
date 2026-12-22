@@ -468,6 +468,48 @@ describe("runSubprocess result acceptance", () => {
 		}
 	});
 
+	it.each([
+		["keeps", undefined, "agent-override"],
+		["keeps through a retry fallback", "fallback", "agent-override"],
+		["drops after a user's switch", "temporary", undefined],
+	] as const)("%s the spawn's selection tier on follow-up and wake turns", async (_name, switchRole, expected) => {
+		const harness = createHarness();
+		const sessionManager = SessionManager.inMemory("/tmp");
+		sessionManager.appendModelChange("openai/mock");
+		sessionManager.appendSessionInit({
+			systemPrompt: ["prompt"],
+			task: "work",
+			tools: ["yield"],
+			resolvedModel: "openai/mock",
+			selectionTier: "agent-override",
+		});
+		if (switchRole) sessionManager.appendModelChange("openai/other", switchRole);
+		Object.assign(harness.session, { sessionManager });
+		registerRunning(harness.session);
+		const eventBus = new EventBus();
+		const tiers: unknown[] = [];
+		const unsubscribe = eventBus.on(TASK_SUBAGENT_PROGRESS_CHANNEL, data => {
+			tiers.push((data as SubagentProgressPayload).progress.selectionTier);
+		});
+		const spawn = { id: AGENT_ID, agent: taskAgent, selectionTier: "routed", eventBus } as const;
+		try {
+			attachIrcWakeTurnMonitor(harness.session, spawn);
+			const finish = harness.wakeObserver()?.([{ role: "user", content: "wake", timestamp: Date.now() }]);
+			harness.emitTerminalYield({ report: "answered while woken" });
+			await finish?.();
+			expect(tiers.length).toBeGreaterThan(0);
+			expect(new Set(tiers)).toEqual(new Set([expected]));
+
+			const result = await runSubagentFollowUpTurn({ ...spawn, message: "continue" });
+			expect(result.exitCode).toBe(0);
+			expect(result.selectionTier).toBe(expected);
+			expect(new Set(tiers)).toEqual(new Set([expected]));
+		} finally {
+			unsubscribe();
+			await sessionManager.close();
+		}
+	});
+
 	it("terminalizes the ref when an autonomous wake turn's yield is accepted", async () => {
 		const harness = createHarness();
 		registerRunning(harness.session);

@@ -44,4 +44,12 @@ describe("model selection provenance", () => {
 			if (tier === "request-default-inherit") expect(result.source).toBeUndefined();
 		});
 	}
+
+	for (const requestModel of [undefined, "@default", "@default:high"]) {
+		test(`no tier when nothing supplies a model (request ${requestModel})`, () => {
+			const result = resolveEffectiveAgentModelSelection({ requestModel, settings: Settings.isolated({}) });
+			expect(result.patterns).toEqual([]);
+			expect(result.tier).toBeUndefined();
+		});
+	}
 });

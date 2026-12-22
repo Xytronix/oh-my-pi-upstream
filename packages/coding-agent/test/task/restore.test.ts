@@ -56,6 +56,7 @@ async function writeSubagent(
 		task: `${id} task`,
 		tools: ["read", "yield"],
 		modelRole: "review",
+		selectionTier: "agent-override",
 		agent,
 		parentToolCallId,
 	});
@@ -274,6 +275,10 @@ describe("restoreSession (omp --restore)", () => {
 		const continuing = Object.fromEntries(followUp.mock.calls.map(([options]) => [options.id, options.continuing]));
 		expect(ensureLive.mock.calls).toEqual([["Cut"]]);
 		expect(continuing).toEqual({ Cut: { call_kid: ["Kid"] }, Kid: {} });
+		expect(followUp.mock.calls.map(([options]) => options.selectionTier)).toEqual([
+			"agent-override",
+			"agent-override",
+		]);
 		await active.close();
 	});
 

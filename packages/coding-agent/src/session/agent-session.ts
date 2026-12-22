@@ -732,6 +732,7 @@ import {
 } from "./session-maintenance";
 import { classifyTitleDrift } from "./title-drift-classifier";
 import {
+	activeSelectionTier,
 	cleanupEmptyMoveSession,
 	copySessionArtifacts,
 	extractSessionInit,
@@ -10657,6 +10658,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		cached.init = {
 			...init,
 			systemPrompt: base,
+			// This entry follows any model switch, so it must not bring back the tier the switch ended.
+			selectionTier: activeSelectionTier(this.sessionManager.getBranch(), init.selectionTier),
 			workPoolYieldItems: items.length > 0 || init.workPoolYieldItems ? [...items] : undefined,
 		};
 		this.sessionManager.appendSessionInit(cached.init);

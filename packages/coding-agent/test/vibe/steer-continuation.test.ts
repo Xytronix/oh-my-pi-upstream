@@ -4,7 +4,7 @@
  * is waited out before the turn settles, and a message sent while the turn is
  * settling is delivered as the next turn (#16490).
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -110,7 +110,12 @@ describe("vibe turn settlement around a late steer", () => {
 		await turn;
 
 		expect(sent.mode).toBe("queued");
-		expect((await followUp.promise).message).toBe("during settle");
+		const followUpOptions = await followUp.promise;
+		expect(followUpOptions.message).toBe("during settle");
+		const spawnTier = (executorModule.runSubprocess as Mock<typeof executorModule.runSubprocess>).mock.calls[0]?.[0]
+			.selectionTier;
+		expect(spawnTier).toBe("agent-frontmatter");
+		expect(followUpOptions.selectionTier).toBe(spawnTier);
 		expect(steer).not.toHaveBeenCalled();
 	});
 

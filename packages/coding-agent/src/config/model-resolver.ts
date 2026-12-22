@@ -1626,7 +1626,8 @@ export interface AgentModelPatternSource {
  * expansion into model patterns, tried in order. No `source` means the session fallback.
  */
 export interface EffectiveAgentModelSelection {
-	tier: ModelSelectionTier;
+	/** Undefined when no source supplied a pattern. */
+	tier: ModelSelectionTier | undefined;
 	source?: string | string[];
 	patterns: string[];
 	patternSources?: AgentModelPatternSource[];
@@ -1658,7 +1659,8 @@ export function resolveEffectiveAgentModelSelection(
 		const patterns = resolveConfiguredModelPatterns(fallback, settings);
 		const level = requested?.level;
 		const catalog = level ? (options.modelRegistry?.getAll?.() ?? options.modelRegistry?.getAvailable()) : undefined;
-		const tier = active || fallbackModelPattern?.trim() ? "inherit-parent" : "role-default";
+		const tier =
+			patterns.length === 0 ? undefined : active || fallbackModelPattern?.trim() ? "inherit-parent" : "role-default";
 		const inheritedPatterns = level
 			? patterns.map(pattern => {
 					const slash = pattern.indexOf("/");
@@ -1710,7 +1712,12 @@ export function resolveEffectiveAgentModelSelection(
 	});
 	if (requestPatterns.length > 0 || requestedInheritance) {
 		return {
-			tier: requestedInheritance && requestSource === undefined ? "request-default-inherit" : "request-explicit",
+			tier:
+				requestPatterns.length === 0
+					? undefined
+					: requestedInheritance && requestSource === undefined
+						? "request-default-inherit"
+						: "request-explicit",
 			source: requestSource,
 			patterns: requestPatterns,
 			patternSources,

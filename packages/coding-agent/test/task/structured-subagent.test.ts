@@ -1257,6 +1257,57 @@ describe("structured subagent dispatch", () => {
 		]);
 		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
 	});
+
+	it.each([
+		[
+			"refuses",
+			"anthropic/claude-opus-4-5",
+			"from a before_subagent_spawn extension handler refused by modelPolicy",
+			0,
+		],
+		["runs", "openai/gpt-4o", "session creation reached", 1],
+	] as const)(
+		"%s a top-level spawn's hook model as the enforcing model policy decides",
+		async (_verdict, model, stderr, created) => {
+			mockDiscovery();
+			const parent = session({
+				config: { "modelPolicy.models": { "openai/gpt-4o": [] }, "modelPolicy.mode": "enforce" },
+			});
+			parent.emitBeforeSubagentSpawn = async () => ({ model });
+			const create = vi
+				.spyOn(sdkModule, "createAgentSession")
+				.mockRejectedValue(new Error("session creation reached"));
+			const settled = await settle({ session: parent });
+			expect(settled.result.exitCode).toBe(1);
+			expect(settled.result.stderr).toContain(stderr);
+			expect(settled.result.selectionTier).toBe("spawn-hook");
+			expect(create).toHaveBeenCalledTimes(created);
+		},
+	);
+
+	it.each([
+		["@default", "inherit-parent", 1],
+		[["@default", "anthropic/claude-opus-4-5"], "spawn-hook", 0],
+	] as const)("treats a spawn hook's %j as %s under an enforcing model policy", async (model, tier, created) => {
+		mockDiscovery();
+		const parent = session({
+			config: { "modelPolicy.models": { "openai/gpt-4o": [] }, "modelPolicy.mode": "enforce" },
+		});
+		parent.emitBeforeSubagentSpawn = async () => ({ model: typeof model === "string" ? model : [...model] });
+		const create = vi.spyOn(sdkModule, "createAgentSession").mockRejectedValue(new Error("session creation reached"));
+		const settled = await settle({ session: parent });
+		expect(settled.result.selectionTier).toBe(tier);
+		expect(create).toHaveBeenCalledTimes(created);
+	});
+
+	it("keeps the configured tier when a spawn hook names no usable model", async () => {
+		mockDiscovery({ ...AGENT, model: ["openai/gpt-4o"] });
+		const parent = session();
+		parent.emitBeforeSubagentSpawn = async () => ({ model: [] });
+		const dispatched = captureDispatch();
+		await settle({ session: parent });
+		expect(dispatched[0]).toMatchObject({ modelOverride: ["openai/gpt-4o"], selectionTier: "agent-frontmatter" });
+	});
 });
 
 describe("structured subagent artifacts and results", () => {

@@ -137,7 +137,7 @@ import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messag
 import { EPHEMERAL_MODEL_CHANGE_ROLE } from "../session/session-entries";
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
-import { hasConversationalHistory, SessionManager } from "../session/session-manager";
+import { activeSelectionTier, hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { EMPTY_SKILL_VISIBILITY, type SkillVisibilitySnapshot } from "../session/session-tools";
 import { remapMovePath } from "../session/move-control";
 import type { SessionStorage } from "../session/session-storage";
@@ -412,11 +412,11 @@ function resolveSubagentRetryFallbackCandidates(
 
 /**
  * The setting that chose an implicit spawn model, named in model-policy refusals and reports.
- * Undefined when the policy does not apply: a host's explicit selection, or the human's own
- * model inherited (or used as the auth fallback) by a top-level session's child.
+ * Undefined when the policy does not apply: a host's explicit selection, the human's own model
+ * inherited (or used as the auth fallback) by a top-level session's child, or no source at all.
  */
 function implicitModelPolicySetting(
-	tier: ModelSelectionTier,
+	tier: ModelSelectionTier | undefined,
 	agentName: string,
 	parentDepth: number,
 ): string | undefined {
@@ -431,10 +431,22 @@ function implicitModelPolicySetting(
 			return "modelRoles.default";
 		case "inherit-parent":
 			return parentDepth === 0 ? undefined : "the parent agent's model";
+		case "spawn-hook":
+			return "a before_subagent_spawn extension handler";
 		case "request-explicit":
 		case "request-default-inherit":
+		case undefined:
 			return undefined;
 	}
+}
+
+/** The tier behind the model `session` is on, from its own journal; `fallback` before the spawn is journaled. */
+function sessionSelectionTier(
+	session: AgentSession,
+	fallback: ModelSelectionTier | undefined,
+): ModelSelectionTier | undefined {
+	const branch = session.sessionManager?.getBranch?.();
+	return branch ? activeSelectionTier(branch, fallback) : fallback;
 }
 
 function installSubagentRetryFallbackChain(args: {
@@ -581,6 +593,7 @@ export interface ExecutorOptions {
 	fallback?: "none";
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** Which source chose {@link modelOverride}; absent = the run takes it from its own resolution. */
 	selectionTier?: ModelSelectionTier;
 	suggestedProfile?: string;
 	/** Explicit image snapshot, attached once to the initial prompt. */
@@ -1660,6 +1673,8 @@ interface RunMonitorArgs {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** Which source chose the model the session runs on. */
+	selectionTier?: ModelSelectionTier;
 	suggestedProfile?: string;
 	/** Extension routing note for the chosen model. */
 	modelRoute?: string;
@@ -1839,6 +1854,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		durationMs: 0,
 		modelOverride: args.modelOverride,
 		modelRole: args.modelRole,
+		selectionTier: args.selectionTier,
 		suggestedProfile: args.suggestedProfile,
 		resolvedModelRoute: args.modelRoute,
 	};
@@ -2966,6 +2982,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress.resolvedThinkingLevel = serving.thinkingLevel;
 			progress.resolvedModelIsFallback = isFallback;
 			progress.contextWindow = contextWindow;
+			progress.selectionTier = sessionSelectionTier(session, progress.selectionTier);
 			scheduleProgress(true);
 		};
 		return session.subscribe(event => {
@@ -3023,6 +3040,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 
 	const captureSalvage = (session: AgentSession): void => {
 		modelReport = session.getModelReport();
+		progress.selectionTier = sessionSelectionTier(session, progress.selectionTier);
 		// Best-effort salvage: capture the last assistant text so
 		// cancelled/aborted children can surface "last activity" instead of
 		// "(no output)".
@@ -4023,6 +4041,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		contextWindow: progress.contextWindow,
 		modelOverride,
 		modelRole,
+		selectionTier: progress.selectionTier,
 		suggestedProfile: progress.suggestedProfile,
 		resolvedModel: progress.resolvedModel,
 		resolvedModelIdentity: progress.resolvedModelIdentity,
@@ -4063,6 +4082,8 @@ export interface IrcWakeTurnMonitorOptions {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** Which source chose the spawn's model; the session's own record outranks it. */
+	selectionTier?: ModelSelectionTier;
 	eventBus?: EventBus;
 	subagentEventBus?: EventBus;
 	parentToolCallId?: string;
@@ -4536,6 +4557,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			description: options.description,
 			modelOverride: options.modelOverride,
 			modelRole: session.sessionManager?.getActiveModelRole?.() ?? options.modelRole,
+			selectionTier: sessionSelectionTier(session, options.selectionTier),
 			eventBus: options.eventBus,
 			subagentEventBus: options.subagentEventBus,
 			parentToolCallId: options.parentToolCallId,
@@ -4910,6 +4932,8 @@ export interface FollowUpTurnOptions {
 	description?: string;
 	/** Explicit pre-expansion model role alias retained from the original run. */
 	modelRole?: string;
+	/** Which source chose the original run's model; the session's own record outranks it. */
+	selectionTier?: ModelSelectionTier;
 	/** Output schema retained from the original invocation; absent = no `yield` tool (see {@link usesYield}). */
 	outputSchema?: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
@@ -5080,6 +5104,7 @@ async function driveFollowUpTurn(
 		task: message,
 		description: options.description,
 		modelRole: session.sessionManager?.getActiveModelRole?.() ?? options.modelRole,
+		selectionTier: sessionSelectionTier(session, options.selectionTier),
 		signal,
 		onProgress: options.onProgress,
 		eventBus: options.eventBus,
@@ -5870,6 +5895,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			requests: 0,
 			modelOverride,
 			modelRole,
+			selectionTier: options.selectionTier,
 			error: "Cancelled before start",
 			aborted: true,
 			abortReason: "Cancelled before start",
@@ -5999,6 +6025,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		journalTaskLabel: options.journalTaskLabel,
 		modelOverride,
 		modelRole,
+		selectionTier: options.selectionTier,
 		suggestedProfile: options.suggestedProfile,
 		modelRoute: options.modelRoute,
 		signal,
@@ -6029,6 +6056,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		description: options.description,
 		modelOverride,
 		modelRole,
+		selectionTier: options.selectionTier,
 		eventBus: options.eventBus,
 		subagentEventBus: options.subagentEventBus,
 		parentToolCallId: options.parentToolCallId,
@@ -6184,6 +6212,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 			progress.modelRole = selectedModelRole;
 			wakeOptions.modelRole = selectedModelRole;
+			// The tier of the model that runs: without credentials for the chosen one, that is the parent's.
+			let selectionTier: ModelSelectionTier | undefined = authFallbackUsed
+				? "inherit-parent"
+				: (options.selectionTier ?? implicit.tier);
+			progress.selectionTier = selectionTier;
+			wakeOptions.selectionTier = selectionTier;
 			const inheritedRetryFallbackChain = noFallback
 				? []
 				: configured.length === 1
@@ -6237,11 +6271,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// top-level session's child, and a host's explicit selection are not checked.
 			const implicitSetting =
 				!options.perCallModelGrants && model
-					? implicitModelPolicySetting(
-							authFallbackUsed ? "inherit-parent" : (options.selectionTier ?? implicit.tier),
-							agent.name,
-							parentDepth,
-						)
+					? implicitModelPolicySetting(selectionTier, agent.name, parentDepth)
 					: undefined;
 			if (implicitSetting && model) {
 				// Under enforce the refusal (naming the setting) fails the spawn.
@@ -6340,7 +6370,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					: selectedThinkingLevel === AUTO_THINKING
 						? selectedThinkingLevel
 						: clampThinkingLevelToCeiling(model, selectedThinkingLevel, modelEffortCeiling);
-			progress.selectionTier = options.selectionTier;
 			if (model) {
 				const displayLevel = effectiveThinkingLevel;
 				progress.resolvedModelIdentity = formatModelStringWithRouting(model);
@@ -6711,7 +6740,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						throw error;
 					}
 				});
-				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
+				const created = await awaitAbortable(sessionPromise);
+				({ session, modelFallbackMessage } = created);
+				if (created.parentModelFallbackUsed) {
+					selectionTier = "inherit-parent";
+					progress.selectionTier = selectionTier;
+					wakeOptions.selectionTier = selectionTier;
+				}
 				// Stash the sibling family candidate once the child session exists,
 				// independent of its initial model, so a later model change (retry
 				// fallback, model switch) still finds it. Consumption is gated per
@@ -6874,7 +6909,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				agent: agent.name,
 				modelRole: selectedModelRole,
 				resolvedModel: progress.resolvedModel,
-				selectionTier: options.selectionTier,
+				selectionTier,
 				suggestedProfile: options.suggestedProfile,
 				...(perCallModelGrants
 					? {

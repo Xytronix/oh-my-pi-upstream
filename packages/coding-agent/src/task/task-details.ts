@@ -375,6 +375,8 @@ export interface SingleResult {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** Which source chose the model the run ended on; absent once the agent's model was switched. */
+	selectionTier?: ModelSelectionTier;
 	suggestedProfile?: string;
 	/** Resolved model display string in the form `<provider>/<id>`, optionally suffixed with `:<thinkingLevel>` when the level was set explicitly. Omitted from tool-result JSON when undefined to keep wire payloads small. */
 	resolvedModel?: string;

@@ -1488,6 +1488,7 @@ export class VibeSessionRegistry {
 								agent: record.agent,
 								message,
 								description: `vibe ${record.cli} session`,
+								selectionTier: record.selectionTier,
 								signal,
 								onProgress,
 								eventBus: session.eventBus,

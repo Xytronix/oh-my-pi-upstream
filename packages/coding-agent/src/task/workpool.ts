@@ -497,6 +497,7 @@ export class WorkPool {
 							outputSchemaSource: "caller",
 							workPoolYieldItems,
 							modelRole: this.policy.modelRole,
+							selectionTier: this.policy.selectionTier,
 							signal,
 							executionSlot,
 							onProgress,
