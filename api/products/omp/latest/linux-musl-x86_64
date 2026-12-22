@@ -1,1 +1,1 @@
-{"build":{"version":"19.8.9-xy.1"},"file":{"name":"omp-linux-musl-x64","size":345765288,"sha256":"e2c9bffaa6bebecef696570c04c6591c44ae172f7b77eef09026746ea16ce70e"},"download":"https://github.com/Xytronix/oh-my-pi-upstream/releases/download/v19.8.9-xy.1/omp-linux-musl-x64"}
+{"build":{"version":"19.8.9-xy.2"},"file":{"name":"omp-linux-musl-x64","size":345671080,"sha256":"1f7510a20706a2ef39e0ee6ed49754b757bf09e084868501cac7c82d610d6b10"},"download":"https://github.com/Xytronix/oh-my-pi-upstream/releases/download/v19.8.9-xy.2/omp-linux-musl-x64"}

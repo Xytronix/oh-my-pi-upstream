@@ -1,0 +1,12 @@
+product omp
+version 19.8.9-xy.2
+channel stable
+source Xytronix/oh-my-pi-upstream@31641aab92513b441cfa9a523e546ddd75e1d4ea
+file cb5dc85d6152db0d6fa507a9821c1b47a2f3698344d909fbae4fa7414c6f45de 348965880 linux-arm64 omp-linux-arm64
+file 8b227f99180a76d5e6aa7e6fe8d77e990566d497791e7b9be6fff252ded4918e 341056616 linux-musl-arm64 omp-linux-musl-arm64
+file bd00f3c60927a41d7bc04878b08f95cacb974fdd674029cff7206e87475f8a06 352225456 linux-x86_64 omp-linux-x64
+file 1f7510a20706a2ef39e0ee6ed49754b757bf09e084868501cac7c82d610d6b10 345671080 linux-musl-x86_64 omp-linux-musl-x64
+file 4e7e59af32b680f87b783741508af314340e78520a3bd4ae5ec5ba85547abb1c 328075520 macos-arm64 omp-darwin-arm64
+file 3ab40d3e10663b3c0eb5e9229772a47c0fd2972a04dfb16b8b591b029a2d5088 341886080 macos-x86_64 omp-darwin-x64
+file f1c86a0f4715b33a0292a8c4dd95ac33dc296f454b43b01b3f463ca8b911184b 338793472 windows-arm64 omp-windows-arm64.exe
+file c189d7d5cbf63af24057bd57dec644aff48ac3ee9bba8251e8aee3db7dd37a43 357081600 windows-x86_64 omp-windows-x64.exe
