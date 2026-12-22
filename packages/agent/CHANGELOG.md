@@ -10,6 +10,14 @@
 
 - Remote compaction usage reports now include request duration in milliseconds ([#1](https://github.com/Xytronix/oh-my-pi-upstream/pull/1) by [@mrpops2ko](https://github.com/mrpops2ko)).
 
+## [19.8.9] - 2026-12-22
+
+### Fixed
+
+- Steering messages with audio now wait for the next request so their audio is counted against the model’s decoded-audio limit ([#23115](https://github.com/can1357/oh-my-pi/pull/23115) by [@YupiG123](https://github.com/YupiG123), [#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
+- `Agent.buildSideRequestContext` accepts the destination model so compaction uses that model’s image and audio limits, even when it differs from the active model ([#23848](https://github.com/can1357/oh-my-pi/pull/23848) by [@camjac251](https://github.com/camjac251)).
+- Fixed an issue where resuming a run after a `!!` command or another message excluded from context could skip unanswered tool calls ([#23490](https://github.com/can1357/oh-my-pi/pull/23490) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.8] - 2026-12-21
 
 ### Fixed

@@ -23,12 +23,7 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { type Answer, idMap, type JudgmentContent, type Question, tokenUsage } from "./types";
-import { finiteNumber, type JudgmentWire } from "./wire";
-
-/** Wire key of the question at `index` in request order. */
-function questionKey(index: number): string {
-	return `q${index}`;
-}
+import { finiteNumber, type JudgmentWire, questionKey } from "./wire";
 
 /** `content` as wire text: Gemini Decisions takes only text instructions, descriptions, and levels. */
 function contentText(content: JudgmentContent): string {

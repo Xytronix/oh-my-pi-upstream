@@ -1,3 +1,10 @@
+import type { TspPickerItem } from "@oh-my-pi/pi-wire";
+import { LIVE_MODEL } from "./protocol";
+import { STENCIL_LIVE_MODEL } from "./public-protocol";
+import type { LiveRoute } from "./routes";
+import type { LiveProvider } from "./transport";
+import { STENCIL_VOICE_MODEL } from "./voice-protocol";
+
 const CODEX_LIVE_PROVIDER = "openai-codex";
 const CODEX_LIVE_MODEL = "live";
 
@@ -67,7 +74,8 @@ export function parseLiveModel(value: string, source = "live.model"): LiveModelS
 	}
 	const provider = id.slice(0, slash);
 	const model = id.slice(slash + 1);
-	if (provider === CODEX_LIVE_PROVIDER) return { kind: "codex", id };
+	// `live.provider` picks the service of GPT-Live, whichever of its ids names it.
+	if (provider === CODEX_LIVE_PROVIDER || id === STENCIL_LIVE_MODEL) return { kind: "codex", id };
 	// A gateway path ending in the Codex live model relays the Codex WebRTC call, not a WebSocket.
 	if (model === DEFAULT_LIVE_MODEL || model.endsWith(`/${DEFAULT_LIVE_MODEL}`)) {
 		return { kind: "codex", id, relay: { provider, model } };
@@ -84,6 +92,88 @@ export function parseLiveModel(value: string, source = "live.model"): LiveModelS
 
 /** Voice roster used by a selection. */
 export function liveVoiceFamily(selection: LiveModelSelection): LiveVoiceFamily {
+	if (selection.id === STENCIL_VOICE_MODEL) return "xai";
 	if (selection.kind === "codex") return "codex";
 	return selection.opera ? "opera" : selection.dialect;
+}
+
+/** A voice model as the settings and the call panel show it. */
+interface LiveVoiceModelInfo {
+	/** The service that runs it. */
+	readonly provider: LiveProvider;
+	readonly label: string;
+	/** The account its calls are billed to. */
+	readonly account: string;
+	/** How it holds a conversation. */
+	readonly manner: string;
+	/** Model provider whose logo stands for it. */
+	readonly brand: string;
+}
+
+/** Every voice model, by the id its calls are recorded under. */
+export const LIVE_VOICE_MODELS = {
+	[LIVE_MODEL]: {
+		provider: "codex",
+		label: "GPT-Live 1.1",
+		account: "ChatGPT",
+		manner: "Speaks and listens at once",
+		brand: "openai",
+	},
+	[STENCIL_LIVE_MODEL]: {
+		provider: "stencil",
+		label: "GPT-Live 1.1",
+		account: "Stencil",
+		manner: "Speaks and listens at once",
+		brand: "openai",
+	},
+	[STENCIL_VOICE_MODEL]: {
+		provider: "stencil",
+		label: "Grok Voice 3.0",
+		account: "Stencil",
+		manner: "Takes turns",
+		brand: "xai",
+	},
+} as const satisfies Record<string, LiveVoiceModelInfo>;
+
+/** Id of a voice model; it names the service too, since Codex and Stencil Cloud id theirs apart. */
+export type LiveVoiceModel = keyof typeof LIVE_VOICE_MODELS;
+
+/** Whether `id` is one of {@link LIVE_VOICE_MODELS}. */
+export function isLiveVoiceModel(id: string): id is LiveVoiceModel {
+	return Object.hasOwn(LIVE_VOICE_MODELS, id);
+}
+
+/** The direct Codex or Stencil Cloud call on `model`; its `id` is the `live.model` value that picks it. */
+export function liveVoiceModelSelection(model: LiveVoiceModel): LiveModelSelection {
+	return { kind: "codex", id: model === LIVE_MODEL ? DEFAULT_LIVE_MODEL : model };
+}
+
+/**
+ * The call panel's voice model rows. Codex's is listed only with a ChatGPT login; Stencil Cloud's
+ * always are, disabled with the reason while the call cannot move to them.
+ */
+export function liveModelPickerItems(
+	route: LiveRoute,
+	accounts: { readonly codex: boolean; readonly stencil: boolean },
+): TspPickerItem[] {
+	const items: TspPickerItem[] = [];
+	for (const id in LIVE_VOICE_MODELS) {
+		if (!isLiveVoiceModel(id)) continue;
+		const { provider, label, account, manner, brand } = LIVE_VOICE_MODELS[id];
+		if (provider === "codex" && !accounts.codex) continue;
+		const blocked =
+			provider === "stencil" && !accounts.stencil
+				? "Needs a Stencil account: /login stencil"
+				: id === STENCIL_VOICE_MODEL && route.kind === "remote"
+					? "Needs this machine's microphone and speaker"
+					: undefined;
+		items.push({
+			id,
+			label,
+			detail: blocked ?? `${account} · ${manner}`,
+			mark: { text: label.slice(0, 2), icon: `provider:${brand}` },
+			...(blocked ? { disabled: blocked } : {}),
+		});
+	}
+	return items;
 }

@@ -4,7 +4,8 @@ import { PowerAssertion } from "@oh-my-pi/pi-natives";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionLiveStartOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
-import type { LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
+import { LIVE_MODEL, type LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
+import { cfgLiveModel, cfgLiveProvider } from "@oh-my-pi/pi-coding-agent/live/settings";
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
 import { LiveCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/live-command-controller";
@@ -98,6 +99,52 @@ describe("LiveCommandController", () => {
 		// `active` clears once #finish's fire-and-forget settling promise does.
 		await drainUntil(() => !controller.active);
 		expect(controller.active).toBe(false);
+	});
+
+	it("moves the call to a picked voice model, keeping a refused pick out of the session's settings", async () => {
+		const { ctx, shell, dialogs } = createContext({ modelRoles: { live: "openai-codex/live" } });
+		const authStorage = {
+			credentials: { hasOAuth: () => true, get: () => undefined },
+			keys: { source: () => "login" },
+		};
+		const showStatus = vi.fn();
+		const showError = vi.fn();
+		Object.assign(ctx, { session: { modelRegistry: { authStorage } }, showStatus, showError });
+		const switchModel = vi.fn(async (_model: string) => {});
+		const controller = new LiveCommandController(ctx, options => {
+			const session = new LiveSessionController(options);
+			vi.spyOn(session, "start").mockImplementation(async () => options.callbacks.onVoiceModel?.(LIVE_MODEL));
+			vi.spyOn(session, "stop").mockResolvedValue();
+			Object.defineProperty(session, "voiceModel", { value: LIVE_MODEL });
+			Object.defineProperty(session, "route", { value: { kind: "host" } });
+			vi.spyOn(session, "switchModel").mockImplementation(switchModel);
+			return session;
+		});
+		await controller.handleCommand();
+		const { node } = dialogs[0]!;
+		const pick = async (model: string) => {
+			expect(node.handlers.onKey?.(keyEvent("m"))).toBe(true);
+			expect(shell.focused()?.kind).toBe("picker");
+			shell.focused()?.handlers.onActivate?.(model, { type: "activate", key: "", item: model });
+		};
+
+		switchModel.mockRejectedValueOnce(new Error("not on this route"));
+		await pick("xai/grok-voice-3.0");
+		await drainUntil(() => showError.mock.calls.length > 0);
+		expect(showError).toHaveBeenCalledWith("not on this route");
+		expect(cfgLiveProvider.get(ctx.settings)).toBe("auto");
+		expect(ctx.settings.getModelRole("live")).toBe("openai-codex/live");
+		expect(controller.active).toBe(true);
+
+		await pick("xai/grok-voice-3.0");
+		await drainUntil(() => showStatus.mock.calls.length > 0);
+		expect(switchModel).toHaveBeenLastCalledWith("xai/grok-voice-3.0");
+		expect([cfgLiveProvider.get(ctx.settings), cfgLiveModel.get(ctx.settings)]).toEqual([
+			"stencil",
+			"xai/grok-voice-3.0",
+		]);
+		expect(ctx.settings.getModelRole("live")).toBe("xai/grok-voice-3.0");
+		await controller.stop();
 	});
 
 	it("gives an extension session its SDP answer, its events, and one end when `/live` stops it", async () => {

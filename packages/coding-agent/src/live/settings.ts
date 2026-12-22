@@ -12,7 +12,9 @@ import {
 	OPERA_LIVE_VOICE,
 	parseLiveModel,
 } from "./models";
+import { STENCIL_LIVE_MODEL } from "./public-protocol";
 import type { HostDeviceChoice } from "./routes";
+import { STENCIL_VOICE_MODEL } from "./voice-protocol";
 import {
 	DEFAULT_OPENAI_LIVE_VOICE,
 	DEFAULT_XAI_LIVE_VOICE,
@@ -23,6 +25,9 @@ import {
 	XAI_LIVE_VOICE_VALUES,
 } from "./voices";
 
+/** Stencil Cloud's choices; `live.model` also accepts other providers' selectors. */
+export const LIVE_MODEL_CHOICES = [STENCIL_LIVE_MODEL, STENCIL_VOICE_MODEL] as const;
+
 export const cfgLiveModel = register({
 	id: "live.model",
 	type: "string",
@@ -32,7 +37,7 @@ export const cfgLiveModel = register({
 		group: "Services",
 		label: "Live Model",
 		description:
-			"Realtime voice model for /live when the live role in /models is unassigned (the role takes precedence): openai-codex/live (GPT-Live on Codex or Stencil Cloud, per live.provider), xai-grok-build/grok-voice-latest, openai/gpt-realtime, opera-neon/opera-live (Opera voice through the local opera-shim), or a gateway provider/model such as bifrost/xai/grok-voice-latest",
+			"Realtime voice model for /live when the live role in /models is unassigned (the role takes precedence): openai-codex/live (GPT-Live on Codex or Stencil Cloud, per live.provider), xai/grok-voice-3.0 (Grok Voice; on Stencil Cloud when live.provider picks it, on this machine's microphone and speaker only), xai-grok-build/grok-voice-latest, openai/gpt-realtime, opera-neon/opera-live (Opera voice through the local opera-shim), or a gateway provider/model such as bifrost/xai/grok-voice-latest",
 	},
 });
 
@@ -89,7 +94,7 @@ export const cfgLiveXaiVoice = register({
 		tab: "providers",
 		group: "Services",
 		label: "Live Grok Voice",
-		description: "Voice used by Grok Voice live sessions (xAI providers and gateway xai/* models)",
+		description: "Voice used by Grok Voice live sessions (Stencil Cloud, xAI providers and gateway xai/* models)",
 		options: XAI_LIVE_VOICE_OPTIONS,
 	},
 });
@@ -280,11 +285,25 @@ export interface LiveTarget {
  * sessions take none), else `live.model`, else {@link DEFAULT_LIVE_MODEL}. An invalid role value
  * throws like an invalid `live.model`.
  */
-function resolveLiveSelection(scope: ScopeLike): LiveModelSelection {
+export function resolveLiveSelection(scope: ScopeLike): LiveModelSelection {
 	const settings = "settings" in scope ? scope.settings : scope;
 	const role = settings.getModelRole("live")?.trim();
 	if (role) return parseLiveModel(splitThinkingSuffix(role, -1, MAX_THINKING_SUFFIX_OPTIONS).base, "live role");
 	return parseLiveModel(cfgLiveModel.get(scope) ?? DEFAULT_LIVE_MODEL);
+}
+
+/** The voice the settings name for a backend's roster (`live.voice`, `live.xaiVoice`, `live.openaiVoice`). */
+export function configuredLiveVoice(scope: ScopeLike, family: LiveVoiceFamily): string | undefined {
+	switch (family) {
+		case "codex":
+			return cfgLiveVoice.get(scope).trim() || undefined;
+		case "xai":
+			return cfgLiveXaiVoice.get(scope) || DEFAULT_XAI_LIVE_VOICE;
+		case "opera":
+			return OPERA_LIVE_VOICE;
+		case "openai":
+			return cfgLiveOpenAIVoice.get(scope) || DEFAULT_OPENAI_LIVE_VOICE;
+	}
 }
 
 /**
@@ -307,15 +326,7 @@ export function resolveLiveTarget(scope: ScopeLike, voice?: string): LiveTarget 
 		}
 		return { model: selection.id, voice: explicit };
 	}
-	const configured =
-		family === "codex"
-			? cfgLiveVoice.get(scope).trim() || undefined
-			: family === "xai"
-				? cfgLiveXaiVoice.get(scope) || DEFAULT_XAI_LIVE_VOICE
-				: family === "opera"
-					? OPERA_LIVE_VOICE
-					: cfgLiveOpenAIVoice.get(scope) || DEFAULT_OPENAI_LIVE_VOICE;
-	return { model: selection.id, voice: configured };
+	return { model: selection.id, voice: configuredLiveVoice(scope, family) };
 }
 
 /** The host devices the live settings name; unset fields are the system defaults. */

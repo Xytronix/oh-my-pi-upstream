@@ -6,6 +6,7 @@ import { type LiveModelSelection, OPERA_LIVE_PROVIDER, XAI_LIVE_PROVIDERS } from
 import { RealtimeWsBackend } from "./realtime-ws";
 import type { LiveInitialItem } from "./protocol";
 import type { LiveCodexRelay, LiveEndpoint, LiveHostAudio, LiveProvider } from "./transport";
+import { STENCIL_VOICE_MODEL } from "./voice-protocol";
 
 const XAI_REALTIME_BASE_URL = "https://api.x.ai/v1";
 const OPENAI_REALTIME_BASE_URL = "https://api.openai.com/v1";
@@ -91,6 +92,7 @@ export async function createLiveBackend(options: CreateLiveBackendOptions): Prom
 			provider: options.provider,
 			relay:
 				selection.relay && (await resolveCodexRelay(selection.id, selection.relay, registry, options.sessionId)),
+			grokVoice: selection.id === STENCIL_VOICE_MODEL,
 			sessionId: options.sessionId,
 			instructions: options.instructions,
 			voice: options.voice,

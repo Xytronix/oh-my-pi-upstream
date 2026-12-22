@@ -48,6 +48,7 @@ import type { RetryErrorUpdate } from "../extensibility/shared-events";
 import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
+import schemaEnforcementRetryTemplate from "../prompts/system/schema-enforcement-retry.md" with { type: "text" };
 import preciseModeContinueTemplate from "../prompts/system/precise-mode-continue.md" with { type: "text" };
 import streamStallContinueTemplate from "../prompts/system/stream-stall-continue.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
@@ -208,6 +209,8 @@ function promptCacheTtlMs(model: Model, cacheRetention: CacheRetention | undefin
 const UNEXPECTED_STOP_TIMEOUT_MS = 15_000;
 const EMPTY_STOP_MAX_RETRIES = 3;
 const MALFORMED_FUNCTION_CALL_MAX_RETRIES = 3;
+/** Every attempt is a full billed generation, and a schema the model keeps missing rarely starts matching. */
+const SCHEMA_ENFORCEMENT_MAX_RETRIES = 3;
 const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
 const GENERIC_ABORT_MAX_RETRIES = 2;
 const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
@@ -415,6 +418,15 @@ type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "hand
  * to a consumer that drops a failed attempt (`--mode json`), so it does not block a replay.
  */
 export type TextOutputSink = "buffered" | "committed" | "discardable";
+
+/**
+ * Whether the model's output never matched a strict tool schema (Anthropic
+ * `schema_enforcement_failed`), so nothing in the turn may run. The reason moves
+ * to `category` when the agent loop drops an unfinished call.
+ */
+function isSchemaEnforcementFailure({ stopDetails }: AssistantMessage): boolean {
+	return stopDetails?.type === "schema_enforcement_failed" || stopDetails?.category === "schema_enforcement_failed";
+}
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
@@ -630,6 +642,15 @@ export class TurnRecovery {
 	readonly #refusalWalkBareTried = new Set<string>();
 	/** Chain entries an enforcing model policy skipped, logged once each. */
 	readonly #policySkippedFallbacks = new Set<string>();
+	/**
+	 * Routed model and effective thinking level a fallback hop has already left
+	 * in the current retry saga (see {@link #fallbackWalkKey}). A failed model's
+	 * suppression cooldown can expire while the saga is still running, so a
+	 * chain that points back at it (`A -> B -> A`) would be walked again; each
+	 * switch also resets the retry budget, so the budget alone cannot end that
+	 * walk. Cleared in `resolveRetry()`, which every end of a saga goes through.
+	 */
+	readonly #fallbackWalkTried = new Set<string>();
 	/** Per-model account walk allowance, snapshotted once and cleared when the retry saga ends. */
 	readonly #accountPolicyRotationsRemaining = new Map<string, number>();
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
@@ -1070,13 +1091,15 @@ export class TurnRecovery {
 	 * rendered, so {@link isRetryableError} refuses to replay the turn and the
 	 * session stopped on a pinned error. Nothing ran and nothing needs
 	 * replaying: keep the failed turn in context so the model sees its own
-	 * output, append a corrective developer message, and resume. Bounded per
-	 * prompt; past the cap the error surfaces as before.
+	 * output, append a corrective developer message, and resume. An Anthropic
+	 * schema enforcement failure after committed text takes the same path. Bounded
+	 * per prompt; past the cap the error surfaces as before.
 	 */
 	handleMalformedFunctionCallStop(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		const id = this.#classifyRetryMessage(message);
-		if (!AIError.is(id, AIError.Flag.MalformedFunctionCall)) {
+		const schemaEnforcementFailure = isSchemaEnforcementFailure(message);
+		if (!schemaEnforcementFailure && !AIError.is(id, AIError.Flag.MalformedFunctionCall)) {
 			this.#malformedFunctionCallRetryCount = 0;
 			return false;
 		}
@@ -1103,10 +1126,13 @@ export class TurnRecovery {
 			content: [
 				{
 					type: "text",
-					text: prompt.render(malformedFunctionCallRetryTemplate, {
-						retryCount: this.#malformedFunctionCallRetryCount,
-						maxRetries: MALFORMED_FUNCTION_CALL_MAX_RETRIES,
-					}),
+					text: prompt.render(
+						schemaEnforcementFailure ? schemaEnforcementRetryTemplate : malformedFunctionCallRetryTemplate,
+						{
+							retryCount: this.#malformedFunctionCallRetryCount,
+							maxRetries: MALFORMED_FUNCTION_CALL_MAX_RETRIES,
+						},
+					),
 				},
 			],
 			attribution: "agent",
@@ -1340,10 +1366,11 @@ export class TurnRecovery {
 		return this.#parseRetryAfterMsFromError(errorMessage);
 	}
 
-	/** Resolve the pending retry promise; the saga is over, and so is its refusal walk. */
+	/** Resolve the pending retry promise; the saga is over, and so is its fallback walk. */
 	resolveRetry(): void {
 		this.#refusalWalkTried.clear();
 		this.#refusalWalkBareTried.clear();
+		this.#fallbackWalkTried.clear();
 		this.#reasoningRefusalRetriedModel = undefined;
 		this.#accountPolicyRotationsRemaining.clear();
 		if (this.#retryResolve) {
@@ -2823,8 +2850,9 @@ export class TurnRecovery {
 	 * `runinfra/deepseek-v4-pro -> openrouter/deepseek/…` chain was unreachable).
 	 *
 	 * Two keys is the whole walk per attempt. Chains that point at each other
-	 * alternate models instead of looping in place, and every hop still spends a
-	 * retry attempt, so the budget terminates either way.
+	 * alternate models instead of looping in place; the walk itself is bounded
+	 * per saga by `#fallbackWalkTried`, because every hop resets the retry
+	 * budget and a failed model's cooldown may expire before the next hop.
 	 */
 	retryFallbackChainKeys(
 		currentSelector: string,
@@ -3453,6 +3481,13 @@ export class TurnRecovery {
 			!!sourceModel &&
 			sourceModel.provider === latestAssistant.provider &&
 			sourceModel.id === latestAssistant.model;
+		// The request shape this hop leaves, keyed the way `#isNoOpRetryFallback`
+		// compares a candidate: the configured level (auto included), never the
+		// level `auto` happened to resolve to for this turn. Captured before any
+		// swap so the applied candidate's thinking level cannot leak into the key.
+		const leftKey = sourceModel
+			? this.#fallbackWalkKey(sourceModel, this.#host.configuredThinkingLevel())
+			: undefined;
 		for (const role of this.retryFallbackChainKeys(currentSelector)) {
 			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
 				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
@@ -3461,6 +3496,17 @@ export class TurnRecovery {
 				// A candidate whose usage is known exhausted would fail the same way.
 				if (!this.#host.modelRegistry.isModelUsageAvailable(candidate)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
+				// A model this saga already left is not a fresh chance: its failure was
+				// not the cooldown's, so re-entering it only re-runs the same failed
+				// request while the switch resets the retry budget (`A -> B -> A`).
+				// `wrapAround` is the long-usage-limit last resort: it deliberately
+				// revisits earlier cross-provider entries, whose cooldowns keep those
+				// revisits finite instead of this walk set.
+				if (
+					!options?.wrapAround &&
+					this.#fallbackWalkTried.has(this.#fallbackWalkKey(candidate, selector.thinkingLevel))
+				)
+					continue;
 				// A candidate that would leave the request exactly as it is — same
 				// routed model, same effective thinking level — is not a switch, and
 				// must never be applied: `findRetryFallbackCandidates` excludes the
@@ -3627,11 +3673,37 @@ export class TurnRecovery {
 						handle: creditHandle,
 					};
 				}
-				if (applied) return true;
+				if (applied) {
+					if (leftKey) this.#fallbackWalkTried.add(leftKey);
+					return true;
+				}
 			}
 		}
 
 		return false;
+	}
+
+	/**
+	 * Identity of one fallback-walk request shape: the routed model plus the
+	 * thinking level a request to it would run at, resolved the same way
+	 * {@link #isNoOpRetryFallback} compares a candidate — the configured level
+	 * (`auto` stays `auto`) unless the chain entry pins one. A hop that leaves a
+	 * model at a level is never routed back to that same shape in the saga; the
+	 * same model at a different level is a genuinely different request.
+	 */
+	#fallbackWalkKey(model: Model, requestedThinkingLevel: ConfiguredThinkingLevel | undefined): string {
+		const configured = this.#host.configuredThinkingLevel();
+		const requested = modelPolicyActive(loadModelPolicy(this.#host.settings))
+			? this.#resolveRetryFallbackThinking(model, requestedThinkingLevel)
+			: (requestedThinkingLevel ?? configured);
+		if (requested !== AUTO_THINKING && configured !== AUTO_THINKING) {
+			const effective = resolveThinkingLevelForModel(
+				model,
+				clampThinkingLevelToCeiling(model, requested, this.#host.thinkingLevelCeiling(model)),
+			);
+			return `${formatModelStringWithRouting(model)}:${effective ?? ""}`;
+		}
+		return `${formatModelStringWithRouting(model)}:${requested === configured ? AUTO_THINKING : requested}`;
 	}
 
 	/** The active model when it is a Fireworks Fast (`-fast`) variant, else undefined. */
@@ -3943,10 +4015,14 @@ export class TurnRecovery {
 			message.errorStatus !== 429 &&
 			!AIError.is(id, AIError.Flag.UsageLimit) &&
 			(AIError.is(id, AIError.Flag.Transient) || AIError.is(id, AIError.Flag.Timeout));
+		// Discarded whole and resent, so its unrun calls are never preserved below.
+		const schemaEnforcementFailure = isSchemaEnforcementFailure(message);
 		const maxRetries =
 			stencilFailure || this.#isBoundedThinkingStreamClose(message)
 				? Math.min(retrySettings.maxRetries, 1)
-				: retrySettings.maxRetries;
+				: schemaEnforcementFailure
+					? Math.min(retrySettings.maxRetries, SCHEMA_ENFORCEMENT_MAX_RETRIES)
+					: retrySettings.maxRetries;
 		// The transport already spent this model's retry budget on the status:
 		// no same-model replay, but the fallback chain still gets its turn.
 		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);
@@ -3962,7 +4038,8 @@ export class TurnRecovery {
 			requestProvider !== model.provider;
 		const preserveFailedTurn =
 			options?.preserveFailedTurn === true ||
-			((classifierRefusal || AIError.is(id, AIError.Flag.MalformedFunctionCall) || AIError.retriable(id)) &&
+			(!schemaEnforcementFailure &&
+				(classifierRefusal || AIError.is(id, AIError.Flag.MalformedFunctionCall) || AIError.retriable(id)) &&
 				this.#unexecutedToolCallsReplaySafe(message));
 		const rateLimitReason = parseRateLimitReason(errorMessage);
 		// A rate limit is a cap the next attempt on this model re-hits, so
@@ -4404,6 +4481,9 @@ export class TurnRecovery {
 			// wire effort. Bare entries use model identity instead, so a clamp on
 			// an intervening model cannot manufacture another inherited attempt.
 			// Both identities are recorded and cleared with the retry saga.
+			// Outside refusals `#fallbackWalkTried` bounds the same walk at
+			// the hop itself, so an expired cooldown cannot route back to a failed model
+			// once its switch has reset the retry budget.
 			const refusalWalkRepeats = classifierRefusal && this.#refusalWalkTried.has(currentSelector);
 			if (
 				allowModelFallback &&

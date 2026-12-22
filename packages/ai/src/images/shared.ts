@@ -1,9 +1,11 @@
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
+import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { base64ImageDataFailureReason, isRecord, parseImageMetadata, USER_AGENT } from "@oh-my-pi/pi-utils";
 import type { ApiKey } from "../auth-retry";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { applyInferenceHeaders } from "../providers/inference-headers";
 import type { ImageContent } from "../types";
 import type { MediaGatewayRequest } from "./gateway-request";
 import type { GeneratedImage, ImageInput } from "./types";
@@ -47,6 +49,25 @@ export async function modelHeaders(model: Model, signal?: AbortSignal): Promise<
 	return (model.resolveHeaders ? await model.resolveHeaders(signal) : model.headers) ?? {};
 }
 
+/** {@link modelHeaders} plus, for Stencil Cloud, the client and session attribution its chat requests carry. */
+async function requestHeaders(
+	model: Model,
+	sessionId: string | undefined,
+	signal: AbortSignal | undefined,
+): Promise<Record<string, string>> {
+	// `modelHeaders` can hand back the shared catalog record itself.
+	const headers = { ...(await modelHeaders(model, signal)) };
+	if (model.provider === STENCIL_PROVIDER) {
+		applyInferenceHeaders(headers, {
+			provider: model.provider,
+			protocol: "openai",
+			sessionId,
+			compat: model.compat,
+		});
+	}
+	return headers;
+}
+
 export function errorMessage(rawText: string): string {
 	try {
 		const parsed = JSON.parse(rawText) as { detail?: string; error?: { message?: string } };
@@ -88,12 +109,13 @@ export async function postJson(options: {
 	signal?: AbortSignal;
 	/** Request-specific headers, applied over the model's own. */
 	headers?: Record<string, string>;
+	sessionId?: string;
 }): Promise<unknown> {
 	return withAuth(
 		options.apiKey,
 		async key => {
 			const url = typeof options.url === "string" ? options.url : options.url(key);
-			const headers = new Headers(await modelHeaders(options.model, options.signal));
+			const headers = new Headers(await requestHeaders(options.model, options.sessionId, options.signal));
 			for (const [name, value] of Object.entries(options.headers ?? {})) headers.set(name, value);
 			headers.set("Authorization", `Bearer ${key}`);
 			headers.set("Content-Type", "application/json");

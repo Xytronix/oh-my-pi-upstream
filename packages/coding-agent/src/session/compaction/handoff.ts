@@ -154,7 +154,7 @@ export class SessionHandoff {
 			const sideSessionId = `${cacheSessionId}:side:${Snowflake.next()}`;
 			const handoffRequest = this.#host.prepareConversationRequest(
 				model,
-				await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal),
+				await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal, model),
 				this.#host.sideRequestOptions(model, sideSessionId, {
 					inferenceSession: await this.#host.getInferenceSessionContext(),
 					requestPurpose: "handoff",
