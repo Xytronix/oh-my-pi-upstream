@@ -15,6 +15,14 @@
 - A published effort ladder no longer forces `thinking.mode` to `effort`: Claude rows on Anthropic Messages gateways (Vercel AI Gateway) keep `anthropic-adaptive`, and other rows keep their rule-derived mode
 - ZenMux, Vercel AI Gateway and ai& discovery mark a price they do not publish as unknown instead of 0, so a missing leg keeps the bundled rate rather than zeroing it
 
+## [19.8.11] - 2026-12-23
+
+### Added
+
+- Added the `side-turn-cache` compatibility axis (`"always"`, `"turn-end"`, or `"never"`) to declare whether forked side turns share the live conversation's prompt cache, defaulting `antigravity-acp` to `"turn-end"` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932)).
+- Added the `handoff-session` compatibility axis (`"fork"` or `"live"`, default `"fork"`) for stateful providers that rebuild from each request's `context` ([#23945](https://github.com/can1357/oh-my-pi/issues/23945)).
+- `pi-native` gateways now report each model's `side-turn-cache` and `handoff-session` policy and whether it rejects output caps, so clients configured only through `models.yml` follow them ([#23945](https://github.com/can1357/oh-my-pi/issues/23945)).
+
 ## [19.8.10] - 2026-12-22
 
 ### Added

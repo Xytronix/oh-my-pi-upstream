@@ -24,8 +24,14 @@ afterAll(() => {
 });
 
 function makeSession() {
-	// A complete enough model: the root bar reads `input` for the compaction gauge.
-	const model = { id: "root-native-model", name: "root-native-model", input: ["text"], contextWindow: 200_000 };
+	// A complete enough model: the root bar reads `input` and `provider` for the compaction gauge.
+	const model = {
+		id: "root-native-model",
+		name: "root-native-model",
+		provider: "test",
+		input: ["text"],
+		contextWindow: 200_000,
+	};
 	return statusSession({
 		state: { messages: [], model },
 		model,

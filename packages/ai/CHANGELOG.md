@@ -19,6 +19,13 @@
 - Factory Droid requests no longer fail with `403 content_policy_rejected`: tools named `read`, `bash`, `edit`, `write`, `glob`, `grep`, `task` and `web_search` go out under Droid's own names (`Read`, `Execute`, `Edit`, `Create`, `Glob`, `Grep`, `Task`, `WebSearch`) on every wire, `Bash`, `Write` and `Shell` (and a tool already named like a Droid tool it would collide with) take an `omp_` prefix, and returned calls come back under the original names
 - Subagent turns and remote compactions now use the same subagent session ID, so proxies can track usage separately for each subagent ([#2](https://github.com/Xytronix/oh-my-pi-upstream/pull/2) by [@mrpops2ko](https://github.com/mrpops2ko)).
 
+## [19.8.11] - 2026-12-23
+
+### Fixed
+
+- Resuming an `antigravity-cli` session at a clean turn-end checkpoint now reloads the existing conversation in place instead of forking to a new `cascade_id`, preserving prompt cache reuse across `omp --resume` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932)).
+- Fixed handoffs and other capped requests failing with HTTP 400 on `pi-native` gateways whose models declare `omit-max-output-tokens` ([#23946](https://github.com/can1357/oh-my-pi/issues/23946)).
+
 ## [19.8.10] - 2026-12-22
 
 ### Added

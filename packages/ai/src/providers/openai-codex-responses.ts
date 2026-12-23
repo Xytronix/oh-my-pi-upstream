@@ -255,6 +255,8 @@ export interface OpenAICodexCompactionStreamOptions extends Omit<OpenAICodexResp
 	responsesLite: boolean;
 	/** Explicit cursor isolation choice (`true` for background speculation, `false` for blocking foreground compaction). */
 	isolateCompactionTransport: boolean;
+	/** Replay a post-send WebSocket drop over SSE (false when binary media would bust image caching across transports). */
+	allowPostSendSseReplay?: boolean;
 }
 
 /** Inputs for synthesizing Codex request identity outside the normal stream path. */
@@ -777,6 +779,7 @@ interface CodexRequestContext {
 	transportSessionId?: string;
 	providerSessionState?: CodexProviderSessionState;
 	closeCursor?: () => void;
+	recordSentLivePrefix?: (body: Readonly<RequestBody>) => void;
 	commitLivePrefix?: () => void;
 	websocketState?: CodexWebSocketSessionState;
 	turnState: CodexTurnStateCell;
@@ -1440,22 +1443,32 @@ function createCodexRequestContext(
 	const sessionKey = getCodexWebSocketSessionKey(transportSessionId, model, accountId, apiKey, baseUrl, responsesLite);
 	const publicSessionKey = transportSessionId ? `${baseUrl}:${model.id}:${transportSessionId}` : undefined;
 	const recordsLiveRoot = options?.cursorRole === "main" && !options?.codexCompaction;
-	let commitLivePrefix: (() => void) | undefined;
-	if (recordsLiveRoot && publicSessionKey && transportSessionId && providerSessionState) {
-		const choice = constructedBody.tool_choice;
-		if (choice === undefined || choice === "auto") {
-			const root = extractOpenAIWireCacheRoot(constructedBody as unknown as Record<string, unknown>);
-			delete root.tool_choice;
-			const frozenEntry = {
-				sessionId: transportSessionId,
-				root: Object.freeze(root),
-				responsesLite,
-			};
-			commitLivePrefix = () => {
-				providerSessionState.livePrefixes.set(publicSessionKey, frozenEntry);
-			};
-		}
-	}
+	let pendingLivePrefix: CodexLivePrefix | undefined;
+	const captureLivePrefix = (body: Readonly<RequestBody>): void => {
+		pendingLivePrefix = undefined;
+		if (!recordsLiveRoot || !publicSessionKey || !transportSessionId || !providerSessionState) return;
+		const choice = body.tool_choice;
+		if (choice !== undefined && choice !== "auto") return;
+		const root = extractOpenAIWireCacheRoot(body as unknown as Record<string, unknown>);
+		delete root.tool_choice;
+		delete root.access_programs;
+		pendingLivePrefix = {
+			sessionId: transportSessionId,
+			root: Object.freeze(root),
+			responsesLite,
+		};
+	};
+	captureLivePrefix(constructedBody);
+	const recordSentLivePrefix =
+		recordsLiveRoot && publicSessionKey && transportSessionId && providerSessionState ? captureLivePrefix : undefined;
+	const commitLivePrefix =
+		recordsLiveRoot && publicSessionKey && transportSessionId && providerSessionState
+			? () => {
+					if (pendingLivePrefix) {
+						providerSessionState.livePrefixes.set(publicSessionKey, pendingLivePrefix);
+					}
+				}
+			: undefined;
 	const compaction = options?.codexCompaction;
 	const standaloneCompaction = compaction?.phase === "standalone_turn";
 	const cursor = acquireCodexTransportCursor({
@@ -1496,6 +1509,7 @@ function createCodexRequestContext(
 		transportSessionId,
 		providerSessionState,
 		closeCursor,
+		recordSentLivePrefix,
 		commitLivePrefix,
 		websocketState,
 		turnState,
@@ -1519,8 +1533,11 @@ async function buildCodexRequestContext(
 	// registry is not Codex, so the lookup goes through the global fetch: a
 	// caller's transport only carries provider requests.
 	await ensureCodexClientVersion(fetch, options?.signal);
+	const isSameSessionFork =
+		options?.cursorRole === "fork" &&
+		(options.parentSessionId === undefined || options.parentSessionId === options.sessionId);
 	return createCodexRequestContext(model, body, resolvedOptions, {
-		cursorRole: options?.codexCompaction ? "fork" : "main",
+		cursorRole: options?.codexCompaction || isSameSessionFork ? "fork" : "main",
 		responsesLite,
 		startNewTurn: options?.codexCompaction ? undefined : !isCodexWithinTurnContinuation(context),
 		turnStartedAtUnixMs: options?.codexCompaction ? undefined : getCodexTurnStartedAtUnixMs(context),
@@ -1803,7 +1820,11 @@ async function* streamCodexCompactionEvents(
 			try {
 				for await (const event of initial.eventStream) bufferedEvents.push(event);
 			} catch (error) {
-				if (options.signal?.aborted || !(error instanceof CodexWebSocketTransportError)) {
+				if (
+					options.signal?.aborted ||
+					!(error instanceof CodexWebSocketTransportError) ||
+					options.allowPostSendSseReplay === false
+				) {
 					throw error;
 				}
 				const state = requestContext.websocketState;
@@ -2013,6 +2034,7 @@ async function openCodexWebSocketTransport(
 		if (replacementWebsocketRequest !== undefined) {
 			websocketRequest = replacementWebsocketRequest as RequestBody;
 		}
+		requestContext.recordSentLivePrefix?.(websocketRequest);
 		// The hook dropped the chain: the server no longer holds the chained
 		// prefix, so the frame must carry it. An untouched delta becomes the full
 		// transcript; a rewritten one keeps the hook's edits after that prefix.
@@ -2147,6 +2169,7 @@ async function openCodexSseTransport(
 	let wireBody = body;
 	const replacementWireBody = await options?.onPayload?.(wireBody, model);
 	if (replacementWireBody !== undefined) wireBody = replacementWireBody as RequestBody;
+	requestContext.recordSentLivePrefix?.(wireBody);
 	recordCodexTurnRequestDiagnostics(state, wireBody, "sse", canAppendBeforeRequest);
 	// SSE turns never chain, so later reads need only the per-turn knobs (summary
 	// delivery, service tier); copying the whole transcript would be wasted work.

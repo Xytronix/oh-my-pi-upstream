@@ -31,6 +31,7 @@ import type {
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { assignedHandoffSession } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../config/model-registry";
@@ -68,6 +69,11 @@ export interface HandoffGenerationOptions {
 	signal: AbortSignal;
 	messages?: readonly AgentMessage[];
 	autoTriggered?: boolean;
+	/**
+	 * The conversation sits between turns and waits for this pass, so a model whose `handoff-session` is
+	 * "live" may take the handoff on the conversation's own provider session.
+	 */
+	betweenTurns?: boolean;
 	/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 	onAttempt?: (message: AssistantMessage) => void;
 }
@@ -121,10 +127,13 @@ export class SessionHandoff {
 	 * entry; this method rewrites no history.
 	 *
 	 * Auto generation returns undefined for unusable output so maintenance can try its next method.
+	 *
+	 * On the live session the provider sees a turn this transcript never gets. The transcript wins: later
+	 * requests never carry that turn, and a host that opted in rebuilds from their history.
 	 */
 	async generateDocument(
 		customInstructions: string | undefined,
-		{ model, signal: cancelSignal, messages, autoTriggered, onAttempt }: HandoffGenerationOptions,
+		{ model, signal: cancelSignal, messages, autoTriggered, betweenTurns, onAttempt }: HandoffGenerationOptions,
 	): Promise<HandoffDocument | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
@@ -151,13 +160,21 @@ export class SessionHandoff {
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
 			// The live system prompt and request shaping, as the main turn sends them: the handoff is one
 			// more turn over the same prefix.
-			const sideSessionId = `${cacheSessionId}:side:${Snowflake.next()}`;
+			const onActiveModel = modelsAreEqual(model, this.#host.agent.state.model);
+			// The id main turns send, which a host may set apart from the session's own.
+			const liveSessionId =
+				betweenTurns && onActiveModel && assignedHandoffSession(model) === "live"
+					? this.#host.agent.sessionId
+					: undefined;
+			const requestSessionId = liveSessionId ?? `${cacheSessionId}:side:${Snowflake.next()}`;
 			const handoffRequest = this.#host.prepareConversationRequest(
 				model,
 				await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal, model),
-				this.#host.sideRequestOptions(model, sideSessionId, {
+				this.#host.sideRequestOptions(model, requestSessionId, {
 					inferenceSession: await this.#host.getInferenceSessionContext(),
 					requestPurpose: "handoff",
+					// Never a main turn, even on the live session: it must not advance the conversation's controls.
+					cursorRole: "fork",
 					preferWebsockets: false,
 					initiatorOverride: "agent",
 					signal,
@@ -184,7 +201,8 @@ export class SessionHandoff {
 						telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
 						thinkingLevel: this.#host.thinkingLevel(),
 						// One more turn over the live conversation: keep its reasoning.
-						conversationShaped: modelsAreEqual(model, this.#host.agent.state.model),
+						conversationShaped: onActiveModel,
+						liveSession: liveSessionId !== undefined,
 						onUsage: usage => {
 							const entryId = this.#host.sessionManager.appendModelUsage(
 								modelUsageRecord("compaction:handoff", usage),
@@ -196,7 +214,8 @@ export class SessionHandoff {
 					},
 				);
 			} finally {
-				this.#host.releaseSideSession(sideSessionId);
+				// The live session belongs to the conversation: releasing it could delete the host's copy.
+				if (liveSessionId === undefined) this.#host.releaseSideSession(requestSessionId);
 			}
 
 			throwIfHandoffAborted(cancelSignal);
