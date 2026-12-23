@@ -42,7 +42,7 @@ import type {
 	TranscriptPresenter as PresenterFn,
 } from "../../extensibility/extensions/render-types";
 import { buildWireReferenceResolver, type WireReferenceResolver } from "../../atoms";
-import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import { type AgentViewSession, isLocalAgentSession, localObfuscator } from "../../session/agent-session-handle";
 import { agentInputIsProtocol } from "../../session/transcript/internal-message";
 import { isDetachedWorkerView } from "../../session/transcript/link-targets";
 import type { RequestTrace } from "../../session/request-trace";
@@ -347,8 +347,7 @@ export class TranscriptPresenter {
 	readonly #obfuscator = (): SecretObfuscator | undefined => {
 		const host = this.#host;
 		if (host.obfuscator) return host.obfuscator();
-		const session = host.viewSession;
-		return isLocalAgentSession(session) ? session.obfuscator : undefined;
+		return localObfuscator(host.viewSession);
 	};
 
 	/** Install the extension transcript presenters; true when the set changed. */

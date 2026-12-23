@@ -278,6 +278,8 @@ These fields let an extension replace parts of an existing provider without rede
 
 Entries in `models` can set `sideTurnCache` and `omitMaxOutputTokens` to override the matching rules for one model.
 
+Requests with `options.oneOff` set (compaction and branch summaries, titles, commit messages) are standalone, even when `sessionId` names the live conversation. A provider backed by a stateful agent must answer them on a throwaway session, or they land in the user's conversation.
+
 A provider backed by a stateful agent can set `"handoff-session": "live"` so threshold handoffs between turns run on the conversation's own `sessionId` with `toolChoice: "none"`, reading its warm cache. The backend must enforce `toolChoice: "none"`. Set it only if the backend treats each request's `context` as the truth. omp never includes the handoff turn in later requests, and may cancel it mid-reply, so the backend must compare `context` with the conversation it holds and rebuild when they differ.
 
 ```ts
@@ -306,7 +308,7 @@ pi.registerProvider("openai-codex", {
 
 - omp never persists a lent login, never sends it to an auth broker, and never refreshes it: the row holds no refresh token. When its access token is within the provider's refresh window, or the provider rejects it, omp calls `fetch(key)` and uses the token returned. If the source fails, returns the same token, or returns an expired one, omp keeps an unexpired token in service and otherwise skips the login for a while. A source failure never disables a login.
 - `list()` runs at registration, every `pollMs` (default 60 s), and on credential revalidation. Logins it stops listing leave the pool. A failed listing keeps the logins it listed before. Startup does not wait for the first listing, so a provider whose only logins are lent has none for the first moments, and a credential-scoped catalog such as `openai-codex` is only discovered once a login exists.
-- `key` names the login within the source. Row ids derive from it, so session pins and rate-limit blocks survive re-lists.
+- `key` names the login within the source. Row ids derive from it, so session pins and rate-limit blocks survive re-lists. If the account behind a key can change, fill `accountId`, or `email` when the provider has no account ids: otherwise a new account looks like a new token, and `omp auth-gateway` can keep serving the old account's models until their cache expires.
 - A lent login for an account omp already holds is hidden behind the stored one. Fill `email` and the provider's org or account fields the way its `/login` would, so the accounts match (`openai-codex`: `accountId` and `orgId` set to the ChatGPT account id; `anthropic`: `accountId`, `orgId` set to the organization UUID, `orgName`).
 - Disabling a lent login, or logging out of its provider, hides it until its source lends a different access token. Its rate-limit blocks stay in memory.
 - Usage for lent logins is probed from this machine, never through the broker; `omp usage` and the status line show them beside the broker's accounts.

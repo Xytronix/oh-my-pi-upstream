@@ -1752,11 +1752,11 @@ dispatched concurrently like `bash`; `live_stop` sent meanwhile cancels the
 connection and the pending `live_start` then fails. `voice` defaults to the
 selected model's voice setting (`live.voice`, `live.xaiVoice` or
 `live.openaiVoice`; `auto` for Opera, which picks its own), and the response
-reports the voice requested. A Codex voice is an id or display name from the
-account's voice list; with neither `voice` nor `live.voice`, the response has
-no `voice` and the call uses the voice selected in the ChatGPT account, and an
-unknown Codex voice fails the start, naming the available ones. Other models'
-voices must be one of that model's voices. `instructions`
+reports the voice requested. Codex checks the account's voice IDs and display
+names first, then additional Live voice IDs. An unknown voice fails the start
+and lists the account picker’s voices. With neither `voice` nor `live.voice`,
+the response has no `voice` and the call uses the voice selected in the ChatGPT account.
+Other models' voices must be one of that model's voices. `instructions`
 replaces the bundled live prompt; it is rendered as a template with
 `{{username}}` and `{{firstName}}` of the local OS account. Starting while a
 session is connecting, active, or closing, or while dictation is active, fails.

@@ -81,6 +81,7 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 							toolChoice: prompt.retry ? { type: "function", name: SUBMIT_JUDGMENT.name } : undefined,
 							signal: judge.signal,
 							headers: judge.headers,
+							oneOff: true,
 						},
 					),
 				{ signal: judge.signal, provider: model.provider, baseUrl: model.baseUrl, onAttempt: options.onAttempt },

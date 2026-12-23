@@ -5,6 +5,7 @@ import { BROKER_CALLBACK_PORT_ENV } from "@oh-my-pi/pi-ai/registry/engine/oauth-
 import { remoteLoginSshArgs, runAuthBrokerCommand } from "@oh-my-pi/pi-coding-agent/cli/auth-broker-cli";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { captureStdout } from "./helpers/t-coding-agen-41";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 describe("auth-broker direct login", () => {
@@ -99,6 +100,17 @@ describe("auth-broker remote login", () => {
 			"user@broker",
 			`env ${BROKER_CALLBACK_PORT_ENV}=1455 omp auth-broker login openai-codex`,
 		]);
+	});
+
+	it("passes --no-extensions on to the remote login", async () => {
+		const flags = { provider: "openai-codex", via: "user@broker", dryRun: true, noExtensions: true };
+		const printed = await captureStdout(() => runAuthBrokerCommand({ action: "login", flags }));
+		expect(printed).toContain("omp auth-broker login openai-codex --no-extensions");
+	});
+
+	it("rejects a local extension file for a remote login", async () => {
+		const flags = { provider: "openai-codex", via: "user@broker", dryRun: true, extensions: ["./local.ts"] };
+		await expect(runAuthBrokerCommand({ action: "login", flags })).rejects.toThrow("cannot be combined with --via");
 	});
 
 	it("requires a concrete port for an SSH forward", () => {

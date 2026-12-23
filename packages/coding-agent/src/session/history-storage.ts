@@ -1,6 +1,7 @@
-import { Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
+import { constants, Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	AsyncDrain,
 	getDbBusyTimeoutMs,
@@ -217,6 +218,105 @@ function scanSql(termCount: number, fts: boolean): string {
 	return `${matches}SELECT id, ${hit} AS hit FROM history WHERE ${readableRowClause("")} AND ${historyFilterClause("", first + termCount)} AND (${hit} OR id % ${SCAN_BEAT} = 0) ORDER BY created_at DESC, id DESC`;
 }
 
+/** An error the store recovery treats like SQLite's own corruption errors. */
+function corruptStoreError(detail: string): Error {
+	return Object.assign(new Error(`database disk image is malformed (${detail})`), { code: "SQLITE_CORRUPT" });
+}
+
+/** Every prompt of the damaged store `db` that can still be read. */
+function readablePrompts(db: Database): HistoryRow[] {
+	return readSalvageableRows<Record<keyof HistoryRow, unknown>>(
+		db,
+		"history",
+		"id, prompt, created_at, cwd, session_id, use_count",
+	)
+		.filter(
+			(row): row is typeof row & Pick<HistoryRow, "id" | "prompt" | "created_at" | "use_count"> =>
+				Number.isSafeInteger(row.id) &&
+				typeof row.prompt === "string" &&
+				row.prompt.trim() !== "" &&
+				Number.isSafeInteger(row.created_at) &&
+				Number.isSafeInteger(row.use_count),
+		)
+		.map(row => ({
+			...row,
+			cwd: typeof row.cwd === "string" ? row.cwd : null,
+			session_id: typeof row.session_id === "string" ? row.session_id : null,
+		}));
+}
+
+/** The prompts in the main file of a damaged store, without its write-ahead log; none when it cannot be read. */
+function promptsWithoutLog(dbPath: string): HistoryRow[] {
+	try {
+		// Immutable: SQLite ignores the log.
+		using db = new Database(
+			`${pathToFileURL(dbPath).href}?immutable=1`,
+			constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI,
+		);
+		return readablePrompts(db);
+	} catch (error) {
+		logger.warn("HistoryStorage could not read history.db without its log", { dbPath, error: String(error) });
+		return [];
+	}
+}
+
+/**
+ * The rows of `saved` that the damaged store `db` lost with their table page: `readable` lacks them, but every
+ * index that can be read still lists them. All change in the same transaction as the table, so a row missing
+ * from one was deleted. The unique index must also hold the same text: after an unfinished checkpoint, a long
+ * prompt in the main file can continue with the text of another. Without that index, none count as lost.
+ * The row takes the newest time the chronological index lists, as an outdated page can still list an older one.
+ * When that differs from the saved time, the log held a later submission, so the row drops its outdated project
+ * and session.
+ */
+function lostPrompts(db: Database, readable: HistoryRow[], saved: HistoryRow[]): HistoryRow[] {
+	const known = new Set(readable.map(row => row.id));
+	const missing = saved.filter(row => !known.has(row.id));
+	if (missing.length === 0) return [];
+	const listings: Map<number, { prompt?: string; created_at?: number }[]>[] = [];
+	for (const listing of [
+		"id, prompt FROM history INDEXED BY sqlite_autoindex_history_1",
+		"id, created_at FROM history INDEXED BY idx_history_created_at ORDER BY created_at DESC",
+		"id FROM history_fts_docsize",
+	]) {
+		try {
+			const rows = db.query<{ id: number; prompt?: string; created_at?: number }, []>(`SELECT ${listing}`).all();
+			listings.push(Map.groupBy(rows, row => row.id));
+		} catch {}
+	}
+	const recovered: HistoryRow[] = [];
+	for (const row of missing) {
+		let promptMatches = false;
+		let time = -Infinity;
+		let inAll = true;
+		for (const ids of listings) {
+			const entries = ids.get(row.id);
+			if (!entries) {
+				inAll = false;
+				break;
+			}
+			for (const entry of entries) {
+				if (entry.prompt === row.prompt) promptMatches = true;
+				if (typeof entry.created_at === "number" && entry.created_at > time) time = entry.created_at;
+			}
+		}
+		if (!inAll || !promptMatches) continue;
+		const resolvedTime = time === -Infinity ? row.created_at : time;
+		// A row over about 4000 bytes continues on other pages, where its project and session can be mixed up too.
+		const long =
+			Buffer.byteLength(row.prompt) +
+				(row.cwd ? Buffer.byteLength(row.cwd) : 0) +
+				(row.session_id ? Buffer.byteLength(row.session_id) : 0) >
+			4000;
+		recovered.push(
+			resolvedTime === row.created_at && !long
+				? row
+				: { ...row, created_at: resolvedTime, cwd: null, session_id: null },
+		);
+	}
+	return recovered;
+}
+
 /**
  * Rebuilds `history`'s b-tree indexes: quick_check does not compare index entries with the table, so a
  * stale index passes it and fails the next write that updates its row.
@@ -269,6 +369,8 @@ export class HistoryStorage {
 	#errorListener?: (error: unknown) => void;
 	#writeFailureReported = false;
 	#repairRetryAt = 0;
+	/** What {@link #keepSavedPrompts} read before a repair, until one succeeds. */
+	#savedPrompts: HistoryRow[] | undefined;
 	/** Prompts accepted by {@link add} and not yet written, oldest first: always the drain's pending batch. */
 	#queued: QueuedPrompt[] = [];
 	/** Coalesces submitted prompts into one deferred transaction off the submit keystroke. */
@@ -295,7 +397,14 @@ export class HistoryStorage {
 		closeSessionIndex();
 		let backupPath: string | undefined;
 		try {
-			openSqliteDatabaseSync(dbPath, initializeHistoryStore);
+			openSqliteDatabaseSync(dbPath, db => {
+				try {
+					initializeHistoryStore(db);
+				} catch (error) {
+					instance.#keepSavedPrompts(error);
+					throw error;
+				}
+			});
 		} catch (error) {
 			logger.warn("HistoryStorage open failed; rebuilding the store", { error: String(error) });
 			rebuildCorruptSqliteStore(dbPath, { waitMs: REPAIR_WAIT_MS });
@@ -312,7 +421,9 @@ export class HistoryStorage {
 			exitOnly: true,
 		});
 		HistoryStorage.#instance = instance;
-		if (backupPath) instance.#salvage(backupPath);
+		const saved = instance.#savedPrompts;
+		instance.#savedPrompts = undefined;
+		if (backupPath) instance.#salvage(backupPath, saved);
 		return instance;
 	}
 
@@ -343,9 +454,21 @@ export class HistoryStorage {
 			// Statements go through the query cache, which close() finalizes; a stray
 			// prepare() would turn close() into a zombie that keeps the files open.
 			return operation(db);
+		} catch (error) {
+			this.#keepSavedPrompts(error);
+			throw error;
 		} finally {
 			db.close();
 		}
+	}
+
+	/**
+	 * On the first sign of damage, reads the prompts of history.db without its log for a later {@link #salvage}. Runs
+	 * while the failed operation's connection is still open: closing the last connection writes damaged pages of the
+	 * log over good ones in history.db.
+	 */
+	#keepSavedPrompts(error: unknown): void {
+		if (isSqliteCorruptionError(error)) this.#savedPrompts ??= promptsWithoutLog(this.#dbPath);
 	}
 
 	/**
@@ -365,6 +488,9 @@ export class HistoryStorage {
 		const db = this.#open();
 		try {
 			return yield* operation(db);
+		} catch (error) {
+			this.#keepSavedPrompts(error);
+			throw error;
 		} finally {
 			db.close();
 		}
@@ -376,6 +502,8 @@ export class HistoryStorage {
 		if (identity == null || identity !== this.#initializedIdentity) {
 			closeSessionIndex();
 			openSqliteDatabaseSync(this.#dbPath, initializeHistoryStore);
+			// Another process replaced the store, so prompts kept from the old one no longer apply.
+			this.#savedPrompts = undefined;
 			// Cache the identity observed before initialization, not a replacement
 			// swapped in after the initializer closed its connection.
 			this.#initializedIdentity = identity;
@@ -395,7 +523,10 @@ export class HistoryStorage {
 		if (Date.now() < this.#repairRetryAt) return false;
 		// A stale `history` index passes quick_check and fails the next write that updates its
 		// row; rebuilding the indexes from the table repairs it without replacing the store.
-		if (this.#reindex()) return true;
+		if (this.#reindex()) {
+			this.#savedPrompts = undefined;
+			return true;
+		}
 		const result = rebuildCorruptSqliteStore(this.#dbPath, { waitMs: REPAIR_WAIT_MS });
 		try {
 			// Restores WAL mode, which the rebuild leaves for rollback-journal mode.
@@ -404,23 +535,66 @@ export class HistoryStorage {
 			logger.debug("HistoryStorage reinitialization after rebuild failed", { error: String(error) });
 		}
 		switch (result.status) {
-			case "rebuilt":
+			case "rebuilt": {
 				logger.warn("HistoryStorage rebuilt a damaged store", { backupPath: result.backupPath });
+				const saved = this.#savedPrompts;
+				this.#savedPrompts = undefined;
+				// A log page of another table reads without an error, so the rebuild copies its rows and
+				// leaves out the prompts that were there.
+				if (saved?.length) this.#salvage(result.backupPath, saved, true);
 				return true;
+			}
 			case "healthy":
 				// integrity_check passes some full-text index damage (a lost averages record) that
 				// fails every insert; the index is derived from `history`, so rebuild it.
-				if (this.#rebuildSearchIndex()) return true;
+				if (this.#rebuildSearchIndex()) {
+					this.#savedPrompts = undefined;
+					return true;
+				}
 				break;
 			case "busy":
 				logger.warn("HistoryStorage store is damaged; rebuild waits until other connections close");
 				break;
 			case "unrepairable":
 				logger.error("HistoryStorage store is damaged beyond rebuilding", { reason: result.reason });
+				if (this.#replace()) return true;
 				break;
 		}
 		this.#repairRetryAt = Date.now() + REPAIR_RETRY_MS;
 		return false;
+	}
+
+	/**
+	 * Quarantines a store whose rows cannot all be read and salvages the rest, with the prompts
+	 * its log damaged, into a new one; false when the store is left in place.
+	 */
+	#replace(): boolean {
+		// Windows cannot move history.db aside while the session index holds it open.
+		closeSessionIndex();
+		let backupPath: string | undefined;
+		try {
+			openSqliteDatabaseSync(
+				this.#dbPath,
+				db => {
+					const check = db.query<{ quick_check: string }, []>("PRAGMA quick_check(1)").get();
+					if (check?.quick_check !== "ok") throw corruptStoreError(check?.quick_check ?? "no quick_check result");
+					initializeHistoryStore(db);
+				},
+				{
+					recoverCorruption: true,
+					onCorruptionPreserved: preserved => {
+						backupPath = preserved;
+					},
+				},
+			);
+		} catch (error) {
+			logger.error("HistoryStorage could not replace a damaged store", { error: String(error) });
+			return false;
+		}
+		const saved = this.#savedPrompts;
+		this.#savedPrompts = undefined;
+		if (backupPath) this.#salvage(backupPath, saved);
+		return true;
 	}
 
 	/**
@@ -850,34 +1024,29 @@ export class HistoryStorage {
 	 * Copies every prompt, session title, recap, and prediction the quarantined store at
 	 * `backupPath` can still decode into this replacement. Runs once per
 	 * quarantine; a peer that wrote to the replacement first keeps its rows, and
-	 * a prompt both hold merges like a resubmission. Best-effort: the backup
-	 * stays on disk whatever happens here.
+	 * a prompt both hold merges like a resubmission. Prompts of `saved` that
+	 * the store lost are added too. A `rebuilt` store already holds what the
+	 * backup could decode, so it only takes the prompts it lacks. Best-effort:
+	 * the backup stays on disk whatever happens here.
 	 */
-	#salvage(backupPath: string): void {
+	#salvage(backupPath: string, saved: HistoryRow[] = [], rebuilt = false): void {
 		let source: Database | undefined;
 		try {
 			source = new Database(backupPath, { readonly: true });
-			const prompts = readSalvageableRows<Record<keyof HistoryRow, unknown>>(
-				source,
-				"history",
-				"id, prompt, created_at, cwd, session_id, use_count",
-			).filter(
-				row =>
-					Number.isSafeInteger(row.id) &&
-					typeof row.prompt === "string" &&
-					row.prompt.trim() !== "" &&
-					Number.isSafeInteger(row.created_at) &&
-					Number.isSafeInteger(row.use_count),
-			);
+			const prompts = readablePrompts(source);
 			let sequence: number | undefined;
 			try {
 				sequence = source
 					.query<{ seq: number }, []>("SELECT seq FROM sqlite_sequence WHERE name = 'history'")
 					.get()?.seq;
 			} catch {}
-			const counts = this.#withConnection(target =>
-				target.transaction(() => {
-					using insert = target.prepare(`
+			const lost = lostPrompts(source, prompts, saved);
+			if (rebuilt && lost.length === 0) return;
+			// Together: added later, they could bring back what another process deleted in between.
+			const salvage = (rows: HistoryRow[]): void => {
+				const counts = this.#withConnection(target =>
+					target.transaction(() => {
+						using insert = target.prepare(`
 INSERT INTO history (id, prompt, created_at, cwd, session_id, use_count)
 VALUES (CASE WHEN EXISTS (SELECT 1 FROM history WHERE id = ?1) THEN NULL ELSE ?1 END, ?2, ?3, ?4, ?5, ?6)
 ON CONFLICT(prompt) DO UPDATE SET
@@ -886,27 +1055,31 @@ ON CONFLICT(prompt) DO UPDATE SET
 	cwd = iif(excluded.created_at > history.created_at, excluded.cwd, history.cwd),
 	session_id = iif(excluded.created_at > history.created_at, excluded.session_id, history.session_id)
 				`);
-					for (const row of prompts) {
-						insert.run(
-							row.id as number,
-							row.prompt as string,
-							row.created_at as number,
-							typeof row.cwd === "string" ? row.cwd : null,
-							typeof row.session_id === "string" ? row.session_id : null,
-							row.use_count as number,
-						);
-					}
-					// Keep ids above every id the damaged store handed out: the prediction
-					// daemon's cursor reads `id > cursor` and would skip lower new ids.
-					if (Number.isSafeInteger(sequence)) {
-						target.run("UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'history'", [
-							sequence as number,
-						]);
-					}
-					return { prompts: prompts.length, ...salvageSessionIndex(source as Database, target) };
-				})(),
-			);
-			logger.warn("Salvaged readable rows from a damaged history database", { backupPath, ...counts });
+						const stored = new Set(rebuilt ? readablePrompts(target).map(row => row.prompt) : []);
+						const added = rows.filter(row => !stored.has(row.prompt));
+						for (const row of added) {
+							insert.run(row.id, row.prompt, row.created_at, row.cwd, row.session_id, row.use_count);
+						}
+						if (rebuilt) return { prompts: added.length };
+						// Keep ids above every id the damaged store handed out: the prediction
+						// daemon's cursor reads `id > cursor` and would skip lower new ids.
+						if (Number.isSafeInteger(sequence)) {
+							target.run("UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'history'", [
+								sequence as number,
+							]);
+						}
+						return { prompts: added.length, ...salvageSessionIndex(source as Database, target) };
+					})(),
+				);
+				logger.warn("Salvaged readable rows from a damaged history database", { backupPath, ...counts });
+			};
+			try {
+				salvage([...prompts, ...lost]);
+			} catch (error) {
+				// The lost prompts can be what did not fit on the disk.
+				if (lost.length === 0) throw error;
+				salvage(prompts);
+			}
 		} catch (error) {
 			logger.error("HistoryStorage salvage failed; the damaged store is preserved", {
 				backupPath,
@@ -999,9 +1172,7 @@ function assertRecentWindowReadable(db: Database): void {
 	if (window.foreign_rows === 0) return;
 	const check = db.query("PRAGMA quick_check(1)").get() as { quick_check: string };
 	if (check.quick_check === "ok") return;
-	throw Object.assign(new Error(`database disk image is malformed (${check.quick_check})`), {
-		code: "SQLITE_CORRUPT",
-	});
+	throw corruptStoreError(check.quick_check);
 }
 
 function historySchemaHasColumn(db: Database, column: string): boolean {

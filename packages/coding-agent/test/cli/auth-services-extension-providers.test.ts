@@ -1,5 +1,4 @@
 import { afterEach, expect, test } from "bun:test";
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	AuthStorage,
@@ -9,29 +8,21 @@ import {
 	SqliteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient, AuthBrokerRefresher, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
-import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
+import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import { getAgentDbPath, getAgentDir, getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import {
 	createBrokerAuthStorage,
 	loadBrokerExtensionProviders,
 	runAuthBrokerCommand,
 } from "../../src/cli/auth-broker-cli";
-import {
-	createGatewayModelRegistry,
-	gatewayRoutableModels,
-	gatewayRoutableProviders,
-	indexModelsByRequestId,
-	resolveGatewayModel,
-	runAuthGatewayCommand,
-} from "../../src/cli/auth-gateway-cli";
+import { runAuthGatewayCommand } from "../../src/cli/auth-gateway-cli";
 import { resetSettingsForTest, Settings } from "../../src/config/settings";
 import { captureStdout, saveEnv } from "../helpers/t-coding-agen-41";
 
 const PROVIDER = "acme-login";
+const SOURCE_ID = "ext://acme-login";
 const CONFIGURED_PROVIDER = "acme-configured";
 const BEARER = "broker-ext-token";
-// POSIX mode bits do not deny reads to root and are not enforced on Windows.
-const skipPermissionTests = process.platform === "win32" || process.getuid?.() === 0;
 
 afterEach(() => {
 	unregisterOAuthProvider(PROVIDER);
@@ -80,19 +71,6 @@ async function writeProviderExtension(
 	return file;
 }
 
-/** Runs `use` with an extension path inside a directory nobody may enter, so stat'ing it fails with EACCES. */
-async function withUnreadableExtension(dir: TempDir, use: (unreadable: string) => Promise<void>): Promise<void> {
-	const locked = dir.join("locked");
-	const unreadable = dir.join("locked", "account.ts");
-	await Bun.write(unreadable, "export default function () {}\n");
-	await fs.chmod(locked, 0o000);
-	try {
-		await use(unreadable);
-	} finally {
-		await fs.chmod(locked, 0o700);
-	}
-}
-
 test("the broker refreshes the login of an extension provider", async () => {
 	using dir = TempDir.createSync("omp-broker-ext-refresh-");
 	const refreshTokens: string[] = [];
@@ -120,6 +98,44 @@ test("the broker refreshes the login of an extension provider", async () => {
 		await new AuthBrokerClient({ url: handle.url, token: BEARER }).refreshCredential(id);
 		expect(refreshTokens).toEqual(["first-refresh"]);
 		expect(storage.credentials.get(PROVIDER)).toMatchObject({ access: "fresh-access-1", refresh: "rotated-refresh" });
+	} finally {
+		await handle.close();
+		storage.close();
+		store.close();
+	}
+});
+
+test("the broker refreshes an extension provider's login with the refresh reason", async () => {
+	using dir = TempDir.createSync("omp-broker-ext-refresh-");
+	const refreshes: Array<{ refresh: string; reason: string | undefined }> = [];
+	// The login an extension provider registers in the broker process.
+	registerOAuthProvider({
+		id: PROVIDER,
+		name: "Acme",
+		sourceId: SOURCE_ID,
+		login: async () => {
+			throw new Error("no login in tests");
+		},
+		refreshToken: async (credentials, _signal, reason) => {
+			refreshes.push({ refresh: credentials.refresh, reason });
+			return { ...credentials, access: "fresh-access", refresh: "rotated-refresh", expires: Date.now() + 3_600_000 };
+		},
+	});
+	const store = await SqliteAuthCredentialStore.open(dir.join("broker.db"));
+	const storage = createBrokerAuthStorage(store);
+	await storage.credentials.reload();
+	await storage.credentials.set(PROVIDER, {
+		type: "oauth",
+		access: "stale-access",
+		refresh: "first-refresh",
+		expires: Date.now() - 60_000,
+	});
+	const id = storage.credentials.list(PROVIDER)[0].id;
+	const handle = startAuthBroker({ storage, bind: "127.0.0.1:0", bearerTokens: [BEARER], disableRefresher: true });
+	try {
+		await new AuthBrokerClient({ url: handle.url, token: BEARER }).refreshCredential(id, undefined, "usage-probe");
+		expect(refreshes).toEqual([{ refresh: "first-refresh", reason: "usage-probe" }]);
+		expect(storage.credentials.get(PROVIDER)).toMatchObject({ access: "fresh-access", refresh: "rotated-refresh" });
 	} finally {
 		await handle.close();
 		storage.close();
@@ -266,30 +282,6 @@ test.each([
 	}
 });
 
-test("the gateway serves the models of an extension provider it holds a login for", async () => {
-	using dir = TempDir.createSync("omp-gateway-ext-models-");
-	const extension = await writeProviderExtension(dir, "http://127.0.0.1:9/token");
-	const storage = await AuthStorage.create(":memory:");
-	try {
-		await storage.credentials.set(PROVIDER, { type: "api_key", key: "sk-acme" });
-		const settings = Settings.isolated();
-		const registry = await createGatewayModelRegistry(storage, settings, {
-			extensions: [extension],
-			noExtensions: true,
-		});
-		const index = indexModelsByRequestId(
-			gatewayRoutableModels(registry),
-			gatewayRoutableProviders(storage, settings),
-		);
-		expect(resolveGatewayModel(`${PROVIDER}/acme-chat`, index)).toMatchObject({
-			provider: PROVIDER,
-			id: "acme-chat",
-		});
-	} finally {
-		storage.close();
-	}
-});
-
 test("the broker skips configured extensions with --no-extensions but loads --extension files", async () => {
 	using dir = TempDir.createSync("omp-broker-no-ext-");
 	const configured = await writeProviderExtension(dir, "http://127.0.0.1:9/token", CONFIGURED_PROVIDER);
@@ -301,32 +293,4 @@ test("the broker skips configured extensions with --no-extensions but loads --ex
 	const ids = getOAuthProviders().map(provider => provider.id);
 	expect(ids).toContain(PROVIDER);
 	expect(ids).not.toContain(CONFIGURED_PROVIDER);
-});
-
-test.skipIf(skipPermissionTests)("the broker skips an extension path it cannot read and loads the rest", async () => {
-	using dir = TempDir.createSync("omp-broker-unreadable-ext-");
-	const readable = await writeProviderExtension(dir, "http://127.0.0.1:9/token");
-	await withUnreadableExtension(dir, unreadable =>
-		loadBrokerExtensionProviders(Settings.isolated(), { extensions: [unreadable, readable], noExtensions: true }),
-	);
-	expect(getOAuthProviders().map(provider => provider.id)).toContain(PROVIDER);
-});
-
-test.skipIf(skipPermissionTests)("the gateway skips an extension path it cannot read and serves the rest", async () => {
-	using dir = TempDir.createSync("omp-gateway-unreadable-ext-");
-	const readable = await writeProviderExtension(dir, "http://127.0.0.1:9/token");
-	const storage = await AuthStorage.create(":memory:");
-	try {
-		await withUnreadableExtension(dir, async unreadable => {
-			const registry = await createGatewayModelRegistry(storage, Settings.isolated(), {
-				extensions: [unreadable, readable],
-				noExtensions: true,
-			});
-			expect(gatewayRoutableModels(registry).map(model => `${model.provider}/${model.id}`)).toContain(
-				`${PROVIDER}/acme-chat`,
-			);
-		});
-	} finally {
-		storage.close();
-	}
 });

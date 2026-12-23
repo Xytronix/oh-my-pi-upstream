@@ -135,7 +135,7 @@ const STRIKE_THEME: Theme = {
 };
 
 /** A 12-row terminal drawing the fixture's transcript; `replays` counts scrollback rewrites. */
-function attachTerminal(fixture: Fixture) {
+function attachTerminal(fixture: Pick<Fixture, "ctx">) {
 	const transcript = fixture.ctx.shell.transcript;
 	const term = createTestTerminal(() => ({ main: transcript.nodes }), {
 		columns: 80,
@@ -529,6 +529,43 @@ describe("wait runs", () => {
 		expect(lines[1]).toBeGreaterThan(lines[0]!);
 	});
 
+	it("lets output after parallel waits interrupted together reach scrollback, the last wait still open", async () => {
+		using attached = attachTerminal(fixture);
+		const ids = ["w1", "w2", "w3", "w4"];
+		const waits: PendingTool[] = [];
+		for (const id of ids) waits.push(await start(fixture, id, "wait", {}));
+		for (const id of ids) await end(fixture, id, "wait", interrupted);
+		// Only the last card can still take in the output that woke the waits.
+		expect(waits.map(displaceableBy)).toEqual([undefined, undefined, undefined, "wait"]);
+		await report(["KNOB deps-opt0"]);
+		await runOutputs(fixture, 8);
+		attached.term.render();
+
+		// The settled waits fold under one counted row that keeps only the last card.
+		expect(waits.map(wait => shown(fixture, wait))).toEqual([false, false, false, true]);
+		const history = attached.term.history();
+		expect(rowsWith(history, "4 calls")).toBe(1);
+		expect(rowsWith(history, "KNOB deps-opt0")).toBe(1);
+		expect(rowsWith(history, "out-0")).toBe(1);
+	});
+
+	it("lets output after a wait whose result came before its card reach scrollback", async () => {
+		using attached = attachTerminal(fixture);
+		await end(fixture, "w1", "wait", interrupted);
+		await fixture.controller.handleEvent({
+			type: "tool_execution_start",
+			toolCallId: "w1",
+			toolName: "wait",
+			args: {},
+		});
+		await runOutputs(fixture, 8);
+		attached.term.render();
+
+		const history = attached.term.history();
+		expect(rowsWith(history, "interrupted by message")).toBe(1);
+		expect(rowsWith(history, "out-0")).toBe(1);
+	});
+
 	it("keeps a wait an IRC message landed below as history with its own output", async () => {
 		const first = await run(fixture, "w1", "wait", {}, interrupted);
 		await report(["KNOB debug=2-split-off"]);
@@ -732,6 +769,41 @@ describe("UiHelpers.renderSessionContext folds wait runs", () => {
 			}
 		},
 	);
+});
+
+describe("UiHelpers.renderSessionContext replays parallel waits", () => {
+	beforeAll(async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true });
+	});
+
+	afterEach(() => resetSettingsForTest());
+
+	it("lets replies after waits interrupted together reach scrollback", async () => {
+		const { ctx, helpers } = replayContext();
+		using attached = attachTerminal({ ctx });
+		const ids = ["w1", "w2", "w3", "w4"];
+		const replies = Array.from(
+			{ length: 12 },
+			(_, i) => ({ ...assistantCalls([]), content: [{ type: "text", text: `reply-${i}.` }] }) as AgentMessage,
+		);
+		helpers.renderSessionContext({
+			messages: [
+				assistantCalls(ids.map(id => ({ id, name: "wait", arguments: {} }))),
+				...ids.map(id => toolResult(id, "wait", interrupted)),
+				...replies,
+			],
+		} as SessionContext);
+		// Presented blocks settle on a microtask.
+		await Promise.resolve();
+		attached.term.render();
+
+		const rows = [...attached.term.history(), ...attached.term.screen()];
+		// The settled waits fold under one counted row that keeps only the last card.
+		expect(rowsWith(rows, "4 calls")).toBe(1);
+		expect(rowsWith(rows, "interrupted by message")).toBe(1);
+		expect(replies.map((_, i) => rowsWith(rows, `reply-${i}.`))).toEqual(replies.map(() => 1));
+	});
 });
 
 describe("UiHelpers.renderSessionContext collapses repeated todo snapshots", () => {

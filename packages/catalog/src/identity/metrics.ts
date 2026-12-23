@@ -57,8 +57,8 @@ const STRIPPABLE_SUFFIX_PATTERN = /(?:-v\d+(?::\d+)?|:\d+|-\d{2,})$/;
  * id owns the score. Parameter counts (`-120b`) are not lanes.
  */
 const CONTEXT_LANE_SUFFIX_PATTERN = /-\d+[km]$/;
-/** Dated snapshot suffixes on a canonical key: `-1017`, `-20250805`, `-2025-08-05`. */
-const SNAPSHOT_SUFFIX_PATTERN = /-(?:\d{4}|\d{8}|\d{4}-\d{2}-\d{2})$/;
+/** Dated snapshot suffixes on a bare model id: `-1017`, `-20250805`, `-2025-08-05`. */
+export const SNAPSHOT_SUFFIX_PATTERN = /-(?:\d{4}|\d{8}|\d{4}-\d{2}-\d{2})$/;
 /** Leading alphabetic dotted namespaces: `global.anthropic.`, `us-gov.`, `openai.`. */
 const DOTTED_PREFIX_PATTERN = /^[a-z][a-z-]*\./;
 /** Declared suffixes that name a parallel SKU lane or route of one model (`-fast`, `-wm`). */

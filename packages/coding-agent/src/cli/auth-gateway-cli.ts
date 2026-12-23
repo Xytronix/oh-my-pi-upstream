@@ -26,6 +26,7 @@ import {
 	completeSimple,
 	type Model,
 	type OAuthRequestIdentity,
+	oauthAccountKey,
 } from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient, openAuthCredentialStore, type SnapshotResponse } from "@oh-my-pi/pi-ai/auth-broker";
 import {
@@ -46,7 +47,8 @@ import { getConfigRootDir, getProjectDir, isEnoent, logger, VERSION } from "@oh-
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { cfgProvidersClientVersionChannel } from "../config/fork-settings";
 import { ModelRegistry } from "../config/model-registry";
-import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
+import { dropRegistrations } from "../config/provider-trial";
+import { cfgAuthGatewayExtensions, cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
 import { resolveExplicitModelRole, resolveProviderModelReference, resolveRoleChain } from "../config/model-resolver";
 import { Settings } from "../config/settings";
 import { installDaemonProviderSlotBroker } from "../daemon/modules/provider-slots";
@@ -210,25 +212,35 @@ export function createAuthGatewayClientsReloader(
  * picture: local native-provider overrides (baseUrl/apiKey/headers/transport) and custom models must never
  * route a broker-backed gateway or shadow broker credentials. Explicitly trusted upstream provider sections
  * (`configProviders`) load for the gateway's own judgment calls only; they are never served to clients.
- * Installed extensions' providers (and `--extension` files') register as in a session: they are the provider
- * itself, not an override, and their logins live in the broker like any other. The catalog rebuild discovers
- * their models.
  */
-export async function createGatewayModelRegistry(
+export function createGatewayModelRegistry(
 	storage: AuthStorage,
 	settings: Settings,
-	flags: Pick<AuthGatewayCommandArgs["flags"], "configProviders" | "extensions" | "noExtensions">,
-): Promise<ModelRegistry> {
-	const registry = new ModelRegistry(storage, undefined, {
+	configProviders?: readonly string[],
+): ModelRegistry {
+	return new ModelRegistry(storage, undefined, {
 		ignoreLocalModelConfig: true,
-		allowedLocalConfigProviders: flags.configProviders,
+		allowedLocalConfigProviders: configProviders,
 		settings,
 	});
+}
+
+/**
+ * Registers the providers of installed extensions (and `--extension` files) as in a session: they are the provider
+ * itself, not an override, and their logins live in the broker like any other. The catalog rebuild discovers their
+ * models.
+ */
+export async function loadGatewayExtensionProviders(
+	registry: ModelRegistry,
+	settings: Settings,
+	flags: AuthServiceExtensionFlags,
+): Promise<void> {
+	const allowDiscovery = cfgAuthGatewayExtensions.get(settings);
+	if ((!allowDiscovery || flags.noExtensions) && !flags.extensions?.length) return;
 	await loadCliExtensionProviders(registry, settings, getProjectDir(), {
-		...authServiceExtensionDiscovery(flags),
+		...authServiceExtensionDiscovery(flags, allowDiscovery),
 		discoverModels: false,
 	});
-	return registry;
 }
 
 /** Every registry model of a kind the gateway can route, bundled catalog order within each kind. */
@@ -284,6 +296,22 @@ export function createBifrostRouteFilter(models: readonly Model<Api>[]): (model:
 		const origin = urlOrigin(model.baseUrl);
 		return origin !== undefined && origins.has(origin);
 	};
+}
+
+/**
+ * Row id and account identity of the logins behind {@link gatewayRoutableProviders}. A rotated token changes neither, so
+ * the set changes only when an account comes, goes or replaces another under the same lent key. The identity key alone
+ * can be just the email, which several accounts share, so the account key that discovery uses is part of it.
+ */
+function gatewayAccounts(storage: AuthStorage, settings: Settings): Set<string> {
+	const disabled = new Set(cfgDisabledProviders.get(settings));
+	const accounts = new Set<string>();
+	for (const entry of storage.credentials.snapshot().credentials) {
+		if (disabled.has(entry.provider)) continue;
+		const accountKey = entry.credential.type === "oauth" ? oauthAccountKey(entry.credential) : undefined;
+		accounts.add(`${entry.id} ${entry.identityKey} ${accountKey}`);
+	}
+	return accounts;
 }
 
 /**
@@ -462,8 +490,9 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// compiled snapshot. Read-only settings retain the host's context and
 	// disabled-provider policies.
 	const settings = await Settings.loadReadOnly();
-	const registry = await createGatewayModelRegistry(storage, settings, flags);
+	let registry = createGatewayModelRegistry(storage, settings, flags.configProviders);
 	let index = indexModelsByRequestId([], new Set());
+	let discoveredAccounts: Set<string> | undefined;
 	// Rebuild the served catalog (a `registry.refresh()` pass, then re-index
 	// against the current credential set). Credential-triggered rebuilds force
 	// `online` discovery: an account added to or removed from an
@@ -472,6 +501,9 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// default `online-if-uncached` pass would skip the fetch and miss the change
 	// for up to a cache TTL. Periodic rebuilds stay cached.
 	const rebuildCatalog = createSerializedRebuilder(async force => {
+		// Before the refresh, so a failed one waits for the next change or periodic pass. A periodic pass records nothing:
+		// it may reuse cached models, so a login that came or went before it still needs the forced one.
+		if (force || !discoveredAccounts) discoveredAccounts = gatewayAccounts(storage, settings);
 		await registry.refresh(force ? "online" : "online-if-uncached");
 		const configError = registry.getError();
 		if (configError) {
@@ -483,14 +515,33 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 			cfgModelProviderOrder.get(settings),
 		);
 	});
-	// Codex gates its roster (and cache namespace) on the client version; the
-	// registry resolves the published one only in the background, so the first
-	// served catalog would be the pinned build's roster until the next rebuild.
-	if (gatewayRoutableProviders(storage, settings, flags.configProviders).has("openai-codex")) {
-		setClientVersionChannel(cfgProvidersClientVersionChannel.get(settings));
-		await refreshCodexClientVersion();
+	const buildFirstCatalog = async (): Promise<void> => {
+		// Codex gates its roster (and cache namespace) on the client version; the
+		// registry resolves the published one only in the background, so the first
+		// served catalog would be the pinned build's roster until the next rebuild.
+		if (gatewayRoutableProviders(storage, settings, flags.configProviders).has("openai-codex")) {
+			setClientVersionChannel(cfgProvidersClientVersionChannel.get(settings));
+			await refreshCodexClientVersion();
+		}
+		await rebuildCatalog();
+	};
+	try {
+		await loadGatewayExtensionProviders(registry, settings, flags);
+		await buildFirstCatalog();
+	} catch (error) {
+		// Each extension provider passed its trial, which holds no login. One can still break on the broker's logins, while
+		// it registers or on the models cached or listed for them.
+		const registrations = Array.from(registry.runtimeProviderSources, ([name, sourceId]) => ({ name, sourceId }));
+		if (registrations.length === 0) throw error;
+		logger.warn("auth-gateway cannot build its catalog with the extension providers; serving without them", {
+			providers: registrations.map(({ name, sourceId }) => `${name} (${sourceId})`),
+			error: String(error),
+		});
+		registry.dispose();
+		dropRegistrations(registrations, storage);
+		registry = createGatewayModelRegistry(storage, settings, flags.configProviders);
+		await buildFirstCatalog();
 	}
-	await rebuildCatalog();
 
 	// The gateway has no session: rankings share the process answer cache, and there is no
 	// session ledger, cost gate or telemetry to attribute them to.
@@ -571,7 +622,11 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	const credentialSync = setInterval(() => {
 		void (async () => {
 			try {
-				if (await storage.credentials.poll()) await rebuildCatalog(true);
+				const changed = await storage.credentials.poll();
+				// The poll does not see a login that an extension's credential source lends or withdraws.
+				if (changed || !Bun.deepEquals(gatewayAccounts(storage, settings), discoveredAccounts)) {
+					await rebuildCatalog(true);
+				}
 			} catch (error) {
 				logger.warn("auth-gateway credential sync failed", {
 					error: error instanceof Error ? error.message : String(error),
@@ -826,6 +881,7 @@ async function probeOneModel(
 			oauthIdentity,
 			maxTokens: 32,
 			signal: attemptSignal,
+			oneOff: true,
 		},
 	);
 	const latencyMs = Date.now() - start;
@@ -916,7 +972,7 @@ async function runCheck(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		// The logins and usage hooks of extension providers: the check refreshes and probes their accounts as the
 		// gateway would, and leaves an expired login that refreshes only on use unrefreshed unless a bundled chat
 		// model can probe it.
-		await loadBrokerExtensionProviders(settings, flags, storage);
+		await loadBrokerExtensionProviders(settings, flags, storage, cfgAuthGatewayExtensions.get(settings));
 		const results = await storage.health.check({
 			excludeProviders: new Set(cfgDisabledProviders.get(settings)),
 			...(flags.strict

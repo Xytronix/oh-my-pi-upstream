@@ -70,12 +70,25 @@ const thinkingStop = (thinking: string): MockResponse => ({
 	content: [{ type: "thinking", thinking, thinkingSignature: "reasoning_content" }],
 	stopReason: "stop",
 });
+const reasoningLengthStop: MockResponse = {
+	content: [{ type: "thinking", thinking: "planning", thinkingSignature: "reasoning_content" }],
+	stopReason: "length",
+};
+const lengthStopToolCall = (id: string): MockResponse => ({ ...recordCall(id, id), stopReason: "length" });
+const partialTextError: MockResponse = {
+	content: ["partial answer"],
+	stopReason: "error",
+	errorMessage: "503 overloaded_error: provider returned error",
+};
 const PREMATURE = "Looks like that command syntax didn't work right — let me verify differently.";
 const OPTIONS_ANSWER = "Option 1 is simpler. If you want it, I will start by finding where the flag is set.";
 const COMPARE_REQUEST = "Compare the two options. Do not change anything yet.";
 
 interface HarnessOptions {
+	mode?: Mode;
 	unexpectedStopJudgeTimeoutMs?: number;
+	lengthRecovery?: boolean;
+	autoRetry?: boolean;
 	settings?: Record<string, unknown>;
 	agentId?: string;
 	agentKind?: "main" | "sub";
@@ -83,8 +96,15 @@ interface HarnessOptions {
 
 function createHarness(
 	responses: MockResponse[],
-	mode?: Mode,
-	{ unexpectedStopJudgeTimeoutMs, settings: settingsOverrides, agentId, agentKind }: HarnessOptions = {},
+	{
+		mode,
+		unexpectedStopJudgeTimeoutMs,
+		lengthRecovery = false,
+		autoRetry = false,
+		settings: settingsOverrides,
+		agentId,
+		agentKind,
+	}: HarnessOptions = {},
 ) {
 	const tempDir = TempDir.createSync("pi-unexpected-stop-guard-");
 	const mock = createMockModel({ responses });
@@ -93,8 +113,9 @@ function createHarness(
 	);
 	const modelSelector = `${mock.provider}/${mock.id}`;
 	const settings = Settings.isolated({
-		"compaction.enabled": false,
-		"retry.enabled": false,
+		"compaction.enabled": lengthRecovery,
+		"retry.enabled": autoRetry,
+		"retry.baseDelayMs": 1,
 		"todo.enabled": false,
 		"todo.eager": "default",
 		"todo.reminders": false,
@@ -107,7 +128,8 @@ function createHarness(
 	const agent = new Agent({
 		getApiKey: () => "test-key",
 		initialState: {
-			model: getBundledModel("anthropic", "claude-sonnet-4-5") ?? mock,
+			// Length-stop recovery only acts on turns from the session's own model.
+			model: lengthRecovery ? mock : (getBundledModel("anthropic", "claude-sonnet-4-5") ?? mock),
 			systemPrompt: ["Test"],
 			tools,
 			messages: [],
@@ -126,6 +148,8 @@ function createHarness(
 		toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 		unexpectedStopJudgeTimeoutMs,
 	});
+	// Only uncommitted partial text is replayed; print mode and subagents buffer it.
+	if (autoRetry) session.setTextOutput("buffered");
 	cleanups.push(async () => {
 		await session.dispose();
 		tempDir.removeSync();
@@ -134,7 +158,7 @@ function createHarness(
 }
 
 async function run(responses: MockResponse[], mode?: Mode, prompt = "do the thing") {
-	const harness = createHarness(responses, mode);
+	const harness = createHarness(responses, { mode });
 	await harness.session.prompt(prompt);
 	await harness.session.waitForIdle();
 	return harness;
@@ -229,8 +253,7 @@ describe("AgentSession unexpected stop guard", () => {
 		for (const agentId of ["worker", "advisor"]) {
 			const { session, mock } = createHarness(
 				[textStop("I will inspect the remaining failure."), textStop("Finished.")],
-				"evidence",
-				{ settings, agentId, agentKind: "sub" },
+				{ mode: "evidence", settings, agentId, agentKind: "sub" },
 			);
 			await session.prompt("inspect the remaining failure");
 			await session.waitForIdle();
@@ -308,6 +331,85 @@ describe("AgentSession unexpected stop guard", () => {
 		expect(session.agent.state.messages.find(message => message.role === "assistant")?.content).toMatchObject([
 			{ type: "thinking", thinking: thoughts[0], thinkingSignature: "reasoning_content" },
 		]);
+	});
+
+	async function runLengthRecovery(responses: MockResponse[], { autoRetry }: Pick<HarnessOptions, "autoRetry"> = {}) {
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const harness = createHarness(responses, { lengthRecovery: true, autoRetry });
+		const errorNotices: string[] = [];
+		harness.session.subscribe(event => {
+			if (event.type === "notice" && event.level === "error") errorNotices.push(event.message);
+		});
+		await harness.session.prompt("do the thing");
+		await harness.session.waitForIdle();
+		return { ...harness, errorNotices };
+	}
+
+	it("keeps recovering when tool-call turns separate reasoning-only length stops", async () => {
+		const { session, mock, errorNotices } = await runLengthRecovery([
+			reasoningLengthStop,
+			recordCall("one", "call-one"),
+			reasoningLengthStop,
+			recordCall("two", "call-two"),
+			reasoningLengthStop,
+			recordCall("three", "call-three"),
+			reasoningLengthStop,
+			textStop("final answer"),
+		]);
+
+		expect(errorNotices).toEqual([]);
+		expect(mock.calls).toHaveLength(8);
+		expect(assistantText(session)).toContain("final answer");
+	});
+
+	it("still gives up on consecutive reasoning-only length stops after a tool-call turn", async () => {
+		const { mock, errorNotices } = await runLengthRecovery([
+			reasoningLengthStop,
+			recordCall("one", "call-one"),
+			reasoningLengthStop,
+			reasoningLengthStop,
+			reasoningLengthStop,
+			reasoningLengthStop,
+			textStop("never requested"),
+		]);
+
+		expect(mock.calls).toHaveLength(6);
+		expect(errorNotices).toEqual([expect.stringContaining("Length-stop recovery gave up after 3 consecutive")]);
+	});
+
+	it("still gives up when retried mid-stream errors separate reasoning-only length stops", async () => {
+		const { mock, errorNotices } = await runLengthRecovery(
+			[
+				reasoningLengthStop,
+				partialTextError,
+				reasoningLengthStop,
+				partialTextError,
+				reasoningLengthStop,
+				partialTextError,
+				reasoningLengthStop,
+				textStop("never requested"),
+			],
+			{ autoRetry: true },
+		);
+
+		expect(mock.calls).toHaveLength(7);
+		expect(errorNotices).toEqual([expect.stringContaining("Length-stop recovery gave up after 3 consecutive")]);
+	});
+
+	it("still gives up when truncated tool calls separate reasoning-only length stops", async () => {
+		const { mock, errorNotices } = await runLengthRecovery([
+			reasoningLengthStop,
+			lengthStopToolCall("call-one"),
+			reasoningLengthStop,
+			lengthStopToolCall("call-two"),
+			reasoningLengthStop,
+			lengthStopToolCall("call-three"),
+			reasoningLengthStop,
+			textStop("never requested"),
+		]);
+
+		expect(mock.calls).toHaveLength(7);
+		expect(errorNotices).toEqual([expect.stringContaining("Length-stop recovery gave up after 3 consecutive")]);
 	});
 
 	it("caps unexpected stop retries at three attempts", async () => {
@@ -400,8 +502,7 @@ describe("AgentSession unexpected stop guard", () => {
 		const { spy, judge, release } = slowJudge();
 		const { session, mock } = createHarness(
 			[textStop(PREMATURE), { content: ["verified, all green"], stopReason: "stop" }],
-			"smart",
-			{ unexpectedStopJudgeTimeoutMs: budget },
+			{ mode: "smart", unexpectedStopJudgeTimeoutMs: budget },
 		);
 
 		const pending = session.prompt("do the thing");
@@ -426,7 +527,7 @@ describe("AgentSession unexpected stop guard", () => {
 	it("drops the nudge when the session aborts during a slow judge wait", async () => {
 		// Esc must settle promptly (not hold the abort drain for the full budget) and must not schedule a retry.
 		const { spy, release } = slowJudge();
-		const { session, mock } = createHarness([textStop(PREMATURE)], "smart");
+		const { session, mock } = createHarness([textStop(PREMATURE)], { mode: "smart" });
 
 		const pending = session.prompt("do the thing");
 		try {

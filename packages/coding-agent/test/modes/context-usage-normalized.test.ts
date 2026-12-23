@@ -47,7 +47,7 @@ describe("normalized request accounting", () => {
 					},
 					intentTracing: true,
 					pruneToolDescriptions: mode === "inlined",
-					...(mode === "owned" ? { dialect: "glm" as const } : {}),
+					...(mode === "owned" ? { dialect: "glm" as const, textToolCalls: true } : {}),
 				});
 				const source = { systemPrompt: agent.state.systemPrompt, agent };
 				const prepared = await agent.buildSideRequestContext([]);
@@ -102,6 +102,7 @@ describe("normalized request accounting", () => {
 			const agent = new Agent({
 				initialState: { model: createMockModel({ responses: [] }), tools: [fixtureTool()], systemPrompt: ["base"] },
 				intentTracing: true,
+				textToolCalls: true,
 			});
 			const source = { systemPrompt: agent.state.systemPrompt, agent };
 			const native = computeNonMessageTokens(source, agent.tokenizer);

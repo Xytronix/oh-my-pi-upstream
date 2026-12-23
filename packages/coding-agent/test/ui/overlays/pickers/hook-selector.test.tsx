@@ -1,10 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
-import {
-	HookSelector,
-	type HookSelectorOptionInput,
-	type HookSelectorProps,
-} from "../../../../src/ui/overlays/pickers/hook-selector";
+import { HookSelector, type HookSelectorProps } from "../../../../src/ui/overlays/pickers/hook-selector";
 import { withPainted } from "../../../helpers/codingagen-11";
 import { mountLayer } from "../../../helpers/layer-terminal";
 
