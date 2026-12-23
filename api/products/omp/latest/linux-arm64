@@ -1,1 +1,1 @@
-{"build":{"version":"19.8.11-xy.1"},"file":{"name":"omp-linux-arm64","size":349817848,"sha256":"25f5cc0c9553849269f2b381bd3ba05f1477ee88a1cd60fa02fe72fd86e3c9bc"},"download":"https://github.com/Xytronix/oh-my-pi-upstream/releases/download/v19.8.11-xy.1/omp-linux-arm64"}
+{"build":{"version":"19.8.12-xy.1"},"file":{"name":"omp-linux-arm64","size":350211064,"sha256":"31e8c3394a61a2c496d15e3496d5ab3569a3cc612c8d5d1a5aa82d3af4bb549e"},"download":"https://github.com/Xytronix/oh-my-pi-upstream/releases/download/v19.8.12-xy.1/omp-linux-arm64"}
