@@ -434,15 +434,14 @@ describe("Claude saved-reset trigger integration", () => {
 			nextCreditId: "five-hour-reset",
 			credits: [grant("five-hour-reset", ["anthropic:5h"])],
 		};
-		const { session, targets } = buildSession({ status: held });
+		const { session, targets, run } = buildSession({ status: held });
 		vi.spyOn(authStorage.resets, "list").mockImplementation(async request =>
 			request?.provider === "anthropic" ? [held, other] : [],
 		);
 		const notices = vi.spyOn(session, "emitNotice");
 		mockSchedulerWaitWithClock();
 
-		await session.prompt("restore another account while this one's reset is held");
-		await session.waitForIdle();
+		await run("restore another account while this one's reset is held");
 
 		expect(targets.map(target => target.credentialId)).toEqual([22]);
 		expect(notices.mock.calls.some(([, message]) => message.includes(`anthropic/${CREDENTIAL_ID}:wide-reset`))).toBe(

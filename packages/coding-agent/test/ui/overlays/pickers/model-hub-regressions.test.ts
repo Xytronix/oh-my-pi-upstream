@@ -14,7 +14,7 @@ import type {
 	ScopedModelItem,
 } from "../../../../src/modes/view-model/overlays/model-hub";
 import { ModelHubState } from "../../../../src/ui/overlays/pickers/model-hub-state";
-import { keyFromRaw } from "./harness";
+import { keyFromRaw } from "../harness";
 
 const ENTER = "\r";
 const RIGHT = "\x1b[C";

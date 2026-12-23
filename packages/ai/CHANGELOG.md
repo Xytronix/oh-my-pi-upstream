@@ -11,7 +11,6 @@
 ### Fixed
 
 - Handoffs, `/btw` and other side requests of a session now carry the same `X-Session-Id` as its live turns in a fork or after `/fresh`, so a proxy that pins accounts by session keeps them on one account.
-- Devin's SWE-2.1, SWE-2 and SWE-2 Flash stay selectable on Pro, Max and Teams plans after the daily or weekly quota is spent, and a quota refused on a metered model no longer blocks them ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix))
 - Kiro turns whose stream carries no token counts report 0 input tokens again instead of Kiro's context estimate (the estimate stays in `contextTokens`), and Kiro's usage report no longer asks for or carries the account email
 - Another provider's "please recharge" balance error, or an error that merely contains the number 1113, is a usage limit (or its own class) again instead of being taken for Z.AI's 1113 no-resource-package refusal, which is now matched only in Z.AI's envelope
 - OpenAI Codex requests no longer carry OpenCode's `x-opencode-*`, `x-session-affinity` and `X-Session-Id` headers; the Codex transport sends only codex-rs's own session headers again
@@ -19,6 +18,21 @@
 - Google Antigravity logins and refreshes record the scopes Google granted (`OAuthCredentials.scope`), and a grant without `aicode`, which Antigravity Remote Agents refuse with `403 insufficient authentication scopes`, is logged once per account (and shown during login) with a request to run `omp login google-antigravity` again; a refresh cannot add the scope to an older grant
 - Factory Droid requests no longer fail with `403 content_policy_rejected`: tools named `read`, `bash`, `edit`, `write`, `glob`, `grep`, `task` and `web_search` go out under Droid's own names (`Read`, `Execute`, `Edit`, `Create`, `Glob`, `Grep`, `Task`, `WebSearch`) on every wire, `Bash`, `Write` and `Shell` (and a tool already named like a Droid tool it would collide with) take an `omp_` prefix, and returned calls come back under the original names
 - Subagent turns and remote compactions now use the same subagent session ID, so proxies can track usage separately for each subagent ([#2](https://github.com/Xytronix/oh-my-pi-upstream/pull/2) by [@mrpops2ko](https://github.com/mrpops2ko)).
+
+## [19.8.10] - 2026-12-22
+
+### Added
+
+- `/login fireworks-nexus` signs in to a Fireworks Nexus plan, and `omp usage` shows its 5-hour and monthly limits ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
+- Added the `ollama-systemone` judgment API for decision models on Ollama and Ollama Cloud, with image support ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
+- Added `groupResetCreditsByClears`, which groups an account's spendable saved-reset credits by the limits they clear ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix)).
+
+### Fixed
+
+- Devin's SWE-2.1, SWE-2 and SWE-2 Flash stay selectable on Pro, Max and Teams plans after the daily or weekly quota is spent, and a quota refused on a metered model no longer blocks them ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix)).
+- `resets.redeem` no longer spends the Claude grant offered next when the target names no credit and the account holds grants that clear different limits; it returns `credit_choice_required` and spends nothing ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix)).
+- Fixed turns failing instead of retrying after transient WebSocket closes (1001, 1006, 1012, or 1013) or truncated auth gateway tunnel responses ([#23817](https://github.com/can1357/oh-my-pi/pull/23817) by [@joshrzemien](https://github.com/joshrzemien)).
+- Devin's SWE-2.1, SWE-2 and SWE-2 Flash stay selectable on Pro, Max and Teams plans after the daily or weekly quota is spent, and a quota refused on a metered model no longer blocks them ([#23392](https://github.com/can1357/oh-my-pi/pull/23392) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.9] - 2026-12-22
 

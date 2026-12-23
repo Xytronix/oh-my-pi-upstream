@@ -15,7 +15,7 @@ import type {
 } from "../../../../src/modes/view-model/overlays/model-hub";
 import { nativeEditorSubmitLabel, shownLine } from "../../../../src/ui/overlays/pickers/model-hub-native-route";
 import { ModelHubState } from "../../../../src/ui/overlays/pickers/model-hub-state";
-import { keyFromRaw } from "./harness";
+import { keyFromRaw } from "../harness";
 
 const ROOT = "https://judge.example/api/v1";
 const ENTER = "\r";

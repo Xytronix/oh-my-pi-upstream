@@ -8,6 +8,7 @@ import { clinePassUsageProvider } from "./cline-pass";
 import { commandCodeRankingStrategy, commandCodeUsageProvider } from "./commandcode";
 import { cursorRankingStrategy, cursorUsageProvider } from "./cursor";
 import { devinRankingStrategy, devinUsageProvider } from "./devin";
+import { fireworksNexusRankingStrategy, fireworksNexusUsageProvider } from "./fireworks-nexus";
 import { githubCopilotUsageProvider } from "./github-copilot";
 import { googleAiUltraRankingStrategy, googleAiUltraUsageProvider } from "./google-ai-ultra";
 import { kimiGlobalUsageProvider, kimiRankingStrategy, kimiUsageProvider } from "./kimi";
@@ -52,6 +53,7 @@ export const DEFAULT_USAGE_PROVIDERS: readonly UsageProvider[] = [
 	xaiOauthUsageProvider,
 	xaiGrokBuildUsageProvider,
 	devinUsageProvider,
+	fireworksNexusUsageProvider,
 	charmHyperUsageProvider,
 	commandCodeUsageProvider,
 	kiroUsageProvider,
@@ -83,6 +85,7 @@ const DEFAULT_RANKING_STRATEGIES = new Map<Provider, CredentialRankingStrategy>(
 	["kiro", kiroRankingStrategy],
 	["devin", devinRankingStrategy],
 	["bifrost", bifrostRankingStrategy],
+	["fireworks-nexus", fireworksNexusRankingStrategy],
 ]);
 
 /** Built-in ranking strategy for `provider`. */

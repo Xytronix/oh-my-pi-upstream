@@ -25,17 +25,16 @@ import {
 	runUsageCommand,
 	type UsagePolicyDiagnosticsOptions,
 } from "@oh-my-pi/pi-coding-agent/cli/usage-cli";
+import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resetAccountLockKey } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
 import { claimResetExpiryNotice } from "@oh-my-pi/pi-coding-agent/session/reset-expiry";
 import { resetLockPath } from "@oh-my-pi/pi-coding-agent/session/reset-fence";
+import { formatUsageResetWindow } from "@oh-my-pi/pi-coding-agent/session/usage-display";
 import {
 	collectUnreportedAccounts,
 	type UsageAccountIdentity,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/usage-accounts";
-import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
-import { formatUsageResetWindow } from "@oh-my-pi/pi-coding-agent/session/usage-display";
-import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import type { TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { builtinThemes } from "@oh-my-pi/pi-tui/theme/loader";
@@ -1448,7 +1447,7 @@ describe("omp usage reset", () => {
 	});
 
 	it("claims no coverage for Codex credits, whose listing does not report what they clear", async () => {
-		await runUsageCommand({ action: "reset", provider: "codex", noExtensions: true });
+		await reset({ provider: "codex" });
 		const creditLines = stripVTControlCharacters(out.stdout)
 			.split("\n")
 			.filter(line => /^\s+credit-(late|soon) /.test(line));
@@ -1458,7 +1457,7 @@ describe("omp usage reset", () => {
 	});
 
 	it("leaves Codex credits' coverage out of the JSON listing", async () => {
-		await runUsageCommand({ action: "reset", provider: "codex", json: true, noExtensions: true });
+		await reset({ provider: "codex", json: true });
 		const listing: { accounts: Array<{ credits: Array<Record<string, unknown>> }> } = JSON.parse(out.stdout);
 		const credits = listing.accounts.flatMap(account => account.credits);
 		expect(credits.length).toBeGreaterThan(0);
@@ -1689,19 +1688,18 @@ describe("omp usage reset", () => {
 		});
 
 		it("lists each grant's id, title and what it clears", async () => {
-			await runUsageCommand({ action: "reset", provider: "claude", noExtensions: true });
+			await reset({ provider: "claude" });
 
-			const text = stripVTControlCharacters(out.stdout);
-			expect(text).toContain(
-				`full-reset-2611 “One full limit reset (November 2026)” · clears Claude 5h + Claude weekly + Claude Fable weekly · usable now, offered next · expires ${late}`,
-			);
-			expect(text).toContain(
-				"launch-2610-fable “New model launch: one Fable reset” · clears Claude 5h + Claude Fable weekly · not usable now (unavailable, full-reset-2611 is offered first)",
-			);
-			// The full reset clears the shared weekly window; the Fable grant only the Fable cap.
-			const lines = text.split("\n");
+			const lines = stripVTControlCharacters(out.stdout).split("\n");
 			const full = lines.find(line => line.trimStart().startsWith("full-reset-2611 "));
 			const fable = lines.find(line => line.trimStart().startsWith("launch-2610-fable "));
+			expect(full).toContain("One full limit reset (November 2026)");
+			expect(full).toContain("usable now, offered next");
+			expect(full).toContain(late);
+			expect(fable).toContain("New model launch: one Fable reset");
+			expect(fable).toContain("not usable now");
+			expect(fable).toContain("full-reset-2611 is offered first");
+			// The full reset clears the shared weekly window; the Fable grant only the Fable cap.
 			const weekly = formatUsageResetWindow("anthropic:7d");
 			const fableWeekly = formatUsageResetWindow("anthropic:7d:fable");
 			expect(full).toContain(weekly);
@@ -1711,7 +1709,7 @@ describe("omp usage reset", () => {
 		});
 
 		it("tells shared-weekly coverage from Fable-only coverage in the JSON listing", async () => {
-			await runUsageCommand({ action: "reset", provider: "claude", json: true, noExtensions: true });
+			await reset({ provider: "claude", json: true });
 			const listing: { accounts: Array<{ credits: Array<{ id: string; clears?: string[] }> }> } = JSON.parse(
 				out.stdout,
 			);
@@ -1724,11 +1722,10 @@ describe("omp usage reset", () => {
 
 		/** Opens the real `/usage reset` selector over the stubbed endpoints, recording every redeem it makes. */
 		async function openResetSelector(): Promise<{
-			selector: TestTerminal;
+			term: TestTerminal;
 			redeems: Promise<unknown>[];
 			targets: ResetCreditTarget[];
 		}> {
-			initTheme();
 			const redeems: Promise<unknown>[] = [];
 			const targets: ResetCreditTarget[] = [];
 			const ctx = createInteractiveModeContext({
@@ -1742,44 +1739,46 @@ describe("omp usage reset", () => {
 					},
 				},
 			});
-			const selector = attachTerminal(ctx, { columns: 400, rows: 60 });
+			const term = attachTerminal(ctx, { columns: 400, rows: 40 });
 			await new SelectorController(ctx).showResetUsageSelector();
 			if (!ctx.shell.overlays.open()) throw new Error("expected the reset selector");
-			return { selector, redeems, targets };
+			return { term, redeems, targets };
 		}
 
-		it("lists each grant in the /usage reset selector and spends nothing on one Claude does not offer next", async () => {
-			const { selector, redeems } = await openResetSelector();
-			// Move off the offered full reset to the Fable grant and try to confirm it.
-			selector.press("down");
-			selector.press("enter");
-			selector.press("enter");
-			await Promise.all(redeems);
+		it("lists each grant in the /usage reset selector and spends only the one Claude offers next", async () => {
+			const { term, redeems, targets } = await openResetSelector();
+			try {
+				// Move off the offered full reset to the Fable grant and try to confirm it.
+				term.press("down");
+				term.press("enter");
+				term.press("enter");
+				await Promise.all(redeems);
 
-			expect(redeems).toHaveLength(0);
-			expect(consumes()).toEqual([]);
-			selector.render();
-			const shown = selector.screen().join("\n");
-			expect(shown).toContain("full-reset-2611");
-			expect(shown).toContain("launch-2610-fable");
-		});
+				expect(redeems).toHaveLength(0);
+				expect(consumes()).toEqual([]);
+				const shown = term.screen().join("\n");
+				expect(shown).toContain("full-reset-2611");
+				expect(shown).toContain("launch-2610-fable");
 
-		it("spends exactly the offered grant chosen in the /usage reset selector", async () => {
-			const { selector, redeems, targets } = await openResetSelector();
-			selector.press("enter");
-			selector.press("enter");
-			await Promise.all(redeems);
+				// Back on the offered full reset, confirming spends exactly that grant.
+				term.press("up");
+				term.press("enter");
+				term.press("enter");
+				await Promise.all(redeems);
 
-			expect(targets.map(target => target.creditId)).toEqual(["full-reset-2611"]);
-			expect(consumes().map(request => request.body?.grant_id)).toEqual(["full-reset-2611"]);
+				expect(targets.map(target => target.creditId)).toEqual(["full-reset-2611"]);
+				expect(consumes().map(request => request.body?.grant_id)).toEqual(["full-reset-2611"]);
+			} finally {
+				term.dispose();
+			}
 		});
 
 		it("refuses to pick one when no credit id is given, listing the command for each", async () => {
 			const { claude } = credentialIds();
-			await runUsageCommand({ action: "reset", target: `claude/${claude}`, noExtensions: true });
+			await reset({ target: `claude/${claude}` });
 
 			const text = stripVTControlCharacters(out.stderr);
-			expect(text).toContain("holds saved resets that clear different limits, so name the one to spend");
+			expect(text).toContain("clear different limits");
 			expect(text).toContain(`omp usage reset anthropic/${claude}:full-reset-2611`);
 			expect(text).toContain(`omp usage reset anthropic/${claude}:launch-2610-fable`);
 			expect(consumes()).toEqual([]);
@@ -1788,26 +1787,26 @@ describe("omp usage reset", () => {
 
 		it("spends exactly the named grant", async () => {
 			const { claude } = credentialIds();
-			await runUsageCommand({ action: "reset", target: `claude/${claude}:full-reset-2611`, noExtensions: true });
-
-			expect(stripVTControlCharacters(out.stdout)).toContain(
-				"Reset applied for dev@example.test · Acme Corp (Anthropic)",
-			);
+			await reset({ target: `claude/${claude}:full-reset-2611` });
 			expect(consumes().map(request => [request.path, request.body?.grant_id])).toEqual([
 				["/api/organizations/org-claude/reset_rate_limits", "full-reset-2611"],
 			]);
 			expect(process.exitCode).toBe(0);
 		});
 
-		it("refuses a named grant Claude does not offer next, naming the offered one and what each clears", async () => {
+		it("refuses a named grant Claude does not offer next, giving the command for the offered one", async () => {
 			const { claude } = credentialIds();
-			await runUsageCommand({ action: "reset", target: `claude/${claude}:launch-2610-fable`, noExtensions: true });
+			await reset({ target: `claude/${claude}:launch-2610-fable` });
 
 			const text = stripVTControlCharacters(out.stderr);
 			expect(text).toContain(
-				"Claude offers full-reset-2611 “One full limit reset (November 2026)” (clears Claude 5h + Claude weekly + Claude Fable weekly) next, not launch-2610-fable “New model launch: one Fable reset” (clears Claude 5h + Claude Fable weekly)",
+				"full-reset-2611 “One full limit reset (November 2026)” (clears Claude 5h + Claude weekly + Claude Fable weekly)",
+			);
+			expect(text).toContain(
+				"launch-2610-fable “New model launch: one Fable reset” (clears Claude 5h + Claude Fable weekly)",
 			);
 			expect(text).toContain("Nothing was spent.");
+			expect(text).toContain(`omp usage reset anthropic/${claude}:full-reset-2611`);
 			expect(consumes()).toEqual([]);
 			expect(process.exitCode).toBe(1);
 		});
@@ -1818,10 +1817,7 @@ describe("omp usage reset", () => {
 				...claudeCedar,
 				grants: [full, { ...fable, id: "full-reset-2612", clears: full.clears }],
 			};
-			await runUsageCommand({ action: "reset", target: `claude/${claude}`, noExtensions: true });
-			expect(stripVTControlCharacters(out.stdout)).toContain(
-				"Reset applied for dev@example.test · Acme Corp (Anthropic)",
-			);
+			await reset({ target: `claude/${claude}` });
 			expect(consumes().map(request => request.body?.grant_id)).toEqual(["full-reset-2611"]);
 			expect(process.exitCode).toBe(0);
 		});

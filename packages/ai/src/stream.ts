@@ -1748,6 +1748,7 @@ function mapOptionsForApi<TApi extends Api>(
 		codexSseMaxAttempts: options?.codexSseMaxAttempts,
 		providerSessionState: options?.providerSessionState,
 		parentSessionId: options?.parentSessionId,
+		cursorRole: options?.cursorRole,
 		parentProviderSessionState: options?.parentProviderSessionState,
 		statefulResponses: options?.statefulResponses,
 		minimizeEffort: options?.minimizeEffort,

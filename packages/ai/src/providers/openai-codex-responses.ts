@@ -3,9 +3,8 @@ import { type } from "@oh-my-pi/omptype";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import {
-	applyCodexResidencyHeader,
+	applyCodexRequestHeaders,
 	CODEX_BASE_URL,
-	codexRoutingHint,
 	codexUserAgent,
 	ensureCodexClientVersion,
 	getCodexAccountId,
@@ -111,6 +110,7 @@ import { getCodexAttestationHeader } from "./openai-codex-attestation";
 import { applyFinalizeResult, stampStreamTiming } from "./assistant-stream";
 export { createOpenAICodexCompactionRequestContext } from "./openai-codex-compaction";
 import { getOpenAICodexWebSocketEnvValue } from "./openai-codex-transport";
+import { extractOpenAIWireCacheRoot, type OpenAICursorRole } from "./openai-wire-prefix";
 import {
 	createCodexProviderSessionState,
 	getCodexProviderSessionState,
@@ -249,8 +249,12 @@ export interface OpenAICodexCompactionBody extends CodexLiteShapedBody {
 }
 
 /** Transport controls for a provider-native Codex V2 compaction stream. */
-export interface OpenAICodexCompactionStreamOptions extends OpenAICodexResponsesOptions {
+export interface OpenAICodexCompactionStreamOptions extends Omit<OpenAICodexResponsesOptions, "responsesLite"> {
 	apiKey: string;
+	/** Resolved Responses Lite mode matching the constructed compaction body (never re-derived at send time). */
+	responsesLite: boolean;
+	/** Explicit cursor isolation choice (`true` for background speculation, `false` for blocking foreground compaction). */
+	isolateCompactionTransport: boolean;
 }
 
 /** Inputs for synthesizing Codex request identity outside the normal stream path. */
@@ -483,12 +487,20 @@ interface CodexTurnStateCell {
 	value?: string;
 }
 
+export interface CodexLivePrefix {
+	readonly sessionId: string;
+	readonly root: Readonly<Record<string, unknown>>;
+	readonly responsesLite: boolean;
+}
+
 export interface CodexProviderSessionState extends ProviderSessionState {
 	webSocketSessions: Map<string, CodexWebSocketSessionState>;
 	webSocketPublicToPrivate: Map<string, string>;
 	metadataSessions: Map<string, CodexMetadataSessionState>;
 	/** `configuration_update` effort baselines, keyed by model + session. */
 	effortControls: Map<string, OpenAIEffortControlState<ReasoningConfig["effort"]>>;
+	/** Frozen cache-defining root + encoding recorded by the last live main turn per `(baseUrl, model, session)`. */
+	livePrefixes: Map<string, CodexLivePrefix>;
 }
 
 /** Request classification encoded in Codex turn metadata. */
@@ -750,6 +762,12 @@ export function createOpenAICodexCompatibilityMetadata(
 	};
 }
 
+interface CodexTransportCursor {
+	readonly websocketState?: CodexWebSocketSessionState;
+	readonly metadataSession: CodexMetadataSessionState;
+	close(): void;
+}
+
 interface CodexRequestContext {
 	apiKey: string;
 	accountId?: string;
@@ -758,7 +776,8 @@ interface CodexRequestContext {
 	requestHeaders: Record<string, string>;
 	transportSessionId?: string;
 	providerSessionState?: CodexProviderSessionState;
-	isolatedTransportState?: CodexProviderSessionState;
+	closeCursor?: () => void;
+	commitLivePrefix?: () => void;
 	websocketState?: CodexWebSocketSessionState;
 	turnState: CodexTurnStateCell;
 	responsesLite: boolean;
@@ -1312,12 +1331,78 @@ function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): C
 	};
 }
 
+function acquireCodexTransportCursor(args: {
+	role: OpenAICursorRole;
+	shareLiveMetadata: boolean;
+	providerSessionState?: CodexProviderSessionState;
+	metadataSessionId: string;
+	transportSessionId?: string;
+	sessionKey?: string;
+	publicSessionKey?: string;
+}): CodexTransportCursor {
+	const {
+		role,
+		shareLiveMetadata,
+		providerSessionState,
+		metadataSessionId,
+		transportSessionId,
+		sessionKey,
+		publicSessionKey,
+	} = args;
+	const sharedMetadataSession = getOrCreateCodexMetadataSessionState(metadataSessionId, providerSessionState);
+	if (role === "fork") {
+		const forkState = createCodexProviderSessionState();
+		if (sessionKey && publicSessionKey) {
+			forkState.webSocketPublicToPrivate.set(publicSessionKey, sessionKey);
+		}
+		const sharedWebsocketState =
+			sessionKey && transportSessionId && providerSessionState
+				? providerSessionState.webSocketSessions.get(sessionKey)
+				: undefined;
+		const websocketState =
+			sessionKey && transportSessionId
+				? getCodexWebSocketSessionState(sessionKey, transportSessionId, forkState)
+				: undefined;
+		if (websocketState && sharedWebsocketState) {
+			websocketState.disableWebsocket = sharedWebsocketState.disableWebsocket;
+			websocketState.modelsEtag = sharedWebsocketState.modelsEtag;
+		}
+		const metadataSession: CodexMetadataSessionState = shareLiveMetadata
+			? sharedMetadataSession
+			: {
+					sessionId: sharedMetadataSession.sessionId,
+					threadId: sharedMetadataSession.threadId,
+					windowId: sharedMetadataSession.windowId,
+					turnStates: new Map(),
+				};
+		return {
+			websocketState,
+			metadataSession,
+			close: () => forkState.close(),
+		};
+	}
+
+	if (sessionKey && publicSessionKey) {
+		providerSessionState?.webSocketPublicToPrivate.set(publicSessionKey, sessionKey);
+	}
+	const websocketState =
+		sessionKey && transportSessionId && providerSessionState
+			? getCodexWebSocketSessionState(sessionKey, transportSessionId, providerSessionState)
+			: undefined;
+	return {
+		websocketState,
+		metadataSession: sharedMetadataSession,
+		close: () => {},
+	};
+}
+
 function createCodexRequestContext(
 	model: Model<"openai-codex-responses">,
-	transformedBody: RequestBody,
+	constructedBody: Readonly<RequestBody>,
 	options: OpenAICodexResponsesOptions | undefined,
 	contextOptions: {
-		isolateCompactionTransport: boolean;
+		cursorRole: OpenAICursorRole;
+		responsesLite: boolean;
 		startNewTurn?: boolean;
 		turnStartedAtUnixMs?: number;
 	},
@@ -1327,6 +1412,9 @@ function createCodexRequestContext(
 		throw new AIError.MissingApiKeyError(model.provider);
 	}
 
+	// Copy before applying transport-scoped account/cursor stamps so the caller's
+	// constructed prefix body remains unmutated.
+	const transformedBody: RequestBody = { ...constructedBody };
 	const accountId = getCodexAccountId(apiKey);
 	applyCodexAccessPrograms(transformedBody, model, accountId, options?.codexAccessPrograms);
 	dropUnofferedServiceTier(transformedBody, model, accountId);
@@ -1348,37 +1436,40 @@ function createCodexRequestContext(
 	};
 
 	const providerSessionState = getCodexProviderSessionState(options?.providerSessionState);
-	const isolatedTransportState =
-		contextOptions.isolateCompactionTransport && options?.codexCompaction
-			? createCodexProviderSessionState()
-			: undefined;
-	const transportProviderSessionState = isolatedTransportState ?? providerSessionState;
-	const responsesLite = resolveCodexResponsesLite(options?.responsesLite);
+	const responsesLite = contextOptions.responsesLite;
 	const sessionKey = getCodexWebSocketSessionKey(transportSessionId, model, accountId, apiKey, baseUrl, responsesLite);
 	const publicSessionKey = transportSessionId ? `${baseUrl}:${model.id}:${transportSessionId}` : undefined;
-	if (sessionKey && publicSessionKey) {
-		transportProviderSessionState?.webSocketPublicToPrivate.set(publicSessionKey, sessionKey);
+	const recordsLiveRoot = options?.cursorRole === "main" && !options?.codexCompaction;
+	let commitLivePrefix: (() => void) | undefined;
+	if (recordsLiveRoot && publicSessionKey && transportSessionId && providerSessionState) {
+		const choice = constructedBody.tool_choice;
+		if (choice === undefined || choice === "auto") {
+			const root = extractOpenAIWireCacheRoot(constructedBody as unknown as Record<string, unknown>);
+			delete root.tool_choice;
+			const frozenEntry = {
+				sessionId: transportSessionId,
+				root: Object.freeze(root),
+				responsesLite,
+			};
+			commitLivePrefix = () => {
+				providerSessionState.livePrefixes.set(publicSessionKey, frozenEntry);
+			};
+		}
 	}
-	const sharedWebsocketState =
-		sessionKey && transportSessionId && providerSessionState
-			? isolatedTransportState
-				? providerSessionState.webSocketSessions.get(sessionKey)
-				: getCodexWebSocketSessionState(sessionKey, transportSessionId, providerSessionState)
-			: undefined;
-	const websocketState =
-		sessionKey && transportSessionId && isolatedTransportState
-			? getCodexWebSocketSessionState(sessionKey, transportSessionId, isolatedTransportState)
-			: sharedWebsocketState;
-	if (isolatedTransportState && websocketState && sharedWebsocketState) {
-		websocketState.disableWebsocket = sharedWebsocketState.disableWebsocket;
-		websocketState.modelsEtag = sharedWebsocketState.modelsEtag;
-	}
-	const metadataSessionId = transportSessionId ?? crypto.randomUUID();
-	const metadataSession = getOrCreateCodexMetadataSessionState(metadataSessionId, providerSessionState);
 	const compaction = options?.codexCompaction;
+	const standaloneCompaction = compaction?.phase === "standalone_turn";
+	const cursor = acquireCodexTransportCursor({
+		role: contextOptions.cursorRole,
+		shareLiveMetadata: compaction !== undefined && !standaloneCompaction,
+		providerSessionState,
+		metadataSessionId: transportSessionId ?? crypto.randomUUID(),
+		transportSessionId,
+		sessionKey,
+		publicSessionKey,
+	});
+	const { websocketState, metadataSession, close: closeCursor } = cursor;
 	const requestKind: OpenAICodexRequestKind = compaction ? "compaction" : "turn";
 	const startNewTurn = resolveCodexStartNewTurn(metadataSession, requestKind, compaction, contextOptions.startNewTurn);
-	const standaloneCompaction = compaction?.phase === "standalone_turn";
 	clearCodexTurnStatesForNewTurn(metadataSession, startNewTurn, compaction);
 	// Standalone compaction owns a throwaway turn. Every live cell is isolated by
 	// the same credential/backend/model/Lite key as its transport session.
@@ -1404,7 +1495,8 @@ function createCodexRequestContext(
 		requestHeaders,
 		transportSessionId,
 		providerSessionState,
-		isolatedTransportState,
+		closeCursor,
+		commitLivePrefix,
 		websocketState,
 		turnState,
 		responsesLite,
@@ -1419,14 +1511,17 @@ async function buildCodexRequestContext(
 	context: Context,
 	options: OpenAICodexResponsesOptions | undefined,
 ): Promise<CodexRequestContext> {
-	const body = await buildCodexRequestBody(model, context, options, getOpenAIPromptCacheKey(options));
+	const responsesLite = resolveCodexResponsesLite(options?.responsesLite);
+	const resolvedOptions = options?.responsesLite === responsesLite ? options : { ...options, responsesLite };
+	const body = await buildCodexRequestBody(model, context, resolvedOptions, getOpenAIPromptCacheKey(options));
 	// The backend gates models on the client version; a process that skipped
 	// discovery (fresh model cache) must still send the current one. The npm
 	// registry is not Codex, so the lookup goes through the global fetch: a
 	// caller's transport only carries provider requests.
 	await ensureCodexClientVersion(fetch, options?.signal);
-	return createCodexRequestContext(model, body, options, {
-		isolateCompactionTransport: true,
+	return createCodexRequestContext(model, body, resolvedOptions, {
+		cursorRole: options?.codexCompaction ? "fork" : "main",
+		responsesLite,
 		startNewTurn: options?.codexCompaction ? undefined : !isCodexWithinTurnContinuation(context),
 		turnStartedAtUnixMs: options?.codexCompaction ? undefined : getCodexTurnStartedAtUnixMs(context),
 	});
@@ -1628,12 +1723,23 @@ async function openInitialCodexEventStream(
 	}
 }
 
-function toCodexRequestBody(body: OpenAICodexCompactionBody): RequestBody {
-	const request: RequestBody = { model: body.model };
-	for (const key in body) {
-		if (key !== "model") request[key] = body[key];
-	}
-	return request;
+/**
+ * Read the frozen cache-defining root and resolved Responses Lite flag recorded by
+ * the last live main Codex turn on this session so forked V2 compaction extends
+ * the exact same root and encoding.
+ */
+export function getOpenAICodexLivePrefix(
+	model: Model<"openai-codex-responses">,
+	sessionId: string | undefined,
+	providerSessionState: Map<string, ProviderSessionState> | undefined,
+): { readonly root: Readonly<Record<string, unknown>>; readonly responsesLite: boolean } | undefined {
+	const transportSessionId = normalizeOpenAIPromptCacheKey(sessionId);
+	if (!transportSessionId || !providerSessionState) return undefined;
+	const state = peekCodexProviderSessionState(providerSessionState);
+	if (!state) return undefined;
+	const baseUrl = model.baseUrl || CODEX_BASE_URL;
+	const entry = state.livePrefixes.get(`${baseUrl}:${model.id}:${transportSessionId}`);
+	return entry ? { root: entry.root, responsesLite: entry.responsesLite } : undefined;
 }
 
 /**
@@ -1646,7 +1752,7 @@ export async function openCodexCompactionEventStream(
 	options: OpenAICodexCompactionStreamOptions,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
 	const requestSetup = createRequestSetup(options);
-	let requestContext: CodexRequestContext;
+	let requestContext: CodexRequestContext | undefined;
 	let initial: {
 		eventStream: AsyncGenerator<Record<string, unknown>>;
 		requestBodyForState: RequestBody;
@@ -1654,12 +1760,14 @@ export async function openCodexCompactionEventStream(
 	};
 	try {
 		await ensureCodexClientVersion(fetch, options.signal);
-		requestContext = createCodexRequestContext(model, toCodexRequestBody(body), options, {
-			isolateCompactionTransport: false,
+		requestContext = createCodexRequestContext(model, body as RequestBody, options, {
+			cursorRole: options.isolateCompactionTransport ? "fork" : "main",
+			responsesLite: options.responsesLite,
 		});
 		initial = await openInitialCodexEventStream(model, options, requestSetup, requestContext);
 	} catch (error) {
 		requestSetup.requestAbortController.abort();
+		requestContext?.closeCursor?.();
 		throw error;
 	}
 
@@ -1738,6 +1846,7 @@ async function* streamCodexCompactionEvents(
 			requestContext.turnState.value = previousTurnState;
 			if (websocketState) websocketState.modelsEtag = previousModelsEtag;
 		}
+		requestContext.closeCursor?.();
 	}
 }
 
@@ -3368,6 +3477,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			const completion = await processingContext.process();
 			processingContext.firstTokenTime = completion.firstTokenTime;
 			const message = processingContext.finalize(completion);
+			requestContext.commitLivePrefix?.();
 			stream.push({ type: "done", reason: message.stopReason as "stop" | "length" | "toolUse", message });
 			stream.end();
 		} catch (error) {
@@ -3412,7 +3522,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			}
 			stream.end();
 		} finally {
-			requestContext?.isolatedTransportState?.close();
+			requestContext?.closeCursor?.();
 		}
 	})();
 
@@ -4392,25 +4502,19 @@ function createCodexHeaders(
 	const headers = new Headers(initHeaders ?? {});
 	headers.delete("x-api-key");
 	headers.set("Authorization", `Bearer ${accessToken}`);
-	if (accountId) headers.set(OPENAI_HEADERS.ACCOUNT_ID, accountId);
-	// codex-rs sends the hint on every ChatGPT-OAuth request and WebSocket
-	// handshake; this provider only ever speaks to the Codex backend.
-	if (routedRequest) {
-		headers.set(OPENAI_HEADERS.ROUTING_HINT, codexRoutingHint(routedRequest.model, routedRequest.service_tier));
-	} else {
-		headers.delete(OPENAI_HEADERS.ROUTING_HINT);
-	}
-	// Region-pinned enterprise workspaces answer 401 `Workspace is not authorized
-	// in this region.` when the request's egress region does not match them and
-	// the client did not declare the workspace's residency. The access token
-	// already carries it, so this needs no configuration. A caller-supplied
-	// header still wins: a proxy fronting Codex may want a different value.
-	applyCodexResidencyHeader(headers, accessToken);
-	if (attestation) {
-		headers.set(OPENAI_HEADERS.ATTESTATION, attestation);
-	} else {
-		headers.delete(OPENAI_HEADERS.ATTESTATION);
-	}
+	applyCodexRequestHeaders(headers, {
+		accessToken,
+		accountId,
+		attestation,
+		sessionId,
+		affinitySessionId: requestMetadata?.affinitySessionId,
+		routing: routedRequest ? { model: routedRequest.model, serviceTier: routedRequest.service_tier } : undefined,
+		// codex-rs advertises its enabled session features on every Responses
+		// request (`build_responses_headers`), not just on compaction calls;
+		// `remote_compaction_v2` is on by default in the shipped client.
+		betaFeature: OPENAI_HEADER_VALUES.REMOTE_COMPACTION_V2,
+		responsesLite,
+	});
 	// codex-rs sends `OpenAI-Beta` only on the WebSocket handshake
 	// (`responses_websockets=2026-02-06`); the SSE path carries no beta header
 	// at all, so setting one there would mark the request as a foreign client.
@@ -4418,27 +4522,13 @@ function createCodexHeaders(
 	if (transport === "websocket") {
 		headers.set(OPENAI_HEADERS.BETA, OPENAI_HEADER_VALUES.BETA_RESPONSES_WEBSOCKETS_V2);
 	}
-	headers.set(OPENAI_HEADERS.ORIGINATOR, OPENAI_HEADER_VALUES.ORIGINATOR_CODEX);
 	// `version` is not a Codex request header: codex-rs pins its client version
 	// through the `User-Agent` and the `/models?client_version=` query only.
 	headers.delete(OPENAI_HEADERS.VERSION);
 	headers.set("User-Agent", codexUserAgent());
-	// codex-rs advertises its enabled session features on every Responses
-	// request (`build_responses_headers`), not just on compaction calls;
-	// `remote_compaction_v2` is on by default in the shipped client.
-	headers.set(OPENAI_HEADERS.CODEX_BETA_FEATURES, OPENAI_HEADER_VALUES.REMOTE_COMPACTION_V2);
-	// Rebuild provider-owned session affinity rather than retaining caller headers
-	// (including the retired underscore `conversation_id`).
+	// A caller's retired underscore `conversation_id` must not survive beside
+	// the provider-owned session affinity set above.
 	headers.delete("conversation_id");
-	headers.delete(OPENAI_HEADERS.SESSION_ID);
-	if (sessionId) {
-		// The backend derives prompt-cache affinity from `session-id` (codex-rs
-		// `responses_session_id`); a side request shares its parent's.
-		headers.set(OPENAI_HEADERS.SESSION_ID, requestMetadata?.affinitySessionId ?? sessionId);
-		headers.set("x-client-request-id", sessionId);
-	} else {
-		headers.delete("x-client-request-id");
-	}
 	headers.delete(OPENAI_HEADERS.INSTALLATION_ID);
 	if (requestMetadata) {
 		applyCodexCompatibilityHeaders(headers, requestMetadata);
@@ -4456,11 +4546,6 @@ function createCodexHeaders(
 		headers.set(X_MODELS_ETAG_HEADER, state.modelsEtag);
 	} else {
 		headers.delete(X_MODELS_ETAG_HEADER);
-	}
-	if (responsesLite) {
-		headers.set(OPENAI_HEADERS.RESPONSES_LITE, "true");
-	} else {
-		headers.delete(OPENAI_HEADERS.RESPONSES_LITE);
 	}
 	if (transport === "sse") {
 		headers.set("accept", "text/event-stream");

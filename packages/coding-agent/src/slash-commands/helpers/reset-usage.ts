@@ -128,7 +128,8 @@ export function resetCreditChoice(account: ResetUsageAccount): UsageResetCredit[
 	const credits = account.credits ?? [];
 	const unspent = groupResetCreditsByClears(credits);
 	if (unspent.length <= 1) return undefined;
-	return credits.filter(credit => unspent.some(group => group.includes(credit)));
+	const spendable = new Set(unspent.flat());
+	return credits.filter(credit => spendable.has(credit));
 }
 
 /**
@@ -190,6 +191,12 @@ export function resolveResetUsageTarget(
 		}
 		return { account: { ...account, credit: chosen, target: { ...account.target, creditId: chosen.id } } };
 	}
+	if (account.redeemableCount <= 0) {
+		const reason = account.unavailableReason ? ` (${oneLine(account.unavailableReason)})` : "";
+		return {
+			error: `${who}: no saved resets usable right now${reason}.`,
+		};
+	}
 	const choice = resetCreditChoice(account);
 	if (choice) {
 		const lines = [
@@ -199,12 +206,6 @@ export function resolveResetUsageTarget(
 			lines.push(`  - ${formatResetCreditLine(account, credit)}`, `    ${creditCommand(command, account, credit)}`);
 		}
 		return { error: lines.join("\n") };
-	}
-	if (account.redeemableCount <= 0) {
-		const reason = account.unavailableReason ? ` (${oneLine(account.unavailableReason)})` : "";
-		return {
-			error: `${who}: no saved resets usable right now${reason}.`,
-		};
 	}
 	return { account };
 }

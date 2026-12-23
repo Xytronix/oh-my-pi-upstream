@@ -1,11 +1,14 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * The account picker for `/usage reset`: provider accounts with their saved
- * rate-limit resets. A reset is a scarce, irreversible credit, so spending
- * takes two activations: the first turns the selected row into a confirm
- * strip (what the reset covers reads in the subtitle), the second spends it.
- * Moving to another account, ⎋, or the strip's `cancel` drops the pending
- * confirmation; ⎋ with nothing pending (or `close`) cancels the picker.
+ * rate-limit resets, and the selected account's credits under the list. A
+ * reset is a scarce, irreversible credit, so spending takes two activations:
+ * the first turns the selected row into a confirm strip (what the reset covers
+ * reads in the subtitle), the second spends it. An account whose resets clear
+ * different limits gets one row per reset instead, and only the reset the
+ * provider offers next can be confirmed. Moving to another account, ⎋, or the
+ * strip's `cancel` drops the pending confirmation; ⎋ with nothing pending (or
+ * `close`) cancels the picker.
  */
 import { batch, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -36,7 +39,7 @@ const hintText = (): string =>
 
 const oneLine = (value: string): string => sanitizeText(value.replace(/[\r\n\t]+/g, " "));
 
-/** The account's picker id: provider, credential and credit (a reset row's own credit, even when not pinned). */
+/** The account's picker id: provider, credential and credit. */
 export function resetAccountKey(account: ResetUsageAccount): string {
 	return `${account.provider}:${account.target.credentialId}:${account.credit?.id ?? account.target.creditId ?? ""}`;
 }
@@ -77,17 +80,16 @@ function pickerItem(account: ResetUsageAccount, now: number): TspPickerItem {
 			expiry > now ? { t: `expires in ${formatDuration(expiry - now)}`, s: "dim" } : { t: "expired", s: "warning" },
 		];
 	}
-	const item: TspPickerItem = {
+	return {
 		id: resetAccountKey(account),
 		label: oneLine(account.label),
 		detail,
 		mark: { text: account.providerLabel, seed: account.provider },
 		facts,
 		...(reason ? { disabled: oneLine(reason) } : {}),
+		// Each credit's id, title and coverage on hover.
+		...(account.creditLines?.length ? { title: account.creditLines.map(oneLine).join("\n") } : {}),
 	};
-	// Each credit's id, title and coverage on hover.
-	if (account.creditLines?.length) item.title = account.creditLines.map(oneLine).join("\n");
-	return item;
 }
 
 /** The terminal row of an account: `[Provider · #id] label (active)  counts`. */
@@ -151,13 +153,17 @@ export function ResetUsageSelector(props: ResetUsageSelectorProps): JSXNode {
 			return;
 		}
 		if (account.redeemableCount <= 0) {
-			status.set(
-				account.creditLine
-					? `That reset can't be spent now${account.unavailableReason ? `: ${account.unavailableReason}` : "."}`
-					: account.unavailableReason
+			if (account.creditLine) {
+				status.set(
+					`That reset can't be spent now${account.unavailableReason ? `: ${account.unavailableReason}` : "."}`,
+				);
+			} else {
+				status.set(
+					account.unavailableReason
 						? `That account's saved resets are unavailable: ${account.unavailableReason}`
 						: "That account has no saved resets usable right now.",
-			);
+				);
+			}
 			return;
 		}
 		const key = resetAccountKey(account);
@@ -236,22 +242,22 @@ export function ResetUsageSelector(props: ResetUsageSelectorProps): JSXNode {
 			].join(" ");
 			hint = [{ t: oneLine(message), s: "warning" }];
 		}
-		const message = status();
 		// The selected account's credits, one per line: id, title, what each clears.
-		const creditLines = (byKey.get(selected() ?? "")?.creditLines ?? []).map((line): TspSpan[] => [
-			{ t: `    ${oneLine(line)}`, s: "dim" },
+		const notes: TspSpan[][] = (byKey.get(selected() ?? "")?.creditLines ?? []).map(line => [
+			{ t: oneLine(line), s: "dim" },
 		]);
-		const notes: (string | TspSpan[])[] = [
-			...creditLines,
-			...(message ? ["", [{ t: oneLine(message), s: "warning" }]] : []),
-		];
+		const message = status();
 		return {
 			title: "Spend a saved rate-limit reset",
 			rows,
 			empty: [{ t: "No provider accounts with saved resets", s: "muted" }],
 			hint,
 			hintWrap: true,
-			notes: notes.length > 0 ? notes : undefined,
+			notes: message
+				? [...notes, "", [{ t: oneLine(message), s: "warning" }]]
+				: notes.length > 0
+					? notes
+					: undefined,
 		};
 	};
 

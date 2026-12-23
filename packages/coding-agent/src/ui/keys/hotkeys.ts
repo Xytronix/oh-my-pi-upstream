@@ -106,6 +106,7 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				{ keys: [act("app.transcript.search")], action: "Search the transcript" },
 				{ keys: [act("app.tools.expand")], action: "Toggle tool output expansion" },
 				{ keys: [act("app.btw.fold")], action: "Minimize / expand the latest aside or /btw note" },
+				{ keys: [keys("tab")], action: "Minimize the open aside (empty prompt, Steering Target: aside)" },
 				{ keys: [act("app.tools.toggleVisibility")], action: "Cycle tool activity (detailed, concise, hidden)" },
 				{ keys: [act("app.tools.collapseOlder")], action: "Collapse tool activity above the latest prompt" },
 				{

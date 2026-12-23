@@ -80,6 +80,7 @@ describe("provider registry auth surface", () => {
 				"devin",
 				"devin-manual",
 				"devin-windsurf-manual",
+				"fireworks-nexus",
 				"gitlab-duo",
 				"gitlab-duo-agent",
 				"google-ai-ultra",

@@ -288,12 +288,13 @@ function buildDevinReport(response: GetUserStatusResponse): UsageReport | null {
 	if (planName !== undefined) metadata.planType = planName;
 	if (planEnd !== undefined && planEnd > 0) metadata.planEnd = planEnd;
 	if (overageUsd !== 0) metadata.overageBalanceUsd = overageUsd;
+	const now = Date.now();
 	// An unknown tier or a running trial leaves the free models metered.
-	if (SWE_FREE_TIERS.has(teamsTier) && trialEnd <= Date.now()) metadata[SWE_FREE_METADATA] = true;
+	if (SWE_FREE_TIERS.has(teamsTier) && trialEnd <= now) metadata[SWE_FREE_METADATA] = true;
 
 	return {
 		provider: PROVIDER,
-		fetchedAt: Date.now(),
+		fetchedAt: now,
 		limits,
 		...(overageUsd !== 0 ? { notes: [`Overage balance: $${overageUsd.toFixed(2)}`] } : {}),
 		metadata,
