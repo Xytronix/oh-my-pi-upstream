@@ -26,11 +26,13 @@ import {
 	richTextToMarkdownView,
 	richTextToPlainCopy,
 } from "../../../atoms";
-import { buildAtomHovercard } from "../atom-hovercard";
+import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import { magicKeywordRanges } from "../../../session/magic-keywords";
 import type { GlowingKeyword } from "../../composer/magic-keywords";
 import type { FleetView } from "../../fleet/types";
+import { buildAtomHovercard } from "../atom-hovercard";
 import { cardExpansion } from "../expansion";
+import { providerDisplayText, providerTextView } from "../provider-text";
 import { attachmentLinks } from "../image-links";
 import { ImageNode, type ImagePart } from "./image";
 import { turnHoldEntries } from "./turn-actions";
@@ -170,7 +172,8 @@ export function SyntheticMessage(props: {
 	label?: string;
 	/** Readable Markdown shown while collapsed, in place of the raw body. */
 	preview?: string;
-	/** Expanded, the body is shown verbatim (dim plain text), not as Markdown: host protocol traffic. */
+	obfuscator?: () => SecretObfuscator | undefined;
+	/** Show host protocol as dim plain text, masking only secret placeholders. */
 	raw?: boolean;
 	imageLinks?: readonly (string | undefined)[];
 	expanded: Reactive<boolean>;
@@ -179,19 +182,36 @@ export function SyntheticMessage(props: {
 	const { expanded, toggle } = cardExpansion(props.expanded, props.onToggle);
 	const preview = props.preview?.trim() ? props.preview : undefined;
 	const richText = attachmentLinks(props.richText, props.imageLinks);
+	const obfuscator = props.obfuscator?.();
+	const shownPreview = preview ? providerTextView(preview, obfuscator) : undefined;
+	const label = props.label ?? syntheticSummary(richTextToPlainCopy(richText));
 	return (
 		<card
 			role="omp.user.synthetic"
 			tone="muted"
-			head={[{ t: props.label ?? syntheticSummary(richTextToPlainCopy(richText)), s: "dim" }]}
+			head={[{ t: providerDisplayText(label, obfuscator), s: "dim" }]}
 			collapsible
 			collapsed={() => !expanded()}
 			preview={preview === undefined ? undefined : { lines: SYNTHETIC_PREVIEW_LINES }}
 			onToggle={toggle}
 		>
-			<Show when={expanded} fallback={preview === undefined ? undefined : <md text={preview} />}>
+			<Show
+				when={expanded}
+				fallback={
+					preview === undefined ? undefined : (
+						<md
+							text={shownPreview?.text ?? preview}
+							marks={shownPreview?.marks}
+							term={{ chips: shownPreview?.termChips }}
+						/>
+					)
+				}
+			>
 				{() => {
-					if (props.raw) return <text spans={[{ t: richTextToPlainCopy(richText), s: "dim" }]} wrap="word" />;
+					if (props.raw) {
+						const text = providerDisplayText(richTextToPlainCopy(richText), obfuscator);
+						return <text spans={[{ t: text, s: "dim" }]} wrap="word" />;
+					}
 					const display = richTextToMarkdownView(richText);
 					return (
 						<md text={display.text} marks={display.marks} term={{ synthetic: true, chips: display.termChips }} />

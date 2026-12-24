@@ -76,9 +76,9 @@ describe("task async preflight", () => {
 			tasks: [{ agent: "missing", name: "Inspect", task: "Read the files.", solutionSpace: "Read-only." }],
 		};
 		const result = await callSessionTool("task", args, { session });
-		expect(result).toMatchObject({ hasError: true, text: expect.stringContaining('Unknown agent "missing"') });
+		expect(result).toMatchObject({ isError: true, text: expect.stringContaining('Unknown agent "missing"') });
 		const invalid = await callSessionTool("task", { ...args, tasks: [], i: "Inspecting task input" }, { session });
-		expect(invalid).toMatchObject({ hasError: true, text: expect.stringContaining("Missing `tasks`") });
+		expect(invalid).toMatchObject({ isError: true, text: expect.stringContaining("Missing `tasks`") });
 		expect(jobs.getJob("Inspect")).toBeUndefined();
 	});
 

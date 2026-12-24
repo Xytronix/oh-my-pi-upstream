@@ -2787,11 +2787,11 @@ export class SessionAdvisors {
 		// Schema overhead depends on the model, so promotion re-evaluates the
 		// local arm against the promoted model's schema policy.
 		const providerContextTokens = this.#estimateAdvisorContextTokens(advisor) + incomingTokens;
-		const contextTokensFor = (model: Model): number =>
+		const contextTokens = (): number =>
 			compactionContextTokens(
 				providerContextTokens,
 				countContextTokens(
-					{ model, systemPrompt: agent.state.systemPrompt, agent },
+					{ model: agent.requireModel(), systemPrompt: agent.state.systemPrompt, agent },
 					messages,
 					[],
 					agent.tokenizer,
@@ -2799,9 +2799,8 @@ export class SessionAdvisors {
 					{ excludeEncryptedReasoning: true },
 				) + incomingTokens,
 			);
-		const contextTokens = contextTokensFor(advisorModel);
 
-		if (!shouldCompact(contextTokens, contextWindow, compactionSettings, advisorModel.maxInputTokens)) {
+		if (!shouldCompact(contextTokens(), contextWindow, compactionSettings, advisorModel.maxInputTokens)) {
 			return false;
 		}
 
@@ -2816,7 +2815,7 @@ export class SessionAdvisors {
 			const newWindow = newModel.contextWindow ?? 0;
 			if (newWindow > 0) {
 				const stillNeedsCompaction = shouldCompact(
-					contextTokensFor(newModel),
+					contextTokens(),
 					newWindow,
 					compactionSettings,
 					newModel.maxInputTokens,

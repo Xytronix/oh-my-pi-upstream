@@ -573,6 +573,7 @@ export class UiHelpers {
 		irc?: IrcExpiryReplay,
 	): Generator<void, void, void> {
 		const transcript = ctx.shell.transcript;
+		const { viewSession } = ctx;
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		if (!resume) ctx.pendingTools.clear();
 		// A focused worker without a session of its own shows a detached backend snapshot over the
@@ -606,7 +607,11 @@ export class UiHelpers {
 		const sharedContext = replica || resume ? undefined : extractSessionInit(entries)?.context;
 		if (sharedContext) {
 			presentKeyedRow(ctx, `shared:${sharedContext}`, () =>
-				jsx(SharedContextBlock, { context: sharedContext, expanded: () => this.ctx.toolOutputExpanded }),
+				jsx(SharedContextBlock, {
+					context: sharedContext,
+					expanded: () => this.ctx.toolOutputExpanded,
+					obfuscator: () => localObfuscator(viewSession),
+				}),
 			);
 		}
 		const toolStarts = options.toolStarts ?? toolExecutionStartTimes(entries);
@@ -641,7 +646,6 @@ export class UiHelpers {
 		const items = usageItems(ctx.settings);
 		// Captions come from the `step-summary` usage entries of the selected branch's steps; one saved for a step
 		// a rewind left off the branch stays hidden.
-		const { viewSession } = ctx;
 		const obfuscator = localObfuscator(viewSession);
 		const stepSummaries = cfgDisplayStepSummaries.get(ctx.settings)
 			? stepSummariesFromUsage(

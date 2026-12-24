@@ -36,6 +36,7 @@ import type {
 	AsyncResultJobDetails,
 } from "../../../session/async-job-delivery";
 import type { AsyncNotifyDetails, ProcessWatchNotice } from "../../../session/transcript/messages";
+import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import { oneLineLabel } from "../../../task/task-details";
 import { parseThinkingLevel } from "../../../thinking/levels";
 import { formatArtifactErrorNotice } from "../../../tools/output-meta-format";
@@ -802,6 +803,7 @@ export function IrcMessageBlock(props: {
 	};
 	expanded: Reactive<boolean>;
 	visible: Reactive<boolean>;
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 }): JSXNode {
 	const { customType, details, timestamp } = props.message;
 	const card = ircMessage(customType, details as IrcMessageDetails | undefined, timestamp) ?? {
@@ -810,7 +812,7 @@ export function IrcMessageBlock(props: {
 	};
 	return (
 		<ToolActivity visible={props.visible} chatPart="note">
-			<IrcMessageCard message={card} expanded={() => read(props.expanded)} />
+			<IrcMessageCard message={card} expanded={() => read(props.expanded)} obfuscator={props.obfuscator} />
 		</ToolActivity>
 	);
 }
@@ -820,6 +822,7 @@ export function ParentIrcMessage(props: {
 	parentIrc: { readonly from: string; readonly body: string };
 	timestamp: number;
 	expanded: Reactive<boolean>;
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 }): JSXNode {
 	const card: IrcMessage = {
 		kind: "incoming",
@@ -827,5 +830,5 @@ export function ParentIrcMessage(props: {
 		body: props.parentIrc.body,
 		timestamp: props.timestamp,
 	};
-	return <IrcMessageCard message={card} expanded={() => read(props.expanded)} />;
+	return <IrcMessageCard message={card} expanded={() => read(props.expanded)} obfuscator={props.obfuscator} />;
 }

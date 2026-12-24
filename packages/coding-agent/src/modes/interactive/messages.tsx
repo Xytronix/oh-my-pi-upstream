@@ -158,11 +158,15 @@ export function messageFace(
 			return message.display ? customFace(message, env, options) : undefined;
 		case "compactionSummary":
 			return {
-				face: () => <CompactionSummaryBlock message={message} expanded={env.expanded} />,
+				face: () => (
+					<CompactionSummaryBlock message={message} expanded={env.expanded} obfuscator={env.obfuscator} />
+				),
 			};
 		case "branchSummary":
 			return {
-				face: () => <BranchSummaryBlock summary={message.summary} expanded={env.expanded} />,
+				face: () => (
+					<BranchSummaryBlock summary={message.summary} expanded={env.expanded} obfuscator={env.obfuscator} />
+				),
 			};
 		case "fileMention":
 			return message.files.length > 0
@@ -229,7 +233,7 @@ function customFace(
 	}
 	if (customType === COLLAB_PROMPT_MESSAGE_TYPE) {
 		const prompt = message as CustomMessage<{ from?: string }>;
-		return { face: () => <CollabPrompt message={prompt} /> };
+		return { face: () => <CollabPrompt message={prompt} obfuscator={env.obfuscator} /> };
 	}
 	if (customType === BTW_INJECT_MESSAGE_TYPE) {
 		// Its aside card already shows it while on screen; once a rebuild dropped the card, it draws here.
@@ -257,7 +261,14 @@ function customFace(
 	}
 	if (isIrcMessageType(customType)) {
 		return {
-			face: () => <IrcMessageBlock message={message} expanded={env.expanded} visible={env.activityVisible} />,
+			face: () => (
+				<IrcMessageBlock
+					message={message}
+					expanded={env.expanded}
+					visible={env.activityVisible}
+					obfuscator={env.obfuscator}
+				/>
+			),
 		};
 	}
 	if (customType === "advisor" || customType === STOP_SCREEN_CUSTOM_TYPE) {
@@ -271,6 +282,7 @@ function customFace(
 					{...(fold ?? { expanded: env.expanded })}
 					collapsedLines={env.advisorCollapsedLines}
 					{...(title ? { title } : {})}
+					obfuscator={env.obfuscator}
 				/>
 			),
 			presented: message,
@@ -286,7 +298,7 @@ function customFace(
 	}
 	if (customType === TAN_RESULT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Partial<TanResultDetails>>).details;
-		return { face: () => <TangentResult details={details} tangents={env.tangents} /> };
+		return { face: () => <TangentResult details={details} tangents={env.tangents} obfuscator={env.obfuscator} /> };
 	}
 	if (customType === WORKER_RETRY_MESSAGE_TYPE && !env.renderer(customType)) {
 		return {
@@ -298,7 +310,11 @@ function customFace(
 		return { face: fold => <SupervisorResult message={message} {...(fold ?? { expanded: env.expanded })} /> };
 	}
 	if (customType === "handoff") {
-		return { face: () => <HandoffSummaryBlock content={message.content} expanded={env.expanded} /> };
+		return {
+			face: () => (
+				<HandoffSummaryBlock content={message.content} expanded={env.expanded} obfuscator={env.obfuscator} />
+			),
+		};
 	}
 	if (customType === FLEET_RECEIPT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Receipt>).details;
@@ -331,6 +347,7 @@ function customFace(
 				<SyntheticMessage
 					richText={[raw]}
 					label={label}
+					obfuscator={env.obfuscator}
 					{...(envelope.body ? { preview: envelope.body } : {})}
 					raw
 					expanded={env.expanded}
@@ -346,6 +363,7 @@ function customFace(
 			face: () => (
 				<HookMessageBlock
 					message={message}
+					obfuscator={env.obfuscator}
 					expanded={env.expanded}
 					{...(frameRenderer ? { renderer: frameRenderer } : {})}
 				/>
@@ -358,6 +376,7 @@ function customFace(
 		face: () => (
 			<CustomMessageBlock
 				message={message}
+				obfuscator={env.obfuscator}
 				expanded={env.expanded}
 				{...(frameRenderer ? { renderer: frameRenderer } : {})}
 			/>
@@ -393,7 +412,14 @@ function promptFace(
 	if (message.parentIrc) {
 		const parentIrc = message.parentIrc;
 		return {
-			face: () => <ParentIrcMessage parentIrc={parentIrc} timestamp={message.timestamp} expanded={env.expanded} />,
+			face: () => (
+				<ParentIrcMessage
+					parentIrc={parentIrc}
+					timestamp={message.timestamp}
+					expanded={env.expanded}
+					obfuscator={env.obfuscator}
+				/>
+			),
 		};
 	}
 	// Host-attributed traffic is not an editable human prompt: a collapsed card, its body behind the fold
@@ -403,13 +429,18 @@ function promptFace(
 		const symbols = currentTheme().symbols;
 		const label = agentInputLabel(message, { back: symbols.symbol("nav.back"), dot: symbols.symbol("sep.dot") });
 		const preview = agentInputPreview(message);
+		const protocol = agentInputIsProtocol(message);
+		const richText = protocol
+			? [text]
+			: (message.richText ?? legacyTextToRichText(text, { keepMath: true, obfuscator: env.obfuscator?.() }));
 		return {
 			face: () => (
 				<SyntheticMessage
-					richText={[text]}
+					richText={richText}
 					label={label}
 					{...(preview ? { preview } : {})}
-					raw={agentInputIsProtocol(message)}
+					raw={protocol}
+					obfuscator={env.obfuscator}
 					expanded={env.expanded}
 				/>
 			),
@@ -420,6 +451,7 @@ function promptFace(
 	const richText =
 		message.richText ??
 		legacyTextToRichText(textContent(message.content), {
+			keepMath: true,
 			skillPath(name) {
 				const path = env.skillPath(name);
 				(skillPaths ??= new Map()).set(name, path);

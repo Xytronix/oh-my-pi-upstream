@@ -13,11 +13,7 @@ import type { Settings } from "../config/settings";
 
 import type { ContextUsage } from "../extensibility/extensions/types";
 import { RemoteUsage } from "../thread/services/auth-remote";
-import {
-	computeNonMessageBreakdown,
-	estimateContextToolSchemaTokens,
-	getToolSchemaMetadataRevision,
-} from "./context-usage";
+import { computeNonMessageBreakdown, computeSessionToolSchemaTokens } from "./context-usage";
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
 import { getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
@@ -150,10 +146,6 @@ export class SessionStatsTracker {
 		return this.#host.agent.tokenizer;
 	}
 
-	#nonMessageTokens(tokenizer = this.#tokenizer): number {
-		return computeNonMessageTokens(this.#host.session, tokenizer, this.#host.session.settings?.revision);
-	}
-
 	#messageTokens(messages: readonly AgentMessage[], startIndex = 0, tokenizer = this.#tokenizer): number {
 		return countMessagesTokens(messages, tokenizer, undefined, startIndex);
 	}
@@ -161,18 +153,7 @@ export class SessionStatsTracker {
 	/** Tool-schema tokens the active model carries in its prompt. */
 	#currentToolSchemaTokens(tokenizer = this.#tokenizer): number {
 		const session = this.#host.session;
-		const tools = session.agent?.state?.tools;
-		if (!tools) return 0;
-		const revision = session.settings?.revision;
-		return estimateContextToolSchemaTokens(
-			session.agent?.getContextTools?.(revision, getToolSchemaMetadataRevision(tools)) ?? tools,
-			tokenizer,
-			session.model,
-			{
-				sourceRevision: revision,
-				pruneDescriptions: session.agent?.prunesToolDescriptions?.(session.model),
-			},
-		);
+		return computeSessionToolSchemaTokens(session, tokenizer, session.settings?.revision);
 	}
 
 	/**
@@ -521,7 +502,7 @@ export class SessionStatsTracker {
 		const revision = this.#host.session.settings?.revision;
 		const breakdown = computeNonMessageBreakdown(this.#host.session, tokenizer, revision);
 		const { skillsTokens, instructionFilesTokens, toolsTokens, systemContextTokens } = breakdown;
-		const currentNonMessageTokens = this.#nonMessageTokens(tokenizer);
+		const currentNonMessageTokens = this.#currentNonMessageTokens(tokenizer);
 		const systemPromptTokens = breakdown.systemPromptTokens;
 		const categoryNonMessageTokens =
 			skillsTokens + instructionFilesTokens + toolsTokens + systemContextTokens + systemPromptTokens;
@@ -581,11 +562,30 @@ export class SessionStatsTracker {
 		return this.#currentNonMessageSnapshot();
 	}
 
+	#currentNonMessageTokens(tokenizer = this.#tokenizer): number {
+		const session = this.#host.session;
+		return computeNonMessageTokens(session, tokenizer, session.settings?.revision);
+	}
+
 	#currentNonMessageSnapshot(tokenizer = this.#tokenizer): Required<NonMessageSnapshot> {
 		return {
-			nonMessageTokens: this.#nonMessageTokens(tokenizer),
+			nonMessageTokens: this.#currentNonMessageTokens(tokenizer),
 			toolSchemaTokens: this.#currentToolSchemaTokens(tokenizer),
 		};
+	}
+
+	/** A held change may fold after prompt setup. Anchor the reply to the head this request captured. */
+	capturePendingHead(): void {
+		const pending = this.#pendingContextSnapshot;
+		if (!pending) return;
+		const tokenizer = this.#tokenizer;
+		const nonMessageTokens = this.#currentNonMessageTokens(tokenizer);
+		const toolSchemaTokens = this.#currentToolSchemaTokens(tokenizer);
+		if (pending.nonMessageTokens === nonMessageTokens && pending.toolSchemaTokens === toolSchemaTokens) return;
+		pending.promptTokens = Math.max(0, pending.promptTokens + nonMessageTokens - pending.nonMessageTokens);
+		pending.nonMessageTokens = nonMessageTokens;
+		pending.toolSchemaTokens = toolSchemaTokens;
+		this.#contextUsageRevision++;
 	}
 
 	/** Copy the projected anchor snapshot and credit the prefix that the provider previously billed. */
@@ -617,7 +617,7 @@ export class SessionStatsTracker {
 		this.#compactionEpoch++;
 		if (!this.#pendingContextSnapshot) return;
 		const tokenizer = this.#tokenizer;
-		const nonMessageTokens = this.#nonMessageTokens(tokenizer);
+		const nonMessageTokens = this.#currentNonMessageTokens(tokenizer);
 		const messages = this.#host.agent.state.messages;
 		this.setPendingSnapshot({
 			promptTokens: countContextTokens(

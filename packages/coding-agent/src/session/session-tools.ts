@@ -290,6 +290,11 @@ interface SessionToolsOptions {
 	/** The head a resumed transcript was last sent with, kept while its cache may still be warm. */
 	restoredHead?: PersistedHead;
 	skills?: Skill[];
+	/**
+	 * Whether this session republishes its skills as the process-wide list; false for a session that binds no process
+	 * state, which never publishes it. Default: true.
+	 */
+	publishesSkills?: boolean;
 	initialSkillVisibility?: SkillVisibilitySnapshot;
 	explicitSkills?: Skill[];
 	skillWarnings?: SkillWarning[];
@@ -813,6 +818,7 @@ export class SessionTools {
 	#ensureGoalRegistered: SessionToolsOptions["ensureGoalRegistered"];
 	#reconcileSettingsGatedTools: SessionToolsOptions["reconcileSettingsGatedTools"];
 	#skills: Skill[];
+	readonly #publishesSkills: boolean;
 	#promptSkills: Skill[];
 	#skillWarnings: SkillWarning[];
 	#skillsSettings: SkillsSettings | undefined;
@@ -883,6 +889,7 @@ export class SessionTools {
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
 		this.#skills = options.skills ?? [];
+		this.#publishesSkills = options.publishesSkills !== false;
 		this.#promptSkills = this.#skills;
 		this.#hiddenSkillNames = options.initialSkillVisibility?.hiddenNames ?? NO_HIDDEN_SKILLS;
 		this.#restoredPromptHiddenSkillNames = options.initialSkillVisibility?.promptHiddenNames;
@@ -1105,7 +1112,7 @@ export class SessionTools {
 	 */
 	async replaceSkills(skills: readonly Skill[]): Promise<void> {
 		this.#skills = [...skills];
-		if (this.#host.agentKind() === "main") {
+		if (this.#publishesSkills && this.#host.agentKind() === "main") {
 			setActiveSkills(this.#skills);
 		}
 		await this.proposeHeadRefresh();
@@ -1140,7 +1147,7 @@ export class SessionTools {
 	 * list and the process snapshot stay as they were. The base prompt is not rebuilt here: a rebuild
 	 * re-reads rules and context files, and a read-only miss must not invalidate the prompt cache.
 	 * The process snapshot follows only while it is this session's list, so another session's stays
-	 * published.
+	 * published, and never for a session that does not publish its skills.
 	 */
 	#adoptNewSkills(): Promise<readonly Skill[]> {
 		return this.runToolRegistryMutation(async () => {
@@ -1154,7 +1161,7 @@ export class SessionTools {
 			) {
 				return this.#skills;
 			}
-			const published = getActiveSkills() === this.#skills;
+			const published = this.#publishesSkills && getActiveSkills() === this.#skills;
 			this.#skills = discovered.skills;
 			this.#skillWarnings = discovered.warnings;
 			this.#skillsSettings = skillsSettings;
@@ -3137,7 +3144,7 @@ export class SessionTools {
 		this.#skills = discovered.skills;
 		this.#skillWarnings = discovered.warnings;
 		this.#skillsSettings = skillsSettings;
-		if (this.#host.agentKind() === "main") {
+		if (this.#publishesSkills && this.#host.agentKind() === "main") {
 			setActiveSkills(this.#skills);
 		}
 	}

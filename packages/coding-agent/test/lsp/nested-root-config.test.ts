@@ -2,7 +2,14 @@
 // serves files under that marker instead of reporting "no language server".
 import { afterEach, describe, expect, test } from "bun:test";
 import * as path from "node:path";
-import { describeMissingServers, getServersForFile, loadConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
+import {
+	configCache,
+	describeMissingServers,
+	getConfig,
+	getServersForFile,
+	loadConfig,
+	resolvedServerConfigs,
+} from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const SERVER = {
@@ -36,6 +43,21 @@ describe("nested project roots", () => {
 		const servers = getServersForFile(config, path.join(root, "apps", "web", "src", "main.xyz"));
 		expect(servers.map(([name]) => name)).toEqual(["xyz-ls"]);
 		expect(config.servers["xyz-ls"]?.resolvedCommand).toBe(process.execPath);
+	});
+
+	test("includes other cached projects only when resolving the whole client root", async () => {
+		const root = await project();
+		const config = loadConfig(root);
+		const nested = path.join(root, "apps", "web");
+		await Bun.write(path.join(nested, "lsp.json"), JSON.stringify({ servers: { "web-ls": SERVER } }));
+		try {
+			const server = getConfig(nested).servers["web-ls"];
+			expect(server).toBeDefined();
+			expect(resolvedServerConfigs(config)).not.toContain(server);
+			expect(resolvedServerConfigs(config, root)).toContain(server);
+		} finally {
+			configCache.delete(nested);
+		}
 	});
 
 	test("names the missing marker when no ancestor has one", async () => {

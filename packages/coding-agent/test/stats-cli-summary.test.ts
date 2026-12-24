@@ -9,8 +9,10 @@ import { useStatsSandbox } from "./helpers/Ucodingagen29";
 
 useStatsSandbox(closeDb);
 
-it("prints unpriced subscription usage as N/A, not a zero-dollar charge", async () => {
-	const cwd = "/tmp/summary-with-hyphens";
+const cwd = "/tmp/summary-with-hyphens";
+
+/** Store one unpriced request with the given cache usage and return the printed summary. */
+async function summarizeRequest(cacheRead: number, cacheWrite: number): Promise<string> {
 	const dir = path.join(getSessionsDir(), "--tmp--summary--");
 	await fs.mkdir(dir, { recursive: true });
 	const timestamp = Date.now() - 60_000;
@@ -36,9 +38,9 @@ it("prints unpriced subscription usage as N/A, not a zero-dollar charge", async 
 			usage: {
 				input: 10,
 				output: 20,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 30,
+				cacheRead,
+				cacheWrite,
+				totalTokens: 30 + cacheRead + cacheWrite,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
 		},
@@ -57,9 +59,17 @@ it("prints unpriced subscription usage as N/A, not a zero-dollar charge", async 
 		stderr.mockRestore();
 	}
 
-	const output = Bun.stripANSI(lines.join("\n"));
+	return Bun.stripANSI(lines.join("\n"));
+}
+
+it("prints unpriced subscription usage as N/A, not a zero-dollar charge", async () => {
+	const output = await summarizeRequest(0, 0);
 	expect(output).toContain("API-equivalent estimate: N/A");
 	expect(output).toContain("omp: 1 reqs, 30 known tokens, N/A, 0 priced / 1 unpriced reqs");
 	expect(output).toContain("test-supergrok-without-reference-price: 1 reqs, N/A,");
 	expect(output).toContain(`${cwd}: 1 reqs, N/A`);
+});
+
+it("counts cache reads and writes in Total Tokens", async () => {
+	expect(await summarizeRequest(90, 100)).toMatch(/^ *Total Tokens: 220$/m);
 });

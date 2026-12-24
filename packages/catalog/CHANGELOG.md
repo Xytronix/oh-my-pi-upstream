@@ -15,6 +15,31 @@
 - A published effort ladder no longer forces `thinking.mode` to `effort`: Claude rows on Anthropic Messages gateways (Vercel AI Gateway) keep `anthropic-adaptive`, and other rows keep their rule-derived mode
 - ZenMux, Vercel AI Gateway and ai& discovery mark a price they do not publish as unknown instead of 0, so a missing leg keeps the bundled rate rather than zeroing it
 
+## [19.8.14] - 2026-12-24
+
+### Changed
+
+- Changed the default OpenAI API model from GPT-5.5 to GPT-6.1 Sol. With both an OpenAI API key and a ChatGPT sign-in, omp now starts on the ChatGPT subscription instead of the paid API.
+
+### Fixed
+
+- Fixed new Baseten, Novita, and ChatGPT (Codex) sign-ins starting on an arbitrary model because their default was retired; they now start on Kimi K3, Kimi K3.1 Pro, and GPT-6.1 Sol.
+- Fixed Novita login checking API keys against a model Novita no longer serves.
+
+## [19.8.13] - 2026-12-24
+
+### Added
+
+- Added `supportsDoses` to identify models whose host accepts neuron doses, and a `dose-presets` rule for defining named doses per model.
+
+### Changed
+
+- `/login neuralwatt` now opens the Neuralwatt API key page before prompting for a key ([#23930](https://github.com/can1357/oh-my-pi/pull/23930) by [@thmtz](https://github.com/thmtz)).
+
+### Fixed
+
+- Fixed HTTP 400 errors in auxiliary requests to the bundled `mistral-5-nano` and `mistral-5-flash` models when reasoning effort is set ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Added

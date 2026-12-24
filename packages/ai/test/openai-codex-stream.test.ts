@@ -31,6 +31,7 @@ import type {
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getClientVersionChannel, setClientVersionChannel } from "@oh-my-pi/pi-catalog/wire/client-version-lookup";
 import { resetCodexClientVersionForTest } from "@oh-my-pi/pi-catalog/wire/codex";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
@@ -376,7 +377,7 @@ describe("openai-codex streaming", () => {
 		resetCodexClientVersionForTest();
 		// The registry lookup goes through the global fetch, never the caller's transport.
 		const registryUrls: string[] = [];
-		vi.spyOn(globalThis, "fetch").mockImplementation(
+		const registry = vi.spyOn(globalThis, "fetch").mockImplementation(
 			Object.assign(
 				async (input: Parameters<typeof fetch>[0]) => {
 					registryUrls.push(input instanceof Request ? input.url : input.toString());
@@ -386,7 +387,10 @@ describe("openai-codex streaming", () => {
 			),
 		);
 		const fetchMock = captureFetch();
+		const previousChannel = getClientVersionChannel();
 		try {
+			// A standalone test process starts pinned, which deliberately skips npm.
+			setClientVersionChannel("newest");
 			await withEnv({ PI_AI_CODEX_VERSION: undefined }, async () => {
 				const result = await runCodex(createSseTestModel(), createCodexTestContext(), { fetch: fetchMock });
 				expect(result.stopReason).toBe("stop");
@@ -396,6 +400,8 @@ describe("openai-codex streaming", () => {
 			// The fork identifies through the codex-rs User-Agent only (no `version` header).
 			expect(fetchMock.requests[0]?.headers.get("User-Agent")).toStartWith("codex_cli_rs/0.999.1 ");
 		} finally {
+			registry.mockRestore();
+			setClientVersionChannel(previousChannel);
 			resetCodexClientVersionForTest();
 		}
 	});
@@ -3333,6 +3339,51 @@ describe("openai-codex streaming", () => {
 			release: () => release(),
 		};
 	}
+
+	it("replaces a prewarmed child route when the request needs the parent's cache, keeping the child's identity", async () => {
+		const ws = installScriptedWebSocket();
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("child", { promptCacheKey: "shared-prefix" });
+		await prewarmOpenAICodexResponses(model, options);
+		const context = createCodexTestContext();
+		const first = await runCodex(model, context, { ...options, parentSessionId: "parent" });
+		expect(first.stopReason).toBe("stop");
+		expect(ws.headers(0)?.["session-id"]).toBe("child");
+		expect(ws.headers(1)).toMatchObject({ "session-id": "parent", "x-client-request-id": "child" });
+		expect(ws.requests[0]).toMatchObject({
+			prompt_cache_key: "shared-prefix",
+			client_metadata: { session_id: "child" },
+		});
+
+		// Dropping affinity must also replace an appendable connection; its response belongs to the old route.
+		await runCodex(model, nextTurn(context, first, "Next"), {
+			...options,
+			parentSessionId: "parent",
+			cacheRetention: "none",
+		});
+		expect(ws.headers(2)?.["session-id"]).toBe("child");
+		expect(ws.requests[1]?.previous_response_id).toBeUndefined();
+		expect(JSON.stringify(ws.requests[1]?.input)).toContain("Answer 1");
+	});
+
+	it("sends a competing turn over SSE when the reserved socket belongs to another cache route", async () => {
+		const ws = installScriptedWebSocket();
+		const fetch = captureFetch(() => sseResponse(createStatefulCodexSse("Independent", "resp_independent")));
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("child", { fetch, cacheAffinitySessionId: "parent" });
+		const first = await runCodex(model, createCodexTestContext("First"), {
+			...options,
+			onPayload: async () => {
+				await runCodex(model, createCodexTestContext("Independent"), { ...options, cacheRetention: "none" });
+				return undefined;
+			},
+		});
+		expect(first.stopReason).toBe("stop");
+		expect(fetch.requests[0]?.headers.get("session-id")).toBe("child");
+		expect(ws.headers(0)?.["session-id"]).toBe("parent");
+		expect(ws.requests).toHaveLength(1);
+		expect(JSON.stringify(ws.requests[0]?.input)).toContain("First");
+	});
 
 	it("replaces a prewarmed websocket when the first turn changes routing hint and skips late prewarm on a busy socket", async () => {
 		const ws = installClosingWebSocket({ holdReply: true });

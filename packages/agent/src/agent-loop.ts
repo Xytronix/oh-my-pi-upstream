@@ -63,6 +63,7 @@ import {
 	recoverHarmonyToolCall,
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import { hasVisibleAssistantContent } from "@oh-my-pi/pi-ai/utils/empty-completion-retry";
 import { editPayloadTools, inbandSystemPrompt, restoreReplyText } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -164,8 +165,15 @@ const ABORTED: unique symbol = Symbol("agent-loop-aborted");
  * must not spin the loop forever. Resets whenever a turn carries tool calls.
  */
 const MAX_PAUSED_TURN_CONTINUATIONS = 8;
-/** One truncated tool call can be a genuinely long argument; two in a row is a stuck turn. */
-const MAX_TRUNCATED_TOOL_CONTINUATIONS = 1;
+
+/**
+ * Cap on consecutive re-samples after a `length` turn whose tool calls were cut. Each one pairs
+ * the calls with `length` results and asks again; a model that keeps overrunning its output bound
+ * would otherwise spin the loop. Past the cap the run ends on that `length` turn, so the caller's
+ * own length recovery sees it. Progress resets it: a tool that began executing, new input, or
+ * visible text or an image in a reply with no tool call.
+ */
+const MAX_CUT_TOOL_CALL_CONTINUATIONS = 3;
 
 /**
  * Cap on consecutive forced escalations for a single soft tool requirement.
@@ -1506,7 +1514,7 @@ async function runLoopBody(
 		let harmonyRetryAttempt = 0;
 		let harmonyTruncateResumeCount = 0;
 		let pausedTurnContinuations = 0;
-		let truncatedToolContinuations = 0;
+		let cutToolCallContinuations = 0;
 
 		// Soft tool requirement lifecycle (reminder then escalation; see SoftToolRequirement).
 		// The host-owned state survives only a gate stop between Agent.prompt calls.
@@ -1602,6 +1610,8 @@ async function runLoopBody(
 						(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
 					}
 					pendingMessages = [];
+					// New input is progress.
+					cutToolCallContinuations = 0;
 				}
 
 				let preparedProviderCall: PreparedProviderCall;
@@ -1937,6 +1947,9 @@ async function runLoopBody(
 					softRequiredTool !== undefined && !hardToolChoiceBlocks(config.toolChoice, softRequiredTool);
 				const softNonCompliant = softGateActive && !calledOnlyRequiredTool;
 
+				// Visible output in a reply with no tool call is progress the person sees.
+				if (toolCalls.length === 0 && hasVisibleAssistantContent(message)) cutToolCallContinuations = 0;
+
 				const toolResults: ToolResultMessage[] = [];
 				const additionalMessages: AgentMessage[] = [];
 				let unresolvedToolCallIds: string[] | undefined;
@@ -1999,6 +2012,8 @@ async function runLoopBody(
 						[...liveAccepted, ...liveDeferred],
 					);
 					toolResults.push(...executionResult.toolResults);
+					// A tool that began executing is progress.
+					if (executionResult.executionStarted) cutToolCallContinuations = 0;
 					unresolvedToolCallIds = executionResult.unresolvedToolCallIds;
 
 					for (const result of toolResults) {
@@ -2038,17 +2053,15 @@ async function runLoopBody(
 							status: deadlinePassed ? "aborted" : "skipped",
 						});
 					}
-					// A `length` stop that cut a tool call mid-arguments is usually a
-					// model that degenerated into repeated tokens: continuing feeds the
-					// truncated garbage back and the next call lands as a real edit.
-					// One continuation is a legitimate long argument; a second in a row
-					// is a stuck turn, so stop and surface it instead.
-					if (message.stopReason === "length" && toolResults.length > 0 && !deadlinePassed) {
-						truncatedToolContinuations++;
-						hasMoreToolCalls = truncatedToolContinuations <= MAX_TRUNCATED_TOOL_CONTINUATIONS;
-						continuesTurn = hasMoreToolCalls;
-					} else {
-						truncatedToolContinuations = 0;
+					if (
+						message.stopReason === "length" &&
+						toolResults.length > 0 &&
+						!deadlinePassed &&
+						cutToolCallContinuations < MAX_CUT_TOOL_CALL_CONTINUATIONS
+					) {
+						cutToolCallContinuations++;
+						hasMoreToolCalls = true;
+						continuesTurn = true;
 					}
 				}
 
@@ -3704,7 +3717,12 @@ async function executeToolCalls(
 	// Steering the provider took off the queue during the response that emitted
 	// this batch; it injects at this batch's boundary like queued steering.
 	liveSteering: readonly AgentMessage[],
-): Promise<{ toolResults: ToolResultMessage[]; additionalContext?: string; unresolvedToolCallIds: string[] }> {
+): Promise<{
+	toolResults: ToolResultMessage[];
+	additionalContext?: string;
+	unresolvedToolCallIds: string[];
+	executionStarted: boolean;
+}> {
 	const tools = currentContext.tools;
 	const {
 		hasSteeringMessages,
@@ -3793,6 +3811,8 @@ async function executeToolCalls(
 			handlesToolInterrupt: interruptible && tool?.handlesToolInterrupt === true,
 			signal: interruptible ? interruptibleSignal : nonInterruptibleSignal,
 			started: false,
+			/** The tool began executing. */
+			executionStarted: false,
 			result: undefined as AgentToolResult<any> | undefined,
 			isError: false,
 			skipped: false,
@@ -4066,7 +4086,6 @@ async function executeToolCalls(
 		let isError = false;
 		let caughtError: unknown;
 		let completedToolExecution = false;
-		let executionStarted = false;
 		const abortBeforeToolExecution = (): boolean => {
 			if (!isToolAborted(record)) return false;
 			result = abortedResult();
@@ -4121,7 +4140,7 @@ async function executeToolCalls(
 						? prepareToolExecutionArguments(observableArgs, toolCall.name, tool)
 						: observableArgs;
 					if (abortBeforeToolExecution()) return;
-					executionStarted = true;
+					record.executionStarted = true;
 					rawResult = await tool.execute(
 						toolCall.id,
 						privateArgs,
@@ -4211,7 +4230,7 @@ async function executeToolCalls(
 			record.skipped = true;
 			emitToolResult(
 				record,
-				transformResult(createSkippedToolResult(interruptState.source, executionStarted)),
+				transformResult(createSkippedToolResult(interruptState.source, record.executionStarted)),
 				true,
 			);
 		} else {
@@ -4383,6 +4402,7 @@ async function executeToolCalls(
 		toolResults: emittedToolResults,
 		...(additionalContext !== undefined ? { additionalContext } : {}),
 		unresolvedToolCallIds: records.filter(record => record.tool === undefined).map(record => record.toolCall.id),
+		executionStarted: records.some(record => record.executionStarted),
 	};
 }
 

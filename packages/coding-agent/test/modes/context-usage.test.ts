@@ -1,5 +1,6 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	computeNonMessageBreakdown,
 	computeNonMessageTokens,
@@ -92,47 +93,40 @@ describe("tool schema serialization failures", () => {
 });
 
 describe("effective tool accounting", () => {
-	it("uses effective tools with pruning and tracks raw plus effective metadata revisions", () => {
+	it("charges the agent's effective tools with pruning and recounts them when the raw roster is invalidated", () => {
 		const raw = [{ name: "hidden", description: "Not sent. ".repeat(100), parameters: {} }] as never[];
 		let name = "allowed";
-		const effective = [
-			{
-				get name() {
-					return name;
+		const effective = () =>
+			[
+				{
+					name,
+					description: "Visible tool instructions. ".repeat(30),
+					parameters: { type: "object", properties: { value: { type: "string", description: "A value." } } },
 				},
-				description: "Visible tool instructions. ".repeat(30),
-				parameters: { type: "object", properties: { value: { type: "string", description: "A value." } } },
-			},
-		] as never[];
+			] as never[];
 		let prune = true;
-		const revisions: [number, number][] = [];
 		const session: NonMessageTokenSource = {
+			model: getBundledModel("anthropic", "claude-sonnet-4-5"),
 			systemPrompt: ["base"],
 			agent: {
 				state: { tools: raw },
-				getContextTools: (sourceRevision = 0, metadataRevision = 0) => {
-					revisions.push([sourceRevision, metadataRevision]);
-					return effective;
-				},
+				contextTools: effective,
 				prunesToolDescriptions: () => prune,
 			},
 		};
 		const pruned = computeNonMessageBreakdown(session, tokenizer, 7).toolsTokens;
 		expect(pruned).toBe(
-			estimateToolSchemaTokens(effective, tokenizer, { sourceRevision: 7, pruneDescriptions: true }),
+			estimateToolSchemaTokens(effective(), tokenizer, { normalized: true, pruneDescriptions: true }),
 		);
 		expect(computeNonMessageTokens(session, tokenizer, 7)).toBe(tokenizer.countTokens(["base"]) + pruned);
-		invalidateToolSchemaMetadata(raw);
-		computeNonMessageTokens(session, tokenizer, 7);
-		expect(revisions.at(-1)).toEqual([7, 1]);
 
 		name = "expanded_tool_name_".repeat(20);
-		invalidateToolSchemaMetadata(effective);
+		invalidateToolSchemaMetadata(raw);
 		const expanded = computeNonMessageBreakdown(session, tokenizer, 7).toolsTokens;
 		expect(expanded).toBeGreaterThan(pruned);
 		prune = false;
 		const full = computeNonMessageBreakdown(session, tokenizer, 7).toolsTokens;
-		expect(full).toBe(estimateToolSchemaTokens(effective, tokenizer, { sourceRevision: 7 }));
+		expect(full).toBe(estimateToolSchemaTokens(effective(), tokenizer, { normalized: true }));
 		expect(full).toBeGreaterThan(expanded);
 	});
 });

@@ -44,6 +44,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { spotlightAllowed } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { PerCallModelError, PerCallModelUnavailableError } from "@oh-my-pi/pi-coding-agent/task/model-approval";
@@ -96,11 +97,15 @@ const REVIVAL_MODEL = buildModel({
 	contextWindow: 200000,
 	maxTokens: 8192,
 });
-const makeRevivalSettings = (role = "investigation"): Settings =>
+const makeRevivalSettings = (
+	role = "investigation",
+	overrides: Parameters<typeof Settings.isolated>[0] = {},
+): Settings =>
 	Settings.isolated({
 		"task.routingProfiles": { investigation: `@${role}` },
 		"task.routingConservativeProfile": "investigation",
 		modelRoles: { [role]: "anthropic/claude-sonnet-4-5" },
+		...overrides,
 	});
 
 function makeTempDir(prefix: string): string {
@@ -903,6 +908,7 @@ describe("persisted subagent revival", () => {
 
 		expect(capturedOptions?.restrictToolNames).toBeUndefined();
 		expect(capturedOptions?.enableLsp).toBe(true);
+		expect(capturedOptions?.enableMCP).toBe(true);
 		expect(capturedOptions?.mcpManager).toBe(hostileMcp);
 		expect(capturedOptions?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__server_read"]);
 		expect(capturedOptions?.customTools).toBeUndefined();
@@ -928,6 +934,7 @@ describe("persisted subagent revival", () => {
 		if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
 		await reviver(ref);
 
+		expect(capturedOptions).toMatchObject({ enableMCP: true, mcpServers: ["alpha"] });
 		expect(capturedOptions?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__alpha__read"]);
 	});
 
@@ -2336,6 +2343,41 @@ describe("persisted subagent revival", () => {
 		expect(resolveThresholdTokens(200_000, revivedCompaction)).toBe(144_000);
 		expect(shouldCompact(130_000, 200_000, revivedCompaction)).toBe(false);
 		expect(shouldCompact(144_001, 200_000, revivedCompaction)).toBe(true);
+	});
+
+	async function revivedOptions(agent: string | undefined, settings: Settings): Promise<CreateAgentSessionOptions> {
+		const cwd = makeTempDir("@pi-revive-options-");
+		const sessionFile = await createPersistedSession(cwd, undefined, undefined, undefined, { agent });
+		let capturedOptions: CreateAgentSessionOptions | undefined;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			capturedOptions = options;
+			return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
+		});
+		const ref = createRef(sessionFile);
+		const reviver = await createFactory(cwd, undefined, { settings })(ref);
+		if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
+		await reviver(ref);
+		if (!capturedOptions) throw new Error("Expected revived child options");
+		return capturedOptions;
+	}
+
+	it("follows its agent's current Spotlight entry, as a resumed session follows the experiment switch", async () => {
+		const settings = makeRevivalSettings(undefined, {
+			"spotlight.experiment.enabled": true,
+			"task.agentSpotlightOverrides": { reviewer: false },
+		});
+		const reviewer = await revivedOptions("reviewer", settings);
+		expect(reviewer.settings && spotlightAllowed(reviewer.settings)).toBe(false);
+		const worker = await revivedOptions("worker", settings);
+		expect(worker.settings && spotlightAllowed(worker.settings)).toBe(true);
+	});
+
+	it("caps a revived subagent's cache warming at streaming, like a fresh spawn, so it never warms once settled", async () => {
+		const options = await revivedOptions(
+			undefined,
+			makeRevivalSettings(undefined, { "providers.cacheWarming": "idle" }),
+		);
+		expect(options.cacheWarming).toBe("streaming");
 	});
 
 	it("reinstalls the spawn's subagent fallback chain so it still routes at a changed effort (#13789)", async () => {

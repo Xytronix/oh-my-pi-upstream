@@ -119,7 +119,14 @@ export function transportFetch(
 	const proxyFallback = direct === lazyCoworkFetch ? "standard" : undefined;
 	// The tunnel sits below the debug recorder: PI_REQ_DEBUG still sees whole requests and responses.
 	const tunnelUrl = tunnel ? deltaTunnelUrl(model) : undefined;
-	const base = tunnel && tunnelUrl ? lazyTunnelFetch(direct, { url: tunnelUrl, sessionId: tunnel.sessionId }) : direct;
+	const base =
+		tunnel && tunnelUrl
+			? lazyTunnelFetch(direct, {
+					url: tunnelUrl,
+					sessionId: tunnel.sessionId,
+					lane: model.transport === "pi-native" ? model.provider : undefined,
+				})
+			: direct;
 
 	const fetch: TransportFetch = async (input, init) => {
 		// A wrapper above the transport (body compression) can still be preparing

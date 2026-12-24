@@ -10,10 +10,9 @@
 
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
-import { formatDuration } from "@oh-my-pi/pi-utils";
+import { formatDuration, splitUrlScheme } from "@oh-my-pi/pi-utils";
 import { type TspSpan, type TspTone, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type { AgentPeerMetadata } from "@oh-my-pi/pi-ai";
-import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import { formatAgentPeer } from "../../irc/irc-types";
 import {
 	type AgentActivitySnapshot,

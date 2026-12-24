@@ -25,6 +25,8 @@ Local observability dashboard for AI usage statistics.
 | Avg Latency | Mean of `duration` |
 | TTFT | Mean of `ttft` (time to first token) |
 
+Cache Rate leaves cache writes out of the denominator, so it is not the share of all prompt tokens served from cache. For that, compute `cache_read / (input + cache_read + cache_write)` from the token totals in `omp stats --json`. The status line's `cache_hit` segment uses the formula with writes, over the main agent's turns since the last compaction or reset.
+
 Request and error totals describe canonical model attempts, not failed user tasks. Separate `model_usage` entries for judge fallback candidates remain distinct attempts: an earlier candidate's error still counts even when a later candidate succeeds and the overall judgment completes successfully. HTTP attempt IDs recorded as retries of the same canonical request remain non-additive gateway observations; real journaled model attempts are not suppressed as retries.
 
 Canonical headline failures and session/project `failedRequests` count only `stopReason=error`. Cancellations (`stopReason=aborted`) are separate from failures; session/project `successfulRequests`, `failedRequests` and `abortedRequests` partition their requests. Request tables label aborted requests **Aborted**, even when cancellation text is present, and label errors **Failed**, even when no error text is available. Free-form gateway and remote error text is intentionally not retained.

@@ -13,6 +13,7 @@ import {
 	type ImageContent,
 	type Message,
 	type Model,
+	type ModelDoses,
 	type ProviderSessionState,
 	type ServiceTier,
 	type SimpleStreamOptions,
@@ -258,6 +259,8 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	minP?: number;
 	presencePenalty?: number;
 	repetitionPenalty?: number;
+	/** MLP neurons to dose, sent only while `modelId` is the current model. */
+	doses?: ModelDoses;
 	serviceTier?: ServiceTier;
 	/**
 	 * Per-call effective service-tier resolver. When set, it authoritatively
@@ -473,6 +476,7 @@ export class Agent {
 	#temperature?: number;
 	#topP?: number;
 	#topK?: number;
+	#doses?: ModelDoses;
 	#minP?: number;
 	#presencePenalty?: number;
 	#repetitionPenalty?: number;
@@ -508,16 +512,6 @@ export class Agent {
 	#intentTracing: boolean;
 	#intentDescription?: string;
 	#pruneToolDescriptions: boolean;
-	#contextToolsCache?: {
-		source: AgentTool[];
-		model: Model | undefined;
-		sourceRevision: number;
-		metadataRevision: number;
-		dialect: Dialect | undefined;
-		injectIntent: boolean;
-		pruneDescriptions: boolean;
-		tools: NonNullable<Context["tools"]>;
-	};
 	#wireTools?: WireTools;
 	#dialect?: Dialect;
 	#dialectResolver?: (model: Model) => Dialect | undefined;
@@ -623,6 +617,7 @@ export class Agent {
 		this.#temperature = opts.temperature;
 		this.#topP = opts.topP;
 		this.#topK = opts.topK;
+		this.#doses = opts.doses;
 		this.#minP = opts.minP;
 		this.#presencePenalty = opts.presencePenalty;
 		this.#repetitionPenalty = opts.repetitionPenalty;
@@ -722,6 +717,23 @@ export class Agent {
 		if (wire) return wire.dialect ? [] : [...wire.tools];
 		if (this.#ownedDialect(model)) return [];
 		return normalizeTools(this.#toolsForModel(model), this.#toolOptions()) ?? [];
+	}
+
+	/**
+	 * Active definitions for context accounting, including tools described in an in-band dialect.
+	 * Unlike {@link liveWireTools}, omit standby tools and reuse the current model's pinned definitions.
+	 */
+	contextTools(): readonly Tool[] | undefined {
+		const model = this.#state.model;
+		if (!model) return undefined;
+		const wire = this.#wireToolsFor(model);
+		if (wire) return wire.tools;
+		try {
+			return normalizeTools(this.#toolsForModel(model), this.#toolOptions(this.#ownedDialect(model))) ?? [];
+		} catch {
+			// Let the context viewer inspect individual tools when a schema cannot be serialized.
+			return undefined;
+		}
 	}
 
 	/** The committed tool head requests send, if one is pinned; see {@link commitWireTools}. */
@@ -982,6 +994,15 @@ export class Agent {
 		this.#topK = value;
 	}
 
+	/** The neurons to dose and the model they belong to. */
+	get doses(): ModelDoses | undefined {
+		return this.#doses;
+	}
+
+	set doses(value: ModelDoses | undefined) {
+		this.#doses = value;
+	}
+
 	get minP(): number | undefined {
 		return this.#minP;
 	}
@@ -1144,8 +1165,8 @@ export class Agent {
 	#toolsForModel(model: Model): AgentTool[] {
 		const supportsVideoRead =
 			model.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
-		// The roster keeps its identity when nothing is dropped: `getContextTools` and the token
-		// estimates cache on it.
+		// The roster keeps its identity when nothing is dropped: the token estimates
+		// cache on it.
 		const baseTools =
 			supportsVideoRead || !this.#state.tools.some(tool => tool.native?.type === "video_read")
 				? this.#state.tools
@@ -1165,47 +1186,6 @@ export class Agent {
 		return merged ?? baseTools;
 	}
 
-	/** Normalized native tool metadata for synchronous preflight estimates, before provider-specific transforms. */
-	getContextTools(sourceRevision = 0, metadataRevision = 0): NonNullable<Context["tools"]> {
-		const model = this.#state.model;
-		const source = model ? this.#toolsForModel(model) : this.#state.tools;
-		// Like `buildSideRequestContext`: a configured dialect replaces the native tools only while text calls are
-		// allowed, or for a model that takes no native tools.
-		const dialect =
-			model &&
-			(this.#ownedDialect(model) ?? (model.supportsTools === false ? this.configuredDialect(model) : undefined));
-		const injectIntent = this.#intentTracing && Bun.env.PI_NO_INTENT !== "1";
-		const pruneDescriptions = this.#pruneToolDescriptions;
-		const cached = this.#contextToolsCache;
-		if (
-			cached &&
-			cached.source === source &&
-			cached.model === model &&
-			cached.sourceRevision === sourceRevision &&
-			cached.metadataRevision === metadataRevision &&
-			cached.dialect === dialect &&
-			cached.injectIntent === injectIntent &&
-			cached.pruneDescriptions === pruneDescriptions
-		) {
-			return cached.tools;
-		}
-		const supportsVideoRead = this.#toolOptions(undefined, model).supportsVideoRead;
-		const tools = dialect
-			? []
-			: (normalizeTools(source, { injectIntent, pruneDescriptions, supportsVideoRead }) ?? []);
-		this.#contextToolsCache = {
-			source,
-			model,
-			sourceRevision,
-			metadataRevision,
-			dialect,
-			injectIntent,
-			pruneDescriptions,
-			tools,
-		};
-		return tools;
-	}
-
 	/**
 	 * Conversation-level stream options the loop sends on every request: reasoning, sampling, and
 	 * provider state. Side requests replaying this conversation start from these, so they send what the
@@ -1221,6 +1201,7 @@ export class Agent {
 			minP: this.#minP,
 			presencePenalty: this.#presencePenalty,
 			repetitionPenalty: this.#repetitionPenalty,
+			doses: this.#doses?.modelId === this.#state.model?.id ? this.#doses?.neurons : undefined,
 			hideThinkingSummary: this.#hideThinkingSummary,
 			providerSessionState: this.#providerSessionState,
 			thinkingBudgets: this.#thinkingBudgets,

@@ -331,6 +331,8 @@ function safeAbort(label: string, fn: () => void): void {
 const LEFT_DOUBLE_TAP_MIN_GAP_MS = 40;
 const LEFT_DOUBLE_TAP_MAX_GAP_MS = 500;
 const ESCAPE_GESTURE_MS = 500;
+// How long Enter holds a message bound for an aside: a second Enter within it steers the agent instead.
+const DIRECT_DOUBLE_ENTER_MS = 400;
 
 function restoreCompactionDraft(
 	message: CompactionQueuedMessage,
@@ -427,6 +429,8 @@ export class InputController {
 	// command. Any other submission disarms it; a session switch invalidates it, so a draft armed
 	// in one session can never run on a single Enter in another.
 	#armedDraft: { text: string; sessionId: string } | undefined;
+	/** The last Enter, while its message may become an aside: an empty Enter right after it calls `direct` to steer instead. */
+	#asideEnter: { readonly at: number; readonly direct: () => void } | undefined;
 	/** Image pastes not yet in the draft (clipboard reads, path loads); input meanwhile waits in {@link #heldInput}. */
 	#imagePastes = 0;
 	/** Cancels each image paste still in flight; Esc or Ctrl+C held behind one aborts them all. */
@@ -1920,6 +1924,18 @@ export class InputController {
 			const armedDraft =
 				armed && armed.sessionId === this.ctx.sessionManager.getSessionId() ? armed.text : undefined;
 			const hasPendingImages = Boolean(inputImages?.length || inputAudios?.length);
+			const asideEnter = this.#asideEnter;
+			this.#asideEnter = undefined;
+			if (
+				asideEnter &&
+				!text &&
+				!hasPendingImages &&
+				!richText?.length &&
+				Date.now() - asideEnter.at < DIRECT_DOUBLE_ENTER_MS
+			) {
+				asideEnter.direct();
+				return;
+			}
 			// The user is at the keyboard: peers this instance is talking to get a fresh wake budget.
 			if (text || hasPendingImages || richText?.length) agentMesh()?.noteUserInput();
 			if (
@@ -2044,6 +2060,24 @@ export class InputController {
 					}
 				}
 				return;
+			}
+
+			// `steeringTarget: aside`: only a plain message can be an aside. Commands and audio (a side turn
+			// cannot hear it) are not, nor is one sent while an approval or a question waits: it answers that.
+			// Registered before any await, so a second Enter counts however long input hooks take.
+			const canBeAside = () =>
+				cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
+				!this.ctx.approvalOwnsComposer &&
+				!this.ctx.isAskWaiting &&
+				!inputAudios?.length &&
+				!text.startsWith("/") &&
+				!isCommandDraft(text, richText);
+			let doubleEnter: { readonly at: number; readonly pressed: Promise<void> } | undefined;
+			if (canBeAside() && parseQueueShorthand(text) === undefined) {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				const at = Date.now();
+				doubleEnter = { at, pressed: promise };
+				this.#asideEnter = { at, direct: resolve };
 			}
 
 			const runner = this.ctx.session.extensionRunner;
@@ -2354,7 +2388,7 @@ export class InputController {
 			}
 
 			// Queue input during compaction
-			if (this.ctx.session.isCompacting || admission?.source === "compaction") {
+			const queueBehindCompaction = async (preserveDraft: boolean): Promise<boolean> => {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				try {
 					await this.ctx.queueCompactionMessage(text, "steer", images, {
@@ -2364,15 +2398,19 @@ export class InputController {
 						imageLinks: inputImageLinks,
 						rawImages: submittedImages,
 						rawImageLinks: submittedImageLinks,
-						...(admission ? { preserveDraft: true } : {}),
+						...(preserveDraft ? { preserveDraft: true } : {}),
 					});
 					if (!this.ctx.session.isCompacting) await this.ctx.flushCompactionQueue();
+					return true;
 				} catch (error) {
 					if (queuedInputId) this.ctx.session.releasePendingInput(queuedInputId);
 					restoreDetachedDraft(this.ctx.composer, submittedDraft, submittedImages, submittedImageLinks);
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
-					return;
+					return false;
 				}
+			};
+			if (this.ctx.session.isCompacting || admission?.source === "compaction") {
+				if (!(await queueBehindCompaction(!!admission))) return;
 				// An inline `/loop` body queued here arms the loop only when it is
 				// an actual model prompt. Skill/bash/python bodies never reach this
 				// branch, but an extension-command body would otherwise be retained
@@ -2408,22 +2446,42 @@ export class InputController {
 				// can erase the tail of an unbracketed paste arriving after Enter.
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				// `steeringTarget: aside`: a plain message goes to the run's /btw side conversation, which
-				// answers without interrupting and steers the agent only with what it must act on.
-				// Commands, `/loop` bodies, audio (a side turn cannot hear it), and a message no side
-				// turn took steer as usual.
-				if (
-					cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
-					submittedMode !== "loop" &&
-					!inputAudios?.length &&
-					!text.startsWith("/") &&
-					!isCommandDraft(text, richText) &&
-					(await this.ctx.askBtwWhileWorking({
-						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
-						images,
-						draft: { text, richText, imageLinks: inputImageLinks },
-					}))
-				)
-					return;
+				// answers without interrupting and steers the agent only with what it must act on. It is held
+				// briefly first: a second Enter steers it, as does a message no side turn took.
+				if (doubleEnter && submittedMode !== "loop" && canBeAside()) {
+					const sessionId = this.ctx.sessionManager.getSessionId();
+					const direct = await Promise.race([
+						doubleEnter.pressed.then(() => true),
+						Bun.sleep(Math.max(0, doubleEnter.at + DIRECT_DOUBLE_ENTER_MS - Date.now())).then(() => false),
+					]);
+					// The hold is long enough for the session to change, the run to end or compaction to start.
+					if (this.ctx.sessionManager.getSessionId() !== sessionId) {
+						if (queuedInputId) this.ctx.session.releasePendingInput(queuedInputId);
+						restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+						return;
+					}
+					if (admission && admission.epoch !== this.ctx.pendingInputAdmissionEpoch) {
+						for (const id of admission.ids) this.ctx.session.releasePendingInput(id);
+						return;
+					}
+					if (this.ctx.session.isCompacting) {
+						await queueBehindCompaction(true);
+						return;
+					}
+					if (
+						!direct &&
+						this.ctx.session.isStreaming &&
+						(await this.ctx.askBtwWhileWorking({
+							question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
+							images,
+							draft: { text, richText, imageLinks: inputImageLinks },
+						}))
+					) {
+						// The side conversation owns the message now: its staged copy must not run or await review.
+						if (queuedInputId) await this.#completeConsumedPendingInput(queuedInputId);
+						return;
+					}
+				}
 				// Record the signature so the queued message's eventual delivery
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to
@@ -4428,16 +4486,17 @@ export class InputController {
 				return;
 			}
 			if (destination === "composer") {
-				// Numbered as the composer will number their chips, after the draft's own images.
-				let n = this.ctx.composer.pendingImages.length;
-				const text = parts.map(part => (typeof part === "string" ? part : `[image ${++n}]`)).join("");
-				const lineCount = text.split("\n").length;
-				if (
-					collapsesPaste(text) &&
-					(this.#savesLargePasteToFile(text, lineCount) || this.#largePasteOpensMenu(lineCount))
-				) {
-					await this.#pasteLargeRichText(text, lineCount, images, hold);
-					return;
+				// Markers add no lines, so the text alone tells whether the menu or a file is in reach.
+				const unmarked = parts.filter(part => typeof part === "string").join("");
+				const lineCount = unmarked.split("\n").length;
+				if (this.#savesLargePasteToFile(unmarked, lineCount) || this.#largePasteOpensMenu(lineCount)) {
+					// Numbered as the composer will number their chips, after the images the draft keeps.
+					let n = this.ctx.composer.keptImageCount();
+					const text = parts.map(part => (typeof part === "string" ? part : `[image ${++n}]`)).join("");
+					if (collapsesPaste(text)) {
+						await this.#pasteLargeRichText(text, lineCount, images, hold);
+						return;
+					}
 				}
 			}
 			await this.#routeImagePaste(

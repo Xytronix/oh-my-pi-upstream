@@ -8565,6 +8565,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.handleEscape();
 	}
 
+	get isAskWaiting(): boolean {
+		return this.#extensionUiController.composerAsk() !== undefined;
+	}
+
 	focusAsk(): boolean {
 		return this.#extensionUiController.focusAsk();
 	}

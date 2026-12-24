@@ -9,6 +9,7 @@ import { createSpotlightClient, spotlightAllowed } from "./access";
 import type { SpotlightClient } from "./client";
 import {
 	cfgSpotlightExperimentEnabled,
+	cfgSpotlightExperimentFind,
 	cfgSpotlightExperimentHoldout,
 	cfgSpotlightExperimentScoreFree,
 	cfgSpotlightExperimentTools,
@@ -274,13 +275,18 @@ export function startSpotlightExperiment(
 }
 
 /**
- * How `omp find` ranks filenames outside a session: Spotlight's handle when {@link spotlightAllowed}, else undefined
- * (the judge ranks). Nothing is journaled, since no session exists.
+ * How `omp find` ranks filenames outside a session: Spotlight's handle when {@link spotlightAllowed} and
+ * `spotlight.experiment.find` is on, else undefined (the judge ranks). Nothing is journaled, since no session exists.
  */
 export function standaloneFindSpotlight(
 	settings: Settings,
 ): { client: SpotlightClient; thinking: SpotlightThinking } | undefined {
-	if (cfgSpotlightRanker.get(settings) === "judge" || !spotlightAllowed(settings)) return undefined;
+	if (
+		cfgSpotlightRanker.get(settings) === "judge" ||
+		!spotlightAllowed(settings) ||
+		!cfgSpotlightExperimentFind.get(settings)
+	)
+		return undefined;
 	return { client: createSpotlightClient(settings), thinking: cfgSpotlightThinking.get(settings) };
 }
 

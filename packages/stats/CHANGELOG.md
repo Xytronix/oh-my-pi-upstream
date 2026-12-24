@@ -50,6 +50,13 @@
 - Preserve Bifrost omitted zero counters and normalize total-only embedding/rerank usage; use the same token-leg rules during ingest, pairing, promotion and repricing.
 - Retain complete journal usage across incomplete gateway refreshes and persist token snapshots for safe pairing release; migrate existing pair records additively.
 - Resolve exact gateway prices from the discovery cache before pricing peers, normalize verified subscription model aliases, classify empty failed requests as no-usage and distinguish non-billable synthetic transcript placeholders from unknown spend.
+
+## [19.8.13] - 2026-12-24
+
+### Fixed
+
+- Fixed `omp stats --summary` so Total Tokens includes tokens from cache reads and writes ([#23934](https://github.com/can1357/oh-my-pi/issues/23934)).
+
 ## [19.8.4] - 2026-12-19
 
 ### Removed

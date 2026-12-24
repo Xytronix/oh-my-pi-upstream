@@ -93,13 +93,11 @@ describe("compat compiler grammar", () => {
 	});
 
 	test("a bare empty-array axis compiles to an explicit empty list; other arrays still need values", () => {
-		const compiled = compileCascade([
-			{ file: "providers/test.kdl", text: 'provider "p" {\n\tregion-upstreams-eu\n}' },
-		]);
-		expect(compiled.rules[0]).toMatchObject({ providers: ["p"], catalog: { regionUpstreamsEu: [] } });
+		const compiled = compileCascade([{ file: "providers/test.kdl", text: 'provider "p" {\n\tthinking-efforts\n}' }]);
+		expect(compiled.rules[0]).toMatchObject({ providers: ["p"], thinking: { efforts: [] } });
 		expect(() =>
-			compileCascade([{ file: "providers/test.kdl", text: 'provider "p" {\n\tupstream-rotation\n}' }]),
-		).toThrow(/directive `upstream-rotation` has a malformed value/);
+			compileCascade([{ file: "providers/test.kdl", text: 'provider "p" {\n\tinput-modalities\n}' }]),
+		).toThrow(/directive `input-modalities` has a malformed value/);
 	});
 
 	test("root on-api rejects catalog-entry directives it does not own", () => {
@@ -108,13 +106,24 @@ describe("compat compiler grammar", () => {
 		).toThrow(/providers\/test\.kdl:2.*unknown directive `default-model`/);
 	});
 
-	test("on-upstream rejects nested upstreams, empty selectors and catalog-entry directives", () => {
+	test("on-api rejects nested APIs, empty selectors and catalog-entry directives", () => {
 		const source = (text: string) => compileCascade([{ file: "providers/test.kdl", text }]);
-		expect(() => source('provider "p" { on-upstream "a" { on-upstream "b" { supports-store #true } } }')).toThrow(
+		expect(() => source('provider "p" { on-api "a" { on-api "b" { supports-store #true } } }')).toThrow(
 			/unexpected node/,
 		);
-		expect(() => source('provider "p" { on-upstream { supports-store #true } }')).toThrow(/malformed/);
-		expect(() => source('provider "p" { on-upstream "a" { default-model "m" } }')).toThrow(/unknown directive/);
+		expect(() => source('provider "p" { on-api { supports-store #true } }')).toThrow(/malformed/);
+		expect(() => source('provider "p" { on-api "a" { default-model "m" } }')).toThrow(
+			/unknown directive `default-model`/,
+		);
+	});
+
+	test("rejects retired upstream-routing directives rather than ignoring them", () => {
+		for (const directive of ["region-upstreams-eu", "upstream-rotation", "on-upstream"]) {
+			const text = `provider "p" {\n\t${directive}\n}`;
+			expect(() => compileCascade([{ file: "providers/test.kdl", text }])).toThrow(
+				`unknown directive \`${directive}\``,
+			);
+		}
 	});
 
 	test("boolean-valued axes reject non-boolean scalars", () => {

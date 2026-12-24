@@ -18,6 +18,7 @@ const OPTION_TIERS = {
 	topP: "client",
 	topK: "client",
 	minP: "client",
+	doses: "client",
 	presencePenalty: "client",
 	frequencyPenalty: "client",
 	repetitionPenalty: "client",
@@ -50,6 +51,7 @@ const OPTION_TIERS = {
 	// A session that learned to leave other models' reasoning out of Claude
 	// requests must keep doing so through the gateway.
 	omitDemotedReasoning: "client",
+	textVerbosity: "client",
 
 	// Attribution.
 	headers: "gateway",
@@ -92,6 +94,7 @@ const OPTION_TIERS = {
 	thinkingCapabilityDbPath: "server",
 	providerRetryWait: "server",
 	onDiscardedAttempt: "server",
+	cacheAffinitySessionId: "server",
 	parentSessionId: "server",
 	cursorRole: "server",
 	parentProviderSessionState: "server",
@@ -116,7 +119,6 @@ const OPTION_TIERS = {
 	anthropicSlowMode: "server",
 	fallbacks: "server",
 	disableServerSideFallback: "server",
-	textVerbosity: "server",
 	// Fork: Bifrost correlation and client-side tool execution stay with the caller process.
 	inferenceSession: "server",
 	requestPurpose: "server",

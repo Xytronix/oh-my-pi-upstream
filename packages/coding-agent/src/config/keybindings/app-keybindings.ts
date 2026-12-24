@@ -208,7 +208,7 @@ export const KEYBINDINGS = {
 	"app.btw.fold": {
 		// Alt+S searches the transcript.
 		defaultKeys: "alt+w",
-		description: "Minimize or expand the latest aside or /btw note",
+		description: "Fold or expand the latest aside or /btw note",
 	},
 	"app.clipboard.pasteImage": {
 		defaultKeys: getDefaultPasteImageKeys(),

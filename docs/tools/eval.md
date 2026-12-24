@@ -174,6 +174,8 @@ JS helpers are asynchronous; Python file helpers are synchronous while `tool.<na
 
 The prelude lists accepted session tool names, including unambiguous wire aliases such as `tool.apply_patch({ input: "..." })` for an enabled `edit` tool in apply-patch mode; the list is not an exhaustive allowlist. Cells may also call registered tools that are not active yet (discoverable, hidden, default-inactive and MCP tools) by canonical name without activating or mounting them, so the model-visible tool list and prompt cache prefix do not change. That admission is refused for tools removed from the active set, tools outside a subagent's explicit tool filter, plan mode, and vibe narrowing. Exact registered names shadow aliases even when the exact tool is unavailable; ambiguous aliases are unavailable. Both canonical and wire calls check the resolved tool's enablement and use its ordinary approval/ACP gate, and a disabled tool is refused with a disabled diagnostic.
 
+A failed result from a nested `tool.<name>()` call carries `isError: true` alongside its `text` and any `details`. A successful result has no `isError` key; in Python, `result.isError` is then `False`.
+
 Bridge restrictions and bookkeeping use the resolved canonical tool, not the requested wire spelling. `checkpoint`, `rewind`, and `yield`, including their aliases, are omitted and rejected because their session changes or task completion require direct tool events. A tool command reached from a cell through `sh()` is refused for `checkpoint`, `rewind`, and `yield` with the same direct-tool diagnostic; commands the model's own `bash` calls run are unaffected, including those of subagents a cell starts through `tool.task`. Aliases of `todo` retain branch persistence, and aliases of `task`/`wait` pause the cell watchdog like their canonical calls.
 
 Printing an image or figure attaches it to the result for both the model and the user. Images from a nested `tool.<name>()` call attach to the Eval result when that call returns, even without printing, and the nested result's `images` field holds only a placeholder. Printed data frames, `console.table`, Markdown objects, and large structured values also carry a pretty view for the user; the model sees the printed text.
@@ -205,7 +207,7 @@ supplies `structuredContent`, it is available as `details.structuredContent`:
 
 ```js
 const result = await tool.mcp__example_page({});
-if (result.hasError) throw new Error(result.text);
+if (result.isError) throw new Error(result.text);
 const page = result.details.structuredContent;
 if (page === undefined) throw new Error("Server did not return structured data");
 console.log(page.next_cursor);
@@ -214,7 +216,7 @@ console.log(page.next_cursor);
 Python callers use `result["details"].get("structuredContent")`. The property is
 absent when the server supplies no structured result; OMP does not infer it from
 JSON-looking text. Error results can also carry structured data, so check
-`hasError` before treating a payload as a successful result.
+`isError` before treating a payload as a successful result.
 
 `text` remains the model-facing rendering, including any JSON echo and output
 truncation notices. Truncation does not trim `details.structuredContent`: code

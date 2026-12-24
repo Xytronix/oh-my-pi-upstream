@@ -14,6 +14,7 @@ import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
 import { agentInputIsProtocol, agentInputLabel, agentInputPreview } from "../../../session/transcript/internal-message";
+import { textContent } from "../../../session/transcript/transcript-entry";
 import { usageItems } from "../../../modes/settings";
 import { formatContextUsage } from "../../status/format";
 import "../../styles/panels/agent-transcript-viewer";
@@ -55,18 +56,20 @@ export function Block(props: { readonly model: AgentTranscriptViewerModel; reado
 					dot: symbols.symbol("sep.dot"),
 				});
 				const preview = agentInputPreview(block.agentInput);
+				const protocol = agentInputIsProtocol(block.agentInput);
 				return (
 					<SyntheticMessage
-						richText={block.richText}
+						richText={protocol ? [textContent(block.agentInput.content)] : block.richText}
 						label={label}
 						{...(preview ? { preview } : {})}
-						raw={agentInputIsProtocol(block.agentInput)}
+						raw={protocol}
+						obfuscator={model.deps.obfuscator}
 						expanded={model.expanded}
 					/>
 				);
 			}
 			return block.synthetic ? (
-				<SyntheticMessage richText={block.richText} expanded={model.expanded} />
+				<SyntheticMessage richText={block.richText} expanded={model.expanded} obfuscator={model.deps.obfuscator} />
 			) : (
 				<UserMessage
 					model={{
@@ -82,7 +85,14 @@ export function Block(props: { readonly model: AgentTranscriptViewerModel; reado
 			);
 		}
 		case "parentIrc":
-			return <ParentIrcMessage parentIrc={block.parentIrc} timestamp={block.timestamp} expanded={model.expanded} />;
+			return (
+				<ParentIrcMessage
+					parentIrc={block.parentIrc}
+					timestamp={block.timestamp}
+					expanded={model.expanded}
+					obfuscator={model.deps.obfuscator}
+				/>
+			);
 		case "assistant":
 			return (
 				<AssistantMessageBlock
@@ -101,13 +111,24 @@ export function Block(props: { readonly model: AgentTranscriptViewerModel; reado
 		case "tool":
 			return <ToolBlock call={block.call} />;
 		case "compaction":
-			return <CompactionSummaryBlock message={block} frameCount={block.frameCount} expanded={model.expanded} />;
+			return (
+				<CompactionSummaryBlock
+					message={block}
+					frameCount={block.frameCount}
+					expanded={model.expanded}
+					obfuscator={model.deps.obfuscator}
+				/>
+			);
 		case "handoff":
-			return <HandoffSummaryBlock content={block.content} expanded={model.expanded} />;
+			return (
+				<HandoffSummaryBlock content={block.content} expanded={model.expanded} obfuscator={model.deps.obfuscator} />
+			);
 		case "compactionMarker":
 			return <IdleCompactionMarker info={block.info} />;
 		case "branch":
-			return <BranchSummaryBlock summary={block.summary} expanded={model.expanded} />;
+			return (
+				<BranchSummaryBlock summary={block.summary} expanded={model.expanded} obfuscator={model.deps.obfuscator} />
+			);
 	}
 }
 

@@ -30,6 +30,14 @@ fn line(pty: &mut Pty, text: &str) -> io::Result<()> {
 	pty.write(format!("{text}\r"))
 }
 
+/// Wait for a line showing `text`, to its newline: what is typed before the
+/// newline is out is echoed onto that same line.
+fn read_line(pty: &mut Pty, text: &str) -> io::Result<()> {
+	pty.read_until(text, TIMEOUT)?;
+	pty.read_until("\n", TIMEOUT)?;
+	Ok(())
+}
+
 /// The job lines of `out` (`zsh: suspended  …`, `[1]  + running    …`,
 /// `zsh: you have …`), the pid of `[1]  + 12345 …` and the pids of
 /// `[1] 12345 12346` replaced by `PID`.
@@ -88,14 +96,14 @@ fn ctrl_z_suspends_a_foreground_job_and_jobs_lists_it() -> io::Result<()> {
 		line(pty, "sleep 100")?;
 		thread::sleep(START);
 		pty.write("\x1a")?;
-		pty.read_until("suspended  sleep 100", TIMEOUT)?;
+		read_line(pty, "suspended  sleep 100")?;
 		line(pty, "jobs")?;
-		pty.read_until("[1]  + suspended  sleep 100", TIMEOUT)?;
+		read_line(pty, "[1]  + suspended  sleep 100")?;
 		line(pty, "jobs -l")?;
-		pty.read_until("suspended  sleep 100", TIMEOUT)?;
+		read_line(pty, "suspended  sleep 100")?;
 		line(pty, "kill -9 %1")?;
 		line(pty, "echo next")?;
-		pty.read_until("killed     sleep 100", TIMEOUT)?;
+		read_line(pty, "killed     sleep 100")?;
 		pty.settle(Duration::from_millis(300), TIMEOUT)
 	})?;
 	assert_eq!(ours, [
@@ -118,13 +126,13 @@ fn bg_then_fg_then_ctrl_c() -> io::Result<()> {
 		line(pty, "sleep 100")?;
 		thread::sleep(START);
 		pty.write("\x1a")?;
-		pty.read_until("suspended  sleep 100", TIMEOUT)?;
+		read_line(pty, "suspended  sleep 100")?;
 		line(pty, "bg")?;
-		pty.read_until("continued  sleep 100", TIMEOUT)?;
+		read_line(pty, "continued  sleep 100")?;
 		line(pty, "jobs")?;
-		pty.read_until("running    sleep 100", TIMEOUT)?;
+		read_line(pty, "running    sleep 100")?;
 		line(pty, "fg")?;
-		pty.read_until("running    sleep 100", TIMEOUT)?;
+		read_line(pty, "running    sleep 100")?;
 		thread::sleep(START);
 		pty.write("\x03")?;
 		line(pty, "echo st=$?")?;
@@ -146,7 +154,7 @@ fn a_background_pipeline_names_each_process() -> io::Result<()> {
 		thread::sleep(START);
 		line(pty, "kill %1")?;
 		line(pty, "echo next")?;
-		pty.read_until("terminated", TIMEOUT)?;
+		read_line(pty, "terminated")?;
 		pty.settle(Duration::from_millis(300), TIMEOUT)
 	})?;
 	assert_eq!(ours.first().map(String::as_str), Some("[1] PID PID"), "{ours:?}");
@@ -164,11 +172,11 @@ fn a_suspended_pipeline_is_one_job() -> io::Result<()> {
 		line(pty, "sleep 100 | cat")?;
 		thread::sleep(START);
 		pty.write("\x1a")?;
-		pty.read_until("suspended  sleep 100 | cat", TIMEOUT)?;
+		read_line(pty, "suspended  sleep 100 | cat")?;
 		line(pty, "jobs")?;
-		pty.read_until("[1]  + suspended  sleep 100 | cat", TIMEOUT)?;
+		read_line(pty, "[1]  + suspended  sleep 100 | cat")?;
 		line(pty, "fg")?;
-		pty.read_until("continued  sleep 100 | cat", TIMEOUT)?;
+		read_line(pty, "continued  sleep 100 | cat")?;
 		thread::sleep(START);
 		pty.write("\x03")?;
 		line(pty, "echo st=$?")?;
@@ -195,12 +203,12 @@ fn a_suspended_loop_takes_the_rest_of_the_loop_with_it() -> io::Result<()> {
 		line(pty, "for i in 1 2; do sleep 100; echo it$i; done; echo after")?;
 		thread::sleep(START);
 		pty.write("\x1a")?;
-		pty.read_until("suspended  sleep 100", TIMEOUT)?;
+		read_line(pty, "suspended  sleep 100")?;
 		line(pty, "jobs")?;
-		pty.read_until("[1]  + suspended  sleep 100", TIMEOUT)?;
+		read_line(pty, "[1]  + suspended  sleep 100")?;
 		line(pty, "kill -9 %1")?;
 		line(pty, "echo done")?;
-		pty.read_until("killed", TIMEOUT)?;
+		read_line(pty, "killed")?;
 		pty.settle(Duration::from_millis(300), TIMEOUT)
 	})?;
 	assert_eq!(ours, [
@@ -226,7 +234,7 @@ fn a_suspended_job_does_not_leave_its_terminal_modes() -> io::Result<()> {
 		line(&mut pty, "sh -c 'stty -echo; sleep 100'")?;
 		thread::sleep(START);
 		pty.write("\x1a")?;
-		pty.read_until("suspended  sh -c", TIMEOUT)?;
+		read_line(&mut pty, "suspended  sh -c")?;
 		line(&mut pty, "stty -a | tr ' ' '\\n' | grep -x -e echo -e -echo | sed 's/^/mode=/'")?;
 		let seen = pty.read_until("\nmode=", TIMEOUT)?;
 		let rest = pty.read_until("\n", TIMEOUT)?;
@@ -243,9 +251,9 @@ fn exit_with_a_stopped_job_warns_once() -> io::Result<()> {
 		line(pty, "sleep 100")?;
 		thread::sleep(START);
 		pty.write("\x1a")?;
-		pty.read_until("suspended  sleep 100", TIMEOUT)?;
+		read_line(pty, "suspended  sleep 100")?;
 		line(pty, "exit")?;
-		pty.read_until("you have suspended jobs.", TIMEOUT)?;
+		read_line(pty, "you have suspended jobs.")?;
 		line(pty, "exit")?;
 		pty.wait(TIMEOUT)?;
 		Ok(())

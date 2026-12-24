@@ -19,6 +19,17 @@ function fixtureTool(): AgentTool {
 	};
 }
 
+/** The accounting source a session passes: the agent with its current model. */
+function sourceOf(agent: Agent) {
+	return {
+		systemPrompt: agent.state.systemPrompt,
+		agent,
+		get model() {
+			return agent.state.model;
+		},
+	};
+}
+
 async function withToolEnvironment(run: () => Promise<void>): Promise<void> {
 	const previousDialect = Bun.env.PI_DIALECT;
 	const previousIntent = Bun.env.PI_NO_INTENT;
@@ -49,9 +60,11 @@ describe("normalized request accounting", () => {
 					pruneToolDescriptions: mode === "inlined",
 					...(mode === "owned" ? { dialect: "glm" as const, textToolCalls: true } : {}),
 				});
-				const source = { systemPrompt: agent.state.systemPrompt, agent };
+				const source = sourceOf(agent);
 				const prepared = await agent.buildSideRequestContext([]);
-				const expectedTools = estimateToolSchemaTokens(prepared.tools ?? [], agent.tokenizer);
+				// An in-band dialect describes its tools in the prompt, so they count although none are sent natively.
+				const described = mode === "owned" ? agent.contextTools() : prepared.tools;
+				const expectedTools = estimateToolSchemaTokens(described ?? [], agent.tokenizer, { normalized: true });
 				expect(computeNonMessageTokens(source, agent.tokenizer)).toBe(
 					agent.tokenizer.countTokens(prepared.systemPrompt ?? []) + expectedTools,
 				);
@@ -60,7 +73,10 @@ describe("normalized request accounting", () => {
 				expect(tool.description).toContain("Detailed tool instructions.");
 				if (mode === "inlined")
 					expect(expectedTools).toBeLessThan(estimateToolSchemaTokens(agent.state.tools, agent.tokenizer));
-				if (mode === "owned") expect(expectedTools).toBe(0);
+				if (mode === "owned") {
+					expect(prepared.tools).toEqual([]);
+					expect(expectedTools).toBeGreaterThan(0);
+				}
 			});
 		});
 	}
@@ -79,7 +95,7 @@ describe("normalized request accounting", () => {
 			const agent = new Agent({
 				initialState: { model: createMockModel({ responses: [] }), tools: [tool], systemPrompt: ["base"] },
 			});
-			const source = { systemPrompt: agent.state.systemPrompt, agent };
+			const source = sourceOf(agent);
 			const first = computeNonMessageTokens(source, agent.tokenizer);
 			const readCount = reads;
 			expect(computeNonMessageTokens(source, agent.tokenizer)).toBe(first);
@@ -104,14 +120,17 @@ describe("normalized request accounting", () => {
 				intentTracing: true,
 				textToolCalls: true,
 			});
-			const source = { systemPrompt: agent.state.systemPrompt, agent };
-			const native = computeNonMessageTokens(source, agent.tokenizer);
+			const tools = agent.state.tools;
+			// The environment is fixed for a session, so each setting is counted from a fresh source.
+			const count = () => computeNonMessageTokens(sourceOf(agent), agent.tokenizer);
+			const native = count();
 			Bun.env.PI_NO_INTENT = "1";
-			expect(computeNonMessageTokens(source, agent.tokenizer)).toBeLessThan(native);
+			const withoutIntent = count();
+			expect(withoutIntent).toBeLessThan(native);
 			Bun.env.PI_DIALECT = "glm";
-			expect(computeNonMessageTokens(source, agent.tokenizer)).toBe(
-				agent.tokenizer.countTokens(source.systemPrompt),
-			);
+			expect((await agent.buildSideRequestContext([])).tools).toEqual([]);
+			expect(count()).toBe(withoutIntent);
+			expect(agent.state.tools).toBe(tools);
 		});
 	});
 });
@@ -124,14 +143,14 @@ it("updates mounted provider tools in the count when the model changes", async (
 			initialState: { model, tools: [fixtureTool()], systemPrompt: ["base"] },
 			getCursorTools: () => [mounted],
 		});
-		const source = { systemPrompt: agent.state.systemPrompt, agent };
+		const source = sourceOf(agent);
 		const before = computeNonMessageTokens(source, agent.tokenizer);
 		agent.setModel({ ...model, api: "cursor-agent", provider: "cursor" });
 		const context = await agent.buildSideRequestContext([]);
 		expect(context.tools?.map(tool => tool.name)).toContain(mounted.name);
 		expect(computeNonMessageTokens(source, agent.tokenizer)).toBe(
 			agent.tokenizer.countTokens(source.systemPrompt) +
-				estimateToolSchemaTokens(context.tools ?? [], agent.tokenizer),
+				estimateToolSchemaTokens(context.tools ?? [], agent.tokenizer, { normalized: true }),
 		);
 		expect(computeNonMessageTokens(source, agent.tokenizer)).toBeGreaterThan(before);
 		agent.setModel(model);

@@ -79,6 +79,7 @@ import type {
 	Judge,
 	Message,
 	MessageAttribution,
+	ModelDoses,
 	Model,
 	OAuthAccountIdentity,
 	ProviderLatch,
@@ -242,7 +243,7 @@ import { type BashResult, drainAbortedShells, releaseShellSessions } from "../ex
 import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool } from "../extensibility/custom-tools/types";
-import type { MCPLoadResult } from "../mcp";
+import type { MCPLoadResult, MCPManagerApi } from "../mcp";
 import type {
 	ExtensionCommandContext,
 	ExtensionRunner,
@@ -1875,6 +1876,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#getEvalPreludes: (() => readonly EvalPreludeDefinition[]) | undefined;
 	#reconcileBrowserMcpFilter: AgentSessionConfig["reconcileBrowserMcpFilter"];
 	#setMcpServerInstructionsSource: AgentSessionConfig["setMcpServerInstructionsSource"];
+	#setHostMcpManager: AgentSessionConfig["setHostMcpManager"];
 	#mcpNamespaces: MCPEvalNamespaceCatalog | undefined;
 	#promptSkillsSource: readonly Skill[] | undefined;
 	#promptSkills: readonly Skill[] = [];
@@ -3330,6 +3332,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#getEvalPreludes = config.getEvalPreludes;
 		this.#reconcileBrowserMcpFilter = config.reconcileBrowserMcpFilter;
 		this.#setMcpServerInstructionsSource = config.setMcpServerInstructionsSource;
+		this.#setHostMcpManager = config.setHostMcpManager;
 		this.#customCommands = config.customCommands ?? [];
 		const recoveryHost: TurnRecoveryHost = {
 			agent: this.agent,
@@ -3820,6 +3823,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			systemPromptSources: config.systemPromptSources,
 			restoredHead: this.#persistedHeadFor(this.model),
 			skills: config.skills,
+			publishesSkills: config.publishesSkills,
 			initialSkillVisibility: config.initialSkillVisibility,
 			explicitSkills: config.explicitSkills,
 			skillWarnings: config.skillWarnings,
@@ -3911,6 +3915,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			// Captured, not sent: the call may still be transformed, gated or cancelled.
 			this.#tools.noteHeadInFlight();
+			this.#stats.capturePendingHead();
 			this.#inFlightFold = this.#unpersistedHead;
 			this.#recordModelCallSystemPrompt(prompt);
 			// Set here, not at dispatch: transforms and credentials may take a while, and this request
@@ -4407,6 +4412,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			obfuscatePreparationForProvider: preparation => this.#obfuscatePreparationForProvider(preparation),
 			obfuscator: () => this.#obfuscator,
 			getPromptCacheKeyForModel: model => this.getPromptCacheKeyForModel(model),
+			forkCacheAffinitySessionId: model => this.forkCacheAffinitySessionId(model),
 			conversationTextVerbosity: model => this.conversationTextVerbosity(model),
 			conversationReasoningPolicy: model => this.conversationReasoningPolicy(model),
 			closeCodexProviderSessionsForHistoryRewrite: () => this.#closeCodexProviderSessionsForHistoryRewrite(),
@@ -9551,6 +9557,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
+	/** A terminal split explicitly pins the same key an in-place fork inherits from its header.
+	 * An unrelated caller-supplied prompt key must not become a Codex session header. */
+	forkCacheAffinitySessionId(model: Model): string | undefined {
+		if (model.api !== "openai-codex-responses" || this.#providerSessionId !== undefined) return undefined;
+		const inheritedKey = this.sessionManager.getHeader()?.providerPromptCacheKey;
+		return inheritedKey === this.agent.promptCacheKey ? inheritedKey : undefined;
+	}
+
 	/** What the inherited prompt-cache key depends on: the routed model and the configured thinking selection. */
 	#requestShape(): string {
 		const model = this.model;
@@ -10536,9 +10550,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Set or clear one session's sampling override without changing global settings. */
 	async setSamplingOverride(parameter: SamplingParameter, value: number | undefined): Promise<void> {
 		if (this.#samplingOverrides?.[parameter] === value) return;
-		const sampling = { ...this.#samplingOverrides };
-		if (value === undefined) delete sampling[parameter];
-		else sampling[parameter] = value;
+		await this.#overrideSampling(parameter, value);
+	}
+
+	/** The neurons `/dose` set for this session, with the model they apply to. */
+	get doses(): ModelDoses | undefined {
+		return this.#samplingOverrides?.doses;
+	}
+
+	/** Dose neurons of `doses.modelId` on every later request of this session; undefined stops. */
+	async setDoses(doses: ModelDoses | undefined): Promise<void> {
+		await this.#overrideSampling("doses", doses);
+	}
+
+	async #overrideSampling<K extends keyof SamplingOverrides>(key: K, value: SamplingOverrides[K]): Promise<void> {
+		const { [key]: _replaced, ...rest } = this.#samplingOverrides ?? {};
+		const sampling: SamplingOverrides = value === undefined ? rest : { ...rest, [key]: value };
 		const manager = this.sessionManager;
 		manager.appendSamplingChange(sampling);
 		this.#samplingOverrides = sampling;
@@ -10557,6 +10584,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.temperature = this.#samplingOverrides?.temperature ?? defaults.temperature;
 		this.agent.topP = this.#samplingOverrides?.topP ?? defaults.topP;
 		this.agent.topK = this.#samplingOverrides?.topK ?? defaults.topK;
+		this.agent.doses = this.#samplingOverrides?.doses;
 	}
 
 	/** Effective thinking level applied to the agent (the resolved level when `auto`). */
@@ -11104,6 +11132,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	setMcpServerInstructionsSource(source: (() => Map<string, string> | undefined) | undefined): void {
 		this.#setMcpServerInstructionsSource?.(source);
+	}
+
+	/**
+	 * Installs or clears the MCP manager owned by the host (e.g. an ACP
+	 * session's `session/new.mcpServers` and `mcp.acpServers` manager) without
+	 * triggering standalone discovery or mutating the process-global singleton.
+	 * Subagents and `mcp://` reads reuse it while keeping restricted sessions
+	 * isolated.
+	 */
+	setHostMcpManager(manager: MCPManagerApi | undefined): void {
+		this.#setHostMcpManager?.(manager);
 	}
 
 	/** Makes turns start or join MCP discovery, with a bounded wait before building their system prompt. */
@@ -16602,6 +16641,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#heldQueuedMessages;
 	}
 
+	/** Whether `message` is queued, held, or on its way to the model: it can still reach the transcript. */
+	isQueuedMessage(message: AgentMessage): boolean {
+		return (
+			this.agent.peekSteeringQueue().includes(message) ||
+			this.agent.peekFollowUpQueue().includes(message) ||
+			this.agent.peekUndeliveredQueuedMessages().includes(message) ||
+			this.#heldQueuedMessages.has(message)
+		);
+	}
+
 	/**
 	 * Remove one queued user-authored message, by identity, together with its hidden companions
 	 * from whichever queue holds it, or keep its holder from putting it back (the editor took it
@@ -17996,6 +18045,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Work admitted during the hook or flush awaits would be copied mid-flight.
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		let advisorRecordersDetached = false;
+		// Bash spill claims wait until the spills are copied: one landing first would shadow a copied id.
+		const resumeSpillClaims = this.#bash.pauseSpillClaims();
 		try {
 			advisorRecordersDetached = true;
 			// Fork keeps the conversation, but still needs a quiet artifact boundary:
@@ -18025,7 +18076,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.reanchorServedAttribution(previousSessionId);
 			this.#carrySubagentTree(previousSessionId);
 
-			await copySessionArtifacts(forkResult.oldSessionFile, forkResult.newSessionFile);
+			// A running command's spill belongs to the session that records its result, not the fork.
+			await copySessionArtifacts(
+				forkResult.oldSessionFile,
+				forkResult.newSessionFile,
+				await this.#bash.settledOpenSpills(),
+			);
+			resumeSpillClaims();
 
 			// Update agent session ID
 			this.#freshProviderSessionId = undefined;
@@ -18052,6 +18109,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			return true;
 		} finally {
+			resumeSpillClaims();
 			if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
 		}
 	}
@@ -19710,6 +19768,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...this.observeProviderLatches(options),
 			promptCacheKey: options.promptCacheKey ?? this.getPromptCacheKeyForModel(model),
 			textVerbosity: options.textVerbosity ?? this.conversationTextVerbosity(model),
+			cacheAffinitySessionId: options.cacheAffinitySessionId ?? this.forkCacheAffinitySessionId(model),
 			forceReasoningOff: policy.forceReasoningOff || options.forceReasoningOff,
 			omitDemotedReasoning: policy.omitDemotedReasoning || options.omitDemotedReasoning,
 		};
@@ -20947,15 +21006,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
 
-		const bashTransition = this.#bash.beginSessionTransition();
-		this.#cancelOwnAsyncJobs();
-		this.#maintenance.cancelSpeculation();
-		this.#abortAutolearnCapture();
-		await this.#drainAutolearnCapture();
-
+		// A branch that copies this session's spills holds bash artifact writes until its background
+		// copy is done, so no spill lands in the source mid-copy and arrives half-written.
+		const resumeSpillClaims = leafId && options.copyArtifacts ? this.#bash.pauseSpillClaims() : undefined;
 		let sessionTransitioned = false;
 		let advisorRecordersDetached = false;
 		try {
+			const bashTransition = this.#bash.beginSessionTransition();
+			this.#cancelOwnAsyncJobs();
+			this.#maintenance.cancelSpeculation();
+			this.#abortAutolearnCapture();
+			await this.#drainAutolearnCapture();
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
@@ -20981,10 +21042,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const origin = isAutomaticForkTrigger(options.trigger)
 						? await this.sessionManager.resolveBranchOrigin(leafId)
 						: undefined;
+					const skipArtifacts = resumeSpillClaims && (await this.#bash.settledOpenSpills());
 					this.sessionManager.createBranchedSession(leafId, {
 						trigger: options.trigger,
 						origin,
 						copyArtifacts: options.copyArtifacts,
+						skipArtifacts,
 						subagentTree,
 					});
 					if (options.copyArtifacts) this.#carrySubagentTree(previousSessionId);
@@ -20998,6 +21061,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				await this.#finishBashTransition(bashTransition, sessionTransitioned);
 			}
+			// Before the branch hooks: one may run a command that needs the pause released.
+			if (resumeSpillClaims) void this.sessionManager.waitForArtifactCopy().then(resumeSpillClaims);
 			this.#prunedTerminalFailure = undefined;
 			this.#clearSessionScopedToolState();
 			this.#rehydrateCheckpointRewindState();
@@ -21034,6 +21099,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#reconcileModeAfterTransition();
 			return true;
 		} finally {
+			if (resumeSpillClaims) void this.sessionManager.waitForArtifactCopy().then(resumeSpillClaims);
 			if (advisorRecordersDetached) {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();

@@ -10,8 +10,9 @@ import { resolveCatalogAxis } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { getEffectiveTokenCost, getModelPricingStatus, modelsAreEqual, planRateAt } from "@oh-my-pi/pi-catalog/models";
 import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { formatModelPrice } from "@oh-my-pi/pi-catalog/utils";
+import { joinText } from "@oh-my-pi/pi-tui/text/spans";
 import { errorMessage } from "@oh-my-pi/pi-utils";
-import type { TspPickerColumn, TspPickerMark } from "@oh-my-pi/pi-wire";
+import type { TspPickerColumn, TspPickerMark, TspText } from "@oh-my-pi/pi-wire";
 import type { ModelUsageBlock } from "../../../config/model-selector";
 import { configuredProviderIcon, logoIcon, type MarkedModel, modelMarkProvider } from "../../../config/provider-icons";
 import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } from "../../../thinking/levels";
@@ -1052,12 +1053,19 @@ function declaredPricingStatus(model: Model): Exclude<ModelPricingStatus, "fixed
 	return model.cost && getModelPricingStatus(model) === "fixed" ? undefined : declared;
 }
 
-/**
- * `text` struck through when the plan includes the model and its rate card is the list price (the omp
- * pass): U+0336 overlays each character, so the strike survives every renderer as plain text.
- */
-function listPrice(model: Model, text: string): string {
-	return pricingDeclaration(model) === "included" ? text.replace(/./gu, "$&\u0336") : text;
+/** `text` struck through when the plan includes the model and its rate card is the list price (the omp pass). */
+function listPrice(model: Model, text: string): TspText {
+	return pricingDeclaration(model) === "included" ? [{ s: "strike", t: text }] : text;
+}
+
+/** What follows a price's rates: their unit, and that the plan covers them. */
+function priceUnit(model: Model): string {
+	return pricingDeclaration(model) === "included" ? " per M (included)" : " per M";
+}
+
+/** `parts` as one text: a plain string unless a part carries its own tokens (a struck price). */
+function priceText(parts: readonly TspText[]): TspText {
+	return parts.every(part => typeof part === "string") ? parts.join("") : joinText(parts, "");
 }
 
 /** No token price and no plan draw now. */
@@ -1100,13 +1108,13 @@ export function nextPlanRateNote(model: Model): string | undefined {
  * The token price fact `tokens` with the plan rate in force now after it (`$3/$15 2×`, `included 2×`); the
  * rate alone when the tokens are free (`2×`), and `tokens` as is when the plan draws nothing either.
  */
-function withPlanRate(model: Model, tokens: string): string {
+function withPlanRate(model: Model, tokens: TspText): TspText {
 	const rate = planRateAt(model)?.rate;
 	if (rate === undefined) return tokens;
 	const free = hasFreeTokens(model);
 	if (free && rate === 0) return tokens;
 	const badge = `${formatCostLeg(rate)}×`;
-	return free ? badge : `${tokens} ${badge}`;
+	return free ? badge : priceText([tokens, ` ${badge}`]);
 }
 
 const PRICING_LABELS: Record<Exclude<ModelPricingStatus, "fixed">, { short: string; detail: string }> = {
@@ -1125,7 +1133,7 @@ function catalogPrice(model: Model): string {
  * List/detail dollar pair with the plan rate in force (`$3/$15 2×`). Declared states and free cards stay
  * words; numeric cards use the catalog formatter.
  */
-export function formatCostPair(model: Model): string {
+export function formatCostPair(model: Model): TspText {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return withPlanRate(model, PRICING_LABELS[declared].short);
 	return withPlanRate(model, hasFreeRates(model) ? "free" : listPrice(model, catalogPrice(model)));
@@ -1135,16 +1143,15 @@ export function formatCostPair(model: Model): string {
  * Detail price fact: catalog `$in/$out per M`, `free per M`, or the declared pricing state; the plan rate in
  * force after it (`$3/$15 per M 2×`).
  */
-export function formatCostDetail(model: Model): string {
+export function formatCostDetail(model: Model): TspText {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return withPlanRate(model, PRICING_LABELS[declared].detail);
 	if (hasFreeRates(model)) return withPlanRate(model, "free per M");
-	const included = pricingDeclaration(model) === "included" ? " (included)" : "";
-	return withPlanRate(model, `${listPrice(model, catalogPrice(model))} per M${included}`);
+	return withPlanRate(model, priceText([listPrice(model, catalogPrice(model)), priceUnit(model)]));
 }
 
 /** Row price: subscription billing stays `(sub)`; otherwise the shared cost pair. */
-export function rowPrice(model: Model, subscription: boolean): string {
+export function rowPrice(model: Model, subscription: boolean): TspText {
 	return subscription ? formatModelPrice(model.cost, true) : formatCostPair(model);
 }
 
@@ -1163,12 +1170,12 @@ export function nextPriceChange(model: Model): number {
 }
 
 /** `$3·15` price fact of a picker row, with the plan rate in force (`$3·15 2×`). */
-export function pickerPrice(model: Model): string {
+export function pickerPrice(model: Model): TspText {
 	return withPlanRate(model, pickerTokenPrice(model));
 }
 
 /** `$3·15` token price; `?` for an unknown leg, a dash without known rates. */
-function pickerTokenPrice(model: Model): string {
+function pickerTokenPrice(model: Model): TspText {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].short;
 	if (hasFreeRates(model)) return "free";
@@ -1184,25 +1191,29 @@ function pickerTokenPrice(model: Model): string {
  * Per-million token rates, or a non-rate pricing label without units; then the plan rate in force and its
  * next dated change (`$3 in · $15 out per M 2× (1× from 2027-01-15)`, `free (2× from 2027-01-15)`).
  */
-export function previewPrice(model: Model): string {
+export function previewPrice(model: Model): TspText {
 	const price = withPlanRate(model, previewTokenPrice(model));
 	const note = nextPlanRateNote(model);
-	return note ? `${price} (${note})` : price;
+	return note ? priceText([price, ` (${note})`]) : price;
 }
 
-function previewTokenPrice(model: Model): string {
+function previewTokenPrice(model: Model): TspText {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].detail;
 	if (hasFreeRates(model)) return "free";
 	const cost = model.cost ? getEffectiveTokenCost(model.cost) : undefined;
 	if (!cost || cost.unknown) return "—";
+	const rate = (perMillion: number, unknown?: boolean): TspText =>
+		listPrice(model, `$${formatCostLeg(perMillion, unknown)}`);
 	const parts = [
-		`${listPrice(model, `$${formatCostLeg(cost.input, cost.unknownLegs?.includes("input"))}`)} in`,
-		`${listPrice(model, `$${formatCostLeg(cost.output, cost.unknownLegs?.includes("output"))}`)} out`,
+		rate(cost.input, cost.unknownLegs?.includes("input")),
+		" in · ",
+		rate(cost.output, cost.unknownLegs?.includes("output")),
+		" out",
 	];
-	if (cost.cacheRead > 0) parts.push(`${listPrice(model, `$${formatCostLeg(cost.cacheRead)}`)} cache`);
-	const included = pricingDeclaration(model) === "included" ? " (included)" : "";
-	return `${parts.join(" · ")} per M${included}`;
+	if (cost.cacheRead > 0) parts.push(" · ", rate(cost.cacheRead), " cache");
+	parts.push(priceUnit(model));
+	return priceText(parts);
 }
 
 /** Where the catalog's benchmark metrics (`int`, catalog `tps`) come from. */
