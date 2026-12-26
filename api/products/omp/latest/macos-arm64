@@ -1,1 +1,1 @@
-{"build":{"version":"19.8.14-xy.1"},"file":{"name":"omp-darwin-arm64","size":382705392,"sha256":"0c19d3c27ebd4ec3cbfea8430a36d59e08a85dcca973a12e1d4b47de008642e3"},"download":"https://github.com/Xytronix/oh-my-pi-upstream/releases/download/v19.8.14-xy.1/omp-darwin-arm64"}
+{"build":{"version":"19.8.14-xy.2"},"file":{"name":"omp-darwin-arm64","size":379782768,"sha256":"e20e33406731c411e8091a1b9b820a85cc1a2d700a5b2f579ad9ea23fba9aa98"},"download":"https://github.com/Xytronix/oh-my-pi-upstream/releases/download/v19.8.14-xy.2/omp-darwin-arm64"}
