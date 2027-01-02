@@ -206,7 +206,9 @@ export class ExtensionUiController {
 	#composerShapeDisposers: Array<() => void> = [];
 	// One dialog at a time in the composer's place; see `#presentDialog`.
 	#dialogActive = false;
-	#dialogQueue: Array<() => void> = [];
+	#dialogQueue: Array<{ readonly nonBlocking: boolean; readonly start: () => void }> = [];
+	/** Set while a `nonBlocking` dialog is shown: hides it back into the queue, returning its blocked-status release. */
+	#yieldDialog: (() => (() => void) | undefined) | undefined;
 	readonly #dialogQueueCount = signal(0);
 	readonly #ask = signal<MountedAsk | undefined>(undefined);
 	/**
@@ -959,7 +961,7 @@ export class ExtensionUiController {
 		title: string | undefined;
 		queued: () => number;
 		skippableByComposer: boolean;
-		blockedPrompt: { readonly kind: DialogKind; readonly msg?: string };
+		blockedPrompt: { readonly kind: DialogKind; readonly msg?: string; readonly nonBlocking?: boolean };
 		onAbandonFor: <T extends HtmlFormResult>(
 			form: HtmlForm,
 			signal: AbortSignal | undefined,
@@ -969,9 +971,10 @@ export class ExtensionUiController {
 		const skippableByComposer = !dialogOptions?.nonBlocking;
 		const baseTitle = sanitizeAskTitle(dialogOptions?.title);
 		const title = dialogOptions?.nonBlocking ? (baseTitle ? `${baseTitle} · async` : "Ask · async") : baseTitle;
-		const blockedPrompt: { readonly kind: DialogKind; readonly msg?: string } = {
-			kind: "question",
+		const blockedPrompt = {
+			kind: "question" as const,
 			msg: baseBlockedMsg,
+			nonBlocking: dialogOptions?.nonBlocking,
 		};
 		return {
 			title,
@@ -996,11 +999,13 @@ export class ExtensionUiController {
 	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> {
 		const first = form.fields.find(field => field.name);
 		const chrome = this.#askDialogChrome(dialogOptions, first && fieldQuestions(form).get(first));
+		// Kept across presentations: a form that gave up its place comes back with its answers.
+		let shown: HtmlFormModel | undefined;
 		return this.#presentDialog<ExtensionFormDialogResult | ExtensionFormDismissal>(
 			chrome.blockedPrompt,
 			signal,
 			settle => {
-				const model = new HtmlFormModel(
+				const model = (shown ??= new HtmlFormModel(
 					form,
 					{
 						onSubmit: result => settle(result),
@@ -1027,7 +1032,7 @@ export class ExtensionUiController {
 						native: () => this.ctx.shell.native(),
 						actions: declinable ? DECLINE_ACTIONS : undefined,
 					},
-				);
+				));
 				const media = formMedia(form, this.ctx.sessionManager.getCwd());
 				const timeout = dialogOptions.timeout;
 				const unmount = this.#mountAsk(
@@ -1088,8 +1093,9 @@ export class ExtensionUiController {
 		dialogOptions: ExtensionUIDialogOptions = {},
 	): Promise<ExtensionFormDialogResult | undefined> {
 		const chrome = this.#askDialogChrome(dialogOptions, cardQuestion(form.cards[0]!));
+		let shown: SwipeDeckModel | undefined;
 		return this.#presentDialog<ExtensionFormDialogResult>(chrome.blockedPrompt, signal, settle => {
-			const model = new SwipeDeckModel(
+			const model = (shown ??= new SwipeDeckModel(
 				form,
 				{
 					onSubmit: result => settle(result),
@@ -1102,7 +1108,7 @@ export class ExtensionUiController {
 					releaseKeys: () => this.#focusComposer(),
 				},
 				{ focused: false, native: () => this.ctx.shell.native() },
-			);
+			));
 			const media = formMedia(form, this.ctx.sessionManager.getCwd());
 			const timeout = dialogOptions.timeout;
 			const unmount = this.#mountAsk(
@@ -1974,14 +1980,17 @@ export class ExtensionUiController {
 	/**
 	 * Present a modal dialog in the composer's place: `present` shows it, given the `settle` its view
 	 * fires, and returns its hide. A second dialog would orphan the first, so they queue (FIFO); a
-	 * request aborted before its turn resolves `undefined` unshown. While presented, the run reports
-	 * `blocked` on `prompt` (OSC 7501 and the title), unless the user opened it (`user`).
+	 * request aborted before its turn resolves `undefined` unshown. The agent works on behind a
+	 * `nonBlocking` dialog, so one that blocks it takes that dialog's place, and `present` runs again
+	 * once no blocking dialog waits. While presented, the run reports `blocked` on `prompt` (OSC 7501
+	 * and the title), unless the user opened it (`user`).
 	 */
 	#presentDialog<T = string>(
-		prompt: { readonly kind: DialogKind; readonly msg?: string },
+		prompt: { readonly kind: DialogKind; readonly msg?: string; readonly nonBlocking?: boolean },
 		signal: AbortSignal | undefined,
 		present: (settle: (value: T | undefined) => void) => () => void,
 	): Promise<T | undefined> {
+		const nonBlocking = prompt.nonBlocking === true;
 		const { promise, resolve, reject } = Promise.withResolvers<T | undefined>();
 		let settled = false;
 		let started = false;
@@ -1996,6 +2005,16 @@ export class ExtensionUiController {
 			inQueue = false;
 			this.#dialogQueueCount.set(Math.max(0, this.#dialogQueueCount.peek() - 1));
 		};
+		// `ahead` of the waiting `nonBlocking` dialogs, behind the blocking ones.
+		const enqueue = (ahead: boolean): void => {
+			inQueue = true;
+			this.#dialogQueueCount.set(this.#dialogQueueCount.peek() + 1);
+			const at = ahead ? this.#dialogQueue.findIndex(entry => entry.nonBlocking) : -1;
+			this.#dialogQueue.splice(at === -1 ? this.#dialogQueue.length : at, 0, {
+				nonBlocking,
+				start: startPresentation,
+			});
+		};
 
 		const onAbort = (): void => {
 			dequeue();
@@ -2004,6 +2023,7 @@ export class ExtensionUiController {
 		// Present the next dialog before releasing this one, so no `working`/`done` report slips out between.
 		const handOff = (): void => {
 			this.#dialogActive = false;
+			this.#yieldDialog = undefined;
 			this.#advanceDialogQueue();
 			release?.();
 		};
@@ -2047,6 +2067,14 @@ export class ExtensionUiController {
 			if (settledDuringMount) {
 				hide?.();
 				handOff();
+			} else if (nonBlocking) {
+				this.#yieldDialog = () => {
+					this.#yieldDialog = undefined;
+					started = false;
+					hide?.();
+					enqueue(true);
+					return release;
+				};
 			}
 		};
 
@@ -2055,16 +2083,18 @@ export class ExtensionUiController {
 			return promise;
 		}
 		signal?.addEventListener("abort", onAbort, { once: true });
-		if (this.#dialogActive) {
-			inQueue = true;
-			this.#dialogQueueCount.set(this.#dialogQueueCount.peek() + 1);
-			this.#dialogQueue.push(startPresentation);
+		if (!nonBlocking && this.#yieldDialog) {
+			const releaseYielded = this.#yieldDialog();
+			startPresentation();
+			releaseYielded?.();
+		} else if (this.#dialogActive) {
+			enqueue(!nonBlocking);
 		} else {
 			startPresentation();
 		}
 		return promise;
 	}
 	#advanceDialogQueue(): void {
-		this.#dialogQueue.shift()?.();
+		this.#dialogQueue.shift()?.start();
 	}
 }

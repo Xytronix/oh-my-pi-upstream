@@ -229,6 +229,45 @@ describe("composer under a waiting ask", () => {
 		abort.abort();
 		await form;
 	});
+
+	it("shows an approval over a nonBlocking form at once and brings the form back with its answers", async () => {
+		const ui = h.mode.getToolUIContext();
+		if (!ui?.formDialog || !ui.approve) throw new Error("the interactive mode offers no form dialog or approval");
+		const screen = () => h.term.screen().join("\n");
+		const first = ui.formDialog(
+			`<form><label><input type="radio" name="db" value="sqlite" checked> SQLite</label><label><input type="radio" name="db" value="redis"> Redis</label></form>`,
+			{ title: "First ask", nonBlocking: true },
+		);
+		const second = ui.formDialog(FORM, { title: "Second ask", nonBlocking: true });
+		await h.term.settle();
+		h.term.press("down");
+		h.term.press("space");
+		await h.term.settle();
+
+		const edit = ui.approve({ full: "Allow tool: edit", compact: "Allow tool: edit" });
+		const bash = ui.approve({ full: "Allow tool: bash", compact: "Allow tool: bash" });
+		await h.term.settle();
+		expect(screen()).toContain("Allow tool: edit");
+		expect(screen()).not.toContain("First ask");
+
+		// Esc answers the approval on top, not the form under it; the next approval goes before both forms.
+		h.term.press("escape");
+		expect(await edit).toBe("deny");
+		await h.term.settle();
+		expect(screen()).toContain("Allow tool: bash");
+		h.term.press("escape");
+		expect(await bash).toBe("deny");
+		await h.term.settle();
+		expect(screen()).toContain("First ask · async");
+		expect(screen()).toContain("+1 queued");
+
+		h.term.press("ctrl+enter");
+		expect(await first).toEqual({ data: { db: "redis" } });
+		await h.term.settle();
+		expect(screen()).toContain("Second ask · async");
+		h.term.press("ctrl+enter");
+		expect(await second).toEqual({ data: { db: "sqlite" } });
+	});
 });
 
 describe("settings over a waiting prompt in inline mode", () => {
