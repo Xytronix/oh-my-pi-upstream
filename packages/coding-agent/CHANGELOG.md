@@ -4,8 +4,8 @@
 
 ### Added
 
-- The composer shows where Enter sends your message. While an agent works, press `F6` or click the destination in Tern to switch just this draft between the agent and a side question.
-- An aside that sent nothing to the agent now says "Not passed on", next to the ones that show the request they passed on.
+- The composer shows where Enter sends your message. While an agent works, press `F6` or click the destination in Tern to switch just this draft between the agent and a side question. ([#25417](https://github.com/can1357/oh-my-pi/pull/25417) by [@Xytronix](https://github.com/Xytronix))
+- An aside that sent nothing to the agent now says "Not passed on", next to the ones that show the request they passed on. ([#25417](https://github.com/can1357/oh-my-pi/pull/25417) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
