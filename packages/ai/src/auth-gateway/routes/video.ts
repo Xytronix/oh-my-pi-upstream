@@ -70,6 +70,7 @@ function videoOptions(
 		),
 		fetch: bootOpts.fetch,
 		signal: resolved.controller.signal,
+		sessionId: resolved.sessionId,
 	};
 }
 
@@ -161,6 +162,7 @@ export async function handleVideoSubmit(
 			),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
+			sessionId,
 		});
 		const gatewayId = videoServer.encodeGatewayJobId({
 			provider: model.provider,

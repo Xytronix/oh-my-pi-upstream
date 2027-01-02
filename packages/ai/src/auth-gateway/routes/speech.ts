@@ -77,6 +77,7 @@ export async function handleSpeech(bootOpts: AuthGatewayRouteOptions, req: Reque
 			),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
+			sessionId,
 		});
 		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
 		const response = speechWire.encodeResponse(result, parsed.modelId);
