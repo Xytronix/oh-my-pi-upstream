@@ -1029,7 +1029,11 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);
 	}
 
-	#emitSpeculationChange(): void {
+	/** Tells speculation subscribers when the view's compaction state differs from `previous`'s. */
+	#emitSpeculationChange(previous: SessionViewState): void {
+		const view = this.#view;
+		if (view.compactionSpeculation === previous.compactionSpeculation && view.isCompacting === previous.isCompacting)
+			return;
 		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
 		for (const listener of [...this.#speculationStateListeners]) {
 			try {
@@ -1056,7 +1060,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	 */
 	applyView(state: SessionViewState, entries: SessionEntriesDelta | undefined, tokenRate: TokenRateSnapshot): void {
 		if (this.#closed !== undefined) return;
-		const prevSpeculation = this.#view.compactionSpeculation;
+		const previous = this.#view;
 		this.#view = state;
 		this.#pruneSettled(state.restorableQueue);
 		this.#activeUpdates.clear();
@@ -1065,22 +1069,18 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#entryIndex.setLeaf(state.leafId);
 		this.#syncViewDerived(state);
 		this.tokenRate.apply(tokenRate);
-		if (this.#view.compactionSpeculation !== prevSpeculation) {
-			this.#emitSpeculationChange();
-		}
+		this.#emitSpeculationChange(previous);
 	}
 
 	/** Bridge only: merge a view-state patch from the publisher. */
 	applyViewPatch(patch: Partial<SessionViewState>): void {
 		if (this.#closed !== undefined) return;
-		const prevSpeculation = this.#view.compactionSpeculation;
-		this.#view = { ...this.#view, ...patch };
+		const previous = this.#view;
+		this.#view = { ...previous, ...patch };
 		if (patch.restorableQueue) this.#pruneSettled(patch.restorableQueue);
 		if (patch.leafId !== undefined) this.#entryIndex.setLeaf(patch.leafId);
 		this.#syncViewDerived(patch);
-		if (this.#view.compactionSpeculation !== prevSpeculation) {
-			this.#emitSpeculationChange();
-		}
+		this.#emitSpeculationChange(previous);
 	}
 
 	/** Bridge only: apply an entry-list change; locally appended entries give way to the worker's. */

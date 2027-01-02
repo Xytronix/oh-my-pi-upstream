@@ -196,8 +196,19 @@ export interface ComposerState {
  * tangent's. The terminal's status line shows it in the brand's place ({@link Composer.draftMode}).
  */
 export type ComposerDraftMode =
+	| { readonly kind: "destination"; readonly label: string }
 	| { readonly kind: "bash" | "python" | "btw"; readonly excluded?: boolean }
 	| { readonly kind: "tangent"; readonly id: string };
+
+/** Who gets a plain message sent while an agent works: the agent itself, or a side question first. */
+export type DraftTarget = "steer" | "aside";
+
+/** Where Enter sends the draft, as the composer names it. */
+export interface DraftDestination {
+	readonly label: string;
+	/** What {@link Composer.switchTarget} changes this draft to; unset when there is no choice. */
+	readonly alternate?: DraftTarget;
+}
 
 /** The pending compaction's target budget (`<64k`), as Tern's context mark names it. */
 export function pendingCompactionBudget(pending: ComposerPendingCompaction): string | undefined {
@@ -447,6 +458,7 @@ interface StashedDraft {
 	readonly cursor: number;
 	readonly state: DraftState;
 	readonly undo: UndoStacks;
+	readonly target: DraftTarget | undefined;
 }
 
 export type { ComposerClipboard } from "./atom-doc";
@@ -538,7 +550,7 @@ export class Composer {
 	 * Receives each submission (after atoms are expanded and the submit transform ran); replaces
 	 * the `onSubmit` option. The app's input loop sets it.
 	 */
-	onSubmit: ((text: string, richText: readonly RichTextPart[]) => void) | undefined;
+	onSubmit: ((text: string, richText: readonly RichTextPart[], target?: DraftTarget) => void) | undefined;
 	/**
 	 * Receives every Vim yank, and anything stored into `"+`/`"*` (`register`), for the system
 	 * clipboard; linewise text ends in a newline.
@@ -580,6 +592,8 @@ export class Composer {
 		return this.#vimOn() ? this.#vimLayer : null;
 	}
 	readonly #state: Signal<ComposerState> = signal<ComposerState>({}, { equals: sameComposerState });
+	readonly #target = signal<DraftTarget | undefined>(undefined);
+	readonly #destination = signal<((target?: DraftTarget) => DraftDestination | undefined) | undefined>(undefined);
 	readonly #faint = signal(false);
 	readonly #status = signal<ComposerStatus | undefined>(undefined);
 	readonly #shape: Signal<string>;
@@ -678,6 +692,13 @@ export class Composer {
 		this.setRichText(text);
 	}
 
+	/** {@link setText} for an edit of the current draft: it still goes where the user switched it. */
+	editText(text: string): void {
+		const target = this.#target.peek();
+		this.setText(text);
+		if (text) this.#target.set(target);
+	}
+
 	/** Replace the draft. Supplying image slots starts a new draft rather than editing this one. */
 	setRichText(
 		rich: RichText,
@@ -688,6 +709,7 @@ export class Composer {
 		this.#vimBrowse = null;
 		this.#vimEdits.clear();
 		batch(() => {
+			this.#target.set(undefined);
 			if (images) this.#resetDraft();
 			const content = images ? this.#appendImageSlots(rich, images, links) : rich;
 			const document = AtomDocument.fromRichText(content, this.#symbols, this.pendingImages);
@@ -852,6 +874,8 @@ export class Composer {
 			if (kind !== "history" && kind !== "relabel") this.#historyIndex = -1;
 		}
 		batch(() => {
+			// Every other edit, the composer's own included, is still the draft the user switched.
+			if (changed && !document.text) this.#target.set(undefined);
 			this.#document.set(document);
 			this.#cursor.set(cursor);
 		});
@@ -1700,7 +1724,7 @@ export class Composer {
 			return;
 		}
 		const hold = new SpaceHoldGesture(
-			count => this.deleteBeforeCursor(count),
+			count => this.#keepTarget(() => this.deleteBeforeCursor(count)),
 			() => !this.#jump && !this.completing() && (this.vimMode() === null || this.vimMode() === "insert"),
 		);
 		hold.keys = keys;
@@ -1713,7 +1737,14 @@ export class Composer {
 		const typed = this.#holdTyped;
 		this.#holdTyped = undefined;
 		if (typed?.key === key && typed.revision === this.#revision && typed.cursor === this.#cursor())
-			this.deleteBeforeCursor(typed.length);
+			this.#keepTarget(() => this.deleteBeforeCursor(typed.length));
+	}
+
+	/** Runs an `edit` of push-to-talk's own text. It may empty the draft, which stays the one the user switched. */
+	#keepTarget(edit: () => void): void {
+		const target = this.#target.peek();
+		edit();
+		this.#target.set(target);
 	}
 
 	// ─── Dictation target ───────────────────────────────────────────────────
@@ -1726,7 +1757,7 @@ export class Composer {
 		const current = this.#volatile.peek();
 		const from = current?.from ?? this.#cursor();
 		const to = current ? current.from + current.text.length : from;
-		this.#change(from, to, text, from + text.length, "history");
+		this.#keepTarget(() => this.#change(from, to, text, from + text.length, "history"));
 		this.#volatile.set({ from, text });
 	}
 
@@ -1734,7 +1765,9 @@ export class Composer {
 	clearVolatileText(): void {
 		const current = this.#volatile.peek();
 		if (!current) return;
-		this.#change(current.from, current.from + current.text.length, "", current.from, "history");
+		this.#keepTarget(() =>
+			this.#change(current.from, current.from + current.text.length, "", current.from, "history"),
+		);
 		this.#volatile.set(undefined);
 	}
 
@@ -1742,9 +1775,11 @@ export class Composer {
 	commitVolatileText(text: string): void {
 		const current = this.#volatile.peek();
 		const from = current?.from ?? this.#cursor();
-		if (current) this.#change(from, from + current.text.length, "", from, "history");
-		this.#volatile.set(undefined);
-		this.#change(from, from, text, from + text.length, "edit");
+		this.#keepTarget(() => {
+			if (current) this.#change(from, from + current.text.length, "", from, "history");
+			this.#volatile.set(undefined);
+			this.#change(from, from, text, from + text.length, "edit");
+		});
 	}
 
 	/** Delete `count` UTF-16 units before the caret. */
@@ -2004,6 +2039,7 @@ export class Composer {
 		this.#releaseHeld(false);
 		this.#linksRevision.set(this.#linksRevision.peek() + 1);
 		batch(() => {
+			this.#target.set(undefined);
 			this.#document.set(new AtomDocument());
 			this.#cursor.set(0);
 			this.field.fieldSelection!.anchor = null;
@@ -2019,6 +2055,7 @@ export class Composer {
 				cursor: this.#cursor(),
 				state: this.#draftState(),
 				undo: this.#history.save(),
+				target: this.#target.peek(),
 			};
 		}
 		this.#historyIndex = index;
@@ -2043,6 +2080,7 @@ export class Composer {
 				this.#atomizeTyped(true);
 			}
 			this.#recalledState = !draft && state !== undefined;
+			this.#target.set(draft?.target);
 		});
 		// Back on the draft: its undo history too.
 		if (draft) this.#history.restore(draft.undo);
@@ -2895,12 +2933,14 @@ export class Composer {
 		const audioLinks = compactedAudios
 			? compactedAudios.keep.map(i => this.pendingAudioLinks[i])
 			: this.pendingAudioLinks.splice(0);
+		const target = this.#target.peek();
 		this.#resetDraft();
 		this.pendingImages.push(...images);
 		this.pendingImageLinks.push(...links);
 		this.pendingAudios.push(...audios);
 		this.pendingAudioLinks.push(...audioLinks);
-		(this.onSubmit ?? this.#options.onSubmit)?.(text, richText);
+		if (target && this.onSubmit) this.onSubmit(text, richText, target);
+		else (this.onSubmit ?? this.#options.onSubmit)?.(text, richText);
 	}
 
 	#nativeSendable(): boolean {
@@ -2916,8 +2956,10 @@ export class Composer {
 	#send(text: string): void {
 		if (!this.#nativeSendable() || text.trim() === "") return;
 		if (text !== this.#text()) {
+			const target = this.#target.peek();
 			this.clearDraft();
 			this.setText(text);
+			this.#target.set(target);
 		}
 		this.submit();
 	}
@@ -2941,8 +2983,25 @@ export class Composer {
 		return this.#state().pendingCompaction;
 	}
 
+	/** How the app resolves where Enter sends the draft (reactive: the label follows it). */
+	setDestination(resolve: (target?: DraftTarget) => DraftDestination | undefined): void {
+		this.#destination.set(resolve);
+	}
+
+	readonly destination = computed(() => this.#destination()?.(this.#target()), {
+		equals: (a, b) => a?.label === b?.label && a?.alternate === b?.alternate,
+	});
+
+	/** Send this draft, and only this one, to the other target. */
+	switchTarget(): void {
+		const next = untrack(this.destination)?.alternate;
+		if (next) this.#target.set(next);
+	}
+
 	/** The draft's mode, if any: the frame names it in the terminal's status line. */
 	draftMode(): ComposerDraftMode | undefined {
+		const destination = this.destination();
+		if (destination) return { kind: "destination", label: destination.label };
 		const { shell, btw, tangent } = this.#state();
 		if (shell) return shell;
 		if (btw) return { kind: "btw" };
@@ -3583,6 +3642,21 @@ export class Composer {
 					{() => this.#slots().model}
 					{() => this.#slots().effort}
 					{() => this.#slots().rate}
+					{() => {
+						const destination = this.destination();
+						if (!destination) return null;
+						return (
+							<text
+								key="destination"
+								role="omp.composer.destination"
+								wrap="none"
+								truncate="end"
+								spans={[{ s: "accent", t: destination.label }]}
+								title={destination.alternate ? "Switch where Enter sends this draft" : destination.label}
+								actions={destination.alternate ? { click: "composer.switchTarget" } : undefined}
+							/>
+						);
+					}}
 					{() => this.#slots().extras ?? <row key="gap" grow={1} />}
 					{() => this.#slots().usage}
 					{() => this.#slots().dictation}

@@ -658,6 +658,7 @@ export interface SessionMaintenanceHost {
 		) => void;
 		onError?: () => void;
 	}): void;
+	/** Speculative compaction changed state, or {@link SessionMaintenance.isCompacting} turned false. */
 	onSpeculationChange?: () => void;
 	scheduleCompactionContinuation(options: {
 		generation: number;
@@ -1066,6 +1067,13 @@ export class SessionMaintenance {
 	/** Whether blocking compaction owns prompt admission. */
 	get isCompacting(): boolean {
 		return this.#autoCompactionAbortController !== undefined || this.#manualCompactionCleanup !== undefined;
+	}
+
+	/** Ends `controller`'s automatic pass unless a newer one took over. Its end event went out while it still counted. */
+	#endAutoCompaction(controller: AbortController): void {
+		if (this.#autoCompactionAbortController !== controller) return;
+		this.#autoCompactionAbortController = undefined;
+		this.#host.onSpeculationChange?.();
 	}
 
 	/** Whether a manual compaction is preparing or waiting to apply without blocking turns. */
@@ -2387,6 +2395,7 @@ export class SessionMaintenance {
 				// `isCompacting` reads this barrier; drop it before the drain below or the
 				// scheduled continue sees a compaction still in progress and skips.
 				this.#manualCompactionCleanup = undefined;
+				this.#host.onSpeculationChange?.();
 				// Compaction disconnected before `await abort()`, so abort's finally drain
 				// (and any steer/follow-up that arrived mid-compaction — async IRC, a
 				// tool-command mount notice, an SDK/RPC steer) was suppressed while disconnected
@@ -2783,9 +2792,7 @@ export class SessionMaintenance {
 			);
 			throw error;
 		} finally {
-			if (this.#autoCompactionAbortController === controller) {
-				this.#autoCompactionAbortController = undefined;
-			}
+			this.#endAutoCompaction(controller);
 		}
 	}
 
@@ -8412,9 +8419,7 @@ export class SessionMaintenance {
 				options.detachPostCommit === true,
 			);
 		} finally {
-			if (this.#autoCompactionAbortController === autoCompactionAbortController) {
-				this.#autoCompactionAbortController = undefined;
-			}
+			this.#endAutoCompaction(autoCompactionAbortController);
 		}
 		// Only a failed last method gets here. It may have failed after its commit, or been cancelled while reporting.
 		if (compactionCommitted || autoCompactionSignal.aborted) return COMPACTION_CHECK_NONE;
@@ -8818,9 +8823,7 @@ export class SessionMaintenance {
 			);
 			return "fallback";
 		} finally {
-			if (this.#autoCompactionAbortController === controller) {
-				this.#autoCompactionAbortController = undefined;
-			}
+			this.#endAutoCompaction(controller);
 		}
 	}
 
@@ -9048,9 +9051,7 @@ export class SessionMaintenance {
 			if (error instanceof CompactionCancelledError || reason === "idle") return COMPACTION_CHECK_NONE;
 			return { tokensFreed: 0 };
 		} finally {
-			if (this.#autoCompactionAbortController === controller) {
-				this.#autoCompactionAbortController = undefined;
-			}
+			this.#endAutoCompaction(controller);
 		}
 	}
 

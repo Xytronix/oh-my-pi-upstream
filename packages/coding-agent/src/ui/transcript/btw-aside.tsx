@@ -351,12 +351,19 @@ function autoSteerParts(
 	};
 }
 
-function metaStatusSpan(meta: SideTurnMeta | undefined, turn: BtwHistoryTurn): TspSpan | undefined {
+function metaStatusSpan(
+	meta: SideTurnMeta | undefined,
+	turn: BtwHistoryTurn,
+	steered: "sending" | "sent" | undefined,
+): TspSpan | undefined {
 	if (!meta) return undefined;
 	if (meta.staging) return STAGING_NOTE;
 	if (meta.handBack) return { s: "dim", t: HAND_BACK_NOTE[meta.handBack] };
 	if (meta.delivery && (resolveBtwInject(turn.answer, turn.question) !== undefined || meta.delivery === "failed")) {
 		return DELIVERY_NOTE[meta.delivery];
+	}
+	if (meta.autoSteer && turn.status === "complete" && !resolveBtwInject(turn.answer, turn.question)) {
+		return steered ? DELIVERY_NOTE[steered] : { s: "dim", t: "Not passed on" };
 	}
 	return undefined;
 }
@@ -522,13 +529,14 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 					const latest = getBtwLatestTurn(record);
 					const latestIndex = turns.length - 1;
 					const latestMeta = metaMap?.get(latestIndex);
-					const firstMeta = metaMap?.get(first);
 					const headQuestion = (first === 0 ? record.title : undefined) ?? btwQuestionText(turns[first]!);
 					const sentSteer = latestSentSteerOf(record, metaMap);
 					const canInject = props.host.canInject?.(record) ?? false;
 					const latestStatus = TURN_STATUS[latest.status];
-					const latestMetaNote = metaStatusSpan(latestMeta, latest);
-					const firstMetaNote = metaStatusSpan(firstMeta, turns[first]!);
+					const noteOf = (index: number) =>
+						metaStatusSpan(metaMap?.get(index), turns[index]!, props.host.steerState?.(record, index));
+					const latestMetaNote = noteOf(latestIndex);
+					const firstMetaNote = noteOf(first);
 					const sameAsHead =
 						sentSteer !== undefined && formatBtwInjectText(sentSteer) === formatBtwInjectText(headQuestion);
 					const foldedSummary =
@@ -543,7 +551,9 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 									? { s: "success", t: props.name === "aside" ? "Passed to the agent" : "Sent to main" }
 									: undefined) ??
 								latestStatus ??
-								(canInject ? { s: "accent", t: "Steer ready" } : undefined));
+								(canInject ? { s: "accent", t: "Steer ready" } : undefined) ??
+								// Follow-ups have no note of their own: the card still says what became of its aside.
+								firstMetaNote);
 					const line: SideAnswerLineProps = {
 						name: props.name,
 						question: headQuestion,
@@ -604,7 +614,7 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 											return null;
 										}
 										const isLatest = index === latestIndex;
-										const turnNote = index > first ? metaStatusSpan(meta, turn) : undefined;
+										const turnNote = index > first ? noteOf(index) : undefined;
 										const questionSpans: TspSpan[] =
 											index > first
 												? [

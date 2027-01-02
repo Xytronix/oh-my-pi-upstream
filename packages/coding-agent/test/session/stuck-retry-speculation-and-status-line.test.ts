@@ -129,9 +129,14 @@ describe("speculation notification and status-line focus meter", () => {
 		remote.applyViewPatch({ compactionSpeculation: "armed" });
 		expect(listener).toHaveBeenCalledTimes(2);
 
+		// A pass stops compacting after its end event, so no event brings this patch to the status line.
+		remote.applyViewPatch({ isCompacting: true });
+		remote.applyViewPatch({ isCompacting: false });
+		expect(listener).toHaveBeenCalledTimes(4);
+
 		unsub();
 		remote.applyViewPatch({ compactionSpeculation: "idle" });
-		expect(listener).toHaveBeenCalledTimes(2);
+		expect(listener).toHaveBeenCalledTimes(4);
 	});
 
 	it("activeMs() stops at the idle timestamp across a file change and focus round-trip", () => {

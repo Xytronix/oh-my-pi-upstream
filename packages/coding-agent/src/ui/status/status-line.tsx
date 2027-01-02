@@ -72,6 +72,7 @@ export type StatusHookLook = {
 export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): StatusSeg[] {
 	const effective = effectiveStatusSettings(settings);
 	const badge = facts.subagents > 0;
+	const destination = !nativeRendering() && facts.draft?.kind === "destination";
 	const collect = (ids: readonly StatusLineSegmentId[]) =>
 		ids.flatMap(id => {
 			if (badge && id === "subagents") return [];
@@ -117,13 +118,19 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 	const rightCount = badges.length + right.length;
 	const out: StatusSeg[] = [];
 	// The draft's mode takes the brand's place (`pi`); without the brand it leads the bar and drops last.
+	// Where the draft goes leads the bar too, beside the brand: a run's spinner and timer stay.
 	if (
 		facts.draft &&
 		!nativeRendering() &&
-		!effective.leftSegments.includes("pi") &&
-		!effective.rightSegments.includes("pi")
+		(destination || (!effective.leftSegments.includes("pi") && !effective.rightSegments.includes("pi")))
 	) {
-		out.push({ key: "draft", side: "left", priority: rightCount + left.length + 3, ...draftModeView(facts.draft) });
+		out.push({
+			key: "draft",
+			side: "left",
+			priority: rightCount + left.length + 3,
+			...(destination ? { min: 16 } : {}),
+			...draftModeView(facts.draft),
+		});
 	}
 	left.forEach(({ id, view }, index) => {
 		const elastic = id === "path";

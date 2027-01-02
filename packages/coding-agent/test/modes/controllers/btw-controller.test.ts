@@ -1832,6 +1832,25 @@ describe("BtwController while working", () => {
 		expect(prompt).toHaveBeenCalledTimes(1);
 	});
 
+	it("marks a completed side answer that passed nothing to the running agent", async () => {
+		const prompt = mainPrompt();
+		const turn: Turn = vi.fn(async (_args: TurnArgs) => reply("It is blue."));
+		const session = fakeSession(turn, { prompt, isStreaming: true });
+		const ctx = makeCtx(session);
+		setNative(ctx.shell, true);
+		const controller = track(new BtwController(ctx));
+		await controller.askWhileWorking(said("which color?"));
+		await until(() => cardText(ctx, "which color?").includes("It is blue."));
+		expect(cardText(ctx, "which color?")).toContain("Not passed on");
+		expect(prompt).not.toHaveBeenCalled();
+
+		noteIn(ctx.shell).press("btw-steer");
+		await drain();
+		expect(prompt).toHaveBeenCalledTimes(1);
+		expect(cardText(ctx, "which color?")).not.toContain("Not passed on");
+		expect(cardText(ctx, "which color?")).toContain("Passed to the agent");
+	});
+
 	it("draws a message's answer as a card behind a rail, not the /btw panel or a note, showing what went to the agent", async () => {
 		const pending = Promise.withResolvers<TurnResult>();
 		const turn = vi.fn((_args: SpanTurnArgs) => pending.promise);
@@ -2427,6 +2446,42 @@ describe("BtwController while working", () => {
 		await settle(4);
 		await controller.placeNotes();
 		expect(transcriptCards(ctx, "second question")).toHaveLength(1);
+	});
+
+	it.each([
+		{ answer: "<inject/>First answer.", status: "Passed to the agent", unpassed: 0 },
+		{ answer: "First answer.", status: "Not passed on", unpassed: 1 },
+	])("reports the aside, not its follow-up, on a card a newer aside folds ($status)", async row => {
+		const turn = vi
+			.fn((_args: SpanTurnArgs) => Promise.resolve(reply("Second answer.")))
+			.mockImplementationOnce(() => Promise.resolve(reply(row.answer)))
+			.mockImplementationOnce(() => Promise.resolve(reply("Follow-up answer.")));
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		setNative(ctx.shell, true);
+		const controller = track(new BtwController(ctx));
+		const settle = async (calls: number) => {
+			await until(() => turn.mock.calls.length === calls);
+			await controller.flush();
+			await drain();
+		};
+
+		expect(await controller.askWhileWorking(said("first question"))).toBe(true);
+		await settle(1);
+		if (session.queuedMessages.length > 0) consumeQueued(session);
+		const [card] = notesIn(ctx.shell);
+		card!.press("btw-focus");
+		expect(await controller.submitFollowUp("follow-up question")).toBe(true);
+		await settle(2);
+		expect(await controller.askWhileWorking(said("second question"))).toBe(true);
+		await settle(3);
+
+		expect(card!.folded).toBe(true);
+		expect(card!.text()).toContain(row.status);
+		card!.press("btw-expand");
+		expect(card!.text()).toContain("Follow-up answer.");
+		expect(card!.text()).toContain(row.status);
+		expect(card!.text().split("Not passed on")).toHaveLength(row.unpassed + 1);
 	});
 
 	it("folds the newest open side card with each Tab, then leaves Tab to the composer", async () => {

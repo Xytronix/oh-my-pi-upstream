@@ -29,6 +29,8 @@ export interface BtwNoteHost {
 	injectKey?(): string;
 	/** Whether "Steer with this" can send the topic's conversation to the main session now. */
 	canSteer(record: BtwHistoryRecord): boolean;
+	/** How far "Steer with this" got with the conversation holding turn `turnIndex`; undefined: not sent. */
+	steerState?(record: BtwHistoryRecord, turnIndex: number): "sending" | "sent" | undefined;
 	/** Whether the note offers to branch the topic into its own chat; a press says why when it cannot yet. */
 	canBranch(record: BtwHistoryRecord): boolean;
 	/** Whether the topic can take a follow-up at all; default true. False for a message that never got a turn. */

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- The composer shows where Enter sends your message. While an agent works, press `F6` or click the destination in Tern to switch just this draft between the agent and a side question.
+- An aside that sent nothing to the agent now says "Not passed on", next to the ones that show the request they passed on.
+
 ### Changed
 
 - Resuming a recent session by ID or prefix is faster in projects with many saved sessions ([#23134](https://github.com/can1357/oh-my-pi/pull/23134) by [@itskaism](https://github.com/itskaism))

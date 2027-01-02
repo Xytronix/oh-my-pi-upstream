@@ -375,6 +375,7 @@ import {
 	cfgStatusLineSessionAccent,
 	cfgStatusLineShowHookStatus,
 	cfgStatusLineTransparent,
+	cfgSteeringTarget,
 	cfgSymbolPreset,
 	cfgTerminalProgramStatus,
 	cfgTerminalShowImages,
@@ -635,6 +636,7 @@ const cfgLiveUiSettings = combine({
 	"statusLine.segmentOptions": cfgStatusLineSegmentOptions,
 	"statusLine.compactThinkingLevel": cfgStatusLineCompactThinkingLevel,
 	"statusLine.contextLine": cfgStatusLineContextLine,
+	steeringTarget: cfgSteeringTarget,
 	"git.childRepoDiscovery": cfgGitChildRepoDiscovery,
 	"git.enabled": cfgGitEnabled,
 	"advisor.enabled": cfgAdvisorEnabled,
@@ -2136,6 +2138,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#eventBusUnsubscribers.push(() => this.#tangents.dispose());
 		// A draft that starts with an agent's mention shows (and goes to) that agent.
 		this.composer.setAddressee(id => (this.isAddressable(id) ? this.#fleet.addressee(id) : undefined));
+		this.composer.setDestination(target => {
+			this.#composerHintRevision();
+			return this.#inputController.draftDestination(target);
+		});
 		this.#effect(() => this.composer.setPlaceholder(this.#composerHint()));
 		this.#effect(() => this.composer.setNativePlaceholder(this.#nativeComposerPlaceholder()));
 		// A `/btw` note or a draft skipping the waiting ask changes the composer's role and chip.
@@ -4055,6 +4061,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 
 		if (anyPrefixed("statusLine.") || any("git.enabled")) this.statusLine.reloadSettings();
+		if (any("steeringTarget")) this.syncComposerState();
 		if (any("git.childRepoDiscovery")) this.statusLine.invalidateVcs();
 		if (any("statusLine.sessionAccent")) this.#handleSessionAccentInputsChanged();
 		// Advisor runtime start/stop has no session event; repaint its status segment.
@@ -8308,6 +8315,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	get isBtwFocused(): boolean {
 		return this.#btwController.isFocused();
+	}
+
+	get btwFocusTopic(): string | undefined {
+		return this.#btwController.focusTopic();
 	}
 
 	get tangentFocus(): string | undefined {

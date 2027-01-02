@@ -1188,6 +1188,8 @@ export interface InteractiveModeContext {
 	dialogVim(): DialogVim | undefined;
 	/** The composer talks to a `/btw` note (Tern): plain drafts go to its topic as follow-ups. */
 	readonly isBtwFocused: boolean;
+	/** The question heading the focused `/btw` note's topic. */
+	readonly btwFocusTopic?: string;
 	/** Sends a draft to the focused `/btw` note's topic; false when no follow-up started. */
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean>;
 	/** Optimistically stages a mid-turn aside card immediately on Enter while allowing double-Enter bypass. */

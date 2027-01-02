@@ -733,9 +733,11 @@ export class ExtensionUiController {
 					if (node) this.ctx.shell.focus(node);
 					// Its submissions steer this (main) session, even from a focused agent's view.
 					this.ctx.approvalOwnsComposer = true;
+					this.ctx.syncComposerState();
 					const releaseComposerOwner = node ? this.#claimComposerOwner(node, () => true) : () => {};
 					return () => {
 						this.ctx.approvalOwnsComposer = false;
+						this.ctx.syncComposerState();
 						releaseCaretFocus();
 						releaseComposerOwner();
 						slot.clear();

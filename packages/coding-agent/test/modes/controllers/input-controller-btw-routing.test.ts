@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BtwAsideStage, BtwSpanMessage } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { createInputContext, submitDraft } from "../../helpers/tcodingagen16";
+import { createInputContext, pngImage, submitDraft } from "../../helpers/tcodingagen16";
 
 /**
  * An editor wired for Enter while main streams, with `overrides` on `steeringTarget: aside` and the /btw side
@@ -20,15 +20,191 @@ function streaming(
 		},
 		session: { isStreaming: true },
 	});
-	new InputController(t.ctx).setupEditorSubmitHandler();
+	const controller = new InputController(t.ctx);
+	controller.setupEditorSubmitHandler();
+	t.editor.setDestination(target => controller.draftDestination(target));
 	const submit = async (text: string) => {
 		t.editor.setText(text);
 		await submitDraft(t.editor, text);
 	};
-	return { ...t, askBtwWhileWorking, submit };
+	return { ...t, askBtwWhileWorking, submit, controller };
 }
 
 describe("Enter while main works", () => {
+	it("switches the current draft without sending, then follows the setting again", async () => {
+		const t = streaming();
+		t.controller.setupKeyHandlers();
+		t.editor.setText("keep the old API");
+		expect(t.editor.destination()?.label).toContain("Side question");
+		t.press("f6");
+		expect(t.editor.destination()?.label).toContain("To running work");
+		expect(t.session.prompt).not.toHaveBeenCalled();
+		t.editor.submit();
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.session.prompt.mock.calls[0]?.[0]).toBe("keep the old API");
+		expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+		t.editor.setText("why?");
+		expect(t.editor.destination()?.label).toContain("Side question");
+		t.editor.submit();
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.askBtwWhileWorking.mock.calls[0]?.[0].question).toBe("why?");
+	});
+
+	it("keeps the switch when Enter collapses a typed reference", async () => {
+		const t = streaming();
+		t.controller.setupKeyHandlers();
+		t.editor.setText("compare with pr://123");
+		t.press("f6");
+		expect(t.editor.destination()?.label).toContain("To running work");
+		t.editor.submit();
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.session.prompt.mock.calls[0]?.[0]).toBe("compare with pr://123");
+		expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+	});
+
+	it("keeps the switch for a send held until its image is in", async () => {
+		const t = streaming();
+		t.controller.setupKeyHandlers();
+		t.editor.setText("match this ");
+		const load = t.editor.beginAttachment("image");
+		t.press("f6");
+		t.editor.submit();
+		expect(t.editor.text()).not.toBe("");
+		load.land(pngImage(), undefined, undefined);
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.session.prompt).toHaveBeenCalledTimes(1);
+		expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+	});
+
+	it("keeps the switch through dictation, and drops it once the draft is emptied", () => {
+		const t = streaming();
+		t.controller.setupKeyHandlers();
+		t.press("f6");
+		// A phrase that came to nothing takes its preview back.
+		t.editor.setVolatileText("uh");
+		t.editor.clearVolatileText();
+		t.editor.setVolatileText("keep the");
+		t.editor.commitVolatileText("keep the old API");
+		expect(t.editor.destination()?.label).toContain("To running work");
+		t.editor.deleteBeforeCursor(t.editor.text().length);
+		expect(t.editor.destination()?.label).toContain("Side question");
+	});
+
+	it.each([false, true])(
+		"keeps an empty draft's switch when a held Space starts dictation (hosted=%s)",
+		async hosted => {
+			const now = vi.spyOn(performance, "now").mockReturnValue(1000);
+			const t = streaming();
+			const onStart = vi.fn(() => t.editor.commitVolatileText("keep the old API"));
+			t.ctx.dictationSpaceHold = () => ({ enabled: () => true, hosted: () => hosted, onStart, onEnd() {} });
+			t.controller.setupKeyHandlers();
+			try {
+				t.press("f6");
+				t.press("space");
+				expect(t.editor.text()).toBe(" ");
+				if (hosted) t.editor.field.handlers.onHold?.({ type: "hold", key: "input", held: "space", on: true });
+				else for (let repeat = 0; repeat < 3; repeat++) t.press("space");
+				expect(onStart).toHaveBeenCalledTimes(1);
+				expect(t.editor.text()).toBe("keep the old API");
+				expect(t.editor.destination()?.label).toContain("To running work");
+				t.editor.submit();
+				await t.controller.waitForSubmissionDispatches();
+				expect(t.session.prompt.mock.calls[0]?.[0]).toBe("keep the old API");
+				expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+			} finally {
+				t.editor.setSpaceHold([], undefined);
+				now.mockRestore();
+			}
+		},
+	);
+
+	it("keeps the switch when the draft comes back from the external editor", async () => {
+		const t = streaming();
+		t.ctx.suspend = vi.fn(async () => "keep the old API, and its tests") as never;
+		const editor = process.env.VISUAL;
+		process.env.VISUAL = "vim";
+		try {
+			t.controller.setupKeyHandlers();
+			t.editor.setText("keep the old API");
+			t.press("f6");
+			await t.controller.openExternalEditor();
+		} finally {
+			if (editor === undefined) delete process.env.VISUAL;
+			else process.env.VISUAL = editor;
+		}
+		expect(t.editor.text()).toBe("keep the old API, and its tests");
+		expect(t.editor.destination()?.label).toContain("To running work");
+	});
+
+	it("labels a draft with chips by what they expand to", async () => {
+		const buildUserSkillPrompt = vi.fn(async () => ({ message: "Review.", details: { name: "review" } }));
+		const promptCustomMessage = vi.fn(async () => true);
+		const t = streaming();
+		Object.assign(t.session, { buildUserSkillPrompt, promptCustomMessage });
+		t.ctx.skillCommands.set("skill:review", {
+			name: "review",
+			description: "",
+			filePath: "/skills/review/SKILL.md",
+			baseDir: "/skills/review",
+			source: "test",
+		});
+		t.controller.setupKeyHandlers();
+		for (const draft of ["/skill:review the diff", "check the diff /skill:review"]) {
+			promptCustomMessage.mockClear();
+			t.editor.setDraft(draft);
+			expect(t.editor.chipRanges()).toHaveLength(1);
+			expect(t.editor.destination()).toBeUndefined();
+			t.editor.submit();
+			await t.controller.waitForSubmissionDispatches();
+			expect(promptCustomMessage).toHaveBeenCalledTimes(1);
+		}
+		expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+
+		t.editor.setText("");
+		t.editor.insertTextAttachment("=> run the tests afterwards");
+		expect(t.editor.destination()).toEqual({ label: "After this work" });
+
+		// The address part names the recipient of an addressed draft.
+		Object.assign(t.ctx, { isAddressable: (id: string) => id === "Worker" });
+		t.editor.setText("");
+		t.editor.insertTextAttachment("agent://Worker check the footer");
+		expect(t.editor.destination()).toBeUndefined();
+	});
+
+	it("labels queued input as queued while an approval waits", async () => {
+		const t = streaming();
+		t.ctx.approvalOwnsComposer = true;
+		t.editor.setText("use the other file");
+		expect(t.editor.destination()).toEqual({ label: "Approval · Main" });
+		t.editor.setText("=> run the tests afterwards");
+		expect(t.editor.destination()).toEqual({ label: "After this work" });
+		Object.assign(t.ctx, { releaseStaleYieldCompaction: () => {} });
+		t.editor.submit();
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.session.followUp.mock.calls[0]?.[0]).toBe("run the tests afterwards");
+		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
+	it("labels a bare ? as the message it is sent as", async () => {
+		const t = streaming({ steeringTarget: "steer" });
+		t.editor.setText("? why");
+		expect(t.editor.destination()).toEqual({ label: "Side question" });
+		t.editor.setText("?");
+		expect(t.editor.destination()?.label).toContain("To running work");
+		t.editor.submit();
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.session.prompt.mock.calls[0]?.[0]).toBe("?");
+	});
+
+	it("does not mistake queued input or a selected reply for an automatic aside", () => {
+		const t = streaming();
+		t.editor.setText("=> later");
+		expect(t.editor.destination()).toEqual({ label: "After this work" });
+		Object.assign(t.ctx, { isBtwFocused: true, btwFocusTopic: "What changed?" });
+		t.editor.setText("continue");
+		expect(t.editor.destination()).toEqual({ label: "Reply to: What changed?" });
+	});
+
 	it("with aside, hands a plain message to the side conversation as typed, and main gets nothing", async () => {
 		const t = streaming();
 		await t.submit("also add new arrivals");
@@ -66,10 +242,21 @@ describe("Enter while main works", () => {
 
 		it("hands a plain message to the side conversation", async () => {
 			const t = focused(true);
+			expect(t.editor.destination()?.label).toContain("to Worker");
 			await t.submit("check the footer");
 			expect(t.askBtwWhileWorking.mock.calls.map(([message]) => message.question)).toEqual(["check the footer"]);
 			expect(t.prompt).not.toHaveBeenCalled();
 			expect(t.session.prompt).not.toHaveBeenCalled();
+		});
+
+		it("names the subagent while main's question waits, since the message goes to the subagent", async () => {
+			const t = focused(true);
+			Object.defineProperty(t.ctx, "isAskWaiting", { value: true, configurable: true });
+			t.editor.setText("check the footer");
+			expect(t.editor.destination()).toEqual({ label: "To Worker" });
+			await t.submit("check the footer");
+			expect(t.prompt).toHaveBeenCalledTimes(1);
+			expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
 		});
 
 		it("steers main with a message sent there when a subagent takes the screen before it is offered", async () => {

@@ -161,6 +161,9 @@ const ADVISOR_COLORS = { error: "error", quota_exhausted: "warning", running: "s
  * composer's mode chip instead.
  */
 export function draftModeView(draft: ComposerDraftMode): SegView {
+	if (draft.kind === "destination") {
+		return { spans: [span(draft.label, "accent")], look: { pieces: [{ t: draft.label, s: "accent" }] } };
+	}
 	if (draft.kind === "tangent") {
 		return {
 			spans: [span(draft.id, "accent")],
@@ -194,7 +197,7 @@ function piSeg(input: SegInput): SegView {
 			"warning",
 		);
 	}
-	if (facts.draft && !nativeRendering()) return draftModeView(facts.draft);
+	if (facts.draft && facts.draft.kind !== "destination" && !nativeRendering()) return draftModeView(facts.draft);
 	const profile = input.options.pi?.showProfile !== false && facts.profile ? sanitizeStatusText(facts.profile) : "";
 	const working = facts.turnStartedAt !== undefined;
 	const piece: LookPiece = {

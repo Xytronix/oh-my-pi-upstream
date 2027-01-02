@@ -66,7 +66,13 @@ import { type AttachmentLoad, collapsesPaste } from "../../ui/composer/attachmen
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../ui/composer/magic-keywords";
 import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
 import { addressPrefix, draftAddress, stripAddress } from "../../ui/composer/address";
-import { BACK_ACTION, CANCEL_COMPACTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
+import {
+	BACK_ACTION,
+	CANCEL_COMPACTION_ACTION,
+	type DraftDestination,
+	type DraftTarget,
+	FOCUS_ACTION,
+} from "../../ui/composer/composer";
 import { getSkillSlashCommandName } from "../../extensibility/skills";
 import { attachSpelling } from "../../ui/composer/spelling";
 import { feedback } from "../view-model/chrome/status-notice";
@@ -898,6 +904,9 @@ export class InputController {
 	/** The app's action shortcuts and the extension shortcuts, in precedence order. */
 	#customKeyHandler(key: KeyEvent): (() => void) | undefined {
 		const km = this.ctx.keybindings;
+		if (km.matches(key, "app.message.switchTarget") && this.ctx.composer.destination()?.alternate) {
+			return () => this.ctx.composer.switchTarget();
+		}
 		const actions: [Keybinding, () => void][] = [
 			["app.plan.toggle", () => void this.ctx.handlePlanModeCommand()],
 			["app.session.new", () => void this.ctx.handleNewCommand()],
@@ -942,6 +951,10 @@ export class InputController {
 
 	/** Editor actions outside the status bar. */
 	#onComposerAction(act: string): boolean {
+		if (act === "composer.switchTarget") {
+			this.ctx.composer.switchTarget();
+			return true;
+		}
 		if (act === "interrupt") {
 			this.handleStop();
 			return true;
@@ -1701,7 +1714,7 @@ export class InputController {
 	}
 
 	setupEditorSubmitHandler(): void {
-		const submit = async (raw: string, document: readonly RichTextPart[]) => {
+		const submit = async (raw: string, document: readonly RichTextPart[], target?: DraftTarget) => {
 			const submittedText = raw;
 			const submittedImages = [...this.ctx.composer.pendingImages];
 			const submittedAudios = [...this.ctx.composer.pendingAudios];
@@ -1785,7 +1798,8 @@ export class InputController {
 
 			// A `/btw` note the composer talks to takes plain drafts as its follow-ups (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
-			if (this.ctx.isBtwFocused && !text.startsWith("/") && !isCommandDraft(text, richText)) {
+			const route = this.#messageRoute(text, richText, target, !!inputAudios?.length);
+			if (route === "reply") {
 				if (text || richText?.length)
 					await this.#submitBtwFollowUp(
 						richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
@@ -1798,7 +1812,7 @@ export class InputController {
 
 			// A tangent the composer talks to takes plain drafts as the user's messages to it (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
-			if (this.ctx.tangentFocus !== undefined && !text.startsWith("/") && !isCommandDraft(text, richText)) {
+			if (route === "tangent") {
 				if (!text && !hasPendingImages && !richText?.length) return;
 				this.#clearDraft(text, richText);
 				try {
@@ -1815,7 +1829,15 @@ export class InputController {
 			// compaction queueing) is main-session-only. A tool-approval dialog
 			// owning the composer is the main session's, so its draft steers main.
 			if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
-				await this.#submitToAgent(this.ctx.focusedAgentId, text, "steer", richText, inputImages, inputImageLinks);
+				await this.#submitToAgent(
+					this.ctx.focusedAgentId,
+					text,
+					"steer",
+					richText,
+					inputImages,
+					inputImageLinks,
+					route === "aside",
+				);
 				return;
 			}
 
@@ -1858,11 +1880,7 @@ export class InputController {
 			// `steeringTarget: aside`: only a plain message can be an aside. Commands and audio (a side turn
 			// cannot hear it) are not, nor is one sent while an approval or a question waits: it answers that.
 			// Registered before any await, so a second Enter counts however long input hooks take.
-			const canBeAside = () => !inputAudios?.length && this.#canBeAside(text, richText);
-			let doubleEnter: AsideHold | undefined;
-			if (canBeAside() && parseQueueShorthand(text) === undefined) {
-				doubleEnter = this.#holdForAside();
-			}
+			const doubleEnter = route === "aside" ? this.#holdForAside() : undefined;
 
 			const runner = this.ctx.session.extensionRunner;
 			let hasInputImages = Boolean(inputImages?.length);
@@ -2093,7 +2111,7 @@ export class InputController {
 				// `steeringTarget: aside`: a plain message goes to the run's /btw side conversation, which
 				// answers without interrupting and steers the agent only with what it must act on. It is held
 				// briefly first: a second Enter steers it, as does a message no side turn took.
-				if (doubleEnter && submittedMode !== "loop" && canBeAside()) {
+				if (doubleEnter && submittedMode !== "loop" && this.#canBeAside(text, richText)) {
 					const taken = await this.#offerAside(this.ctx.session, this.ctx.sessionManager, doubleEnter, {
 						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
 						images,
@@ -2181,7 +2199,7 @@ export class InputController {
 		// A queued `/compact` waits for Enter input taken before it to reach the session (skill
 		// expansion, `/queue`, mode commands), the same as for the follow-up key. The returned promise
 		// settles when this submission's dispatch ends.
-		this.ctx.composer.onSubmit = (text, richText) => this.#trackSubmission(text, richText, submit);
+		this.ctx.composer.onSubmit = (text, richText, target) => this.#trackSubmission(text, richText, submit, target);
 	}
 
 	/**
@@ -2345,12 +2363,81 @@ export class InputController {
 	/** Whether a message to a working agent may be answered as an aside: only a plain one, with no prompt waiting on it. */
 	#canBeAside(text: string, richText?: readonly RichTextPart[]): boolean {
 		return (
-			cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
 			!this.ctx.approvalOwnsComposer &&
 			!this.ctx.isAskWaiting &&
 			!text.startsWith("/") &&
 			!isCommandDraft(text, richText)
 		);
+	}
+
+	/** Where Enter sends a draft. Both the submit handler and {@link draftDestination} ask here, so they cannot disagree. */
+	#messageRoute(text: string, richText: readonly RichTextPart[] | undefined, target?: DraftTarget, audio = false) {
+		if (text.startsWith("/") || isCommandDraft(text, richText)) return "command";
+		if (this.ctx.isBtwFocused) return "reply";
+		if (this.ctx.tangentFocus !== undefined) return "tangent";
+		// An approval owning the composer takes its drafts to main, even from a subagent's view.
+		const focused = this.ctx.focusedAgentId !== undefined && !this.ctx.approvalOwnsComposer;
+		if (!focused) {
+			if (isContinueShortcut(this.ctx.settings, text, this.ctx.isGuidedGoalInterviewActive())) return "resume";
+			if (parseQueueShorthand(text) !== undefined) return "queue";
+			// Main also runs a skill named in the middle of a message.
+			if (isKnownSkillCommand(this.ctx, text, richText)) return "command";
+			if (this.ctx.approvalOwnsComposer) return "approval";
+		}
+		if (!this.#canBeAside(text, richText)) return focused ? "direct" : "ask";
+		if (audio || (focused && isContinueShortcut(this.ctx.settings, text, false))) return "direct";
+		return target ?? cfgSteeringTarget.get(this.ctx.settings);
+	}
+
+	/** The composer's label for where Enter sends the draft; undefined when there is nothing to tell apart. */
+	draftDestination(target?: DraftTarget): DraftDestination | undefined {
+		const { composer, focusedAgentId, viewSession } = this.ctx;
+		// A collab guest's messages all go to the host, which routes them.
+		if (this.ctx.collabGuest) return undefined;
+		// Routed as it is sent: with its chips expanded.
+		const richText = composer.richText();
+		const typed = richTextToLlmText(richText);
+		const text = typed.trim();
+		const address = this.ctx.approvalOwnsComposer ? undefined : draftAddress(text);
+		if (address && (address.ids.length > 1 || this.ctx.isAddressable(address.ids[0]!))) return undefined;
+		if (parseBtwShortcutInput(text) || parseSlashCommand(text)?.name === "btw") {
+			return { label: "Side question" };
+		}
+		// A removed recording keeps its slot for undo, but is not sent.
+		const audios = compactAudioAtoms(richText, composer.pendingAudios)?.keep ?? composer.pendingAudios;
+		const route = this.#messageRoute(text, richText, target, audios.length > 0);
+		if (route === "reply") {
+			const topic = this.ctx.btwFocusTopic;
+			return { label: topic ? `Reply to: ${previewLine(topic, TRUNCATE_LENGTHS.SHORT)}` : "Side reply" };
+		}
+		if (route === "command" || route === "tangent") return undefined;
+		if (
+			route !== "resume" &&
+			(!focusedAgentId || this.ctx.approvalOwnsComposer) &&
+			this.#resolveBareSlashCommand(text, typed, composer.pendingImages.length > 0, undefined)
+		) {
+			return undefined;
+		}
+		if (route === "approval") return { label: "Approval · Main" };
+		if (route === "ask") return { label: text ? "Skip questions · Main" : "Questions" };
+		if (route === "resume" && this.ctx.session.isStreaming) return { label: "Resume work" };
+		if ((route === "queue" ? this.ctx.session : viewSession).isCompacting) return { label: "After compaction" };
+		if (route === "queue") return this.#startsQueueNow() ? undefined : { label: "After this work" };
+		const agent = focusedAgentId && previewLine(sanitizeText(focusedAgentId), TRUNCATE_LENGTHS.SHORT);
+		if (!viewSession.isStreaming) {
+			if (agent) return { label: `To ${agent}` };
+			return this.ctx.working ? { label: "To Main" } : undefined;
+		}
+		const direct = agent ? `To ${agent}` : "To running work";
+		if (route === "direct") return { label: direct };
+		const key = actionKey("app.message.switchTarget", this.ctx.keybindings);
+		const label = route === "aside" ? `Side question · may pass on${agent ? ` to ${agent}` : ""}` : direct;
+		return { label: key ? `${label}  ${key}` : label, alternate: route === "aside" ? "steer" : "aside" };
+	}
+
+	/** Whether a `=>` message starts a turn at once instead of waiting; the label and the queue both ask. */
+	#startsQueueNow(): boolean {
+		return !this.ctx.session.isStreaming && this.ctx.session.queuedMessageCount === 0;
 	}
 
 	/** Arms the double-Enter window for a message that may become an aside. */
@@ -2406,16 +2493,13 @@ export class InputController {
 		richText?: readonly RichTextPart[],
 		images?: ImageContent[],
 		imageLinks?: (string | undefined)[],
+		aside = false,
 	): Promise<void> {
 		const target = this.ctx.viewSession;
 		const draftText = this.ctx.composer.text();
 		// Registered before any await, so a second Enter counts.
 		const hold =
-			(text || richText?.length) &&
-			streamingBehavior === "steer" &&
-			target.isStreaming &&
-			!isContinueShortcut(this.ctx.settings, text, false) &&
-			this.#canBeAside(text, richText)
+			(text || richText?.length) && streamingBehavior === "steer" && target.isStreaming && aside
 				? this.#holdForAside()
 				: undefined;
 		if (!text && !images?.length && !richText?.length) {
@@ -2961,7 +3045,7 @@ export class InputController {
 			return;
 		}
 
-		const startImmediately = !this.ctx.session.isStreaming && this.ctx.session.queuedMessageCount === 0;
+		const startImmediately = this.#startsQueueNow();
 		let queuedCount = 0;
 		try {
 			if (startImmediately) {
@@ -3305,12 +3389,13 @@ export class InputController {
 	async #trackSubmission(
 		text: string,
 		richText: readonly RichTextPart[],
-		dispatch: (text: string, richText: readonly RichTextPart[]) => Promise<void>,
+		dispatch: (text: string, richText: readonly RichTextPart[], target?: DraftTarget) => Promise<void>,
+		target?: DraftTarget,
 	): Promise<void> {
 		const done = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(done.promise);
 		try {
-			await dispatch(text, richText);
+			await dispatch(text, richText, target);
 		} catch (error) {
 			// Enter has already cleared the field. Keep the session usable, without erasing newer typing.
 			logger.error("Interactive submission failed", { err: error });
@@ -4521,7 +4606,7 @@ export class InputController {
 		const currentText = this.ctx.composer.expandedText();
 		try {
 			const result = await this.ctx.suspend(() => openInEditor(editorCmd, currentText, { extension: ".omp.md" }));
-			if (result !== null) this.ctx.composer.setText(result);
+			if (result !== null) this.ctx.composer.editText(result);
 		} catch (error) {
 			this.ctx.showWarning(
 				`Failed to open external editor: ${error instanceof Error ? error.message : String(error)}`,

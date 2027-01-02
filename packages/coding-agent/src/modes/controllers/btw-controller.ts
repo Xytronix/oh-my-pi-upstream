@@ -48,6 +48,7 @@ import {
 	type BtwAsideDelivery,
 	type BtwAsideHandBack,
 	BtwCard,
+	sideQuestionSpans,
 	type SideTurnMeta,
 } from "../../ui/transcript/btw-aside";
 import { copyToClipboard } from "../../utils/clipboard";
@@ -429,6 +430,17 @@ export class BtwController {
 		return this.#focus() !== undefined;
 	}
 
+	/** The question heading the focused card's topic, as the card shows it. */
+	focusTopic(): string | undefined {
+		const id = this.#focus();
+		const card = id === undefined ? undefined : this.#cards.get(id);
+		if (!card) return undefined;
+		const record = card.record();
+		return sideQuestionSpans(record.title ?? btwQuestionText(record), () => localObfuscator(card.session))
+			.map(part => part.t)
+			.join("");
+	}
+
 	/** Sends a composer draft to the focused card's topic; false when no follow-up started. */
 	submitFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {
 		const id = this.#focus.peek();
@@ -789,7 +801,11 @@ export class BtwController {
 			const end = starts[position + 1] ?? total;
 			const next = recordThrough(record, end);
 			const meta = new Map<number, SideTurnMeta>();
-			for (let index = first; index < end; index++) meta.set(index, span.metaByTurn.get(index) ?? AUTO_STEER);
+			for (let index = first; index < end; index++) {
+				// The user's own follow-ups on the card were never asides: there is nothing to report on them.
+				const turnMeta = span.metaByTurn.get(index) ?? (span.turnCards.has(index) ? AUTO_STEER : undefined);
+				if (turnMeta) meta.set(index, turnMeta);
+			}
 			const shownMeta = card.turnMeta.peek();
 			const metaChanged =
 				shownMeta.size !== meta.size || [...meta].some(([index, value]) => shownMeta.get(index) !== value);
@@ -1092,6 +1108,7 @@ export class BtwController {
 			canInject: record => this.#canSend(record),
 			injectKey: () => actionKey("app.btw.inject", this.ctx.keybindings),
 			canSteer: record => this.#canSteer(record),
+			steerState: (record, turnIndex) => this.#steerState(record, turnIndex),
 			canBranch: record => this.#offersBranch(record),
 			run: (record, action) => this.#runNoteAction(card, record, action),
 		};
@@ -1487,6 +1504,17 @@ export class BtwController {
 		);
 	}
 
+	/** Whether a "Steer with this" took turn `turnIndex` along: each sends the topic up to its latest turn. */
+	#steerState(record: BtwHistoryRecord, turnIndex: number): "sending" | "sent" | undefined {
+		// The topic's newest card has all its turns; an earlier one stops at its own.
+		const topic = this.#cards.get(record.id)?.record.peek() ?? record;
+		let state: "sending" | "sent" | undefined;
+		for (let index = getBtwTurns(topic).length - 1; index >= turnIndex && state !== "sent"; index--) {
+			state = this.#steers.get(getBtwTurnKey(record, index)) ?? state;
+		}
+		return state;
+	}
+
 	/** The topic's questions and answers, from its first turn to the last one in `record`. */
 	#conversation(record: BtwHistoryRecord): string | undefined {
 		return formatBtwConversation(record, (turn, index) =>
@@ -1513,7 +1541,10 @@ export class BtwController {
 				else if (reason) this.#error(`Cannot steer with /btw: ${reason}`);
 				else this.#hint("/btw conversation not sent");
 			},
-			() => this.#steers.delete(key),
+			() => {
+				this.#steers.delete(key);
+				this.#bumpCard(record.id);
+			},
 		);
 	}
 

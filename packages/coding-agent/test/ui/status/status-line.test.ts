@@ -185,7 +185,7 @@ test("the draft's mode takes the brand's place, or leads a bar without one; nati
 					placement: () => ({ bar: "full", gap: false, autocomplete: false }),
 				});
 				const bar = preview(undefined);
-				return () => paintNode(env, bar, 60).rows[0] ?? "";
+				return (width = 60) => paintNode(env, bar, width).rows[0] ?? "";
 			};
 			const raw = line(["pi", "model"]);
 			const row = () => Bun.stripANSI(raw());
@@ -194,6 +194,15 @@ test("the draft's mode takes the brand's place, or leads a bar without one; nati
 			expect(Bun.stripANSI(unbranded())).toMatch(/^ ?btw\W+Opus/);
 			shown.set({ ...facts, draft: { kind: "tangent", id: "a1b2" } });
 			expect(row()).toMatch(/^ ?⑂ a1b2\W+Opus/);
+			shown.set({
+				...facts,
+				draft: { kind: "destination", label: "Side question · may pass on to ParserCompatibility" },
+			});
+			expect(Bun.stripANSI(line(["pi", "model", "path"])(32))).toContain("Side question");
+			// The brand carries a run's spinner and timer, so the destination does not take its place.
+			shown.set({ ...facts, draft: { kind: "destination", label: "To running work" } });
+			expect(row().trimStart().startsWith("To running work")).toBe(true);
+			expect(row()).toContain(brand);
 			shown.set({ ...facts, draft: undefined });
 			expect(row().trimStart().startsWith(brand)).toBe(true);
 			expect(Bun.stripANSI(unbranded())).toMatch(/^\W*Opus/);
